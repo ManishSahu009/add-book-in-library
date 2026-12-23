@@ -1,0 +1,415 @@
+<h1>Database Partitioning</h1>
+<p class="lead">One node cannot hold all the records of a large application, so databases split the data into partitions. Each partition is served by a replica set (a group of nodes that hold copies of the same data). This section explains how partitions are chosen and placed, and why consistent hashing moves less data when the cluster changes.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why do databases partition their data?</li>
+<li>How does a routing key find the right partition?</li>
+<li>How should partitions be sized and rebalanced?</li>
+<li>Why does a simple modulo mapping move most of the data?</li>
+<li>How does consistent hashing reduce the data that must move?</li>
+</ul></div>
+
+<h2 id="partitioning-basics">Why and how data is partitioned</h2>
+<div class="tldr"><p>Partitioning divides the data into smaller segments. Each segment is served by one replica set, and a routing key decides where each request goes.</p></div>
+
+<h3 class="q" id="c-database-partitioning" data-label="Database partitioning (sharding)" data-step="what" data-def="Database partitioning, also called sharding, is the logical division of data into smaller, manageable segments. Each segment is served by its own replica set.">What is partitioning?</h3>
+<p>Partitioning divides a database into smaller segments, called <b>partitions</b>. Each partition is small enough to manage on its own. Each one is served by its own replica set.</p>
+<p>For example, ShopNow's orders could sit in several partitions, and each replica set would hold some of them.</p>
+
+<h3 class="q" data-step="why">Why do we need partitioning?</h3>
+<p>Storing all database records on a single node is unrealistic for most modern applications. One machine cannot hold all the data and serve all the requests. So many databases use partitioning.</p>
+
+<h3 class="q" data-step="solution">How does splitting by key range work?</h3>
+<p>The simplest way to partition data is to split it into <b>ranges</b> of a routing key. A routing key is the value that decides where a record is stored, such as a last name. Each replica set manages only the ranges assigned to it, and those ranges are its partitions.</p>
+<p>This scheme is often called <b>sharding</b>. Each replica set is the only source for its own part of the data. For example, ShopNow could split its orders by order year, so each range holds one year of orders.</p>
+
+<h3 class="q" id="c-routing-key" data-label="Routing key" data-step="how" data-def="A routing key is the value that tells the client or query coordinator which replica set holds a record.">How does a request find its partition?</h3>
+<p>When a query runs, the client or the <b>query coordinator</b> must send it to the right place. The coordinator is the node that receives a query and forwards it to the right replica set.</p>
+<p>They use the <b>routing key</b> to find the correct replica set. This works for both reads and writes. The routing key must point to the same replica set that holds the data.</p>
+<p>For example, the routing key Kim falls in the range I to P, so the coordinator sends the request to replica set 2.</p>
+
+<figure class="diagram arch" id="dg-range-partitions">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A client sends a request with the routing key Kim to a query coordinator. The coordinator sends it to replica set 2, which holds keys I to P. Replica sets 1 and 3 hold other ranges.">
+  <use href="#ic-user" class="ic i1" x="58" y="26" width="52" height="52"/>
+  <text class="mid t-b" x="84" y="98">Client</text>
+  <path class="ln arr" d="M116 52 H 330"/>
+  <text class="mid t-b" x="222" y="42">routing key: Kim</text>
+  <use href="#ic-lb" class="ic i4" x="334" y="26" width="52" height="52"/>
+  <text class="mid t-b" x="360" y="98">Query coordinator</text>
+  <text class="mid t-sm" x="360" y="116">reads the routing key</text>
+  <path class="ln2 arr2" d="M360 124 V 156"/>
+  <rect class="b0" x="40" y="160" width="200" height="100" rx="12"/>
+  <use href="#ic-cluster" class="ic i7" x="54" y="190" width="46" height="46"/>
+  <text class="t-b" x="112" y="190">Replica set 1</text>
+  <text class="t-sm" x="112" y="210">keys A to H</text>
+  <text class="t-sm t-mute" x="112" y="228">not chosen</text>
+  <rect class="b2" x="260" y="160" width="200" height="100" rx="12"/>
+  <use href="#ic-cluster" class="ic i2" x="274" y="190" width="46" height="46"/>
+  <text class="t-b" x="332" y="190">Replica set 2</text>
+  <text class="t-sm" x="332" y="210">keys I to P</text>
+  <text class="t-sm t-b" x="332" y="228">chosen for Kim</text>
+  <rect class="b0" x="480" y="160" width="200" height="100" rx="12"/>
+  <use href="#ic-cluster" class="ic i7" x="494" y="190" width="46" height="46"/>
+  <text class="t-b" x="552" y="190">Replica set 3</text>
+  <text class="t-sm" x="552" y="210">keys Q to Z</text>
+  <text class="t-sm t-mute" x="552" y="228">not chosen</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture · illustrative</span><b>Routing a request by key range.</b> The coordinator reads the routing key, Kim, and sends the request to the one replica set that owns its range. The ranges are invented for this picture.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Coordinator</span><span><i class="l2"></i>Chosen replica set</span><span><i class="l7"></i>Other sets</span></div>
+</figure>
+
+<h3 class="q" id="c-range-partitioning" data-step="problem" data-def="Range partitioning splits the data into ranges of the routing key. Each replica set manages only the ranges assigned to it.">What problem can range partitioning cause?</h3>
+<p>With <b>range partitioning</b>, many requests can hit one busy range. That range is a <b>hot spot</b>, because it gets far more traffic than the others. Splitting the busy range is the usual fix.</p>
+<div class="example illustrative" data-title="Illustrative: a hot range of last names">
+<p>Suppose a store uses the customer's last name as the routing key. Replica set 1 holds names A to H, replica set 2 holds I to P, and replica set 3 holds Q to Z.</p>
+<p>A sale brings many orders from customers with names in Q to Z, so replica set 3 becomes the hot spot. Splitting Q to Z into Q to T and U to Z spreads that load over two replica sets.</p>
+</div>
+
+<h3 class="q" data-step="how">How should partitions be sized?</h3>
+<p>Partitions should be sized with care. The right size depends on how much traffic each range gets and how the values are spread out.</p>
+<ul class="points">
+<li><b>Busy ranges.</b> A range that gets many reads and writes can be split into smaller partitions. This spreads the load across them.</li>
+<li><b>Dense ranges.</b> If some value ranges hold more records than others, splitting them into smaller partitions can also help.</li>
+</ul>
+
+<div class="example book" data-title="Zip codes as a routing key (from the book)">
+<p>If we pick the zip code as a routing key, the population is spread unevenly. Some zip code ranges can have more people and orders assigned to them than others.</p>
+</div>
+
+<h3 class="q" data-step="how">How do databases place partitions automatically?</h3>
+<p>Partitions can also be placed well. Some databases do this automatically. This is called <b>auto-sharding</b>.</p>
+<p>Their placement algorithms (rules that decide where data goes) pick the best split. The rules use the read and write loads and the amount of data in each shard.</p>
+
+<h3 class="q" data-step="problem">What happens when nodes are added or removed?</h3>
+<p>When nodes join or leave the cluster, the database must repartition the data. Repartitioning moves some data to other nodes, which keeps the load balanced.</p>
+
+<h3 class="q" data-step="how">In what order should the data move?</h3>
+<p>Move the data first, so no request goes to a node that does not have it yet. Then update the cluster metadata, which is the record of which node holds which data. Only after that should requests go to the new targets.</p>
+<ol class="steps">
+<li>Relocate the data to its new node.</li>
+<li>Update the cluster metadata, so it records the new layout.</li>
+<li>Start routing requests to the new targets.</li>
+</ol>
+
+<figure class="diagram" id="dg-rebalance-order">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three numbered steps. 1: move the data from the old node to the new node. 2: update the metadata table with the new layout. 3: route requests to the new node. Below: routing first gives a wrong result, moving the data first gives a right result.">
+  <rect class="b0" x="30" y="20" width="190" height="170" rx="12"/>
+  <circle class="step" cx="125" cy="38" r="12"/><text class="step-t" x="125" y="42">1</text>
+  <text class="mid t-b" x="125" y="70">Move the data</text>
+  <use href="#ic-server" class="ic i7" x="55" y="86" width="40" height="40"/>
+  <path class="ln3 arr3" d="M101 106 H 149"/>
+  <text class="mid t-sm" x="125" y="98">records</text>
+  <use href="#ic-server" class="ic i2" x="155" y="86" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="125" y="160">old node to new node</text>
+  <path class="ln arr" d="M224 106 H 261"/>
+  <rect class="b0" x="265" y="20" width="190" height="170" rx="12"/>
+  <circle class="step" cx="360" cy="38" r="12"/><text class="step-t" x="360" y="42">2</text>
+  <text class="mid t-b" x="360" y="70">Update the metadata</text>
+  <use href="#ic-table" class="ic i4" x="336" y="82" width="48" height="48"/>
+  <text class="mid t-sm t-mute" x="360" y="160">map lists the new node</text>
+  <path class="ln arr" d="M459 106 H 496"/>
+  <rect class="b0" x="500" y="20" width="190" height="170" rx="12"/>
+  <circle class="step" cx="595" cy="38" r="12"/><text class="step-t" x="595" y="42">3</text>
+  <text class="mid t-b" x="595" y="70">Route requests</text>
+  <use href="#ic-lb" class="ic i4" x="525" y="86" width="40" height="40"/>
+  <path class="ln2 arr2" d="M571 106 H 619"/>
+  <use href="#ic-server" class="ic i2" x="625" y="86" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="595" y="160">traffic to new node</text>
+  <rect class="b5" x="30" y="214" width="320" height="64" rx="12"/>
+  <use href="#ic-warning" class="ic i3" x="44" y="228" width="36" height="36"/>
+  <text class="t-b" x="92" y="243">Wrong: routing first</text>
+  <text class="t-sm" x="92" y="263">new node has no data yet</text>
+  <rect class="b2" x="370" y="214" width="320" height="64" rx="12"/>
+  <use href="#ic-check" class="ic i2" x="384" y="228" width="36" height="36"/>
+  <text class="t-b" x="432" y="243">Right: data first</text>
+  <text class="t-sm" x="432" y="263">requests find their data</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Move the data, then change the routing.</b> Follow the three numbered steps in order. If routing changed before the data moved, requests would reach a node that does not hold the data yet.</figcaption>
+<div class="legend"><span><i class="l3"></i>Data in motion</span><span><i class="l2"></i>Right order</span><span><i class="l5"></i>Wrong order</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of partitioning?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each replica set handles only part of the data, so the load is shared.</li>
+<li>A busy or dense range can be split into smaller partitions.</li>
+<li>The data can grow beyond what one node can hold.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every request must be routed, so the routing key must be chosen with care.</li>
+<li>A busy range can become a hot spot and overload one replica set.</li>
+<li>Adding or removing nodes means moving data.</li>
+<li>Transactions across partitions cost more, because they need an extra two-phase commit round (nodes agree before a commit).</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to range partitioning?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Range partitioning</td><td>Keys stay in sorted ranges, and each replica set owns some ranges</td><td>You often read neighboring keys together, such as dates or names</td></tr>
+<tr><td>Hash partitioning</td><td>A hash of the key spreads the values, so neighbors land apart</td><td>An even spread matters more than reading keys in order</td></tr>
+<tr><td>Consistent hashing</td><td>Nodes sit on a ring, so few keys move when nodes change</td><td>Nodes join and leave often</td></tr>
+</tbody></table>
+<p>Range partitioning is simple, but it can create hot spots. Hashing solves that problem in different ways, as the next two topics explain.</p>
+
+<h2 id="hash-placement">Placing partitions with hash functions</h2>
+<div class="tldr"><p>Hashing the routing key spreads the values more evenly, and it reduces range hot spots. A simple modulo mapping, however, moves most of the data when the cluster size changes.</p></div>
+
+<h3 class="q" data-step="what">What is hash placement?</h3>
+<p>Some database systems compute a hash of the routing key. A <b>hash function</b> is a fixed rule that turns a value into a number.</p>
+<p>The system then uses a <b>mapping</b> that turns the hash value into a node ID. A node ID is the number that names one node in the cluster.</p>
+
+<h3 class="q" data-step="why">Why hash the routing key?</h3>
+<p>Range partitioning can create hot spots. Keys that sort close together land in the same range, so one replica set can get most of the traffic.</p>
+<p>Hash values do not sort in the same order as the original values. So hashing helps reduce range hot-spotting.</p>
+
+<h3 class="q" data-step="solution">How does hashing spread the load?</h3>
+<p>In range order, two routing keys that sort close together, such as <code>apple</code> and <code>apricot</code>, go to the same replica set. With hashed values, the same two keys can go to different replica sets.</p>
+
+<figure class="diagram" id="dg-hash-order">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Two rows of three replica sets. Range partitioning: apple, apricot and banana all sit in replica set 1. Hash partitioning: apple is in set 1, banana in set 2, and apricot in set 3. The keys and sets are illustrative.">
+  <text class="mid t-b" x="273" y="32">Replica set 1</text>
+  <text class="mid t-b" x="439" y="32">Replica set 2</text>
+  <text class="mid t-b" x="605" y="32">Replica set 3</text>
+  <text class="t-b" x="30" y="106">Range partitioning</text>
+  <text class="t-sm t-mute" x="30" y="126">neighbors stay together</text>
+  <rect class="b0" x="200" y="46" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="210" y="54" width="26" height="26"/>
+  <rect class="b1" x="216" y="88" width="114" height="24" rx="6"/><text class="mid t-sm" x="273" y="104">apple</text>
+  <rect class="b3" x="216" y="116" width="114" height="24" rx="6"/><text class="mid t-sm" x="273" y="132">apricot</text>
+  <rect class="b4" x="216" y="144" width="114" height="24" rx="6"/><text class="mid t-sm" x="273" y="160">banana</text>
+  <rect class="b0" x="366" y="46" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="376" y="54" width="26" height="26"/>
+  <text class="mid t-sm t-mute" x="439" y="118">no keys here</text>
+  <rect class="b0" x="532" y="46" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="542" y="54" width="26" height="26"/>
+  <text class="mid t-sm t-mute" x="605" y="118">no keys here</text>
+  <text class="t-b" x="30" y="266">Hash partitioning</text>
+  <text class="t-sm t-mute" x="30" y="286">neighbors spread out</text>
+  <rect class="b0" x="200" y="206" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="210" y="214" width="26" height="26"/>
+  <rect class="b1" x="216" y="248" width="114" height="24" rx="6"/><text class="mid t-sm" x="273" y="264">apple</text>
+  <rect class="b0" x="366" y="206" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="376" y="214" width="26" height="26"/>
+  <rect class="b4" x="382" y="248" width="114" height="24" rx="6"/><text class="mid t-sm" x="439" y="264">banana</text>
+  <rect class="b0" x="532" y="206" width="146" height="130" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="542" y="214" width="26" height="26"/>
+  <rect class="b3" x="548" y="248" width="114" height="24" rx="6"/><text class="mid t-sm" x="605" y="264">apricot</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Close keys with and without hashing.</b> Range partitioning keeps neighboring keys together. Hashing can place the same neighbors on different replica sets. The keys and sets are invented for this picture.</figcaption>
+<div class="legend"><span><i class="l1"></i>apple</span><span><i class="l3"></i>apricot</span><span><i class="l4"></i>banana</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a key reach a node?</h3>
+<p>The routing key goes through a hash function. The hash value then goes through the mapping, which picks the node. The figure shows these steps for one key.</p>
+
+<figure class="diagram arch" id="dg-arch-hash-placement">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Four steps for one key. The routing key apple goes into a hash function, which gives the value 7. The mapping computes 7 modulo 3, which is 1. The key goes to node 1.">
+  <use href="#ic-key" class="ic i4" x="68" y="30" width="56" height="56"/>
+  <text class="mid t-b" x="96" y="112">Routing key</text>
+  <text class="mid t-sm" x="96" y="130">key: apple</text>
+  <path class="ln arr" d="M130 58 H 230"/>
+  <use href="#ic-hash" class="ic i1" x="236" y="30" width="56" height="56"/>
+  <text class="mid t-b" x="264" y="112">Hash function</text>
+  <text class="mid t-sm" x="264" y="130">hash of apple = 7</text>
+  <path class="ln arr" d="M298 58 H 398"/>
+  <use href="#ic-filter" class="ic i3" x="404" y="30" width="56" height="56"/>
+  <text class="mid t-b" x="432" y="112">Mapping</text>
+  <text class="mid t-sm" x="432" y="130">7 modulo 3 = 1</text>
+  <path class="ln arr" d="M466 58 H 566"/>
+  <use href="#ic-server" class="ic i2" x="572" y="30" width="56" height="56"/>
+  <text class="mid t-b" x="600" y="112">Node 1</text>
+  <text class="mid t-sm" x="600" y="130">holds the record</text>
+  <rect class="zone" x="30" y="158" width="660" height="60" rx="12"/>
+  <text class="mid t-b" x="360" y="186">Mapping: hash value to node ID</text>
+  <text class="mid t-sm t-mute" x="360" y="206">modulo N is one example</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture · illustrative</span><b>One key, four steps.</b> The routing key goes through a hash function. A mapping turns the hash value into a node ID, and modulo N is one example of a mapping. The hash value 7 is invented for this picture.</figcaption>
+<div class="legend"><span><i class="l4"></i>Key</span><span><i class="l1"></i>Hash</span><span><i class="l3"></i>Mapping</span><span><i class="l2"></i>Node</span></div>
+</figure>
+
+<h3 class="q" id="c-modulo-hashing" data-step="how" data-def="Modulo hashing maps a hash value to a node by taking the remainder of dividing the hash by the number of nodes.">How does a simple modulo mapping pick a node?</h3>
+<p>The simplest way to map hash values to node IDs is <b>modulo</b> mapping. Modulo means taking the remainder after division, so 7 divided by 3 leaves 1.</p>
+<p>If there are N nodes, the target node ID is computed as hash(v) modulo N.</p>
+
+<h3 class="q" data-step="problem">Why does modulo mapping move so much data?</h3>
+<p>The main problem appears when nodes are added or removed. The cluster size changes from N to N′. Many values of hash(v) modulo N′ then differ from the values of hash(v) modulo N.</p>
+<p>So most of the data has to move to another node.</p>
+
+<div class="example illustrative" data-title="Illustrative: one key moves when a node is added">
+<p>A key has the hash value 7. With 3 nodes, 7 modulo 3 is 1, so the key goes to node 1.</p>
+<p>Add a fourth node, and 7 modulo 4 is 3, so the key must move to node 3. Across the twelve values in the figure below, 9 change nodes.</p>
+</div>
+
+<figure class="diagram" id="dg-modulo-move">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Twelve illustrative hash values, 0 to 11. Top: with 3 nodes, node 0 holds 0, 3, 6 and 9; node 1 holds 1, 4, 7 and 10; node 2 holds 2, 5, 8 and 11. Bottom: with 4 nodes, nine of the twelve values move, shown in red. Only 0, 1 and 2 stay on their node.">
+  <text class="t-b" x="30" y="30">3 nodes: hash modulo 3</text>
+  <rect class="b0" x="30" y="40" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="42" y="52" width="30" height="30"/>
+  <text class="t-b" x="82" y="72">Node 0</text>
+  <rect class="b0" x="42" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="56" y="113">0</text>
+  <rect class="b0" x="75" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="89" y="113">3</text>
+  <rect class="b0" x="108" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="122" y="113">6</text>
+  <rect class="b0" x="141" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="155" y="113">9</text>
+  <rect class="b0" x="200" y="40" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="212" y="52" width="30" height="30"/>
+  <text class="t-b" x="252" y="72">Node 1</text>
+  <rect class="b0" x="212" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="226" y="113">1</text>
+  <rect class="b0" x="245" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="259" y="113">4</text>
+  <rect class="b0" x="278" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="292" y="113">7</text>
+  <rect class="b0" x="311" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="325" y="113">10</text>
+  <rect class="b0" x="370" y="40" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="382" y="52" width="30" height="30"/>
+  <text class="t-b" x="422" y="72">Node 2</text>
+  <rect class="b0" x="382" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="396" y="113">2</text>
+  <rect class="b0" x="415" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="429" y="113">5</text>
+  <rect class="b0" x="448" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="462" y="113">8</text>
+  <rect class="b0" x="481" y="96" width="28" height="26" rx="6"/><text class="mid t-sm" x="495" y="113">11</text>
+  <text class="t-b" x="30" y="180">4 nodes: hash modulo 4</text>
+  <rect class="b0" x="30" y="190" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="42" y="202" width="30" height="30"/>
+  <text class="t-b" x="82" y="222">Node 0</text>
+  <rect class="b2" x="42" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="56" y="263">0</text>
+  <rect class="b5" x="75" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="89" y="263">4</text>
+  <rect class="b5" x="108" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="122" y="263">8</text>
+  <rect class="b0" x="200" y="190" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="212" y="202" width="30" height="30"/>
+  <text class="t-b" x="252" y="222">Node 1</text>
+  <rect class="b2" x="212" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="226" y="263">1</text>
+  <rect class="b5" x="245" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="259" y="263">5</text>
+  <rect class="b5" x="278" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="292" y="263">9</text>
+  <rect class="b0" x="370" y="190" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="382" y="202" width="30" height="30"/>
+  <text class="t-b" x="422" y="222">Node 2</text>
+  <rect class="b2" x="382" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="396" y="263">2</text>
+  <rect class="b5" x="415" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="429" y="263">6</text>
+  <rect class="b5" x="448" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="462" y="263">10</text>
+  <rect class="b0" x="540" y="190" width="150" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="552" y="202" width="30" height="30"/>
+  <text class="t-b" x="592" y="222">Node 3</text>
+  <rect class="b5" x="552" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="566" y="263">3</text>
+  <rect class="b5" x="585" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="599" y="263">7</text>
+  <rect class="b5" x="618" y="246" width="28" height="26" rx="6"/><text class="mid t-sm" x="632" y="263">11</text>
+  <text class="t-b" x="30" y="326">9 of 12 values moved</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Modulo mapping after adding a node.</b> The twelve hash values are invented. Going from 3 nodes to 4 changes the node of 9 of the 12 values, which are shown in red.</figcaption>
+<div class="legend"><span><i class="l2"></i>Stayed on its node</span><span><i class="l5"></i>Moved to another node</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of hash placement?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Hashing spreads the values more evenly across replica sets.</li>
+<li>Neighboring keys land apart, which reduces range hot spots.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Keys that sort close together are split up, so a range query must visit many replica sets.</li>
+<li>With modulo mapping, most of the data moves when the cluster size changes.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to hash placement?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Modulo hashing</td><td>Hash value mod N picks the node</td><td>The cluster size rarely changes</td></tr>
+<tr><td>Range partitioning</td><td>Keys stay in sorted ranges</td><td>You need to read ranges of keys in order</td></tr>
+<tr><td>Consistent hashing</td><td>Nodes sit on a ring, and a change moves only nearby keys</td><td>Nodes join and leave often</td></tr>
+</tbody></table>
+<p>Hashing is the better choice when hot spots are the main risk. Modulo mapping works well only while the cluster size stays the same.</p>
+
+<h2 id="consistent-hashing">Consistent Hashing</h2>
+<div class="tldr"><p>Consistent hashing places nodes on a ring. When a node joins or leaves, only the keys next to it move, not the whole cluster.</p></div>
+
+<h3 class="q" id="c-consistent-hashing" data-step="what" data-def="Consistent hashing maps hashed routing keys and nodes onto a ring. Each node owns the range of values between its predecessor's position and its own, so a change moves only nearby keys.">What is consistent hashing?</h3>
+<p>To reduce the problem of modulo mapping, some databases use a different scheme, called <b>consistent hashing</b>. Apache Cassandra and Riak, among others, use it.</p>
+<p>The routing key values are hashed, and the hash values are placed on a ring. The ring works like a circle. After the largest possible value, it wraps around to the smallest value.</p>
+<p>Each node gets its own position on the ring. It owns the values between its predecessor's position (the node before it) and its own. For example, a key between N1 and N2 belongs to N2.</p>
+
+<h3 class="q" data-step="why">Why do we need consistent hashing?</h3>
+<p>With modulo mapping, most of the data moves when the cluster size changes. Moving most of the data is slow and costly for a live database.</p>
+
+<h3 class="q" data-step="solution">How does a ring keep data moves small?</h3>
+<p>A change to the ring affects only the immediate neighbors of the node that joins or leaves. The rest of the cluster does not have to move.</p>
+<p>The word <b>consistent</b> means the output changes as little as possible when the range changes. If there are K possible hash keys and n nodes, on average only K/n keys have to move. The book cites this idea as KARGER97.</p>
+
+<h3 class="q" data-step="how">What happens when a node joins the ring?</h3>
+<p>The figure below shows a new node joining between two existing nodes. Only the keys in its new range move.</p>
+
+<figure class="diagram arch" id="dg-ring-join">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Two rings. Before, four nodes N1 to N4 sit on the ring, and the orange key belongs to N2. After node N5 joins between N1 and N2, the orange key moves to N5. The other keys stay with their nodes.">
+  <text class="mid t-b" x="180" y="28">Before</text>
+  <circle class="ln" cx="180" cy="200" r="110"/>
+  <circle class="b0" cx="180" cy="90" r="19"/>
+  <use href="#ic-server" class="ic i2" x="162" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="180" y="60">N1</text>
+  <circle class="b0" cx="290" cy="200" r="19"/>
+  <use href="#ic-server" class="ic i2" x="272" y="182" width="36" height="36"/>
+  <text class="t-b" x="318" y="206">N2</text>
+  <circle class="b0" cx="180" cy="310" r="19"/>
+  <use href="#ic-server" class="ic i2" x="162" y="292" width="36" height="36"/>
+  <text class="mid t-b" x="180" y="350">N3</text>
+  <circle class="b0" cx="70" cy="200" r="19"/>
+  <use href="#ic-server" class="ic i2" x="52" y="182" width="36" height="36"/>
+  <text class="end t-b" x="44" y="206">N4</text>
+  <circle class="f3" cx="235" cy="105" r="8"/>
+  <circle class="f7" cx="275" cy="145" r="7"/>
+  <circle class="f7" cx="275" cy="255" r="7"/>
+  <circle class="f7" cx="142" cy="303" r="7"/>
+  <circle class="f7" cx="85" cy="145" r="7"/>
+  <text class="mid t-sm" x="180" y="378">orange key belongs to N2</text>
+  <text class="mid t-b" x="540" y="28">After N5 joins</text>
+  <circle class="ln" cx="540" cy="200" r="110"/>
+  <circle class="b0" cx="540" cy="90" r="19"/>
+  <use href="#ic-server" class="ic i2" x="522" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="540" y="60">N1</text>
+  <circle class="b0" cx="650" cy="200" r="19"/>
+  <use href="#ic-server" class="ic i2" x="632" y="182" width="36" height="36"/>
+  <text class="t-b" x="678" y="206">N2</text>
+  <circle class="b0" cx="540" cy="310" r="19"/>
+  <use href="#ic-server" class="ic i2" x="522" y="292" width="36" height="36"/>
+  <text class="mid t-b" x="540" y="350">N3</text>
+  <circle class="b0" cx="430" cy="200" r="19"/>
+  <use href="#ic-server" class="ic i2" x="412" y="182" width="36" height="36"/>
+  <text class="end t-b" x="404" y="206">N4</text>
+  <circle class="b4" cx="618" cy="122" r="19"/>
+  <use href="#ic-server" class="ic i4" x="600" y="104" width="36" height="36"/>
+  <text class="t-b" x="644" y="112">N5</text>
+  <circle class="f3" cx="595" cy="105" r="8"/>
+  <circle class="f7" cx="635" cy="145" r="7"/>
+  <circle class="f7" cx="635" cy="255" r="7"/>
+  <circle class="f7" cx="502" cy="303" r="7"/>
+  <circle class="f7" cx="445" cy="145" r="7"/>
+  <text class="mid t-sm" x="540" y="378">orange key belongs to N5</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture · illustrative</span><b>A new node takes over a small range.</b> N5 joins between N1 and N2. Only the orange key moves, from N2 to N5. The other keys keep their nodes.</figcaption>
+<div class="legend"><span><i class="l2"></i>Node</span><span><i class="l4"></i>Joining node</span><span><i class="l3"></i>Key that moves</span><span><i class="l7"></i>Key that stays</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: the orange key moves to N5">
+<p>Picture the ring with four nodes, N1 to N4. The orange key falls between N1 and N2, so the next node around the ring, N2, owns it.</p>
+<p>Now N5 joins between N1 and N2. The orange key now falls between N1 and N5, so it moves to N5. All other keys keep their nodes.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of consistent hashing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>When a node joins or leaves, only the keys next to it move.</li>
+<li>On average only K/n keys move, so the cluster changes at low cost.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each node gets only one position, so the ranges can be uneven.</li>
+<li>Every node needs the same view of the ring, so the cluster must track the positions.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to consistent hashing?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Consistent hashing</td><td>Nodes sit on a ring, and a change moves only nearby keys</td><td>Nodes join and leave often, as in Cassandra and Riak</td></tr>
+<tr><td>Modulo hashing</td><td>Hash value mod N picks the node, so most data moves when N changes</td><td>The cluster size rarely changes</td></tr>
+<tr><td>Range partitioning</td><td>Keys stay in sorted ranges</td><td>You read ranges of keys in order</td></tr>
+</tbody></table>
+<p>Consistent hashing is the better choice when the cluster changes often. For a fixed cluster, the simpler modulo mapping can be enough.</p>
+
+<div class="takeaways"><ul>
+<li>Partitioning splits data into segments. Each segment is served by one replica set.</li>
+<li>A routing key tells the client or coordinator which partition holds a record.</li>
+<li>Partitions are sized by load and value distribution. Busy and dense ranges get split.</li>
+<li>Data is relocated before the cluster metadata changes and requests are routed to new targets.</li>
+<li>Hashing spreads close keys apart, which reduces range hot-spotting.</li>
+<li>Modulo mapping (hash(v) modulo N) moves most data when N changes.</li>
+<li>Consistent hashing places nodes on a ring. A node owns the range between its predecessor and itself.</li>
+<li>A joining or leaving node affects only its immediate neighbors, and on average K/n keys move.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="database-partitioning">Database partitioning</a> · <a data-ref="consistent-hashing">Consistent hashing</a> · <a data-ref="routing-key">Routing key</a> · <a data-ref="range-partitioning">Range partitioning</a> · <a data-ref="modulo-hashing">Modulo hashing</a> · <a data-ref="replication">Replication</a></p></div>

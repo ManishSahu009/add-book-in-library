@@ -1,0 +1,572 @@
+<h1>Recovery</h1>
+<p class="lead">Databases run on hardware and software that can fail. Recovery is the work that makes sure committed data (changes the database has promised to keep) survives those failures. This part explains the write-ahead log, the rules for when pages reach disk, and the ARIES recovery algorithm.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does a database need a log that survives a crash?</li>
+<li>How are log records numbered, and what is a checkpoint?</li>
+<li>What is the difference between undo and redo, and between physical and logical logs?</li>
+<li>What do the steal and force policies mean?</li>
+<li>How does ARIES restore the database after a crash?</li>
+</ul></div>
+
+<h2 id="why-recovery-needs-a-log">Why recovery needs a log</h2>
+<div class="tldr"><p>A write-ahead log records each change on disk before the changed page is written. After a crash, the log can rebuild changes that were only in memory.</p></div>
+
+<h3 class="q" data-step="what">What is a write-ahead log?</h3>
+<p id="c-wal" data-def="A write-ahead log (WAL) is an append-only file on disk that records each change before the changed page is written, so the change can be rebuilt after a crash.">A <b>write-ahead log (WAL)</b> is an append-only file on disk. It records each change before the changed page is written. The WAL is also called a commit log.</p>
+<p>Append-only means new records are only added at the end, and old records never change. The WAL is used for crash recovery and for recovering transactions. A transaction is a group of changes that succeed or fail together.</p>
+<div class="example illustrative" data-title="Illustrative: a paper ledger"><p>Think of the WAL as a paper ledger. A clerk writes each change on the next empty line. The clerk never erases a line, so the record stays readable after a crash.</p></div>
+
+<h3 class="q" data-step="why">Why do we need a log at all?</h3>
+<p>Database systems run on several layers of hardware and software. Any layer can have stability problems, and the database itself can fail. Data that was promised to be written must really reach disk.</p>
+
+<h3 class="q" data-step="problem">What problem does the page cache create?</h3>
+<p>The <a data-ref="page-cache">page cache</a> keeps changed pages in memory. This makes writes fast, but memory is lost in a crash. Until the cached pages reach disk, the only disk copy of those operations is in the WAL.</p>
+<p>Writing a page to disk is also not always safe. The next example shows how a flush can fail quietly.</p>
+<div class="block warn" data-label="PostgreSQL versus fsync()">
+<p>PostgreSQL uses checkpoints. They make sure the index and data files hold all changes up to a certain log record. The checkpoint process flushes all dirty (changed) pages together, periodically.</p>
+<p>Each flush uses the fsync() system call (a request to the operating system to write a file's changes to disk). It should write dirty pages to disk and clear their dirty flags. If the pages cannot be flushed, fsync returns an error.</p>
+<p>On Linux and a few other systems, fsync clears the dirty flag even after an input/output (I/O) error. Errors are reported only to file descriptors (handles for open files) that were open at the time of failure. So fsync may not report errors from before a descriptor was opened.</p>
+<p>The checkpointer does not keep all files open. So it can miss error reports. It then assumes the data reached disk, when it may not have.</p>
+<p>This combination can cause data loss or corruption (damaged data) after failures that could have been recovered. Such problems are hard to detect, and some states cannot be recovered. So recovery work must test every possible failure scenario.</p>
+</div>
+
+<h3 class="q" data-step="solution">How does the WAL solve the problem?</h3>
+<p>The WAL follows one simple rule. Every change reaches the log on disk before the page changes. After a crash, the database rebuilds the lost changes from the log.</p>
+<ul class="points">
+<li><b>Lets pages stay in memory</b>The page cache can buffer updates. The database still keeps its promise that committed data is not lost.</li>
+<li><b>Logs before pages change</b>Every change is written to the log on disk first. The page contents change only after that.</li>
+<li><b>Rebuilds lost changes</b>After a crash, changes that were only in memory are rebuilt from the log.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-arch-log-before-page">
+<svg class="dg" viewBox="0 0 720 345" role="img" aria-label="Architecture: a client write goes to the storage engine. The engine appends the change to the write-ahead log on disk first. It then changes the page in the page cache in memory. The data pages on disk are written later, when the page is flushed.">
+  <use href="#ic-user" class="ic i1" x="52" y="28" width="44" height="44"/><text class="mid t-sm" x="74" y="92">a change request</text>
+  <path class="ln arr" d="M98 50 H248"/>
+  <rect class="b4" x="250" y="24" width="220" height="64" rx="10"/><use href="#ic-gear" class="ic i4" x="268" y="38" width="36" height="36"/><text class="mid t-b" x="388" y="60">Storage engine</text><text class="mid t-sm t-mute" x="388" y="78">applies each change</text>
+  <rect class="zone" x="20" y="124" width="320" height="174" rx="12"/><text class="t-sm t-mute t-b" x="34" y="146">MEMORY</text>
+  <rect class="zone" x="380" y="124" width="320" height="174" rx="12"/><text class="t-sm t-mute t-b" x="394" y="146">DISK</text>
+  <rect class="b1" x="50" y="164" width="280" height="112" rx="10"/><use href="#ic-memory" class="ic i1" x="172" y="172" width="36" height="36"/><text class="mid t-b" x="190" y="230">Page cache</text><text class="mid t-sm t-mute" x="190" y="250">changed pages wait here</text>
+  <rect class="b2" x="400" y="164" width="150" height="112" rx="10"/><use href="#ic-log" class="ic i2" x="457" y="172" width="36" height="36"/><text class="mid t-b" x="475" y="230">WAL</text><text class="mid t-sm t-mute" x="475" y="250">append-only log</text>
+  <rect class="b7" x="578" y="164" width="116" height="112" rx="10"/><use href="#ic-disk" class="ic i7" x="618" y="172" width="36" height="36"/><text class="mid t-b" x="636" y="230">Data pages</text><text class="mid t-sm t-mute" x="636" y="250">on disk</text>
+  <path class="ln1 arr1" d="M440 88 V164"/><text class="t-sm" x="452" y="140">log first</text>
+  <path class="ln arr" d="M300 88 V164"/><text class="end t-sm" x="288" y="140">change in memory</text>
+  <path class="ln4 arr4" d="M190 276 V320 H636 V276"/><text class="mid t-sm" x="410" y="311">flush later</text>
+  <circle class="step" cx="440" cy="126" r="11"/><text class="step-t" x="440" y="130">1</text>
+  <circle class="step" cx="300" cy="126" r="11"/><text class="step-t" x="300" y="130">2</text>
+  <circle class="step" cx="300" cy="320" r="11"/><text class="step-t" x="300" y="324">3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Log first, page later.</b> The storage engine appends each change to the WAL on disk before it touches the page in memory. The page reaches its data file later, when it is flushed. The checkpoint then lets the log be trimmed.</figcaption>
+<div class="legend"><span><i class="l4"></i>Storage engine</span><span><i class="l1"></i>Page cache (memory)</span><span><i class="l2"></i>WAL (disk)</span><span><i class="l7"></i>Data pages (disk)</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the WAL work, step by step?</h3>
+<ol class="steps">
+<li><b>Write the record</b>The change is appended to the WAL on disk.</li>
+<li><b>Change the page</b>The page cache changes the page in memory.</li>
+<li><b>Flush later</b>The changed page is written (flushed) to its data file on disk, later.</li>
+<li><b>Trim the log</b>After a checkpoint, the log records that are no longer needed are removed.</li>
+</ol>
+
+<figure class="diagram" id="dg-wal-order">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="Four steps in a row, numbered one to four. First a log record is written to disk. Second the page is changed in the page cache. Third the page is flushed to disk later. Fourth the log is trimmed at a checkpoint.">
+  <rect class="b2" x="22" y="64" width="142" height="118" rx="10"/><use href="#ic-log" class="ic i2" x="75" y="74" width="36" height="36"/><text class="mid t-b" x="93" y="136">Log record</text><text class="mid t-sm" x="93" y="156">written to disk</text>
+  <rect class="b1" x="200" y="64" width="142" height="118" rx="10"/><use href="#ic-memory" class="ic i1" x="253" y="74" width="36" height="36"/><text class="mid t-b" x="271" y="136">Page changed</text><text class="mid t-sm" x="271" y="156">in the page cache</text>
+  <rect class="b3" x="378" y="64" width="142" height="118" rx="10"/><use href="#ic-disk" class="ic i3" x="431" y="74" width="36" height="36"/><text class="mid t-b" x="449" y="136">Page flushed</text><text class="mid t-sm" x="449" y="156">to disk, later</text>
+  <rect class="b7" x="556" y="64" width="142" height="118" rx="10"/><use href="#ic-clock" class="ic i7" x="609" y="74" width="36" height="36"/><text class="mid t-b" x="627" y="136">Log trimmed</text><text class="mid t-sm" x="627" y="156">at a checkpoint</text>
+  <path class="ln arr" d="M164 123 H200"/>
+  <path class="ln arr" d="M342 123 H378"/>
+  <path class="ln arr" d="M520 123 H556"/>
+  <circle class="step" cx="36" cy="64" r="11"/><text class="step-t" x="36" y="68">1</text>
+  <circle class="step" cx="214" cy="64" r="11"/><text class="step-t" x="214" y="68">2</text>
+  <circle class="step" cx="392" cy="64" r="11"/><text class="step-t" x="392" y="68">3</text>
+  <circle class="step" cx="570" cy="64" r="11"/><text class="step-t" x="570" y="68">4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The WAL comes first.</b> A change is written to the log before the page is changed. The page reaches disk later, and the log can be trimmed after a checkpoint.</figcaption>
+<div class="legend"><span><i class="l2"></i>Log on disk</span><span><i class="l1"></i>Memory</span><span><i class="l3"></i>Page on disk</span><span><i class="l7"></i>Log cleanup</span></div>
+</figure>
+
+<p>The WAL is central to transaction processing. It makes sure data reaches storage, so the data survives a crash.</p>
+
+<h3 class="q" data-step="example">Example: what does the log do in a crash?</h3>
+<div class="example illustrative" data-title="Illustrative: a transfer that crashes halfway"><p>A transaction moves 100 dollars from account A to account B. It logs both changes, but the database crashes before the transaction commits.</p><p>On restart, redo applies both logged changes again. That brings the database back to the crash point. Then undo reverses the unfinished transaction, so neither change stays.</p></div>
+<p>The sequence below shows the same crash as a timeline. The change reaches the log before the page is touched.</p>
+
+<figure class="diagram seq" id="dg-seq-crash-replay" data-seq-why="A crash and restart happen over time. The order of steps decides what survives.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: the storage engine appends the change to the log on disk, then changes page 7 in memory. A crash clears the cache. After a restart, the engine reads the log, finds the change, and rebuilds page 7 in memory.">
+  <rect class="b4" x="40" y="20" width="160" height="86" rx="10"/><use href="#ic-gear" class="ic i4" x="104" y="24" width="32" height="32"/><text class="mid t-b" x="120" y="74">Storage engine</text><text class="mid t-sm t-mute" x="120" y="92">applies changes</text>
+  <rect class="b2" x="280" y="20" width="160" height="86" rx="10"/><use href="#ic-log" class="ic i2" x="344" y="24" width="32" height="32"/><text class="mid t-b" x="360" y="74">WAL</text><text class="mid t-sm t-mute" x="360" y="92">on disk</text>
+  <rect class="b1" x="520" y="20" width="160" height="86" rx="10"/><use href="#ic-memory" class="ic i1" x="584" y="24" width="32" height="32"/><text class="mid t-b" x="600" y="74">Page cache</text><text class="mid t-sm t-mute" x="600" y="92">in memory</text>
+  <path class="life" d="M120 106 V430"/><path class="life" d="M360 106 V430"/><path class="life" d="M600 106 V430"/>
+  <path class="ln1 arr1" d="M122 140 H358"/><text class="mid t-sm" x="240" y="132">append change record</text>
+  <path class="ln2 dash arr2" d="M358 180 H122"/><text class="mid t-sm" x="240" y="172">record on disk</text>
+  <path class="ln1 arr1" d="M122 220 H598"/><text class="mid t-sm" x="480" y="212">change page 7 in memory</text>
+  <rect class="b3" x="410" y="236" width="140" height="30" rx="8"/><text class="mid t-sm" x="480" y="256">page 7 is dirty</text>
+  <rect class="b5" x="372" y="280" width="200" height="32" rx="8"/><text class="mid t-sm" x="472" y="300">crash: cached changes lost</text>
+  <use href="#ic-crash" class="ic i5" x="584" y="280" width="32" height="32"/>
+  <path class="ln1 arr1" d="M122 340 H358"/><text class="mid t-sm" x="240" y="332">restart: read log</text>
+  <path class="ln2 dash arr2" d="M358 376 H122"/><text class="mid t-sm" x="240" y="368">change record found</text>
+  <path class="ln1 arr1" d="M122 410 H598"/><text class="mid t-sm" x="480" y="402">rebuild page 7</text>
+  <rect class="b2" x="170" y="442" width="380" height="34" rx="8"/><text class="mid t-sm" x="360" y="464">The log still has the change.</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">2</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">3</text>
+  <circle class="step" cx="34" cy="251" r="11"/><text class="step-t" x="34" y="255">4</text>
+  <circle class="step" cx="34" cy="296" r="11"/><text class="step-t" x="34" y="300">5</text>
+  <circle class="step" cx="34" cy="340" r="11"/><text class="step-t" x="34" y="344">6</text>
+  <circle class="step" cx="34" cy="376" r="11"/><text class="step-t" x="34" y="380">7</text>
+  <circle class="step" cx="34" cy="410" r="11"/><text class="step-t" x="34" y="414">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Crash, restart, replay.</b> The change reaches the log before the page is touched. After the crash the cached copy is gone. The restart reads the log and rebuilds page 7 from the record.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l3"></i>Dirty page</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a write-ahead log?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Pages can stay in memory longer, so writes are buffered.</li>
+<li>Committed data survives a crash, because the log holds the changes.</li>
+<li>Log records are only appended, which keeps writes simple and orderly.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each change is written twice: once to the log and later to the page.</li>
+<li>Logging is hard to get right. A small mismatch can cause data loss.</li>
+<li>The log must be trimmed at checkpoints, or it keeps growing.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a write-ahead log?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Write-ahead log</td><td>Log each change first, change the page in memory, flush the page later</td><td>Pages should stay in memory, and commits must stay fast and safe</td></tr>
+<tr><td>Shadow paging</td><td>Write a new copy of the page, then flip a pointer. No log is needed for durability</td><td>A copy-on-write design is acceptable (explained later in this part)</td></tr>
+<tr><td>Flush at every commit</td><td>Write all changed pages to disk before commit. No redo is needed for committed work</td><td>Recovery must stay simple, and slow commits are acceptable</td></tr>
+</tbody></table>
+<p>Each option trades speed against simplicity. The WAL is the choice most database systems make.</p>
+
+<h2 id="log-semantics">Log semantics</h2>
+<div class="tldr"><p>The log only grows at its end, and written records never change. Each record has a log sequence number (LSN), and records are flushed in LSN order. A checkpoint shows which records are no longer needed.</p></div>
+
+<h3 class="q" data-step="what">What is a log record, and what is an LSN?</h3>
+<p>Log semantics are the rules that the log follows. The WAL consists of <b>log records</b>. Every record has a unique <b>log sequence number (LSN)</b>, which never repeats.</p>
+<p>LSNs always increase. In plain words, each new LSN is larger than the one before. The LSN is usually an internal counter or a timestamp.</p>
+<div class="example illustrative" data-title="Illustrative: LSNs 101, 102 and 103"><p>Three records are written in order. They get LSNs 101, 102 and 103. A record written later always gets a larger LSN.</p></div>
+
+<h3 class="q" data-step="why">Why is the log simple to write?</h3>
+<p>The WAL is append-only, and its written contents never change. So every write goes to the end of the log, one after another.</p>
+<p>Readers can safely read the log up to the latest written point. The writer keeps adding records at the end while they read.</p>
+
+<h3 class="q" data-step="how">How do log records reach disk?</h3>
+<p>Log records do not always fill a whole disk block. So they are first kept in a <b>log buffer</b>, a memory area for log records. The buffer is written to disk in a <b>force</b> operation.</p>
+<p>Forces happen as log buffers fill up. The transaction manager (the part that tracks transactions) or the page cache can also request one. All log records must reach disk in LSN order.</p>
+
+<figure class="diagram arch" id="dg-log-force">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: the transaction manager and the page cache both work with the log buffer in memory. Records 104 to 106 wait in the buffer. A force writes them to the log on disk, in LSN order, next to records 101 to 103 that are already there.">
+  <rect class="b4" x="40" y="24" width="240" height="64" rx="10"/><use href="#ic-transaction" class="ic i4" x="56" y="40" width="32" height="32"/><text class="mid t-b" x="184" y="52">Transaction manager</text><text class="mid t-sm t-mute" x="184" y="72">writes log records</text>
+  <rect class="b1" x="440" y="24" width="240" height="64" rx="10"/><use href="#ic-memory" class="ic i1" x="456" y="40" width="32" height="32"/><text class="mid t-b" x="584" y="52">Page cache</text><text class="mid t-sm t-mute" x="584" y="72">may also ask for a force</text>
+  <path class="ln arr" d="M160 88 V128"/>
+  <path class="ln arr" d="M560 88 V106 H300 V128"/><text class="mid t-sm" x="430" y="98">requests a force</text>
+  <rect class="zone" x="20" y="128" width="340" height="180" rx="12"/><use href="#ic-memory" class="ic i1" x="290" y="136" width="28" height="28"/><text class="t-sm t-mute t-b" x="34" y="150">MEMORY: LOG BUFFER</text>
+  <rect class="zone" x="380" y="128" width="320" height="180" rx="12"/><use href="#ic-disk" class="ic i2" x="650" y="136" width="28" height="28"/><text class="t-sm t-mute t-b" x="394" y="150">DISK: LOG</text>
+  <rect class="b1" x="40" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="85" y="202">LSN 104</text>
+  <rect class="b1" x="140" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="185" y="202">LSN 105</text>
+  <rect class="b1" x="240" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="285" y="200">LSN 106</text><text class="mid t-sm t-mute" x="285" y="218">commit</text>
+  <rect class="b2" x="396" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="441" y="202">LSN 101</text>
+  <rect class="b2" x="496" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="541" y="202">LSN 102</text>
+  <rect class="b2" x="596" y="176" width="90" height="56" rx="8"/><text class="mid t-b" x="641" y="202">LSN 103</text>
+  <path class="ln4 thick arr4" d="M334 204 H392"/><text class="mid t-sm" x="363" y="196">force</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Log buffer and log on disk.</b> Each record has a log sequence number (LSN). Records wait in the log buffer in memory. A force writes them to disk in LSN order, and the numbers here are illustrative.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction manager</span><span><i class="l1"></i>Memory (log buffer, page cache)</span><span><i class="l2"></i>Log on disk</span></div>
+</figure>
+
+<h3 class="q" data-step="how">When is a transaction committed?</h3>
+<p>A transaction is committed only after the log is forced up to the LSN of its commit record. The commit record is the log record that marks the commit.</p>
+<p>The sequence below shows why the commit has to wait for the disk.</p>
+
+<figure class="diagram seq" id="dg-seq-commit-force" data-seq-why="A commit only counts after the disk holds the commit record. The order of these steps makes that true.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: the transaction manager appends log records 104, 105 and the commit record 106 to the log buffer. It forces the buffer up to 106. The buffer is written to disk in LSN order, and the commit is complete once the disk holds the commit record.">
+  <rect class="b4" x="40" y="20" width="160" height="86" rx="10"/><use href="#ic-transaction" class="ic i4" x="104" y="24" width="32" height="32"/><text class="mid t-b" x="120" y="74">Transaction</text><text class="mid t-sm t-mute" x="120" y="92">manager</text>
+  <rect class="b1" x="280" y="20" width="160" height="86" rx="10"/><use href="#ic-memory" class="ic i1" x="344" y="24" width="32" height="32"/><text class="mid t-b" x="360" y="74">Log buffer</text><text class="mid t-sm t-mute" x="360" y="92">in memory</text>
+  <rect class="b2" x="520" y="20" width="160" height="86" rx="10"/><use href="#ic-disk" class="ic i2" x="584" y="24" width="32" height="32"/><text class="mid t-b" x="600" y="74">Log on disk</text><text class="mid t-sm t-mute" x="600" y="92">survives a crash</text>
+  <path class="life" d="M120 106 V400"/><path class="life" d="M360 106 V400"/><path class="life" d="M600 106 V400"/>
+  <path class="ln1 arr1" d="M122 140 H358"/><text class="mid t-sm" x="240" y="132">append LSN 104</text>
+  <path class="ln1 arr1" d="M122 180 H358"/><text class="mid t-sm" x="240" y="172">append LSN 105</text>
+  <path class="ln1 arr1" d="M122 220 H358"/><text class="mid t-sm" x="240" y="212">append LSN 106 (commit)</text>
+  <path class="ln1 arr1" d="M122 260 H358"/><text class="mid t-sm" x="240" y="252">force up to LSN 106</text>
+  <path class="ln4 arr4" d="M364 300 H598"/><text class="mid t-sm" x="480" y="292">write LSN 104 to 106, in order</text>
+  <path class="ln2 dash arr2" d="M598 340 H364"/><text class="mid t-sm" x="480" y="332">records on disk</text>
+  <path class="ln2 arr2" d="M358 380 H122"/><text class="mid t-sm" x="240" y="372">LSN 106 is on disk</text>
+  <rect class="b2" x="60" y="414" width="400" height="34" rx="8"/><text class="mid t-sm" x="260" y="436">Committed: the commit record is forced.</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">2</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">3</text>
+  <circle class="step" cx="34" cy="260" r="11"/><text class="step-t" x="34" y="264">4</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+  <circle class="step" cx="34" cy="340" r="11"/><text class="step-t" x="34" y="344">6</text>
+  <circle class="step" cx="34" cy="380" r="11"/><text class="step-t" x="34" y="384">7</text>
+  <circle class="step" cx="34" cy="431" r="11"/><text class="step-t" x="34" y="435">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Commit needs a forced log.</b> The transaction manager adds its records to the log buffer. It then forces the buffer to disk in LSN order. The commit counts only after the commit record is on disk.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction manager</span><span><i class="l1"></i>Log buffer</span><span><i class="l4"></i>Force to disk</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What happens if a crash interrupts a rollback?</h3>
+<p>A rollback (undo) is also work that a crash can interrupt. Without a record of each undo step, recovery may not know which steps were already done.</p>
+<p>Some systems write <b>compensation log records (CLR)</b> during undo. A CLR records that an undo step was done. CLRs are stored in the log, so the system stays correct after a crash during rollback or recovery.</p>
+<div class="example illustrative" data-title="Illustrative: undo writes its own records"><p>A transaction changed A and then B. Undo must reverse B first, then A. Undoing B writes a CLR to the log.</p><p>If the database crashes now, recovery sees the CLR. It knows B is already undone, so it does not undo B again.</p></div>
+
+<figure class="diagram" id="dg-clr-undo">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Four log records in a row, numbered one to four. Records 1 and 2 are updates to A and then B. Records 3 and 4 are compensation log records that undo B and then A.">
+  <text class="t-sm t-mute" x="30" y="28">Log on disk, written left to right</text>
+  <rect class="b2" x="30" y="70" width="150" height="110" rx="10"/><use href="#ic-log" class="ic i2" x="89" y="78" width="32" height="32"/><text class="mid t-b" x="105" y="136">Update A</text><text class="mid t-sm t-mute" x="105" y="156">change is logged</text>
+  <rect class="b2" x="200" y="70" width="150" height="110" rx="10"/><use href="#ic-log" class="ic i2" x="259" y="78" width="32" height="32"/><text class="mid t-b" x="275" y="136">Update B</text><text class="mid t-sm t-mute" x="275" y="156">change is logged</text>
+  <rect class="b4" x="370" y="70" width="150" height="110" rx="10"/><use href="#ic-cross" class="ic i4" x="429" y="78" width="32" height="32"/><text class="mid t-b" x="445" y="136">CLR</text><text class="mid t-sm t-mute" x="445" y="156">undo of B</text>
+  <rect class="b4" x="540" y="70" width="150" height="110" rx="10"/><use href="#ic-cross" class="ic i4" x="599" y="78" width="32" height="32"/><text class="mid t-b" x="615" y="136">CLR</text><text class="mid t-sm t-mute" x="615" y="156">undo of A</text>
+  <path class="ln arr" d="M180 125 H200"/><path class="ln arr" d="M350 125 H370"/><path class="ln arr" d="M520 125 H540"/>
+  <circle class="step" cx="105" cy="52" r="11"/><text class="step-t" x="105" y="56">1</text>
+  <circle class="step" cx="275" cy="52" r="11"/><text class="step-t" x="275" y="56">2</text>
+  <circle class="step" cx="445" cy="52" r="11"/><text class="step-t" x="445" y="56">3</text>
+  <circle class="step" cx="615" cy="52" r="11"/><text class="step-t" x="615" y="56">4</text>
+  <text class="mid t-sm" x="360" y="212">undo order: B first, then A</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Undo writes records too.</b> The two updates come first. Each undo step is then logged as a CLR, starting with the undo of B.</figcaption>
+<div class="legend"><span><i class="l2"></i>Update record</span><span><i class="l4"></i>CLR (undo record)</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a checkpoint?</h3>
+<p id="c-checkpoint" data-def="A checkpoint is a mark in the log that shows all records up to it are fully persisted, so they are no longer needed for recovery and startup work is reduced.">A <b>checkpoint</b> is a mark in the log. It shows that all records up to that mark are fully saved on disk. Those records are no longer needed for recovery.</p>
+<p>A process that forces all dirty pages to disk is called a <b>sync checkpoint</b>. A dirty page is a changed page that is not yet on disk. A sync checkpoint fully updates the data files.</p>
+<div class="example illustrative" data-title="Illustrative: where recovery starts"><p>A checkpoint's begin record has LSN 500. Later, all the pages listed by its end record are flushed. The database then sets last_checkpoint to 500.</p><p>After a crash, recovery starts from record 500, not from the start of the log.</p></div>
+
+<h3 class="q" data-step="why">Why do we need checkpoints?</h3>
+<p>Checkpoints reduce the work needed when the database starts up. Without them, recovery would have to read the whole log.</p>
+<p>The WAL is linked to the main data files. An interface lets the database trim the log at each checkpoint. Trimming removes the parts of the log that are no longer needed.</p>
+<p>Trimming is risky. Even a small mismatch between trimming and the data files can cause data loss.</p>
+
+<h3 class="q" data-step="how">How does a fuzzy checkpoint work?</h3>
+<p>Flushing the whole contents to disk would pause all running work until it ends. That is impractical. So most database systems use <b>fuzzy checkpoints</b>, which let work continue while pages are flushed.</p>
+<p>The <b>last_checkpoint</b> pointer, stored in the log header, points to the last successful checkpoint. A fuzzy checkpoint starts with a <b>begin_checkpoint</b> record. It ends with an <b>end_checkpoint</b> record.</p>
+<p>The end record holds the dirty pages and the transaction table. The transaction table lists the transactions that are still running. The checkpoint is incomplete until all pages it lists are flushed.</p>
+<p>Pages are flushed in the background, without the database waiting. When they are all on disk, last_checkpoint is updated to the LSN of the begin_checkpoint record.</p>
+
+<figure class="diagram" id="dg-fuzzy-checkpoint">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A timeline. A band starts at the begin checkpoint marker and ends at the all pages flushed marker, labelled pages flushed in the background. The end checkpoint marker sits in the middle of the band. Below the timeline, each marker has a label.">
+  <use href="#ic-clock" class="ic i1" x="102" y="36" width="36" height="36"/>
+  <use href="#ic-log" class="ic i4" x="402" y="36" width="36" height="36"/>
+  <use href="#ic-check" class="ic i2" x="582" y="36" width="36" height="36"/>
+  <rect class="b3" x="120" y="96" width="480" height="32" rx="8"/>
+  <text class="mid t-sm" x="360" y="117">pages flushed in the background</text>
+  <path class="ln dash" d="M120 128 V166 M420 128 V166 M600 128 V166"/>
+  <path class="ln arr" d="M40 178 H700"/>
+  <circle class="f1" cx="120" cy="178" r="9"/>
+  <circle class="f4" cx="420" cy="178" r="9"/>
+  <circle class="f2" cx="600" cy="178" r="9"/>
+  <text class="mid t-b" x="120" y="208">begin_checkpoint</text>
+  <text class="mid t-sm" x="120" y="226">checkpoint starts</text>
+  <text class="mid t-b" x="420" y="208">end_checkpoint</text>
+  <text class="mid t-sm" x="420" y="226">dirty pages, transactions</text>
+  <text class="mid t-b" x="600" y="208">all pages flushed</text>
+  <text class="mid t-sm" x="600" y="226">last_checkpoint updated</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A fuzzy checkpoint over time.</b> Work continues while pages are flushed in the background. The checkpoint counts as complete only when every page listed in the end record is on disk.</figcaption>
+<div class="legend"><span><i class="l3"></i>Checkpoint in progress</span><span><i class="l1"></i>Begin</span><span><i class="l4"></i>End record</span><span><i class="l2"></i>Complete</span></div>
+</figure>
+
+<p>If a crash happens before the checkpoint completes, recovery uses the last successful checkpoint instead. Once the checkpoint completes, recovery starts from the begin_checkpoint record.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this log design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes go to the end of the log, so they are simple and fast.</li>
+<li>Readers can read the log while the writer adds records.</li>
+<li>Checkpoints let recovery skip old records at startup.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Written records cannot be edited. A fix must be a new record.</li>
+<li>Each commit waits for its log records to be forced to disk.</li>
+<li>Trimming must match the data files, or data is lost.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a fuzzy checkpoint?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Fuzzy checkpoint</td><td>Work continues. Pages are flushed in the background, between begin and end records</td><td>The database must keep serving requests during checkpoints</td></tr>
+<tr><td>Sync checkpoint</td><td>Flushes all dirty pages at once. Work pauses until it ends</td><td>The system is small, and short pauses are acceptable</td></tr>
+<tr><td>No checkpoint</td><td>The whole log is kept. Recovery reads all of it at startup</td><td>The log is short, and slow startup is acceptable</td></tr>
+</tbody></table>
+<p>Most systems choose fuzzy checkpoints. The database can keep working while it saves pages.</p>
+
+<h2 id="operation-versus-data-log">Operation versus data log</h2>
+<div class="tldr"><p>A log can store whole page states, or it can store the operations that changed them. Either form lets the database move a page forward with redo and backward with undo.</p></div>
+
+<h3 class="q" data-step="what">What are before-images, after-images, redo, and undo?</h3>
+<p id="c-redo-undo" data-def="Redo applies a change to a before-image to produce an after-image. Undo reverses a change on an after-image to produce a before-image.">Any change to a page can be described in two ways. One way uses a <b>before-image</b> and an <b>after-image</b>. The other uses the matching <b>redo</b> and <b>undo</b> operations.</p>
+<p>A before-image is the page before the change. An after-image is the page after the change. Redo moves a page forward, and undo moves it back.</p>
+<div class="example illustrative" data-title="Illustrative: a before-image and an after-image"><p>A page holds keys A and B. That is its before-image.</p><p>A change inserts key Y, so the page now holds A, B and Y. That is its after-image.</p><p>Redo applied to the before-image gives the after-image. Undo applied to the after-image gives the before-image again.</p></div>
+
+<figure class="diagram" id="dg-before-after">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="A before-image page on the left and an after-image page on the right. A green arrow labelled redo points from the before-image to the after-image. A purple arrow labelled undo points back from the after-image to the before-image.">
+  <rect class="b7" x="40" y="56" width="230" height="134" rx="10"/><use href="#ic-page" class="ic i7" x="137" y="66" width="36" height="36"/><text class="mid t-b" x="155" y="124">Before-image</text><text class="mid t-sm" x="155" y="144">page before the change</text><text class="mid t-sm" x="155" y="168">keys: A, B</text>
+  <rect class="b2" x="450" y="56" width="230" height="134" rx="10"/><use href="#ic-page" class="ic i2" x="547" y="66" width="36" height="36"/><text class="mid t-b" x="565" y="124">After-image</text><text class="mid t-sm" x="565" y="144">page after the change</text><text class="mid t-sm" x="565" y="168">keys: A, B, Y</text>
+  <path class="ln2 arr2" d="M272 110 H448"/><text class="mid t-b" x="360" y="100">redo</text><text class="mid t-sm" x="360" y="128">applies the change</text>
+  <path class="ln4 arr4" d="M448 166 H272"/><text class="mid t-b" x="360" y="158">undo</text><text class="mid t-sm" x="360" y="186">removes the change</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Redo and undo move a page between two states.</b> Applying redo to a before-image produces the after-image. Applying undo to the after-image produces the before-image again.</figcaption>
+<div class="legend"><span><i class="l2"></i>Redo, forward</span><span><i class="l4"></i>Undo, backward</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does the form of the log matter?</h3>
+<p>A log record must be applied to the exact page state it was written for. So the database must track the exact state of each page.</p>
+<p>Both kinds of log can move records or pages forward and backward in time. The choice changes how much data is written, and how recovery works.</p>
+
+<h3 class="q" data-step="how">How does a physical log differ from a logical log?</h3>
+<div class="compare">
+<div><h4>Physical log</h4><p>Records the before-image and the after-image. It stores the complete page state, or the byte-wise changes (the exact bytes that changed). The entire page affected by the operation must be logged.</p></div>
+<div><h4>Logical log</h4><p id="c-operation-log" data-def="An operation log is a logical log. It stores the operations to apply to the current state, such as insert a record for a key, rather than whole pages.">Records the operation to apply, for example "insert a data record X for key Y". Its undo operation is "remove the value associated with Y".</p></div>
+</div>
+
+<figure class="diagram" id="dg-physical-logical">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="One change, two kinds of log. A page with keys A and B gets key Y. A physical log stores the whole page. A logical log stores only the operation, insert key Y.">
+  <rect class="b7" x="40" y="40" width="200" height="110" rx="10"/><use href="#ic-page" class="ic i7" x="122" y="50" width="36" height="36"/><text class="mid t-b" x="140" y="116">Page 4 before</text><text class="mid t-sm t-mute" x="140" y="136">keys A, B</text>
+  <path class="ln arr" d="M242 95 H478"/><text class="mid t-sm" x="360" y="86">insert key Y</text>
+  <rect class="b7" x="480" y="40" width="200" height="110" rx="10"/><use href="#ic-page" class="ic i7" x="562" y="50" width="36" height="36"/><text class="mid t-b" x="580" y="116">Page 4 after</text><text class="mid t-sm t-mute" x="580" y="136">keys A, B, Y</text>
+  <text class="t-sm t-mute t-b" x="40" y="190">The same change, logged two ways</text>
+  <rect class="b1" x="40" y="206" width="300" height="124" rx="10"/><use href="#ic-files" class="ic i1" x="172" y="216" width="36" height="36"/><text class="mid t-b" x="190" y="280">Physical log</text><text class="mid t-sm" x="190" y="300">stores the whole page 4</text><text class="mid t-sm t-mute" x="190" y="320">redo and undo use page images</text>
+  <rect class="b2" x="380" y="206" width="300" height="124" rx="10"/><use href="#ic-code" class="ic i2" x="512" y="216" width="36" height="36"/><text class="mid t-b" x="530" y="280">Logical log</text><text class="mid t-sm" x="530" y="300">stores only the operation</text><text class="mid t-sm t-mute" x="530" y="320">redo: insert Y, undo: remove Y</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same change, two logs.</b> A physical log keeps the whole page, which is more data to write. A logical log keeps only the operation and its undo.</figcaption>
+<div class="legend"><span><i class="l1"></i>Physical log (whole page)</span><span><i class="l2"></i>Logical log (operation)</span><span><i class="l7"></i>Page state</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does one insert look like in each log?</h3>
+<div class="example illustrative" data-title="Illustrative: inserting key Y"><p>Page 4 holds keys A and B. The physical log stores all of page 4, now with keys A, B and Y.</p><p>The logical log stores only "insert key Y", with its undo "remove key Y". The logical record is smaller.</p><p>The physical record holds the full result. The logical record needs the right page state to run.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each kind of log?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Physical log: redo is quicker, because changes can be installed more quickly.</li>
+<li>Logical log: records are small. Undo can be applied to pages independently, which helps concurrency.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Physical log: the entire page must be logged, so more data is written.</li>
+<li>Logical log: the operation must run against the exact page state, so that state must be tracked.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a physical or logical log?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Physical log</td><td>Stores whole page states, before and after images</td><td>Fast recovery matters most, and log size matters less</td></tr>
+<tr><td>Logical log</td><td>Stores only operations and their undo</td><td>Log size matters, and many transactions run at once</td></tr>
+<tr><td>Both kinds</td><td>Logical logging for undo, physical logging for redo</td><td>You want fast recovery and good concurrency, as ARIES does</td></tr>
+</tbody></table>
+<p>In practice, many database systems use a mix of these two approaches. Logical logging helps undo, for concurrency and performance. Physical logging helps redo, because it improves recovery time.</p>
+
+<h3 class="q">Can a database avoid a log altogether?</h3>
+<p>System R used <b>shadow paging</b>, a <a data-ref="copy-on-write">copy-on-write</a> technique. Changes go to a new copy of the page first. It keeps data durable (changes are not lost) and keeps each transaction atomic (all or nothing).</p>
+<p>New contents go into a new, unpublished shadow page that nobody can see yet. A <b>pointer flip</b> then makes that page visible. The pointer moves from the old page to the new one.</p>
+<div class="example illustrative" data-title="Illustrative: a shadow copy of a leaf"><p>A leaf page holds keys A to F. To change key C, the database writes a new copy of the leaf with the new value for C. Nothing points to that copy yet.</p><p>Then one pointer flip makes the new copy visible. The old leaf is no longer linked, so the change takes effect all at once.</p></div>
+
+<figure class="diagram arch" id="dg-shadow-paging">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two panels. Before the flip, a pointer leads to the old page, and the new shadow page is unpublished. After the flip, the pointer leads to the shadow page, and the old page is no longer linked.">
+  <text class="mid t-b" x="255" y="30">Before the flip</text>
+  <text class="mid t-b" x="631" y="30">After the flip</text>
+  <path class="ln dash" d="M360 44 V290"/>
+  <rect class="b7" x="24" y="130" width="120" height="56" rx="10"/><text class="mid t-b" x="84" y="154">Pointer</text><text class="mid t-sm" x="84" y="172">to the page</text>
+  <rect class="b7" x="190" y="60" width="130" height="100" rx="10"/><use href="#ic-page" class="ic i7" x="239" y="68" width="32" height="32"/><text class="mid t-b" x="255" y="126">Old page</text><text class="mid t-sm" x="255" y="144">before change</text>
+  <rect class="b2 dash" x="190" y="180" width="130" height="100" rx="10"/><use href="#ic-page" class="ic i2" x="239" y="188" width="32" height="32"/><text class="mid t-b" x="255" y="246">Shadow page</text><text class="mid t-sm" x="255" y="264">unpublished</text>
+  <path class="ln arr" d="M144 158 H166 V110 H190"/>
+  <rect class="b7" x="400" y="130" width="120" height="56" rx="10"/><text class="mid t-b" x="460" y="154">Pointer</text><text class="mid t-sm" x="460" y="172">to the page</text>
+  <rect class="b7 dash" x="566" y="60" width="130" height="100" rx="10"/><use href="#ic-page" class="ic i7" x="615" y="68" width="32" height="32"/><text class="mid t-b" x="631" y="126">Old page</text><text class="mid t-sm" x="631" y="144">no longer linked</text>
+  <use href="#ic-cross" class="ic i5" x="672" y="52" width="22" height="22"/>
+  <rect class="b2" x="566" y="180" width="130" height="100" rx="10"/><use href="#ic-page" class="ic i2" x="615" y="188" width="32" height="32"/><text class="mid t-b" x="631" y="246">Shadow page</text><text class="mid t-sm" x="631" y="264">now visible</text>
+  <use href="#ic-check" class="ic i2" x="672" y="172" width="22" height="22"/>
+  <path class="ln2 arr2" d="M524 158 H546 V230 H566"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Shadow paging with a pointer flip (System R).</b> The new contents are written to a shadow page first. One pointer flip then publishes it, and the old page is no longer linked.</figcaption>
+<div class="legend"><span><i class="l7"></i>Existing page or pointer</span><span><i class="l2"></i>New shadow page</span></div>
+</figure>
+
+<h2 id="steal-and-force-policies">Steal and force policies</h2>
+<div class="tldr"><p>Two policies decide when changed pages must reach disk. Steal allows an uncommitted page to be flushed. Force requires the pages of a transaction to be flushed before it commits.</p></div>
+
+<h3 class="q" data-step="what">What is the steal policy?</h3>
+<p id="c-steal-policy" data-def="A steal policy lets the database flush a page changed by a transaction to disk before that transaction commits.">A policy that allows flushing a changed page before its transaction commits is called a <b>steal policy</b>. A <b>no-steal</b> policy does not allow flushing uncommitted changes to disk.</p>
+<p>To <b>steal</b> a dirty page means to flush its in-memory contents to disk. Then a different page is loaded from disk in its place.</p>
+<div class="example illustrative" data-title="Illustrative: a steal"><p>A transaction changes page 4, but it has not committed yet. The cache needs room for page 9, and it picks page 4 to remove.</p><p>Under a steal policy, page 4 can be flushed to disk now, before the commit. Under a no-steal policy, it cannot.</p></div>
+
+<h3 class="q" data-step="what">What is the force policy?</h3>
+<p id="c-force-policy" data-def="A force policy requires every page changed by a transaction to be flushed to disk before the transaction commits.">A <b>force</b> policy requires all pages modified by a transaction to be flushed on disk before it commits. A <b>no-force</b> policy lets a transaction commit even if some of its modified pages are not flushed yet.</p>
+<p>To <b>force</b> a dirty page means to flush it to disk before the commit.</p>
+<div class="example illustrative" data-title="Illustrative: a force"><p>A transaction changes pages 4 and 9, and then it commits.</p><p>Under a force policy, pages 4 and 9 are written to disk before the commit finishes. Under a no-force policy, the commit can finish first, and the pages are written later.</p></div>
+
+<h3 class="q" data-step="why">Why do these policies matter for recovery?</h3>
+<p>These policies mostly apply to the page cache. But they decide which recovery methods can be used with them.</p>
+<p>The steal choice decides whether undo is needed. The force choice decides whether redo is needed.</p>
+
+<h3 class="q" data-step="how">How do the pages reach disk under each policy?</h3>
+<p>Steal lets a flush happen while the transaction still runs. Force requires the flush before the commit. No-force lets the flush wait until after the commit.</p>
+
+<figure class="diagram arch" id="dg-arch-steal-force">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: a transaction changes pages in the page cache in memory, and it writes undo and redo records to the log on disk. A steal flush writes an uncommitted page to the data pages early. A force flush writes the transaction's pages before it commits.">
+  <rect class="b4" x="250" y="20" width="220" height="76" rx="10"/><use href="#ic-transaction" class="ic i4" x="266" y="36" width="32" height="32"/><text class="mid t-b" x="386" y="52">Transaction</text><text class="mid t-sm t-mute" x="386" y="72">changes pages</text>
+  <rect class="zone" x="20" y="124" width="320" height="176" rx="12"/><text class="t-sm t-mute t-b" x="34" y="146">MEMORY</text>
+  <rect class="zone" x="380" y="124" width="320" height="176" rx="12"/><text class="t-sm t-mute t-b" x="394" y="146">DISK</text>
+  <rect class="b1" x="50" y="168" width="280" height="118" rx="10"/><use href="#ic-memory" class="ic i1" x="172" y="176" width="36" height="36"/><text class="mid t-b" x="190" y="240">Page cache</text><text class="mid t-sm t-mute" x="190" y="262">changed pages wait here</text>
+  <rect class="b7" x="400" y="168" width="130" height="118" rx="10"/><use href="#ic-disk" class="ic i7" x="447" y="176" width="36" height="36"/><text class="mid t-b" x="465" y="240">Data pages</text><text class="mid t-sm t-mute" x="465" y="262">on disk</text>
+  <rect class="b6" x="556" y="168" width="130" height="118" rx="10"/><use href="#ic-log" class="ic i6" x="603" y="176" width="36" height="36"/><text class="mid t-b" x="621" y="240">Log (WAL)</text><text class="mid t-sm t-mute" x="621" y="262">undo and redo</text>
+  <path class="ln arr" d="M300 96 V168"/><text class="end t-sm" x="288" y="140">change pages</text>
+  <path class="ln arr" d="M470 58 H621 V168"/><text class="mid t-sm" x="545" y="48">undo and redo records</text>
+  <path class="ln3 arr3" d="M330 200 H398"/><text class="mid t-sm" x="364" y="192">steal</text>
+  <path class="ln2 arr2" d="M330 250 H398"/><text class="mid t-sm" x="364" y="242">force</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two ways a page can reach disk.</b> Steal flushes an uncommitted page early. Force flushes the transaction's pages before it commits. Undo and redo records go to the log as well.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction</span><span><i class="l1"></i>Page cache (memory)</span><span><i class="l3"></i>Steal: early flush</span><span><i class="l2"></i>Force: flush before commit</span><span><i class="l6"></i>Log</span></div>
+</figure>
+
+<figure class="diagram" id="dg-flush-windows">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="A timeline for one transaction. A page changes after the start. Steal lets a flush happen before the commit. Force requires the flush before the commit. No-force lets the flush wait until after the commit. The commit point is marked with a dashed line.">
+  <rect class="b3" x="170" y="56" width="330" height="34" rx="8"/><text class="mid t-sm" x="335" y="77">steal: flush before commit</text>
+  <rect class="b4" x="170" y="100" width="330" height="34" rx="8"/><text class="mid t-sm" x="335" y="121">force: flushed before commit</text>
+  <rect class="b2" x="500" y="144" width="190" height="34" rx="8"/><text class="mid t-sm" x="595" y="165">no-force: flush later</text>
+  <path class="ln dash" d="M500 46 V206"/>
+  <path class="ln arr" d="M40 214 H700"/>
+  <use href="#ic-transaction" class="ic i1" x="44" y="198" width="32" height="32"/>
+  <use href="#ic-page" class="ic i1" x="154" y="198" width="32" height="32"/>
+  <use href="#ic-check" class="ic i2" x="484" y="198" width="32" height="32"/>
+  <text class="mid t-sm" x="60" y="252">start</text>
+  <text class="mid t-sm" x="170" y="252">page changed</text>
+  <text class="mid t-b" x="500" y="252">commit</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>When can a changed page reach disk?</b> Steal allows a flush while the transaction is still running. Force requires the flush before the commit. No-force lets the flush wait until after the commit.</figcaption>
+<div class="legend"><span><i class="l3"></i>Steal window</span><span><i class="l4"></i>Force window</span><span><i class="l2"></i>No-force window</span></div>
+</figure>
+
+<h3 class="q">What must the log hold until a commit?</h3>
+<p>Until a transaction commits, the database needs enough information to undo its results. The log must keep that information for as long as it is needed.</p>
+<div class="compare">
+<div><h4>A touched page was flushed</h4><p>Keep undo information in the log until the transaction commits. This allows a rollback.</p></div>
+<div><h4>No touched page was flushed</h4><p>Keep redo records in the log until the transaction commits.</p></div>
+</div>
+<p>In both cases, the transaction cannot commit until its undo or redo records are written to the log file.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each policy?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Steal:</b> the cache can reuse a page's memory at once, even while its transaction still runs.</li>
+<li><b>No-steal:</b> recovery needs only redo, because the old page copy on disk stays intact.</li>
+<li><b>No-force:</b> updates can be grouped, so commits do not wait for page writes.</li>
+<li><b>Force:</b> crash recovery needs no extra work for committed transactions.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Steal:</b> uncommitted changes can reach disk, so undo is needed.</li>
+<li><b>No-steal:</b> uncommitted changes must stay in memory until the commit.</li>
+<li><b>No-force:</b> redo is needed, and a larger page cache may be needed.</li>
+<li><b>Force:</b> transactions take longer to commit, because they wait for disk I/O (reads and writes to disk).</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to each policy pair?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>No-steal and force</td><td>Uncommitted changes stay in memory, and pages are flushed at commit. Neither undo nor redo is needed</td><td>Recovery must be very simple, and memory can hold all the changes</td></tr>
+<tr><td>No-steal and no-force</td><td>Uncommitted changes stay in memory. Commits do not wait for page writes. Only redo is needed</td><td>Commits must be fast, and the cache can hold the deferred changes</td></tr>
+<tr><td>Steal and force</td><td>Changed pages may be flushed early. Commits wait for page writes. Only undo is needed</td><td>Memory is tight, and commits can wait for disk writes</td></tr>
+<tr><td>Steal and no-force (ARIES)</td><td>Changed pages may be flushed early, and commits do not wait. Both undo and redo are needed</td><td>Speed and memory both matter, and a full recovery algorithm is acceptable</td></tr>
+</tbody></table>
+<p>ARIES uses the steal and no-force mix. It gives the page cache and commits the most freedom, and it needs both undo and redo.</p>
+
+<h2 id="aries">ARIES</h2>
+<div class="tldr"><p>ARIES is a steal/no-force recovery algorithm. After a crash, it repeats the history, and then it rolls back the unfinished transactions.</p></div>
+
+<h3 class="q" data-step="what">What is ARIES?</h3>
+<p id="c-aries" data-def="ARIES is a widely used, advanced recovery algorithm. It repeats history with redo, rolls back with undo, and runs three restart phases.">The book often refers to <b>ARIES</b>, short for Algorithm for Recovery and Isolation Exploiting Semantics. It is an advanced recovery algorithm that is widely used and cited. Its paper was released in 1992, and most of its ideas still apply.</p>
+<p>ARIES is a steal/no-force algorithm. For example, after a crash it can redo a committed transfer and undo an unfinished one.</p>
+
+<h3 class="q" data-step="why">Why do we need a restart algorithm?</h3>
+<p>A crash can happen at any moment. After it, the database must return to a correct state. It must keep committed work and remove unfinished work.</p>
+
+<h3 class="q" data-step="problem">What is the problem after a crash?</h3>
+<p>With steal and no-force, pages on disk can hold changes from unfinished transactions. Some committed changes may exist only in the log.</p>
+<p>So recovery must undo the first kind and redo the second kind. The steps must run in the right order.</p>
+
+<h3 class="q" data-step="solution">How does ARIES solve the problem?</h3>
+<p>ARIES first repeats history. It redoes the logged changes up to the crash, so the database returns to its state at the crash. Then it undoes the unfinished transactions.</p>
+<p>ARIES uses LSNs to identify log records. It tracks changed pages in a <b>dirty page table</b>, a list of pages not yet on disk. It also uses physical redo, logical undo, and fuzzy checkpointing.</p>
+
+<figure class="diagram arch" id="dg-arch-aries">
+<svg class="dg" viewBox="0 0 720 392" role="img" aria-label="Architecture: the recovery manager reads the log on disk and works on the page cache in memory. The page cache keeps a dirty page table. The transaction table lists the transactions in progress. Both come from the analysis phase.">
+  <rect class="b4" x="250" y="20" width="220" height="80" rx="10"/><use href="#ic-gear" class="ic i4" x="266" y="34" width="32" height="32"/><text class="mid t-b" x="386" y="52">Recovery manager</text><text class="mid t-sm t-mute" x="386" y="72">analysis, redo, undo</text>
+  <rect class="zone" x="20" y="130" width="300" height="242" rx="12"/><text class="t-sm t-mute t-b" x="34" y="152">DISK</text>
+  <rect class="zone" x="400" y="130" width="300" height="242" rx="12"/><text class="end t-sm t-mute t-b" x="686" y="152">MEMORY</text>
+  <rect class="b2" x="40" y="168" width="260" height="88" rx="10"/><use href="#ic-log" class="ic i2" x="156" y="176" width="28" height="28"/><text class="mid t-b" x="170" y="226">Log (WAL)</text><text class="mid t-sm t-mute" x="170" y="246">records with LSNs</text>
+  <rect class="b7" x="40" y="272" width="260" height="88" rx="10"/><use href="#ic-disk" class="ic i7" x="156" y="280" width="28" height="28"/><text class="mid t-b" x="170" y="330">Data pages</text><text class="mid t-sm t-mute" x="170" y="350">on disk</text>
+  <rect class="b1" x="420" y="168" width="260" height="88" rx="10"/><use href="#ic-memory" class="ic i1" x="536" y="176" width="28" height="28"/><text class="mid t-b" x="550" y="226">Page cache</text><text class="mid t-sm t-mute" x="550" y="246">tracked by a dirty page table</text>
+  <rect class="b3" x="420" y="272" width="260" height="88" rx="10"/><use href="#ic-transaction" class="ic i3" x="536" y="280" width="28" height="28"/><text class="mid t-b" x="550" y="330">Transaction table</text><text class="mid t-sm t-mute" x="550" y="350">transactions still running</text>
+  <path class="ln1 arr1" d="M280 100 V168"/><text class="end t-sm" x="268" y="140">read log</text>
+  <path class="ln4 arr4" d="M440 100 V168"/><text class="t-sm" x="452" y="140">redo and undo</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The recovery manager and what it uses.</b> It reads the log on disk and works on the page cache in memory. The analysis phase fills the dirty page table and the transaction table.</figcaption>
+<div class="legend"><span><i class="l4"></i>Recovery manager</span><span><i class="l1"></i>Page cache (memory)</span><span><i class="l2"></i>Log (disk)</span><span><i class="l3"></i>Transaction table</span><span><i class="l7"></i>Data pages (disk)</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens when the database restarts?</h3>
+<p>After a crash, recovery runs in three phases. The figure shows the phases on a timeline of the log.</p>
+
+<figure class="diagram" id="dg-aries-phases">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Three phase boxes in a row: analysis, redo, and undo. Below them, a log timeline marks the redo start point and the crash. A forward arrow labelled redo runs from the start point to the crash. A backward arrow labelled undo runs from the crash back to the start point.">
+  <rect class="b1" x="20" y="28" width="190" height="124" rx="10"/><use href="#ic-search" class="ic i1" x="99" y="38" width="32" height="32"/><text class="mid t-b" x="115" y="100">1 Analysis</text><text class="mid t-sm" x="115" y="120">find dirty pages</text><text class="mid t-sm" x="115" y="138">transactions in progress</text>
+  <rect class="b2" x="265" y="28" width="190" height="124" rx="10"/><use href="#ic-sync" class="ic i2" x="344" y="38" width="32" height="32"/><text class="mid t-b" x="360" y="100">2 Redo</text><text class="mid t-sm" x="360" y="120">repeat history</text><text class="mid t-sm" x="360" y="138">up to the crash</text>
+  <rect class="b3" x="510" y="28" width="190" height="124" rx="10"/><use href="#ic-cross" class="ic i3" x="589" y="38" width="32" height="32"/><text class="mid t-b" x="605" y="100">3 Undo</text><text class="mid t-sm" x="605" y="120">roll back unfinished</text><text class="mid t-sm" x="605" y="138">in reverse order</text>
+  <path class="ln arr" d="M210 90 H265"/>
+  <path class="ln arr" d="M455 90 H510"/>
+  <path class="ln arr" d="M40 230 H690"/>
+  <circle class="f1" cx="150" cy="230" r="9"/>
+  <use href="#ic-crash" class="ic i5" x="544" y="214" width="32" height="32"/>
+  <text class="mid t-sm" x="150" y="262">redo start point</text>
+  <text class="mid t-sm" x="560" y="268">crash</text>
+  <path class="ln2 arr2" d="M150 206 H552"/>
+  <text class="mid t-sm" x="350" y="198">redo: forward in time</text>
+  <path class="ln4 arr4" d="M556 292 H158"/>
+  <text class="mid t-sm" x="357" y="316">undo: backward from the crash</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three restart phases.</b> Analysis finds what to redo and undo. Redo moves forward through the log to the crash. Undo moves backward from the crash, in reverse order.</figcaption>
+<div class="legend"><span><i class="l1"></i>Analysis</span><span><i class="l2"></i>Redo</span><span><i class="l3"></i>Undo</span></div>
+</figure>
+
+<ol class="steps">
+<li><b>Analysis</b>Finds the dirty pages in the page cache, and the transactions that were in progress at the crash. The dirty-page information gives the starting point for redo. The list of in-progress transactions is used during undo.</li>
+<li><b>Redo</b>Repeats history up to the point of the crash, and restores the database to its previous state. This covers unfinished transactions, and also committed transactions whose changes were not flushed to persistent storage.</li>
+<li><b>Undo</b>Rolls back all incomplete transactions, and restores the last consistent state (a correct earlier state). It rolls back operations in reverse order, newest first. If the database crashes again during recovery, the undo operations are logged too, so they are not repeated.</li>
+</ol>
+
+<div class="block note" data-label="How the book's statement fits together"><p>The book says that uncommitted data is replayed from the log. In ARIES, the redo phase replays the history, and then the undo phase rolls back the unfinished transactions.</p></div>
+
+<h3 class="q" data-step="example">Example: what does a restart look like?</h3>
+<div class="example illustrative" data-title="Illustrative: two transfers and a crash"><p>At Acme Bank, transaction T1 moves 100 dollars and commits. Then transaction T2 moves 50 dollars, but the power fails before T2 commits.</p><p>Analysis finds T2 still in progress. Redo repeats the logged changes of T1 and T2, up to the crash. Undo then rolls back T2 and writes CLRs, so T1 stays committed.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of ARIES?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Physical redo rebuilds changes quickly, because they are installed directly.</li>
+<li>Logical undo can run on pages independently, which helps concurrency.</li>
+<li>Repeating history rebuilds the full state before undo starts.</li>
+<li>It is widely used and cited, and its ideas still apply today.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Many parts must work together: LSNs, dirty page tables, checkpoints, and CLRs.</li>
+<li>Undo writes CLRs, so rollback also adds log writes.</li>
+<li>The logging must be correct. Small mistakes can cause data loss.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to ARIES?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Redo-only logging (no-steal)</td><td>Pages on disk never hold uncommitted changes, so no undo is needed</td><td>Memory can hold all uncommitted changes</td></tr>
+<tr><td>Shadow paging</td><td>No log for durability. New page copies are published with a pointer flip</td><td>Copying pages is affordable, and a simple design is wanted</td></tr>
+<tr class="this"><td>ARIES</td><td>Steal and no-force, with LSNs, redo, logical undo, and CLRs</td><td>Speed and memory both matter, and full crash recovery is required</td></tr>
+</tbody></table>
+<p>Shadow paging is explained earlier in this part. ARIES is the choice when the page cache and commits both need speed.</p>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>The write-ahead log records a change on disk before the changed page is written.</li>
+<li>LSNs number the log records, and the log is flushed in LSN order.</li>
+<li>A transaction is committed only after the log is forced up to its commit record.</li>
+<li>A fuzzy checkpoint lets work continue while dirty pages are flushed in the background.</li>
+<li>Shadow paging publishes new contents with a single pointer flip.</li>
+<li>Undo reverses a change to a before-image. Redo reapplies it to an after-image.</li>
+<li>Steal allows an uncommitted page to be flushed. Force requires flushing before commit.</li>
+<li>ARIES is steal/no-force. It runs analysis, redo, and undo, in that order.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="wal">WAL</a> · <a data-ref="checkpoint">Checkpoint</a> · <a data-ref="aries">ARIES</a> · <a data-ref="steal-policy">Steal policy</a> · <a data-ref="force-policy">Force policy</a> · <a data-ref="redo-undo">Redo and undo logging</a> · <a data-ref="operation-log">Operation log</a> · <a data-ref="page-cache">Page cache</a></p></div>

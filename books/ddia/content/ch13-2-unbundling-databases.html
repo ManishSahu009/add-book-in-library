@@ -1,0 +1,930 @@
+<h1>Unbundling Databases</h1>
+<p class="lead">A database bundles storage, indexing, replication (keeping copies on other machines), queries and transactions into one product. This section asks what happens when those features are split into separate tools. The tools connect through event logs (ordered records of changes) and dataflow (data moving through steps), and apps can be built around that flow.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How are databases and operating systems alike, and how do they differ?</li>
+<li>Which database features can be split into separate tools?</li>
+<li>How do federated reads and unbundled writes differ?</li>
+<li>Why should application code and state be kept apart?</li>
+<li>How can a local join replace a remote call?</li>
+<li>What are the write path and the read path, and where do they meet?</li>
+</ul></div>
+
+<h2 id="two-philosophies-of-information-management">Two philosophies of information management</h2>
+<div class="tldr"><p>Databases, stream processors and operating systems all store and process data. Unix and relational databases took very different routes.</p></div>
+
+<h3 class="q" data-step="what">What do databases and operating systems have in common?</h3>
+<p>At an abstract level, databases, batch processors, stream processors and operating systems all do the same job. They store data, and they let you process and query that data.</p>
+<p>A database stores data in records of a data model (the way data is structured), such as rows, documents or graph vertices (nodes). A filesystem stores data in files.</p>
+<p>At their core, both are “information management” systems. As Chapter 11 showed, batch processors are like a distributed version of Unix.</p>
+<p>There are many practical differences. Many filesystems cope poorly with a directory that holds 10 million small files. A database with 10 million small records is completely normal.</p>
+
+<h3 class="q" data-step="how">How did Unix and relational databases differ in philosophy?</h3>
+<p>Unix and relational databases started from different ideas. Unix gave programmers a logical but fairly low-level view of the hardware.</p>
+<p>Relational databases gave application programmers a high-level abstraction, which is a simpler view that hides details. That high-level view hides the details of on-disk data structures, concurrency (many users changing data at the same time) and crash recovery. Each approach built its own tools.</p>
+
+<table>
+<caption>Unix compared with relational databases</caption>
+<thead><tr><th>Question</th><th>Unix</th><th>Relational database</th></tr></thead>
+<tbody>
+<tr><td>What is the abstraction?</td><td>A fairly low-level view of the hardware</td><td>A high-level view that hides the details</td></tr>
+<tr><td>What are the basic tools?</td><td>Pipes and files, which are sequences of bytes</td><td>SQL queries and transactions</td></tr>
+<tr><td>What does “simple” mean?</td><td>A fairly thin wrapper around hardware resources</td><td>A short declarative query can use powerful infrastructure</td></tr>
+</tbody>
+</table>
+
+<figure class="diagram arch" id="dg-unix-vs-db">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Architecture: left, Unix has a thin layer, from programs to pipes and files to hardware. Right, a relational database hides more, from a short SQL query to the optimizer and then to transactions.">
+  <text class="t-b" x="30" y="28">Unix: a thin layer over hardware</text>
+  <rect class="b1" x="30" y="48" width="300" height="52" rx="10"/>
+  <use href="#ic-api" class="ic i1" x="44" y="59" width="30" height="30"/>
+  <text class="mid t-b" x="180" y="70">Programs</text>
+  <text class="mid t-sm" x="180" y="88">call low-level operations</text>
+  <path class="ln arr" d="M180 100 V 118"/>
+  <rect class="b0" x="30" y="120" width="300" height="52" rx="10"/>
+  <use href="#ic-files" class="ic i7" x="44" y="131" width="30" height="30"/>
+  <text class="mid t-b" x="180" y="142">Pipes and files</text>
+  <text class="mid t-sm" x="180" y="160">sequences of bytes</text>
+  <path class="ln arr" d="M180 172 V 190"/>
+  <rect class="b7" x="30" y="192" width="300" height="52" rx="10"/>
+  <use href="#ic-cpu" class="ic i7" x="44" y="203" width="30" height="30"/>
+  <text class="mid t-b" x="180" y="214">Hardware</text>
+  <text class="mid t-sm" x="180" y="232">thin wrapper, little hidden</text>
+
+  <text class="t-b" x="390" y="28">Relational database: hides details</text>
+  <rect class="b1" x="390" y="48" width="300" height="52" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="404" y="59" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="70">Short SQL query</text>
+  <text class="mid t-sm" x="540" y="88">says what you want</text>
+  <path class="ln arr" d="M540 100 V 118"/>
+  <rect class="b0" x="390" y="120" width="300" height="52" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="404" y="131" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="142">Query optimizer</text>
+  <text class="mid t-sm" x="540" y="160">indexes, join methods</text>
+  <path class="ln arr" d="M540 172 V 190"/>
+  <rect class="b0" x="390" y="192" width="300" height="52" rx="10"/>
+  <use href="#ic-lock" class="ic i5" x="398" y="203" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="214">Transactions and replication</text>
+  <text class="mid t-sm" x="540" y="232">concurrency, crash recovery</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two layers of thinking.</b> Unix exposes a thin layer close to the hardware. A database hides more behind a high-level query.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application side</span><span><i class="l7"></i>Hardware</span></div>
+</figure>
+
+<h3 class="q">Which approach is better?</h3>
+<p>It depends on what you want. Unix is “simpler” because it is a thin wrapper around the hardware. Relational databases are “simpler” in another way.</p>
+<p>A short declarative query says what you want, not how to get it. It can then draw on query optimization, indexes, join methods (ways to combine tables), concurrency control and replication. The query author does not need to know those details.</p>
+<p>The tension has lasted for decades. Both Unix and the relational model appeared in the early 1970s. The tension is still not resolved.</p>
+<p>The NoSQL movement, which built databases beyond the classic SQL model, can be read as applying the Unix-style, low-level approach to distributed OLTP storage. OLTP means online transaction processing, the day-to-day reads and writes of an app.</p>
+<p>This section tries to reconcile the two approaches. The goal is to combine the best of both worlds.</p>
+
+<h3 id="c-unbundling-databases" data-def="Unbundling a database means splitting its built-in features, such as secondary indexes, materialized views and replication, into separate tools that work together through event logs.">Unbundling databases</h3>
+<div class="block what">
+<p>Unbundling takes features that a database keeps inside one product. It splits them into separate tools. Each tool does one job well.</p>
+<p>The tools connect through change streams (feeds of every change, in order) and event logs.</p>
+</div>
+<div class="block why">
+<p>No single product serves every access pattern (the way an app reads and writes data) well. A search index needs one layout, a cache needs another, and an analytics store needs a third.</p>
+<p>Unbundling lets you combine specialized tools. Together they cover a much wider range of workloads.</p>
+</div>
+
+<figure class="diagram arch" id="dg-bundle-unbundle">
+<svg class="dg" viewBox="0 0 720 374" role="img" aria-label="Top: one database bundles indexes, replication, materialized views, text search and transactions. Bottom: an event log connects separate tools for a search index, a cache and a warehouse.">
+  <text class="t-b" x="24" y="26">Bundled: one product does it all</text>
+  <rect class="b0" x="24" y="38" width="672" height="100" rx="10"/>
+  <rect class="b1" x="40" y="50" width="120" height="76" rx="8"/>
+  <use href="#ic-tree" class="ic i1" x="87" y="56" width="26" height="26"/>
+  <text class="mid t-sm" x="100" y="106">Indexes</text>
+  <rect class="b1" x="170" y="50" width="120" height="76" rx="8"/>
+  <use href="#ic-replica" class="ic i1" x="217" y="56" width="26" height="26"/>
+  <text class="mid t-sm" x="230" y="106">Replication</text>
+  <rect class="b1" x="300" y="50" width="120" height="76" rx="8"/>
+  <use href="#ic-table" class="ic i1" x="347" y="56" width="26" height="26"/>
+  <text class="mid t-sm" x="360" y="96">Materialized</text>
+  <text class="mid t-sm" x="360" y="114">views</text>
+  <rect class="b1" x="430" y="50" width="120" height="76" rx="8"/>
+  <use href="#ic-search" class="ic i1" x="477" y="56" width="26" height="26"/>
+  <text class="mid t-sm" x="490" y="106">Text search</text>
+  <rect class="b1" x="560" y="50" width="120" height="76" rx="8"/>
+  <use href="#ic-transaction" class="ic i1" x="607" y="56" width="26" height="26"/>
+  <text class="mid t-sm" x="620" y="106">Transactions</text>
+
+  <path class="ln arr" d="M360 138 V 166"/>
+  <text class="t-sm t-mute" x="372" y="158">split apart</text>
+
+  <text class="t-b" x="24" y="186">Unbundled: separate tools joined by a log</text>
+  <rect class="b6" x="24" y="198" width="672" height="44" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="40" y="205" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="225">Event log: every change, in order</text>
+
+  <path class="ln2 arr2" d="M124 242 V 282"/>
+  <path class="ln2 arr2" d="M360 242 V 282"/>
+  <path class="ln2 arr2" d="M596 242 V 282"/>
+  <rect class="b2" x="24" y="284" width="200" height="70" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="36" y="307" width="24" height="24"/>
+  <text class="mid t-b" x="138" y="308">Search index</text>
+  <text class="mid t-sm" x="138" y="330">keyword lookups</text>
+  <rect class="b2" x="260" y="284" width="200" height="70" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="272" y="307" width="24" height="24"/>
+  <text class="mid t-b" x="366" y="308">Cache</text>
+  <text class="mid t-sm" x="366" y="330">fast reads</text>
+  <rect class="b2" x="496" y="284" width="200" height="70" rx="10"/>
+  <use href="#ic-dataset" class="ic i2" x="508" y="307" width="24" height="24"/>
+  <text class="mid t-b" x="602" y="308">Warehouse</text>
+  <text class="mid t-sm" x="602" y="330">analytics</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Bundled to unbundled.</b> One product holds all five features. Unbundling splits them into separate tools. An event log connects the tools, so each one receives every change.</figcaption>
+<div class="legend"><span><i class="l7"></i>One product</span><span><i class="l6"></i>Event log</span><span><i class="l2"></i>Separate tools</span></div>
+</figure>
+
+<div class="example illustrative" data-title="ShopNow unbundles its one database">
+<p>ShopNow first used one database for orders, keyword search, product pages and reports. Later, it split these jobs into separate tools.</p>
+<p>Orders stay in the main database. A CDC feed (a stream of every change) sends product changes to a search index, a cache and a warehouse.</p>
+<p>Each tool is good at one job. All of them stay in sync with the main database.</p>
+</div>
+
+<h2 id="composing-data-storage-technologies">Composing Data Storage Technologies</h2>
+<div class="tldr"><p>A database is a bundle of features. Derived data systems built with batch and stream processors have matching parts.</p></div>
+
+<h3 class="q" data-step="what">Which database features have we already met?</h3>
+<p>Over this book, we have discussed several features that databases provide. Each one solves a different problem.</p>
+<ul class="points">
+<li><b><a data-ref="secondary-index">Secondary indexes</a>.</b> Find records quickly by the value of a field.</li>
+<li><b><a data-ref="materialized-view">Materialized views</a>.</b> A precomputed copy of query results, kept up to date.</li>
+<li><b><a data-ref="replication-log">Replication logs</a>.</b> Keep copies of the data on other machines (nodes) up to date.</li>
+<li><b><a data-ref="inverted-index">Full-text search indexes</a>.</b> Keyword search in long text. Some relational databases include them.</li>
+</ul>
+<p>In Chapters 11 and 12, similar themes appeared. We built full-text search indexes and maintained materialized views.</p>
+<p>We also replicated changes from a database to derived systems. We used change data capture (CDC), which reads a database’s changes and sends each one onward.</p>
+
+<table>
+<caption>Database features and their derived-data counterparts</caption>
+<thead><tr><th>Inside one database</th><th>Across derived data systems</th></tr></thead>
+<tbody>
+<tr><td>Secondary index</td><td>An index built by a batch or stream job</td></tr>
+<tr><td>Materialized view</td><td>A cache or view updated from a change stream</td></tr>
+<tr><td>Replication log</td><td>A CDC feed that copies changes to other systems</td></tr>
+<tr><td>Full-text index</td><td>A search index fed by text analysis</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="why">Why compose several tools instead of using one database?</h3>
+<p>Each feature in the list above fits one kind of work best.</p>
+<p>If no single data model suits every access pattern, there are two ways to compose tools into one system. The first is federation. The second is unbundling.</p>
+
+<h3 id="creating-an-index" class="q" data-step="how">What happens when you run CREATE INDEX?</h3>
+<p>Running <code>CREATE INDEX</code> looks simple. Behind it, the database does several steps.</p>
+<ol class="steps">
+<li>Scan a consistent snapshot (a frozen copy of the table at one moment), and pick out all the indexed field values.</li>
+<li>Sort those values, and write out the index.</li>
+<li>Process the backlog. This is the set of writes made since the snapshot was taken. It assumes the table was not locked, so writes could continue.</li>
+<li>From then on, keep the index up to date. Do this whenever a transaction (a group of changes that succeed or fail together) writes to the table.</li>
+</ol>
+
+<p>This process is remarkably similar to setting up a new follower replica. A follower is a copy that follows another copy’s changes (see <a data-ref="leader-follower">single-leader replication</a>).</p>
+<p>It is also similar to starting CDC in a streaming system for the first time, which begins with an initial snapshot.</p>
+<p>When you run <code>CREATE INDEX</code>, the database reprocesses the existing data. It derives the index as a new view onto that data.</p>
+<p>The existing data may be a snapshot of the current state, not a log of every change. The two are still closely related.</p>
+
+<h3 id="the-meta-database-of-everything" class="q" data-step="solution">Is the whole organization one big database?</h3>
+<p>In this light, the dataflow across an organization looks like one huge database.</p>
+<p>Any batch, stream or <a data-ref="etl">ETL</a> process moves data from one place and form to another. ETL means extract, transform and load. It copies data between systems and changes its form along the way.</p>
+<p>That acts like the part of a database that keeps indexes or materialized views up to date.</p>
+<p>Batch and stream processors are like elaborate versions of three database features. These are triggers (code that runs when data changes), stored procedures (code saved in the database) and materialized-view maintenance (keeping saved results current). The derived systems they maintain are like different index types.</p>
+
+<table>
+<caption>One database compared with an organization-wide dataflow</caption>
+<thead><tr><th>In one database</th><th>Across an organization</th></tr></thead>
+<tbody>
+<tr><td>Index maintenance inside the engine</td><td>A batch, stream or ETL job</td></tr>
+<tr><td>Triggers and stored procedures</td><td>Stream operators running application code</td></tr>
+<tr><td>B-tree, hash or spatial index</td><td>A search index, cache, model or warehouse</td></tr>
+<tr><td>One product, one team</td><td>Many tools, many machines, many teams</td></tr>
+</tbody>
+</table>
+
+<div class="block key">
+<p>A data pipeline (a chain of steps that move and transform data) is a database whose parts are spread across machines and teams.</p>
+<p>Each stage keeps a derived view up to date, just as a database keeps an index up to date.</p>
+</div>
+
+<h3 id="federated-databases-unifying-reads" class="q" data-step="how">How does federation unify reads?</h3>
+<p>A federated database, also called a polystore, gives one query interface over many storage engines. A storage engine is the part of a system that stores and reads data.</p>
+<p>PostgreSQL’s foreign data wrapper feature follows this pattern. It is a plug-in that lets PostgreSQL query data in another system.</p>
+<p>Federated query engines such as Trino, Hoptimator and Xorq do the same. They run one query across several systems.</p>
+<p>Applications with special needs can still use the underlying engines directly. Users who want to combine data from several places can use the federated interface.</p>
+<p>A federated query interface follows the relational tradition. It offers one system, a high-level query language and clean rules for what results mean. But its implementation is complicated.</p>
+
+<h3 id="unbundled-databases-unifying-writes" class="q" data-step="how">How does unbundling unify writes?</h3>
+<p>Federation handles read-only querying across several systems. It has no good answer for keeping writes in sync across those systems.</p>
+<p>Inside one database, a consistent index is a built-in feature. The database keeps it correct for you.</p>
+<p>When you combine several storage systems, every change must still reach every right place. This must hold even when faults occur.</p>
+<p>Using CDC and event logs to plug storage systems together reliably is like unbundling a database’s index work. It keeps writes in sync across different technologies.</p>
+<p>This follows the Unix tradition. In Unix, small tools each do one thing well.</p>
+<p>They talk through a uniform, low-level interface, which is the pipe. A higher-level language, the shell, combines them. See <a data-ref="unix-philosophy">the Unix philosophy</a>.</p>
+
+<figure class="diagram arch" id="dg-federation-vs-unbundling">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Federation unifies reads through one query interface over several stores. Unbundling unifies writes: one ordered event log feeds several derived stores.">
+  <text class="mid t-b" x="180" y="26">Federated database</text>
+  <text class="mid t-sm t-mute" x="180" y="44">unifies reads: one query, many stores</text>
+  <text class="mid t-b" x="545" y="26">Unbundled databases</text>
+  <text class="mid t-sm t-mute" x="545" y="44">unifies writes: one ordered log, many stores</text>
+  <path class="ln dash" d="M360 16 V 240"/>
+
+  <rect class="b1" x="40" y="62" width="280" height="44" rx="10"/>
+  <use href="#ic-search" class="ic i1" x="52" y="69" width="30" height="30"/>
+  <text class="mid t-b" x="180" y="88">Unified query interface</text>
+  <path class="ln1 arr1" d="M180 106 L 83 150"/>
+  <path class="ln1 arr1" d="M180 106 V 150"/>
+  <path class="ln1 arr1" d="M180 106 L 277 150"/>
+  <rect class="b0" x="40" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-database" class="ic i7" x="69" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="83" y="208">Postgres</text>
+  <rect class="b0" x="137" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-search" class="ic i7" x="166" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="180" y="208">Search</text>
+  <rect class="b0" x="234" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-dataset" class="ic i7" x="263" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="277" y="208">Warehouse</text>
+
+  <rect class="b2" x="400" y="62" width="280" height="44" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="412" y="69" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="88">Ordered event log (CDC)</text>
+  <path class="ln2 arr2" d="M443 106 V 150"/>
+  <path class="ln2 arr2" d="M545 106 V 150"/>
+  <path class="ln2 arr2" d="M647 106 V 150"/>
+  <rect class="b0" x="400" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-tree" class="ic i7" x="429" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="443" y="208">Index</text>
+  <rect class="b0" x="502" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-cache" class="ic i7" x="531" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="545" y="208">Cache</text>
+  <rect class="b0" x="604" y="150" width="86" height="74" rx="8"/>
+  <use href="#ic-dataset" class="ic i7" x="633" y="156" width="28" height="28"/>
+  <text class="mid t-sm" x="647" y="208">Warehouse</text>
+
+  <text class="mid t-sm" x="180" y="248">Map one data model to another.</text>
+  <text class="mid t-sm" x="545" y="248">Idempotent consumers keep stores in sync.</text>
+  <rect class="b7" x="40" y="266" width="640" height="44" rx="10"/>
+  <text class="mid t-b" x="360" y="293">Federation composes reads. Unbundling composes writes.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Federation and unbundling.</b> A federated query layer sends one query to several stores and merges the answers. An unbundled design sends every write through one ordered log, and each derived store reads that log on its own.</figcaption>
+</figure>
+
+<h3 id="making-unbundling-work" class="q" data-step="problem">Why is keeping writes in sync the harder problem?</h3>
+<p>Federation and unbundling are two sides of one coin. Both compose a reliable, scalable and maintainable system from different parts.</p>
+<p>Federated read-only querying needs one data model mapped into another. That takes thought, but it is a manageable problem.</p>
+<p>Keeping writes to several storage systems in sync is the harder engineering problem. This section focuses on that.</p>
+<p>The traditional approach uses distributed transactions across different storage systems. That means one transaction that spans them all. These are problematic, as discussed earlier.</p>
+<p>Transactions inside one storage or stream system are feasible.</p>
+<p>When data crosses between technologies, an asynchronous event log with idempotent writes is more robust and practical. Asynchronous means the update happens later. Idempotent writes give the same result even if they are repeated.</p>
+<p>Some stream processors use distributed transactions inside. This gives exactly-once semantics, meaning each event affects the result exactly once, even after faults. This works well.</p>
+<p>But when systems from different teams must take part, the lack of a standard protocol makes integration much harder. For example, a stream processor may write to a distributed key-value store (keys mapped to values) or to a search index.</p>
+
+<table>
+<caption>Distributed transactions compared with an ordered log of events</caption>
+<thead><tr><th>Question</th><th>Distributed transactions</th><th>Ordered log with idempotent consumers</th></tr></thead>
+<tbody>
+<tr><td>Across different teams’ systems?</td><td>Needs a shared commit protocol, which is rarely available</td><td>Each consumer applies the events on its own</td></tr>
+<tr><td>What if one participant fails?</td><td>The transaction can abort, spreading the failure</td><td>The consumer retries or catches up from the log</td></tr>
+<tr><td>How feasible to implement?</td><td>Hard across heterogeneous systems</td><td>Much simpler, so more feasible</td></tr>
+</tbody>
+</table>
+
+<h3 id="loose-coupling-between-components" class="q" data-step="how">How does a log keep components loosely coupled?</h3>
+<p>The big advantage of log-based integration is loose coupling. This means components depend on each other as little as possible.</p>
+<p>Loose coupling shows up in two ways.</p>
+<ul class="points">
+<li><b>At a system level.</b> Asynchronous event streams (updates that flow later, not at once) keep the whole system robust to outages and slowdowns. If a consumer (a part that reads events) is slow or fails, the event log holds its messages. The producer (a part that writes events) and other consumers keep running.</li>
+<li><b>At a human level.</b> Different teams can develop, improve and maintain components independently. Each team focuses on one thing, behind clear interfaces. Event logs are strong enough to capture consistency properties (rules for data agreeing), because events are saved durably and in order. They are general enough for almost any data.</li>
+</ul>
+<p>The faulty consumer catches up after it is fixed, so no data is lost. Synchronous distributed transactions do the opposite. They tend to turn a local fault into a large failure.</p>
+
+<figure class="diagram" id="dg-log-buffering">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="A producer writes to an event log. A healthy search index stays up to date. A cache is down, so the log buffers its events until it catches up.">
+  <rect class="b1" x="30" y="80" width="170" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="100" y="88" width="30" height="30"/>
+  <text class="mid t-b" x="115" y="140">Producer</text>
+  <text class="mid t-sm" x="115" y="162">keeps writing</text>
+  <path class="ln arr" d="M200 130 H 258"/>
+
+  <rect class="b6" x="260" y="60" width="200" height="140" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="345" y="70" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="126">Event log</text>
+  <text class="mid t-sm" x="360" y="150">buffers events</text>
+  <text class="mid t-sm" x="360" y="170">until read</text>
+
+  <path class="ln2 arr2" d="M460 115 L 518 90"/>
+  <rect class="b2" x="520" y="40" width="170" height="100" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="590" y="48" width="30" height="30"/>
+  <text class="mid t-b" x="605" y="100">Search index</text>
+  <text class="mid t-sm" x="605" y="122">up to date</text>
+
+  <path class="ln dash arr" d="M460 165 L 518 200"/>
+  <rect class="b5" x="520" y="160" width="170" height="100" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="590" y="168" width="30" height="30"/>
+  <text class="mid t-b" x="605" y="220">Cache</text>
+  <text class="mid t-sm" x="605" y="242">down for a while</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Faults stay local.</b> The producer does not wait for the cache. The log keeps the cache’s events, so the cache catches up after it recovers.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producer</span><span><i class="l6"></i>Event log</span><span><i class="l2"></i>Healthy consumer</span><span><i class="l5"></i>Failed consumer</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What tools make composing data systems easier?</h3>
+<ul class="points">
+<li><b>Debezium</b> is an open-source tool that reads change streams from many databases.</li>
+<li><b>The Kafka protocol</b> (the rules Kafka uses to send messages) is becoming a de facto standard for event streams. A de facto standard is one that people use widely, without a formal decision.</li>
+<li><b>Incremental view maintenance</b> engines (see <a data-ref="materialized-view">materialized views</a>) precompute caches of complex queries. They also keep those caches up to date by updating only the parts a change affects.</li>
+</ul>
+
+<h3 class="q" data-step="example">Example: ShopNow adds keyword search to a live database</h3>
+<div class="example illustrative" data-title="ShopNow adds keyword search">
+<p>ShopNow keeps its products in one main database. The team wants keyword search, so it builds a search index beside that database.</p>
+<p>The index starts from a snapshot of all products. Then it replays the product changes made since that snapshot. After that, each new change reaches the index through CDC, in the same order.</p>
+<p>The main database stays the source of truth. If the index is lost, it can be rebuilt from the same data.</p>
+</div>
+
+<h3 id="unbundled-versus-integrated-systems" class="q" data-step="proscons">What are the advantages and disadvantages of unbundling?</h3>
+<p>If unbundling becomes the way of the future, it will not replace databases in their current form. Databases will still be needed.</p>
+<p>They maintain state (saved data) inside stream processors. They also serve queries over the output of batch and stream processors.</p>
+<p>Specialized query engines will also stay important. For example, data warehouse query engines are optimized for exploratory analytical queries (open-ended questions asked to find patterns).</p>
+<p>Running several pieces of infrastructure is a problem in itself. Each piece has a learning curve (time to learn it), its own settings and operational quirks (odd behaviours).</p>
+<p>So deploy as few moving parts as possible. A single integrated product may also give better and more predictable performance on the work it was designed for.</p>
+<p>Building for scale you do not need is wasted effort. It may lock you into an inflexible design. In effect, it is premature optimization, which means making things complex or fast before you need them.</p>
+<p>The goal of unbundling is not to beat single databases on one workload. The goal is good performance across a much wider range of workloads. It is about breadth, not depth.</p>
+<p>So if one technology does everything you need, use that product. Do not rebuild it from lower-level parts. Unbundling pays off only when no single piece of software meets all your requirements.</p>
+
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Teams can build, run and replace each component independently.</li>
+<li>A fault in one consumer stays contained, and the consumer catches up later.</li>
+<li>Covers a wider range of workloads than any single product does.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every component adds learning, configuration and operational cost.</li>
+<li>A single integrated product may be faster on the workload it was built for.</li>
+<li>Building for scale you do not yet need is premature optimization.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to unbundling?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Unbundling</td><td>Separate tools, joined by an event log of every change.</td><td>No single product meets all your workloads.</td></tr>
+<tr><td>Federation</td><td>One query layer reads several stores. Writes are not kept in sync across them.</td><td>You mainly need combined reads over systems that already exist.</td></tr>
+<tr><td>One integrated database</td><td>One product does every job, with one set of rules and one team.</td><td>One product meets your needs, so you avoid extra moving parts.</td></tr>
+</tbody></table>
+<p>Choose one integrated product whenever it meets your needs. Unbundling pays off only when no single product does.</p>
+
+<h2 id="designing-applications-around-dataflow">Designing Applications Around Dataflow</h2>
+<div class="tldr"><p>Derived data should update itself when its source changes, as a spreadsheet does. Keep application code and state apart. Let the flow of data drive the code.</p></div>
+<h3 class="q" data-step="what">What does it mean to design applications around dataflow?</h3>
+<p>Updating derived data when its source changes is nothing new. Spreadsheets have powerful dataflow features, meaning values flow from inputs to outputs.</p>
+<p>You put a formula in one cell, such as a sum of other cells. When an input changes, the result recalculates by itself.</p>
+<p>At the data system level, we want the same. When a record changes, any index for it should update.</p>
+<p>Cached views and totals that depend on it should refresh too. We should not have to think about how the refresh happens.</p>
+
+<figure class="diagram" id="dg-spreadsheet">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Two input cells, A1 and B1, feed a formula cell C1 that equals A1 plus B1 and shows 30.">
+  <rect class="b1" x="120" y="30" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="220" y="53">Cell A1</text>
+  <text class="mid t-sm" x="220" y="73">value 10</text>
+  <rect class="b1" x="400" y="30" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="500" y="53">Cell B1</text>
+  <text class="mid t-sm" x="500" y="73">value 20</text>
+
+  <path class="ln arr" d="M220 86 L 262 130"/>
+  <path class="ln arr" d="M500 86 L 458 130"/>
+
+  <rect class="b2" x="240" y="130" width="240" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="156">Cell C1 = A1 + B1</text>
+  <text class="mid t-sm" x="360" y="176">shows 30, updates itself</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A spreadsheet formula.</b> When A1 or B1 changes, C1 is recalculated automatically. Nobody has to re-run the sum by hand.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input cells</span><span><i class="l2"></i>Formula cell</span></div>
+</figure>
+
+<p>VisiCalc, an early spreadsheet program, already had these features in 1979. Most data systems still have something to learn from it.</p>
+<p>Today’s systems must be fault-tolerant (able to keep working through faults), scalable and durable (data stays saved). They must also join technologies written by different groups over time.</p>
+<p>No one can expect all software to use one language, framework or tool. This section explores ways to build applications around unbundled databases and dataflow.</p>
+
+<h3 id="application-code-as-a-derivation-function" class="q" data-step="how">How does a derivation function turn one dataset into another?</h3>
+<p>When one dataset is derived from another, a transformation function sits between them. Four common examples show the idea.</p>
+<ul class="points">
+<li><b>Secondary index.</b> For each row, pick out the indexed values and sort them. This assumes a sorted storage format, such as an SSTable (a file of sorted key-value pairs) or a B-tree (a tree of sorted keys).</li>
+<li><b>Full-text search index.</b> First, the text goes through several language steps. Then an <a data-ref="inverted-index">inverted index</a> is built. This is a list that maps each word to the documents that contain it.</li>
+<li><b>Machine learning model.</b> Apply feature extraction (turning raw data into useful inputs) and statistical analysis to the training data (examples used to teach the model). A prediction depends on its input and on the learned parameters (values the model learned). So it depends on the training data indirectly.</li>
+<li><b>Cache.</b> A cache often holds data in the form the user interface (UI, the screen users see) will show. Filling it requires knowing which fields the UI uses. A UI change may mean redefining the cache and rebuilding it.</li>
+</ul>
+
+<details class="deep"><summary>Deep dive: the language steps behind a full-text index</summary><div>
+<p>Language detection finds which language the text is in. Word segmentation splits text into words, which matters in languages without spaces.</p>
+<p>Stemming cuts a word to its root. For example, running becomes run. Lemmatization finds the base word, such as better becoming good.</p>
+<p>Spelling correction fixes typos. Synonym identification finds words with similar meaning, so a search for one word can also find the others.</p>
+</div></details>
+
+<figure class="diagram html-dg" id="dg-derivation-flow">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-table"/></svg>Base table<small>source rows</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-gear"/></svg>Derivation function<small>index, NLP, model or cache code</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-dataset"/></svg>Derived dataset<small>fast to query</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Every derived dataset has a function.</b> The function may be a standard one, such as a secondary index, or custom application code.</figcaption>
+</figure>
+
+<p>The function for a secondary index is so common that many databases build it in. You run it with <code>CREATE INDEX</code>.</p>
+<p>Basic language features for common languages may also be built in. Advanced features often need tuning for a specific subject area.</p>
+<p>In machine learning, feature engineering (choosing and shaping the model’s inputs) is very specific to each application. It often depends on how users interact with the app.</p>
+<p>When the derivation is not a standard function, custom code handles the app-specific parts. This is where many databases struggle.</p>
+<p>Relational databases support triggers, stored procedures and user-defined functions. These let you run application code inside the database.</p>
+<p>But they have been something of an afterthought in database design.</p>
+
+<h3 id="separation-of-application-code-and-state" class="q">Should application code run inside the database?</h3>
+<p>In theory, a database could host arbitrary application code, like an operating system. In practice, databases are poorly suited for this.</p>
+<p>Modern application development needs dependency management (tracking the libraries code uses), version control and rolling upgrades (updating software in steps while it runs). It also needs monitoring, calls to network services and integration with external systems.</p>
+<p>Tools such as Kubernetes, Docker, Mesos and YARN are designed to run application code. They manage software, often across many machines.</p>
+<p>By focusing on one thing, they do it much better than a database that runs user functions as one of many features.</p>
+
+<h4 class="q">What does stateless deployment mean?</h4>
+<p>Most web applications are deployed as stateless services. Stateless means the server keeps no memory between requests.</p>
+<p>Any user request can go to any application server. The server forgets the request after it sends the response. Servers can be added and removed at will.</p>
+<p>But the state has to go somewhere, usually a database.</p>
+
+<figure class="diagram arch" id="dg-stateless-servers">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="A request can go to any of three stateless application servers. Each server sends its state to one shared database.">
+  <text class="mid t-sm t-mute" x="360" y="24">Any request can go to any server</text>
+  <rect class="b0" x="240" y="36" width="240" height="46" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="256" y="45" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="64">User request</text>
+
+  <path class="ln arr" d="M300 82 L 125 130"/>
+  <path class="ln arr" d="M360 82 V 130"/>
+  <path class="ln arr" d="M420 82 L 595 130"/>
+
+  <rect class="b1" x="30" y="130" width="190" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="111" y="136" width="28" height="28"/>
+  <text class="mid t-b" x="125" y="190">App server 1</text>
+  <text class="mid t-sm" x="125" y="210">forgets each request</text>
+  <rect class="b1" x="265" y="130" width="190" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="346" y="136" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="190">App server 2</text>
+  <text class="mid t-sm" x="360" y="210">forgets each request</text>
+  <rect class="b1" x="500" y="130" width="190" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="581" y="136" width="28" height="28"/>
+  <text class="mid t-b" x="595" y="190">App server 3</text>
+  <text class="mid t-sm" x="595" y="210">forgets each request</text>
+
+  <path class="ln arr" d="M125 220 L 270 258"/>
+  <path class="ln arr" d="M360 220 V 258"/>
+  <path class="ln arr" d="M595 220 L 450 258"/>
+  <rect class="b2" x="200" y="258" width="320" height="52" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="212" y="270" width="28" height="28"/>
+  <text class="mid t-b" x="364" y="290">Database holds the state</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Stateless servers, shared state.</b> Servers hold no data between requests, so they can be added or removed freely.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application servers</span><span><i class="l2"></i>Persistent state</span></div>
+</figure>
+
+<details class="deep"><summary>Deep dive: the joke about Church and state</summary><div><p>Church refers to the mathematician Alonzo Church. He created the lambda calculus, an early form of computation. It is the basis for most functional programming languages.</p><p>The lambda calculus has no mutable state, meaning no variables that can be overwritten. So one could say that mutable state is separate from Church’s work.</p></div></details>
+
+<p>The trend has been to keep stateless application logic separate from state management. Application logic does not go in the database.</p>
+<p>Persistent state (data that must last) does not go in the application. People in the functional programming community joke, “We believe in the separation of Church and state.”</p>
+
+<h4 class="q">How is the database used as a shared variable?</h4>
+<p>In a typical web application, the database acts as a shared variable that can be changed (mutable). The app reads and updates it directly over the network, and waits for each reply (synchronously).</p>
+<p>The database keeps the data safe over time (durable). It also provides concurrency control (rules that stop simultaneous changes from clashing) and fault tolerance.</p>
+
+<h4 class="q">Why can you not subscribe to changes in a database?</h4>
+<p>In most programming languages, you cannot subscribe to changes in a mutable variable. Subscribing means asking to be told about each change.</p>
+<p>You can only read the variable from time to time. Readers are not told when it changes, unlike in a spreadsheet.</p>
+<p>You can build notifications yourself. This is known as the observer pattern, where an object tells others when it changes. But most languages do not provide it as a built-in feature.</p>
+<p>Databases inherited this passive approach. To check for changes, you often can only poll (ask again and again by repeating the query). Subscribing to changes is only just starting to appear as a feature.</p>
+
+<table>
+<caption>A spreadsheet compared with a typical database</caption>
+<thead><tr><th>Question</th><th>Spreadsheet</th><th>Typical database</th></tr></thead>
+<tbody>
+<tr><td>Are dependent results updated?</td><td>Yes, automatically</td><td>Only if the app re-runs the query</td></tr>
+<tr><td>Are readers told about changes?</td><td>Yes, through the formula</td><td>Usually no, so readers must poll</td></tr>
+</tbody>
+</table>
+
+<h3 id="dataflow-interplay-between-state-changes-and-application-code" class="q">How do state changes and application code interact?</h3>
+<p>Thinking in dataflow means changing how we view applications. We stop treating the database as a passive variable.</p>
+<p>Instead, we think about how state, state changes and the code that processes them work together. Application code responds to a state change in one place. It then makes a state change in another place.</p>
+<figure class="diagram html-dg" id="dg-state-interplay">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-database"/></svg>State change<small>in one place</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-code"/></svg>Application code<small>reacts to the change</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-database"/></svg>State change<small>in another place</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Code between two states.</b> Each change triggers code, and the code writes the next change.</figcaption>
+</figure>
+<p>We already saw this idea in change data capture, the actor model (independent objects that talk by sending messages), triggers and incremental view maintenance.</p>
+<p>Unbundling applies the same idea to derived datasets outside the main database. Those include caches, full-text search indexes, machine learning systems and analytical systems. Stream processing and messaging systems can serve this purpose.</p>
+
+<h3 id="stream-processors-and-services" class="q">What do stream processors need from a log?</h3>
+<p>Maintaining derived data needs two properties. Log-based message brokers can provide both.</p>
+<ul class="points">
+<li><b>Stable ordering.</b> The order of state changes often matters. If several views come from one event log, they must process events in the same order. Otherwise, they will disagree.</li>
+<li><b>Fault tolerance.</b> Losing one message can leave the derived data out of sync with its source for good. So both message delivery and derived-state updates must be reliable.</li>
+</ul>
+<p>These demands are strict. They are still much cheaper and more robust than distributed transactions. Modern stream processors give these guarantees at scale.</p>
+<p>They also let application code run as stream operators (small steps in a stream job). That code can do any kind of processing, which built-in database functions often cannot.</p>
+<p>Like Unix tools chained by pipes, stream operators can be joined into large dataflow systems. Each operator takes streams of state changes as input. It emits new streams of state changes as output.</p>
+
+<h3 id="stream-processors-and-services-compared" class="q">How do dataflow systems compare with microservices?</h3>
+<p>The most common style of application development splits functionality into services. A service is a small program that does one job.</p>
+<p>Services talk through synchronous requests (the caller waits for a reply), such as REST APIs. The main benefit over one big app, called a monolith, is organizational scale.</p>
+<p>Teams can work on different services, if each service can be deployed on its own. Composing stream operators has many traits in common with microservices. The communication mechanism is very different, though.</p>
+<table>
+<caption>Synchronous requests compared with asynchronous dataflow</caption>
+<thead><tr><th>Question</th><th>Microservices (requests)</th><th>Dataflow (streams)</th></tr></thead>
+<tbody>
+<tr><td>How do services talk?</td><td>Synchronous request and response</td><td>One-way, asynchronous message streams</td></tr>
+<tr><td>What if another service is down?</td><td>The request fails or waits</td><td>A local copy still answers</td></tr>
+<tr><td>What else is gained?</td><td>Team independence through loose coupling</td><td>Better fault tolerance and performance than REST or RPC</td></tr>
+</tbody>
+</table>
+
+<div class="example book" data-title="Currency conversion: a remote call or a local join">
+<p>A customer buys an item priced in one currency and pays in another. To convert the price, you need the current exchange rate. There are two ways to get it.</p>
+<ul>
+<li><b>Microservices approach.</b> The code that processes the purchase queries an exchange-rate service or database for the current rate.</li>
+<li><b>Dataflow approach.</b> The code subscribes (asks to receive each update) ahead of time to a stream of rate updates. It stores the current rate in a local database. When a purchase is processed, it queries that local database.</li>
+</ul>
+</div>
+
+<figure class="diagram arch" id="dg-currency-rpc-vs-join">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two ways to get an exchange rate. Microservices: the purchase service makes a network call to the rate service for every purchase. Dataflow: rate updates feed a local table, and purchase processing reads it with no network call.">
+  <text class="t-b" x="30" y="32">Microservices: call the rate service each time</text>
+  <rect class="b1" x="30" y="46" width="190" height="80" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="111" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="125" y="100">Purchase service</text>
+  <text class="mid t-sm" x="125" y="118">at checkout</text>
+  <path class="ln6 arr6" d="M222 86 H 486"/>
+  <text class="mid t-sm" x="354" y="78">network call</text>
+  <rect class="b7" x="490" y="46" width="200" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="576" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="590" y="100">Rate service</text>
+  <text class="mid t-sm" x="590" y="118">remote, can be down</text>
+
+  <text class="t-b" x="30" y="190">Dataflow: subscribe, then join locally</text>
+  <rect class="b2" x="30" y="204" width="170" height="80" rx="10"/>
+  <use href="#ic-stream" class="ic i2" x="101" y="210" width="28" height="28"/>
+  <text class="mid t-b" x="115" y="258">Rate updates</text>
+  <text class="mid t-sm" x="115" y="276">stream of changes</text>
+  <path class="ln2 arr2" d="M202 244 H 256"/>
+  <text class="mid t-sm" x="229" y="236">apply</text>
+  <rect class="b0" x="260" y="204" width="170" height="80" rx="10"/>
+  <use href="#ic-table" class="ic i7" x="331" y="210" width="28" height="28"/>
+  <text class="mid t-b" x="345" y="258">Local rate table</text>
+  <text class="mid t-sm" x="345" y="276">kept up to date</text>
+  <path class="ln arr" d="M432 244 H 486"/>
+  <text class="mid t-sm" x="459" y="236">query</text>
+  <rect class="b1" x="490" y="204" width="200" height="80" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="576" y="210" width="28" height="28"/>
+  <text class="mid t-b" x="590" y="258">Purchase processing</text>
+  <text class="mid t-sm" x="590" y="276">no network call</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Remote call versus local join.</b> The microservices design waits on the rate service for every purchase. The dataflow design receives rate changes in advance and answers each purchase from a local table. That turns the network request into a stream join, which combines two streams of events.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application code</span><span><i class="l2"></i>Stream of changes</span><span><i class="l7"></i>Remote service</span></div>
+</figure>
+
+<p>The second approach replaces a synchronous network request with a query to a local database. That database may be on the same machine, or even in the same process (a running program).</p>
+<p>The microservices approach could also cache the rate locally. But keeping the cache fresh means polling for updates or subscribing to changes. That is exactly what the dataflow approach does.</p>
+<p>The dataflow approach is also more robust when another service fails. The fastest and most reliable network request is no network request at all.</p>
+<p>Instead of an RPC (calling a function on another machine), you get a stream join between purchase events and rate-update events.</p>
+<p>The join is time-dependent. This means the result depends on when it runs.</p>
+<p>If purchase events are reprocessed later, the exchange rate may have changed. To rebuild the original output, you need the rate as it was at the time of purchase.</p>
+<p>You must handle this time dependence either way (see <a data-ref="stream-join">stream joins</a>).</p>
+
+<h2 id="observing-derived-state">Observing Derived State</h2>
+<div class="tldr"><p>The write path builds derived data as information arrives. The read path works when someone asks for it. The derived dataset is where the two paths meet.</p></div>
+<h3 class="q" data-step="what">What are the write path and the read path?</h3>
+<p>At an abstract level, dataflow gives a process for creating derived datasets. Examples are search indexes, materialized views and predictive models.</p>
+<p>The process also keeps them up to date. Call that process the <strong>write path</strong>, because it runs when data is written.</p>
+<p>When information is written, it may pass through several batch and stream stages. Eventually, every derived dataset includes the data that was written. Figure 13-1 shows this for a search index.</p>
+
+<figure class="book-fig" id="fig-13-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-13-1.png" alt="Two rows of boxes around one search index. Top row, the write path: a user's document update goes through an application server and linguistic analysis into the index. Bottom row, the read path: a user's query goes through an application server and a search query executor, which reads the index and returns results." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-1</span><b>Writes and reads meet at the search index.</b> The top row is the write path, which runs when a document changes. The bottom row is the read path, which runs when a user searches. The index sits between them.</figcaption></figure>
+
+<div class="fig-notes"><ol>
+<li><b>Top row, the write path.</b> The user at the top left updates a document. The application server sends the new version to linguistic analysis.</li>
+<li><b>Terms go into the index.</b> Linguistic analysis finds the terms in the document. It writes them to the search index, the cylinder on the right.</li>
+<li><b>Bottom row, the read path.</b> The user at the bottom left sends a query. The application server expands it and passes it to the search query executor.</li>
+<li><b>The index is the meeting point.</b> The executor sends search terms to the index. The index returns posting lists, which name the documents that contain each term.</li>
+<li><b>Results go back to the user.</b> The application server sends the search results back to the user, shown as "Results" at the bottom left.</li>
+</ol></div>
+
+<h3 class="q" data-step="why">Why create the derived dataset in the first place?</h3>
+<p>Most likely because you want to query it later.</p>
+<p>This is the <strong>read path</strong>. When a user makes a request, you read from the derived dataset. You may process the results further and build the response.</p>
+<h3 class="q" data-step="how">How do the two paths divide the work?</h3>
+<p>Together, the two paths cover the whole journey of the data. The journey starts where data is collected and ends where it is consumed, often by another person.</p>
+<p>The write path is the part that is precomputed. It runs eagerly, as soon as data comes in, whether or not anyone asks for it.</p>
+<p>The read path runs only when someone asks. Functional programmers may notice a link here. The write path is like eager evaluation (work done at once), and the read path is like lazy evaluation (work done only when needed).</p>
+<p>The derived dataset is the place where the two paths meet. It is a trade-off between work done at write time and work done at read time.</p>
+
+<h3 id="materialized-views-and-caching" class="q" data-step="solution">Where should the boundary between the two paths go?</h3>
+<p>A full-text search index is a good example. The write path updates the index.</p>
+<p>The read path searches the index for keywords. Both paths do some work.</p>
+<p>Writes must update the index entries for every term (word) in a document. Reads must look up each word in the query and then apply Boolean logic.</p>
+<p>Boolean logic uses AND and OR rules. AND finds documents with all the words. OR finds documents with any synonym of each word.</p>
+<p>Without an index, a search would scan all documents, like <code>grep</code> (a command that scans text for a pattern). That gets very expensive with many documents.</p>
+<p>No index means less write work, but much more read work.</p>
+<p>You could instead precompute the results for every possible query. Then reads need no Boolean logic.</p>
+<p>But writes become far more expensive. The set of possible queries is infinite, or at least exponential (growing very fast) in the number of terms.</p>
+<p>A middle option precomputes results for only a fixed set of the most common queries. Uncommon queries still use the index.</p>
+<p>This is a cache of common queries. It could also be called a materialized view, because it must update when new documents match one of the common queries.</p>
+
+<figure class="diagram" id="dg-write-read-boundary">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Four positions of the boundary between the write path and the read path, from no index to precomputing every result. Moving right moves work from the read path to the write path.">
+  <text class="t-sm t-mute" x="32" y="26">more work on the read path</text>
+  <text class="end t-sm t-mute" x="688" y="26">more work on the write path</text>
+  <path class="ln thick" d="M32 38 H 688"/>
+
+  <rect class="b1" x="32" y="60" width="152" height="112" rx="10"/>
+  <use href="#ic-files" class="ic i1" x="94" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="108" y="116">No index</text>
+  <text class="mid t-sm" x="108" y="138">read: scan all docs</text>
+  <text class="mid t-sm" x="108" y="158">write: nothing</text>
+
+  <rect class="b2" x="200" y="60" width="152" height="112" rx="10"/>
+  <use href="#ic-tree" class="ic i2" x="262" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="276" y="116">Full index</text>
+  <text class="mid t-sm" x="276" y="138">read: find terms</text>
+  <text class="mid t-sm" x="276" y="158">write: update terms</text>
+
+  <rect class="b3" x="368" y="60" width="152" height="112" rx="10"/>
+  <use href="#ic-cache" class="ic i3" x="430" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="444" y="116">Cache</text>
+  <text class="mid t-sm" x="444" y="138">read: popular hits</text>
+  <text class="mid t-sm" x="444" y="158">write: refresh them</text>
+
+  <rect class="b5" x="536" y="60" width="152" height="112" rx="10"/>
+  <use href="#ic-dataset" class="ic i5" x="598" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="612" y="116">Precompute all</text>
+  <text class="mid t-sm" x="612" y="138">read: one lookup</text>
+  <text class="mid t-sm" x="612" y="158">write: infeasible</text>
+
+  <text class="mid t-sm t-mute" x="108" y="202">grep-like scan</text>
+  <text class="mid t-sm t-mute" x="276" y="202">typical search index</text>
+  <text class="mid t-sm t-mute" x="444" y="202">popular queries</text>
+  <text class="mid t-sm t-mute" x="612" y="202">impossible for search</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where to draw the write-path boundary.</b> Caches, indexes and materialized views move the line between the write path and the read path. Full-text search sits in the middle, because precomputing every possible query is out of reach.</figcaption>
+</figure>
+
+<p>Caches, indexes and materialized views have one simple role. They shift the boundary between the two paths.</p>
+<p>They do more work on the write path, by precomputing results, to save effort on the read path.</p>
+<p>Chapter 2’s home-timelines case study shows the same boundary. It can be drawn differently for celebrities than for ordinary users. After 500 pages, the book returns to this idea.</p>
+
+<h3 id="stateful-offline-capable-clients" class="q" data-step="how">Can the boundary move onto the client device?</h3>
+<p>The idea of a boundary is useful because we can shift it. Now consider a different setting: the client device (the user’s phone or browser).</p>
+<p>Web browsers were once stateless clients. Offline, you could do little more than scroll a page you had loaded online.</p>
+<p>Single-page JavaScript apps (web apps that update one page instead of loading new ones) now have many stateful features. They include client-side UI interaction and persistent local storage.</p>
+<p>Mobile apps can store a lot of state on the device. Most interactions need no round trip to the server (sending a request and waiting for the reply).</p>
+<p>In <a data-ref="local-first">local-first software</a> (apps built to work from data on the device), local state lets users work offline. Sync engines (see Chapter 6) keep the device and the server in step.</p>
+<p>The app syncs with remote servers in the background when a connection exists. Mobile networks are often slow and unreliable, so the UI should not wait for network requests.</p>
+
+<figure class="diagram arch" id="dg-client-replica">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="Three layers: the server database is the source of truth, the device holds model objects as a local replica, and the screen pixels are a view of those model objects.">
+  <rect class="b2" x="30" y="50" width="180" height="110" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="106" y="58" width="28" height="28"/>
+  <text class="mid t-b" x="120" y="110">Server database</text>
+  <text class="mid t-sm" x="120" y="132">source of truth</text>
+  <rect class="b6" x="270" y="50" width="180" height="110" rx="10"/>
+  <use href="#ic-replica" class="ic i6" x="346" y="58" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="110">Model objects</text>
+  <text class="mid t-sm" x="360" y="132">local replica</text>
+  <rect class="b1" x="510" y="50" width="180" height="110" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="586" y="58" width="28" height="28"/>
+  <text class="mid t-b" x="600" y="110">Screen pixels</text>
+  <text class="mid t-sm" x="600" y="132">a materialized view</text>
+
+  <path class="ln6 arr6" d="M210 105 H 270"/>
+  <text class="mid t-sm" x="240" y="97">sync</text>
+  <path class="ln arr" d="M450 105 H 510"/>
+  <text class="mid t-sm" x="480" y="97">render</text>
+
+  <text class="mid t-sm t-mute" x="120" y="192">remote datacenter</text>
+  <text class="mid t-sm t-mute" x="360" y="192">on the device</text>
+  <text class="mid t-sm t-mute" x="600" y="192">on the device</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The device as a cache.</b> The server holds the master copy. The device keeps a replica (a copy) of it. The screen is a view built from that replica.</figcaption>
+<div class="legend"><span><i class="l2"></i>Server state</span><span><i class="l6"></i>Sync</span><span><i class="l1"></i>Device view</span></div>
+</figure>
+
+<p>When state lives on devices, we can think of on-device state as a cache of server state.</p>
+<p>The pixels on the screen are a materialized view of the model objects in the client app. The model objects (the app’s data in memory) are a local replica of state in a remote datacenter.</p>
+
+<h3 id="pushing-state-changes-to-clients" class="q" data-step="how">How do changes reach the browser?</h3>
+<p>If data changes on the server while a web page is open, the browser does not know. It read the data once and assumed it was static.</p>
+<p>It does not subscribe to updates. So the browser’s copy is a stale cache (an old copy) unless it polls for changes.</p>
+<p>HTTP feed subscriptions such as RSS (a format for news and blog feeds) are really a basic form of polling.</p>
+<p>Newer protocols go beyond request and response. Server-sent events (the EventSource API) and WebSockets keep one network connection open (a TCP connection).</p>
+<p>The server can push messages to the browser while the connection stays open. This reduces how stale the client state can become.</p>
+
+<figure class="diagram seq" id="dg-polling-push" data-seq-why="The order of messages over time is the point: repeated polls with no change, against one open connection that pushes each change when it happens.">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Left: polling, where the client asks the server again and again and gets no change until a change finally appears. Right: push, where the client opens one connection and the server sends each change.">
+  <text class="t-b" x="30" y="26">Polling: ask again and again</text>
+  <text class="t-sm t-mute" x="30" y="44">most answers say no change</text>
+  <use href="#ic-browser" class="ic i1" x="76" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="90" y="100">Client</text>
+  <use href="#ic-server" class="ic i7" x="286" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="300" y="100">Server</text>
+  <path class="ln dash" d="M90 110 V 340"/>
+  <path class="ln dash" d="M300 110 V 340"/>
+  <path class="ln1 arr1" d="M90 130 H 300"/>
+  <text class="mid t-sm" x="195" y="122">poll</text>
+  <path class="ln dash arr" d="M300 160 H 90"/>
+  <text class="mid t-sm" x="195" y="178">no change</text>
+  <path class="ln1 arr1" d="M90 210 H 300"/>
+  <text class="mid t-sm" x="195" y="202">poll</text>
+  <path class="ln dash arr" d="M300 240 H 90"/>
+  <text class="mid t-sm" x="195" y="258">no change</text>
+  <path class="ln1 arr1" d="M90 290 H 300"/>
+  <text class="mid t-sm" x="195" y="282">poll</text>
+  <path class="ln dash arr" d="M300 320 H 90"/>
+  <text class="mid t-sm" x="195" y="338">change</text>
+
+  <text class="t-b" x="390" y="26">Push: one open connection</text>
+  <text class="t-sm t-mute" x="390" y="44">the server sends each change</text>
+  <use href="#ic-browser" class="ic i1" x="436" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="450" y="100">Client</text>
+  <use href="#ic-server" class="ic i7" x="636" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="650" y="100">Server</text>
+  <path class="ln dash" d="M450 110 V 340"/>
+  <path class="ln dash" d="M650 110 V 340"/>
+  <path class="ln1 arr1" d="M450 130 H 650"/>
+  <text class="mid t-sm" x="550" y="122">open connection</text>
+  <path class="ln6 arr6" d="M650 190 H 450"/>
+  <text class="mid t-sm" x="550" y="182">change</text>
+  <path class="ln6 arr6" d="M650 250 H 450"/>
+  <text class="mid t-sm" x="550" y="242">change</text>
+  <path class="ln6 arr6" d="M650 320 H 450"/>
+  <text class="mid t-sm" x="550" y="312">change</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Polling compared with push.</b> Polling asks again and again, even when nothing changed. A push connection lets the server send each change as it happens.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client request</span><span><i class="l6"></i>Server push</span></div>
+</figure>
+
+<p>Devices go offline at times, and they cannot receive changes then. But this problem is already solved.</p>
+<p>A consumer of a log-based broker can reconnect and avoid missing messages (see <a data-ref="consumer-offset">consumer offsets</a>). An offset is a saved position in the log that shows where to resume.</p>
+<p>The same technique works for each device. Each device is a small subscriber to a small stream of events.</p>
+
+<h3 id="end-to-end-event-streams" class="q" data-step="how">Can updates flow from one device to another?</h3>
+<p>Tools such as React and Elm (tools for building user interfaces) already update the screen when the state underneath changes. It would be natural to let a server push state-change events into this client-side pipeline.</p>
+<p>Then a change could flow through an end-to-end write path (from start to finish). It starts with an action on one device.</p>
+<p>It passes through event logs and derived systems, then reaches the screen on another device. Changes could travel in under one second.</p>
+
+<figure class="diagram html-dg" id="dg-end-to-end">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-phone"/></svg>Device A<small>user action</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-log"/></svg>Event log<small>ordered changes</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-stream"/></svg>Stream processor<small>derived updates</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-laptop"/></svg>Device B<small>UI updates</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>One write path to the user.</b> A change crosses logs and processors, then appears on another device in under one second.</figcaption>
+</figure>
+
+<p>Instant messaging and online games already have this kind of real-time design. Here “real-time” means low delay, not guaranteed response times.</p>
+<p>Databases, libraries, frameworks and protocols are built on the assumption of stateless clients and request-and-response. Many datastores return one response per request.</p>
+<p>Far fewer let you subscribe to a stream of responses over time. Extending the write path to the user would mean moving to publish and subscribe. Senders publish events, and interested parties subscribe to them.</p>
+<p>That takes effort. It would make UIs more responsive and support offline use better.</p>
+
+<h3 id="reads-are-events-too" class="q" data-step="how">Can a read be treated as an event?</h3>
+<p>When a stream processor writes derived data to a store (a database, cache or index), the store becomes the boundary. It answers random-access reads, which look up one item directly.</p>
+<p>Without it, reads would have to scan the whole event log.</p>
+<p>In many cases the store is separate from the streaming system. But stream processors also keep state for aggregations (summaries) and joins.</p>
+<p>That state is usually hidden. Some frameworks let outside clients query it, which turns the stream processor into a simple database.</p>
+<p>Take the idea further. Write requests go through an event log.</p>
+<p>Reads are usually network requests sent straight to the nodes that hold the data. But you can also send reads as events.</p>
+<p>Then both reads and writes flow through one stream processor. The processor answers each read event by emitting (sending out) the result to an output stream.</p>
+
+<figure class="diagram html-dg" id="dg-reads-as-events">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-search"/></svg>Read request<small>event on a stream</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-stream"/></svg>Stream processor<small>join with stored state</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-message"/></svg>Result<small>emitted to output stream</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A read as a stream-table join.</b> A stream-table join combines a stream of events with stored state. The read request is an event. The stream processor joins it with the state for the matching shard and emits the answer.</figcaption>
+</figure>
+
+<p>When reads and writes are both events on the same operator, you get a stream-table join. Each read event must go to the shard that holds its data.</p>
+<p>Batch and stream processors do something similar when they co-partition inputs (send inputs with the same key to the same place) for joins.</p>
+<p>Serving a request and performing a join are closely linked. A one-off read passes through the join, and then the join forgets it.</p>
+<p>A subscribe request is a persistent join, with past and future events on the other side.</p>
+<p>Logging read events also helps track causal dependencies (what depends on what) and data provenance (where data came from). The log lets you reconstruct what a user saw before a decision.</p>
+<p>In an online shop, the predicted shipping date and the stock status shown to a customer affect whether they buy. To analyze this, record the result of the shipping and inventory query.</p>
+<p>Writing reads to durable storage adds storage and I/O costs (the cost of reading and writing data). Reducing that overhead is still an open research problem.</p>
+<p>But if you already log reads for operations, making that log the source of requests is a small change.</p>
+
+<h3 id="multishard-data-processing" class="q" data-step="how">How can one query combine data from many shards?</h3>
+<p>For a query that touches only one shard, sending it through a stream is probably overkill. The idea still opens the door to distributed execution of complex queries.</p>
+<p>Those queries combine data from several shards. Storm, a stream processing system, has a distributed RPC feature for this pattern.</p>
+<p>For example, it has been used to count the people who have seen a URL on a social network. That count is the union of the follower sets of everyone who posted the URL.</p>
+<p>A union combines sets and counts each person only once. Because the users are sharded, the count must combine results from many shards.</p>
+
+<figure class="diagram" id="dg-multishard-union">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Three follower shards feed one union step, which feeds a count of people who saw the URL.">
+  <rect class="b2" x="30" y="30" width="200" height="52" rx="10"/>
+  <use href="#ic-users" class="ic i2" x="40" y="42" width="28" height="28"/>
+  <text class="mid t-b" x="142" y="61">Followers, shard 1</text>
+  <rect class="b2" x="30" y="96" width="200" height="52" rx="10"/>
+  <use href="#ic-users" class="ic i2" x="40" y="108" width="28" height="28"/>
+  <text class="mid t-b" x="142" y="127">Followers, shard 2</text>
+  <rect class="b2" x="30" y="162" width="200" height="52" rx="10"/>
+  <use href="#ic-users" class="ic i2" x="40" y="174" width="28" height="28"/>
+  <text class="mid t-b" x="142" y="193">Followers, shard 3</text>
+
+  <path class="ln arr" d="M230 56 L 300 100"/>
+  <path class="ln arr" d="M230 122 H 300"/>
+  <path class="ln arr" d="M230 188 L 300 160"/>
+
+  <rect class="b4" x="300" y="70" width="190" height="120" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="381" y="78" width="28" height="28"/>
+  <text class="mid t-b" x="395" y="128">Union of followers</text>
+  <text class="mid t-sm" x="395" y="150">followers of all posters,</text>
+  <text class="mid t-sm" x="395" y="168">each person counted once</text>
+
+  <path class="ln arr" d="M490 130 H 540"/>
+  <rect class="b1" x="540" y="70" width="150" height="120" rx="10"/>
+  <use href="#ic-chart" class="ic i1" x="601" y="78" width="28" height="28"/>
+  <text class="mid t-b" x="615" y="128">Count</text>
+  <text class="mid t-sm" x="615" y="150">people who saw</text>
+  <text class="mid t-sm" x="615" y="168">the URL</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A query across shards.</b> Each shard holds part of the users. The union step combines them before the count.</figcaption>
+<div class="legend"><span><i class="l2"></i>Shard data</span><span><i class="l4"></i>Combine step</span><span><i class="l1"></i>Result</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: fraud checks across sharded reputation databases</h3>
+<div class="example book" data-title="Fraud prevention across sharded reputation databases">
+<p>To assess whether a purchase is fraud (a fake or stolen purchase), check the reputation scores of several things. These include the user’s IP address, email address, billing address and shipping address.</p>
+<p>Each reputation database is itself sharded. So collecting the scores for one purchase needs a sequence of joins. Each join uses a differently sharded dataset.</p>
+</div>
+
+<figure class="diagram html-dg" id="dg-fraud-joins">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-event"/></svg>Purchase event<small>one event</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-network"/></svg>IP score<small>sharded join</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-message"/></svg>Email score<small>sharded join</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-money"/></svg>Billing score<small>sharded join</small></div>
+<div class="arrow">→</div>
+<div class="node n5"><svg class="ni"><use href="#ic-globe"/></svg>Shipping score<small>sharded join</small></div>
+<div class="arrow">→</div>
+<div class="node n6"><svg class="ni"><use href="#ic-shield"/></svg>Risk decision<small>combined</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Joins in a sequence.</b> Each reputation lookup is a join with a differently sharded dataset. The scores are combined into one decision.</figcaption>
+</figure>
+
+<p>The internal query graphs of data warehouse query engines (the steps a query runs through) have similar traits.</p>
+<p>For this kind of multishard join, a database with this feature is probably simpler than building it on a stream processor. Treating queries as streams is still an option.</p>
+<p>It helps large applications that run into the limits of off-the-shelf (ready-made) tools.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of moving work to the write path?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Fast reads.</b> A read finds a precomputed answer, so it does little work.</li>
+<li><b>Fresh state without polling.</b> A push connection sends each change as it happens.</li>
+<li><b>Offline use.</b> A device with local state keeps working without a connection, then catches up from the log.</li>
+<li><b>Clear causes.</b> Logging read events shows what a user saw before a decision.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Slower writes.</b> Each write must update every precomputed result it affects.</li>
+<li><b>Extra storage and I/O.</b> Logging reads to durable storage adds cost. Reducing it is still an open research problem.</li>
+<li><b>Sync effort.</b> Device state must stay in step with the server, which needs careful design.</li>
+<li><b>Joins across shards.</b> Multishard queries are harder to build on a stream processor than inside a database.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to moving the boundary?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Write path builds derived data</td><td>Work is done as data arrives, so reads stay fast.</td><td>Many reads ask for the same results.</td></tr>
+<tr><td>Read path computes on demand</td><td>Each request does the work, such as a full scan or a Boolean search.</td><td>Writes are frequent and results are rarely asked for.</td></tr>
+<tr><td>Polling</td><td>The client asks again and again for changes.</td><td>Changes are rare, or the client is simple and can wait.</td></tr>
+<tr><td>Remote call per request</td><td>The app asks a remote service for each answer and waits for it.</td><td>The data changes often, or it is too large to copy everywhere.</td></tr>
+</tbody></table>
+<p>Move work to the write path when many reads share the same answer. Keep work on the read path when writes are frequent and reads are rare.</p>
+
+<div class="takeaways"><ul>
+<li>Databases bundle many features that can be unbundled into separate tools, such as indexes, materialized views, replication logs and full-text search. Composing them through event logs is the key idea.</li>
+<li>Federation unifies reads across systems. Unbundling unifies writes, using CDC, event logs and idempotent consumers.</li>
+<li>Keep the number of moving parts small. Unbundle only when no single product meets all your requirements. Aim for breadth, not depth.</li>
+<li>Application code that derives data is the custom part that databases struggle to provide. Treat it as dataflow, and keep application code separate from state.</li>
+<li>Stream processors need stable ordering and fault-tolerant processing. These are cheaper and more robust than distributed transactions across different systems.</li>
+<li>Replace synchronous remote calls with local joins against streams of changes where you can. The fastest request is no request.</li>
+<li>Every derived dataset marks the boundary between write-path work and read-path work. Choose it deliberately.</li>
+<li>Push state changes all the way to clients, and let devices work offline and catch up from the log.</li>
+<li>Reads can be treated as events too. Logging them helps track causes and where data came from.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="unbundling-databases">Unbundling databases</a> · <a data-ref="change-data-capture">Change data capture</a> · <a data-ref="materialized-view">Materialized views</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="stream-processing">Stream processing</a> · <a data-ref="stream-join">Stream joins</a> · <a data-ref="event">Events and topics</a> · <a data-ref="log-based-broker">Log-based message brokers</a> · <a data-ref="consumer-offset">Consumer offsets</a> · <a data-ref="local-first">Local-first software</a> · <a data-ref="secondary-index">Secondary indexes</a> · <a data-ref="inverted-index">Inverted index</a> · <a data-ref="microservices">Microservices</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="cqrs">CQRS</a> · <a data-ref="sharding">Sharding</a></p></div>

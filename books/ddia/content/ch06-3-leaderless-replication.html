@@ -1,0 +1,643 @@
+<h1>Leaderless Replication</h1>
+<p class="lead">Leaderless replication removes the leader, so any replica accepts writes. Reads query several replicas in parallel. This section covers node failures, how quorums decide success, where quorum guarantees stop, and how version vectors detect concurrent writes.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does “leaderless” mean, and which systems use it?</li>
+<li>How does a write succeed when one replica is down?</li>
+<li>How do stale replicas catch up?</li>
+<li>How do the numbers n, w, and r make quorums work?</li>
+<li>Why are quorums still not a guarantee?</li>
+<li>How do version vectors detect concurrent writes?</li>
+</ul></div>
+
+<h2 id="what-leaderless-means">What leaderless means</h2>
+<div class="tldr"><p>In a leaderless system, any replica accepts writes. No single node decides the order of writes. This style is also called Dynamo-style.</p></div>
+
+<h3 class="q" data-step="what">What is leaderless replication?</h3>
+<p>In a leaderless system, any replica can accept writes straight from clients. A <strong>replica</strong> is one copy of the data on one node.</p>
+<p>In single-leader and multi-leader replication, the client sends a write to a node. The database then copies that write to the other replicas. The leader sets the order of writes, and followers apply them in that order.</p>
+<div class="block definition" id="c-leaderless" data-def="Leaderless replication lets any replica accept writes directly from clients, so no single node decides the order of writes, and it is also called Dynamo-style replication.">
+<p><strong>Leaderless replication</strong> is an approach in which some data storage systems allow any replica to accept writes directly from clients.</p>
+<p>It does not route every write through a leader.</p>
+</div>
+<h4 class="q" data-step="example">Example: three replicas and no leader</h4>
+<div class="example illustrative" data-title="Three replicas and no leader"><p>Suppose a store keeps three replicas: A, B and C. A client writes x = 1 directly to all three. None of them asks a leader first or sets the order of writes for the others.</p></div>
+
+<h3 class="q" data-step="why">Why do we need leaderless replication?</h3>
+<p>With a single leader, you may need a failover (switching to a new leader) to keep writing. A leaderless system has no failover, because all replicas are equal.</p>
+<p>So writes can continue when one node is down. This suits applications that need high availability.</p>
+
+<h3 class="q" data-step="how">How does a write reach the replicas?</h3>
+<p>In some leaderless systems, the client sends its writes directly to several replicas. In others, a coordinator node does this on the client’s behalf.</p>
+<p>Unlike a leader, a coordinator does not enforce a particular order of writes. This design difference has deep effects on how the database is used.</p>
+<figure class="diagram arch" id="dg-ch06-coordinator"><svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Two ways to send a write in a leaderless system. Top: the client sends the write straight to three replicas. Bottom: the client sends it to a coordinator, which forwards it to the three replicas.">
+<text class="t-b" x="20" y="24">Client sends to replicas directly</text>
+<use href="#ic-user" class="ic i1" x="40" y="88" width="48" height="48"/><text class="mid t-b" x="64" y="160">Client</text>
+<path class="ln1 arr1" d="M92 112 L474 60"/><path class="ln1 arr1" d="M92 112 H474"/><path class="ln1 arr1" d="M92 112 L474 164"/>
+<rect class="b2" x="480" y="40" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="42" width="36" height="36"/><text class="t-b" x="540" y="66">Replica 1</text>
+<rect class="b2" x="480" y="92" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="94" width="36" height="36"/><text class="t-b" x="540" y="118">Replica 2</text>
+<rect class="b2" x="480" y="144" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="146" width="36" height="36"/><text class="t-b" x="540" y="170">Replica 3</text>
+<text class="t-b" x="20" y="222">Client sends through a coordinator</text>
+<use href="#ic-user" class="ic i1" x="40" y="284" width="48" height="48"/><text class="mid t-b" x="64" y="354">Client</text>
+<path class="ln arr" d="M92 308 H196"/>
+<rect class="b4" x="200" y="282" width="200" height="52" rx="10"/><use href="#ic-lb" class="ic i4" x="212" y="290" width="36" height="36"/><text class="t-b" x="258" y="306">Coordinator</text><text class="t-sm t-mute" x="258" y="324">no fixed write order</text>
+<path class="ln4 arr4" d="M404 308 L474 256"/><path class="ln4 arr4" d="M404 308 H474"/><path class="ln4 arr4" d="M404 308 L474 360"/>
+<rect class="b2" x="480" y="236" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="238" width="36" height="36"/><text class="t-b" x="540" y="260">Replica 1</text>
+<rect class="b2" x="480" y="288" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="290" width="36" height="36"/><text class="t-b" x="540" y="312">Replica 2</text>
+<rect class="b2" x="480" y="340" width="200" height="40" rx="10"/><use href="#ic-replica" class="ic i2" x="492" y="342" width="36" height="36"/><text class="t-b" x="540" y="364">Replica 3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Who sends the writes?</b> Top: the client writes to each replica itself. Bottom: a coordinator forwards the writes for the client. In both cases, no leader sets the order of writes.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Replica</span><span><i class="l4"></i>Coordinator</span></div>
+</figure>
+<ol class="steps">
+<li>The client sends one write to a coordinator.</li>
+<li>The coordinator forwards the write to replicas 1, 2 and 3 at the same time.</li>
+<li>The coordinator replies once enough replicas have confirmed the write.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of leaderless replication?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>Any replica accepts writes, so one down node does not stop all writes.</li>
+<li>No failover is needed, because all replicas are equal.</li>
+<li>Writes can continue during node failures and network problems.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>No single node sets the order of writes, so concurrent writes can conflict.</li>
+<li>Conflicts must be detected and resolved by the database or the application.</li>
+<li>Replicas can be out of date for a while, so reads may be stale until they catch up.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to leaderless replication?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Leaderless replication</td><td>Any replica accepts writes. Enough confirmations (a quorum) decide success.</td><td>Writes must keep working during node failures</td></tr>
+<tr><td>Single-leader replication (<a href="ch06-1-single-leader-replication.html">see Single-Leader Replication</a>)</td><td>One leader sets the order of writes. Followers copy it.</td><td>You need strong consistency (every read sees the latest write) and can accept failover delays</td></tr>
+<tr><td>Multi-leader replication (<a href="ch06-2-multi-leader-replication.html">see Multi-Leader Replication</a>)</td><td>Several leaders accept writes. Each leader can sit near its clients.</td><td>Clients are spread out and need a nearby leader</td></tr>
+</tbody></table>
+<p>Choose leaderless replication when writes must keep working during failures. Your application must then handle some stale reads and conflicts.</p>
+
+<h3 class="q">Where did leaderless replication come from?</h3>
+<p>Some of the earliest replicated data systems were leaderless. The idea was mostly forgotten during the era when relational databases dominated.</p>
+<p>It became fashionable again after Amazon used it for its in-house Dynamo system in 2007. Riak, Cassandra, and ScyllaDB are open source datastores with models inspired by Dynamo.</p>
+<div class="block note" data-label="Dynamo and DynamoDB are different systems">
+<p>The original Dynamo architecture was described in a paper but was never released outside Amazon. The similarly named DynamoDB is a more recent cloud database with a completely different design. It uses single-leader replication based on the Multi-Paxos consensus algorithm.</p>
+</div>
+
+<h2 id="writing-to-the-database-when-a-node-is-down">Writing to the Database When a Node Is Down</h2>
+<div class="tldr"><p>A leaderless system keeps accepting writes when a node is down. A write succeeds after enough replicas confirm it. A read asks several replicas, and the newest version wins.</p></div>
+
+<h3 class="q" data-step="what">What happens when one replica is down?</h3>
+<p>Imagine a database with three replicas. One of them is down, perhaps because it is rebooting to install an update.</p>
+<p>The other two replicas still accept writes. The database can keep working without the third one.</p>
+
+<h3 class="q" data-step="why">Why do reads go to several replicas?</h3>
+<p>Writes made while a node was down are missing from it. If you read only that node, you may get stale (old) values.</p>
+<p>So reads also go to several nodes in parallel. One node may return a newer value and another an older one.</p>
+<p>To tell which answer is newer, every written value needs a version number or timestamp. The client uses the value with the greatest version, even if only one replica returned it. This is similar to <a data-ref="last-write-wins">last write wins</a>, where the newest timestamp wins, in multi-leader replication.</p>
+
+<h3 class="q" data-step="how">How does a write succeed with one replica down?</h3>
+<p>The client sends the write to all three replicas at once. Two OK replies are enough, so the write succeeds.</p>
+<figure class="book-fig" id="fig-6-12" data-viz="seq" data-seq-why="Time runs left to right. The missed write and the later repair only make sense in this order."><div class="fig-frame"><img src="assets/figures/fig-6-12.png" alt="Sequence diagram with time running left to right. User 1234 writes a new picture URL to three replicas. Replicas 1 and 2 reply OK, but replica 3 is offline. Later, user 2345 reads all three. Replicas 1 and 2 return version 7, and replica 3 returns version 6. User 2345 then writes version 7 back to replica 3." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-12</span><b>A write with one replica down, then a read that repairs it.</b> User 1234 writes to three replicas, and two OK replies make the write succeed. A later read by user 2345 finds replica 3 holding an old value, so it writes the new value back.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the top row. User 1234 sends the set command to all three replicas.</li>
+<li>Replicas 1 and 2 reply OK. Replica 3 is marked “Node offline” and misses the write.</li>
+<li>Read the bottom row. User 2345 gets the key from all three replicas.</li>
+<li>Replicas 1 and 2 return version 7. Replica 3 returns the old value, version 6.</li>
+<li>The last arrow, labelled “set value”, writes version 7 back to replica 3.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="User 1234 writes while replica 3 is down (Figure 6-12)"><ol class="steps"><li>User 1234 sends the write to all three replicas in parallel.</li><li>Replicas 1 and 2 accept it. Replica 3 is offline and misses it.</li><li>Two OK replies are enough, so the write succeeds. The client ignores the replica that missed it.</li><li>Replica 3 comes back with the old value. Later, user 2345 reads all three replicas.</li><li>Replicas 1 and 2 return version 7. Replica 3 returns version 6, so the client writes version 7 back to replica 3.</li></ol></div>
+
+<h3 id="catching-up-on-missed-writes" class="q" data-step="how">How does a returning node catch up?</h3>
+<p>The replication system must eventually copy all data to every replica. After an unavailable node comes back, how does it catch up on the writes it missed? Dynamo-style datastores use three mechanisms.</p>
+<ul class="points">
+<li><b>Read repair</b>Fixes stale replicas when a read finds them.</li>
+<li><b>Hinted handoff</b>Sends stored hints to a replica that has come back.</li>
+<li><b>Anti-entropy</b>A background process copies any missing data.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-arch-ch06-catch-up"><svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three ways a stale replica catches up. Replica 1 and replica 2 hold version 7, and replica 2 also keeps a hint for replica 3. Replica 3 is back online with version 6. Read repair writes version 7 back to replica 3 when a client reads. Hinted handoff sends the hint to replica 3. Anti-entropy, a background process, copies missing data to replica 3.">
+<rect class="b1" x="20" y="100" width="180" height="80" rx="10"/><use href="#ic-user" class="ic i1" x="32" y="112" width="40" height="40"/><text class="t-b" x="80" y="134">Client</text><text class="t-sm t-mute" x="80" y="156">reads all three</text>
+<path class="ln arr" d="M200 120 L256 60"/>
+<path class="ln arr" d="M200 145 H256"/><text class="mid t-sm" x="228" y="137">reads</text>
+<path class="ln4 arr4" d="M200 165 L256 245"/><text class="end t-sm" x="236" y="238">write v7 back</text>
+<rect class="b2" x="260" y="30" width="220" height="60" rx="10"/><use href="#ic-replica" class="ic i2" x="272" y="42" width="36" height="36"/><text class="t-b" x="318" y="58">Replica 1</text><text class="t-sm" x="318" y="78">holds v7</text>
+<rect class="b2" x="260" y="115" width="220" height="60" rx="10"/><use href="#ic-replica" class="ic i2" x="272" y="127" width="36" height="36"/><text class="t-b" x="318" y="143">Replica 2</text><text class="t-sm" x="318" y="163">holds v7 and a hint</text>
+<rect class="b3" x="260" y="215" width="220" height="60" rx="10"/><use href="#ic-replica" class="ic i3" x="272" y="227" width="36" height="36"/><text class="t-b" x="318" y="243">Replica 3</text><text class="t-sm" x="318" y="263">back online, holds v6</text>
+<path class="ln6 arr6 dash" d="M370 175 V213"/><text class="t-sm" x="382" y="198">hinted handoff</text>
+<rect class="b6" x="540" y="195" width="160" height="90" rx="10"/><use href="#ic-sync" class="ic i6" x="604" y="203" width="32" height="32"/><text class="mid t-b" x="620" y="258">Anti-entropy</text><text class="mid t-sm t-mute" x="620" y="276">copies missing data</text>
+<path class="ln6 arr6 dash" d="M538 245 H484"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three ways a stale replica catches up.</b> Replica 3 missed version 7. Read repair fixes it when a read finds it. Hinted handoff delivers the stored hint. Anti-entropy copies missing data in the background. The hint holder is illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Up to date</span><span><i class="l3"></i>Stale</span><span><i class="l4"></i>Read repair</span><span><i class="l6"></i>Hints and background sync</span></div>
+</figure>
+
+<h4 id="read-repair" class="q">What is read repair?</h4>
+<div class="block definition" id="c-read-repair" data-def="Read repair is the technique of detecting stale replicas during a read, then writing the newer value back to the stale replica so it catches up.">
+<p><strong>Read repair</strong> detects stale replicas during a read. It then writes the newer value back to the stale replica.</p>
+</div>
+<p>When a client reads from several nodes, it can detect stale responses. For example, in Figure 6-12, user 2345 gets version 6 from replica 3 and version 7 from replicas 1 and 2.</p>
+<p>The client sees that replica 3 is stale, and it writes the newer value back to that replica. This approach works well for values that are read often.</p>
+
+<h4 id="hinted-handoff" class="q">What is hinted handoff?</h4>
+<p>If one replica is unavailable, another replica may store writes on its behalf. These stored writes are called <strong>hints</strong>.</p>
+<p>When the replica returns, the replica holding the hints sends them to it and then deletes them. This also brings up to date values that nobody reads. Read repair would never fix those values.</p>
+<div class="example illustrative" data-title="A hint for replica 3"><p>Suppose replica 3 is down when write v7 arrives. Replica 2 stores v7 as a hint for replica 3. When replica 3 returns, replica 2 sends the hint and deletes it.</p></div>
+
+<h4 id="anti-entropy" class="q">What is anti-entropy?</h4>
+<p>In addition, a background process periodically compares the data on replicas. It copies any missing data from one replica to another.</p>
+<div class="example illustrative" data-title="Anti-entropy for a key nobody reads"><p>Replica 3 never received version 7 of a key that no client reads. The background process compares the replicas and finds the gap. It copies version 7 from replica 1 to replica 3.</p></div>
+<p>Unlike the replication log in leader-based replication, anti-entropy does not copy writes in any particular order. There may also be a significant delay before the data is copied.</p>
+
+<h3 id="using-quorums-for-reading-and-writing" class="q" data-step="how">How do quorums work?</h3>
+<div class="block definition" id="c-quorum" data-def="A quorum is the minimum number of replicas that must confirm a read or write, and with n replicas, writes confirmed by w nodes and reads from r nodes always overlap when w + r is greater than n.">
+<p>A <strong>quorum</strong> is the minimum number of replicas that must confirm a read or write.</p>
+</div>
+<p>In Figure 6-12, the write succeeded with only two of three replicas. What if only one replica accepted the write? How far can this go?</p>
+
+<h4 class="q">Why do two out of three replicas work?</h4>
+<p>If every successful write is on at least two of the three replicas, at most one replica can be stale. So if you read from two replicas, at least one of them is up to date.</p>
+<p>If the third replica is down or slow, reads can still return an up-to-date value.</p>
+
+<h4 class="q">What do n, w, and r mean?</h4>
+<p>Each value is stored on n replicas. A write must be confirmed by w of them to succeed. A read must query at least r of them.</p>
+<table>
+<thead><tr><th>Symbol</th><th>Meaning</th><th>Example: n = 3, w = 2, r = 2</th></tr></thead>
+<tbody>
+<tr><td>n</td><td>Number of replicas that store each value</td><td>3</td></tr>
+<tr><td>w</td><td>Replicas that must confirm a write</td><td>2</td></tr>
+<tr><td>r</td><td>Replicas that a read must query</td><td>2</td></tr>
+</tbody>
+</table>
+<p>If w + r is greater than n, a read should see the latest successful write. At least one of the r replicas must hold that write. Reads and writes that follow these rules are called <strong>quorum reads and writes</strong>.</p>
+<p>You can think of r and w as the minimum number of votes needed for a valid read or write.</p>
+<div class="block note" data-label="Sharding and replica count">
+<p>There may be more than n nodes in the cluster, but any given value is stored on only n nodes. This lets the dataset be sharded, which supports datasets larger than one node can hold. Sharding is discussed in Chapter 7.</p>
+</div>
+
+<h4 class="q">What values are common?</h4>
+<p>In Dynamo-style databases, n, w, and r are configurable. A common choice is an odd n, such as 3 or 5, with w = r = (n + 1) / 2, rounded up.</p>
+<p>You can vary the numbers. A workload with few writes and many reads may use w = n and r = 1. Reads are then faster, but one failed node makes every write fail.</p>
+
+<h4 class="q">How many failures can a quorum tolerate?</h4>
+<p>The quorum condition, w + r &gt; n, lets the system tolerate unavailable nodes.</p>
+<ul>
+<li>If w &lt; n, writes can still succeed when one node is unavailable.</li>
+<li>If r &lt; n, reads can still succeed when one node is unavailable.</li>
+<li>With n = 3, w = 2, and r = 2, one unavailable node is tolerated, as in Figure 6-12.</li>
+<li>With n = 5, w = 3, and r = 3, two unavailable nodes are tolerated, as in Figure 6-13.</li>
+</ul>
+
+<figure class="book-fig" id="fig-6-13"><div class="fig-frame"><img src="assets/figures/fig-6-13.png" alt="Five replicas. A write reaches replicas 1, 2 and 3, which is w = 3. A read reaches replicas 3, 4 and 5, which is r = 3. Replica 3 is in both sets. Crossed-out arrows mark replicas that do not answer." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-13</span><b>If w + r is greater than n, the two sets must overlap.</b> Here n = 5, w = 3 and r = 3. Replica 3 is in both sets, so a read sees the latest successful write. Two replicas can be unavailable, and the quorum still works.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top left: the writer sends to all five replicas. The dashed box marked “w = 3” holds the three that succeed.</li>
+<li>Replicas 4 and 5 are crossed out, so this write does not reach them.</li>
+<li>Bottom right: the reader asks all five. The dashed box marked “r = 3” holds the three that answer.</li>
+<li>Replicas 1 and 2 are crossed out for the read.</li>
+<li>Replica 3 is in both boxes, so the read always meets the write.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="ShopNow inventory with n = 3, w = 2, r = 2">
+<p>ShopNow keeps the stock count for one product, SKU-1138, on three replicas. A write changes the count from 40 to 37. Two replicas acknowledge it, and replica 3 misses it.</p>
+<div class="io"><div><b>Input</b><p>Write: stock = 37, acknowledged by replicas 1 and 2, so w = 2 is satisfied. Replica 3 still holds 40. A later read asks replicas 2 and 3, so r = 2.</p></div><div><b>Output</b><p>Replica 2 returns version 2 with stock 37, and replica 3 returns version 1 with stock 40. The client keeps the greater version, so the read returns 37. Replica 2 is in both the write set and the read set, so the quorum still works.</p></div></div>
+</div>
+<h4 class="q">What happens when too few replicas answer?</h4>
+<p>Normally, reads and writes go to all n replicas in parallel. The parameters w and r set how many of them the request must wait for.</p>
+<p>If fewer than the required w or r nodes are available, the write or read returns an error.</p>
+<p>A node can be unavailable for many reasons. It may be down, an error may have occurred (such as a full disk), or the network may be broken. The system only cares whether the node returned a successful response.</p>
+
+<h3 id="understanding-the-limitations-of-quorum-consistency" class="q">Do quorums guarantee the latest value?</h3>
+<p>Choose w and r so that w + r &gt; n, where n is the number of replicas. Then you can generally expect every read to return the most recent value written for a key. The nodes you wrote to and the nodes you read from must overlap.</p>
+<p>So among the nodes you read, at least one has the latest value.</p>
+
+<h4 class="q">When are r and w majorities?</h4>
+<p>Often, r and w are a majority, meaning more than n / 2 nodes. This ensures that w + r &gt; n, and it still tolerates up to n / 2 (rounded down) node failures.</p>
+<p>Quorums do not have to be majorities. It only matters that the sets used by reads and writes overlap in at least one node. Other quorum assignments give flexibility when designing distributed algorithms.</p>
+
+<h4 class="q">What if w + r is not greater than n?</h4>
+<p>You may set w and r so that w + r ≤ n. Reads and writes are still sent to n nodes, but fewer successful replies are needed.</p>
+<p>Reads are then more likely to be stale, because the read may miss the node with the latest value. The upside is lower latency, which helps with synchronous (blocking) replication. The setup is also more highly available.</p>
+<p>The database becomes unavailable for writing or reading only when the reachable replicas fall below w or r.</p>
+
+<h4 class="q">Which edge cases can still return stale data?</h4>
+<p>Even with w + r &gt; n, the consistency properties can be confusing in some edge cases:</p>
+<ul>
+<li>Suppose a node with a new value fails. Its data is then restored from a replica with an old value. The number of replicas holding the new value may fall below w.</li>
+<li>During a rebalancing, where data moves between nodes (see Chapter 7), nodes may disagree about which nodes should hold the n replicas. The read and write quorums may then stop overlapping.</li>
+<li>If a read runs concurrently with a write, it may or may not see the new value. One read may see the new value and a later read the old one, as discussed under linearizability in Chapter 10.</li>
+<li>A write can succeed on some replicas and fail on others. For example, some disks may be full. If the write succeeded on fewer than w replicas, it is not rolled back (undone). A write reported as failed may still appear in later reads.</li>
+<li>If the database uses real-time clock timestamps to decide which write is newer, as Cassandra and ScyllaDB do, writes can be silently dropped. This happens if a node with a faster clock has written to the same key. The problem is described under <a data-ref="last-write-wins">last write wins</a> and examined further in Chapter 9.</li>
+<li>If two writes occur concurrently, one may be processed first on one replica and the other first on another. This leads to a conflict, similar to multi-leader replication. The topic returns in Detecting Concurrent Writes.</li>
+</ul>
+<p>Quorums therefore do not give an absolute guarantee that a read returns the latest written value. Dynamo-style databases are generally optimized for use cases that can tolerate eventual consistency.</p>
+<p>The parameters w and r change the probability of reading stale values. It is wise not to treat them as absolute guarantees.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of quorum reads and writes?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>Reads and writes keep working while some nodes are down.</li>
+<li>With n = 3, w = 2 and r = 2, one unavailable node is tolerated.</li>
+<li>Reads generally return the latest value when w + r is greater than n.</li>
+<li>The values n, w and r can be tuned for each workload.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A quorum is not an absolute guarantee. Edge cases can still return stale data.</li>
+<li>Bigger quorums wait for more replies, which can add delay.</li>
+<li>With w = n, one failed node makes every write fail.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these quorum settings?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Quorum, w + r &gt; n</td><td>Read and write sets overlap, so reads usually see the latest write. Some nodes can fail.</td><td>Reads must usually be up to date</td></tr>
+<tr><td>Read one, write all (w = n, r = 1)</td><td>Reads are fast. One failed node blocks every write.</td><td>Reads far outnumber writes</td></tr>
+<tr><td>Lower quorums (w + r ≤ n)</td><td>Lower latency and higher availability. Reads can be stale.</td><td>Stale reads are acceptable</td></tr>
+<tr><td>Single leader (<a href="ch06-1-single-leader-replication.html">see Single-Leader Replication</a>)</td><td>Reads from the leader are up to date. Failover causes delay.</td><td>You need the latest value and can accept failover delays</td></tr>
+</tbody></table>
+<p>Quorum settings let you choose a balance. Pick the one that fits how often your reads and writes can afford to be stale.</p>
+
+<h3 id="monitoring-staleness" class="q">How do you monitor staleness?</h3>
+<p>From an operations point of view, check whether your databases return up-to-date results. Even if your application tolerates stale reads, you need to know how healthy replication is.</p>
+<p>If replication falls significantly behind, you should be alerted. Then you can investigate the cause, such as a network problem or an overloaded node.</p>
+
+<h4 class="q">How is lag measured with a leader?</h4>
+<p>For leader-based replication, the database typically exposes replication lag metrics. You can feed them into a monitoring system.</p>
+<p>This works because writes are applied to the leader and followers in the same order. Each node has a position in the replication log, which is the number of writes it has applied. Subtracting a follower’s position from the leader’s position gives the <strong>replication lag</strong>.</p>
+<figure class="diagram" id="dg-ch06-replication-lag"><svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Two bars for replication lag. The leader is at position 1000. The follower is at position 800. The gap of 200 writes is the replication lag.">
+<use href="#ic-leader" class="ic i1" x="30" y="40" width="44" height="44"/><text class="t-b" x="86" y="68">Leader</text>
+<rect class="b1" x="200" y="40" width="500" height="44" rx="8"/><text class="mid t-b" x="450" y="67">Position 1000</text>
+<use href="#ic-replica" class="ic i2" x="30" y="110" width="44" height="44"/><text class="t-b" x="86" y="138">Follower</text>
+<rect class="b2" x="200" y="110" width="400" height="44" rx="8"/><text class="mid t-b" x="400" y="137">Position 800</text>
+<rect class="b3" x="600" y="110" width="100" height="44" rx="8"/><text class="mid t-b" x="650" y="137">Lag: 200</text>
+<text class="t-b" x="200" y="196">Lag = 1000 − 800 = 200 writes</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replication lag in a leader-based system.</b> The follower has applied 800 writes, and the leader has applied 1000. The orange gap is 200 writes behind. The positions are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Leader</span><span><i class="l2"></i>Follower</span><span><i class="l3"></i>Lag (writes behind)</span></div>
+</figure>
+
+<h4 class="q">Why is this harder without a leader?</h4>
+<p>In systems with leaderless replication, there is no fixed order in which writes are applied. That makes monitoring more difficult.</p>
+<p>The number of hints a replica stores for handoff can be one measure of health, but it is hard to interpret. Eventual consistency is a deliberately vague guarantee. For operations, you must be able to quantify “eventual.”</p>
+
+<h2 id="single-leader-versus-leaderless-replication-performance">Single-Leader Versus Leaderless Replication Performance</h2>
+<div class="tldr"><p>A single leader can give strong consistency, but it can become a bottleneck, and failover causes delay. Leaderless systems have no failover and cope well with slow replicas. They add extra load, and bigger quorums wait for more replies.</p></div>
+
+<h3 class="q" data-step="why">What problems come with reading from the leader?</h3>
+<p>A single-leader system can provide strong consistency guarantees that are hard or impossible in a leaderless system. However, reads from an asynchronously updated follower can still be stale.</p>
+<p>Reading from the leader gives up-to-date answers, but it has three performance problems:</p>
+<ul class="points">
+<li><b>Limited read throughput</b>Reads are limited by the leader’s capacity. Read scaling (sending reads to copies) spreads reads across asynchronous replicas, which may be stale.</li>
+<li><b>Failover delay</b>You must wait for the fault to be detected and for failover to finish. Users notice the higher response times. If failover is slow, the system is unavailable for its duration.</li>
+<li><b>Sensitivity to the leader</b>If the leader is slow because of overload or resource contention, users feel it at once.</li>
+</ul>
+
+<h3 class="q" data-step="what">What is request hedging?</h3>
+<p>Request hedging means the client sends a read to several replicas at once. It then uses the fastest replies.</p>
+<p>Hedging can significantly reduce <strong>tail latency</strong>. Tail latency is the delay seen by the slowest requests.</p>
+
+<h3 class="q" data-step="how">How does a leaderless system stay fast when a node is slow?</h3>
+<p>A big advantage of a leaderless architecture is resilience. There is no failover, and requests already go to several replicas in parallel.</p>
+<p>If one replica is slow or unavailable, the client simply uses the faster responses from the others. For example, with r = 2, the client uses the first two replies and ignores the third.</p>
+<figure class="diagram arch" id="dg-ch06-hedging"><svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A client sends a read to three replicas at once. Replicas 1 and 2 reply quickly. Replica 3 is slow. The client uses the first two replies and does not wait for the slow one.">
+<rect class="b1" x="20" y="95" width="160" height="70" rx="10"/><use href="#ic-user" class="ic i1" x="32" y="107" width="40" height="40"/><text class="t-b" x="80" y="124">Client</text><text class="t-sm t-mute" x="80" y="146">sends to all</text>
+<path class="ln1 arr1" d="M180 118 L296 56"/><path class="ln1 arr1" d="M180 130 H296"/><path class="ln3 arr3 dash" d="M180 142 L296 204"/>
+<rect class="b2" x="300" y="30" width="200" height="50" rx="10"/><use href="#ic-replica" class="ic i2" x="312" y="37" width="36" height="36"/><text class="t-b" x="358" y="52">Replica 1</text><text class="t-sm t-mute" x="358" y="70">fast reply</text>
+<rect class="b2" x="300" y="105" width="200" height="50" rx="10"/><use href="#ic-replica" class="ic i2" x="312" y="112" width="36" height="36"/><text class="t-b" x="358" y="127">Replica 2</text><text class="t-sm t-mute" x="358" y="145">fast reply</text>
+<rect class="b3" x="300" y="180" width="200" height="50" rx="10"/><use href="#ic-replica" class="ic i3" x="312" y="187" width="36" height="36"/><text class="t-b" x="358" y="202">Replica 3</text><text class="t-sm t-mute" x="358" y="220">slow reply</text><use href="#ic-clock" class="ic i3" x="462" y="190" width="30" height="30"/>
+<path class="ln2 arr2" d="M504 60 L536 100"/><path class="ln2 arr2" d="M504 130 H536"/><path class="ln3 arr3 dash" d="M504 205 L536 160"/>
+<rect class="b4" x="540" y="80" width="160" height="110" rx="10"/><use href="#ic-check" class="ic i4" x="604" y="88" width="32" height="32"/><text class="mid t-b" x="620" y="146">Uses the first</text><text class="mid t-b" x="620" y="164">two replies</text><text class="mid t-sm t-mute" x="620" y="182">skips the slow one</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Request hedging.</b> The client sends the read to all replicas at once. With r = 2, it uses the first two replies and does not wait for the slow one. A slow replica therefore adds little delay.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Fast reply</span><span><i class="l3"></i>Slow replica</span><span><i class="l4"></i>Used by the client</span></div>
+</figure>
+<p>The resilience comes from a design that does not separate the normal case from the failure case.</p>
+<div class="example illustrative" data-title="A read with r = 2 and one slow replica"><p>A client reads a key from replicas 1, 2 and 3, with r = 2. Replies from replicas 1 and 2 arrive first, so the client returns their values. Replica 3 is slow, and its late reply is ignored.</p></div>
+
+<h4 class="q">What are gray failures?</h4>
+<p>A gray failure happens when a node is not completely down. It runs in a degraded state and is unusually slow to handle requests. For example, a server with a failing disk may answer every request very slowly, yet it has not crashed.</p>
+<p>A node that is simply overloaded behaves in a similar way. For example, a node that has been offline for a while can add a lot of load when hinted handoff recovers it.</p>
+<p>A leader-based system must decide whether a situation is bad enough to trigger failover, and failover can cause more disruption. A leaderless system never has to make that decision.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of leaderless performance?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>No failover is needed, and a slow or unavailable replica has little effect on response times.</li>
+<li>Parallel requests and request hedging reduce tail latency.</li>
+<li>Resilient to gray failures, where a node is degraded but not down.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li>Bigger quorums wait for more responses, which raises the chance of hitting a slow replica.</li>
+<li>Hinted handoff adds load when an unavailable replica returns.</li>
+<li>Reads are not absolutely up to date, so eventual consistency must be quantified and monitored.</li>
+</ul></div></div>
+<p>Three of these disadvantages need a closer look:</p>
+<ul>
+<li>Hints add load. One replica must notice that another is unavailable, and store hints for it. When the unavailable replica returns, the handoff must send those hints. This adds load at a time when the system is already under strain.</li>
+<li>More replicas mean bigger quorums. The client must wait for more responses. Even when it waits only for the fastest r or w replicas, a bigger quorum raises the chance of hitting a slow replica. In practice, quorums are seldom more than four out of seven nodes or five out of nine.</li>
+<li>A large network interruption can disconnect a client from many replicas, making a quorum impossible. Some leaderless databases allow any reachable replica to accept writes. This option is covered under sloppy quorums below.</li>
+</ul>
+<p>Multi-leader replication can be even more resilient to network interruptions. Reads and writes need only one leader, which can sit near the client.</p>
+<p>However, writes reach the other leaders asynchronously, so reads can be far out of date. Quorum reads and writes are a compromise: good fault tolerance and a high chance of reading up-to-date data.</p>
+
+<h3 id="sloppy-quorums-and-hinted-handoff" class="q" data-step="solution">How does a sloppy quorum keep writes working?</h3>
+<div class="block definition" id="c-sloppy-quorum" data-def="A sloppy quorum lets a write be confirmed by reachable nodes outside the key’s usual replicas, so writes succeed during a network interruption, and those temporary nodes hand the data to the usual replicas later.">
+<p>A <strong>sloppy quorum</strong> lets a write be confirmed by reachable nodes outside the key’s usual replicas. A reachable node is one that can be contacted right now.</p>
+<p>Riak and Dynamo use this name. Cassandra and ScyllaDB call the equivalent setting consistency level ANY.</p>
+</div>
+<p>A write that cannot reach its usual replicas is accepted by another reachable node. That node keeps the write as a hint, and it hands the hint to the proper replica when the replica is back. This is the hinted handoff described earlier, applied to writes that would otherwise fail.</p>
+<figure class="diagram arch" id="dg-ch06-sloppy-quorum"><svg class="dg" viewBox="0 0 720 300" role="img" aria-label="A strict quorum needs two of the three home replicas, but replicas 1 and 2 are unreachable. In a sloppy quorum, the write is also accepted by a reachable node outside the home set. That node keeps a hint and hands it to the home replicas when they return.">
+<rect class="b0" x="200" y="8" width="320" height="56" rx="10"/><use href="#ic-user" class="ic i1" x="214" y="16" width="40" height="40"/><text class="t-b" x="266" y="34">Client writes key K</text><text class="t-sm t-mute" x="266" y="54">needs w = 2 acknowledgements</text>
+<rect class="b0" x="30" y="100" width="470" height="180" rx="12"/><text class="mid t-sm t-mute" x="265" y="268">Home replicas for K (n = 3)</text>
+<rect class="b5" x="60" y="130" width="120" height="100" rx="8"/><use href="#ic-replica" class="ic i5" x="82" y="140" width="36" height="36"/><use href="#ic-cross" class="ic i5" x="134" y="134" width="24" height="24"/><text class="mid t-b" x="120" y="200">Replica 1</text><text class="mid t-sm" x="120" y="218">unreachable</text>
+<rect class="b5" x="200" y="130" width="120" height="100" rx="8"/><use href="#ic-replica" class="ic i5" x="222" y="140" width="36" height="36"/><use href="#ic-cross" class="ic i5" x="274" y="134" width="24" height="24"/><text class="mid t-b" x="260" y="200">Replica 2</text><text class="mid t-sm" x="260" y="218">unreachable</text>
+<rect class="b2" x="340" y="130" width="120" height="100" rx="8"/><use href="#ic-replica" class="ic i2" x="362" y="140" width="36" height="36"/><use href="#ic-check" class="ic i2" x="414" y="134" width="24" height="24"/><text class="mid t-b" x="400" y="200">Replica 3</text><text class="mid t-sm" x="400" y="218">accepts</text>
+<path class="ln5 arr5 dash" d="M290 64 L130 126"/><path class="ln5 arr5 dash" d="M330 64 L260 126"/><path class="ln1 arr1" d="M380 64 L400 126"/>
+<rect class="b4" x="550" y="130" width="150" height="110" rx="8"/><use href="#ic-node" class="ic i4" x="590" y="138" width="36" height="36"/><text class="mid t-b" x="625" y="196">Reachable node</text><text class="mid t-sm" x="625" y="214">not a home replica</text><text class="mid t-sm" x="625" y="232">accepts a hint</text>
+<path class="ln4 arr4" d="M440 64 L600 126"/>
+<path class="ln4 arr4 dash" d="M548 185 H462"/><text class="mid t-sm" x="505" y="178">hint</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Sloppy quorum during a partition.</b> With a strict quorum, this write fails, because only one home replica is reachable. With a sloppy quorum, a reachable node outside the home set accepts the write as a hint. It hands the hint to the home replicas when they return.</figcaption>
+<div class="legend"><span><i class="l1"></i>Write</span><span><i class="l5"></i>Unreachable</span><span><i class="l2"></i>Accepts</span><span><i class="l4"></i>Sloppy write or hint</span></div>
+</figure>
+
+<div class="example illustrative" data-title="A shop cart write during a network break"><p>A shop writes a cart update for key K with n = 3 and w = 2. Two usual replicas are cut off by a network break. Replica 3 and a reachable node outside the usual set both accept the write, so it succeeds.</p></div>
+
+<p>In time order, a sloppy write works like this:</p>
+<ol class="steps">
+<li>The shop tries to write key K to its usual replicas 1 and 2. Both are cut off, so those writes fail.</li>
+<li>Replica 3 and a reachable node outside the usual set accept the write.</li>
+<li>Two OK replies meet w = 2, so the write succeeds.</li>
+<li>Later, when the usual replicas return, the reachable node hands them the hint.</li>
+</ol>
+
+<h4 class="q">Does a sloppy write guarantee that a later read sees it?</h4>
+<p>No. Reads go to the usual replicas, and they may not reach the temporary node. Until the hint is delivered, the write may not be visible.</p>
+<p>Depending on the application, a write that may not be seen yet can still be better than a write that fails.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to leaderless replication when nodes are slow or split off?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Single-leader replication</td><td>Reads from the leader are up to date. The leader can become a bottleneck.</td><td>You need the latest value and can accept failover delays</td></tr>
+<tr><td>Multi-leader replication</td><td>One leader sits near each group of clients. Writes reach other leaders later.</td><td>Clients are spread out, and some stale reads are acceptable</td></tr>
+<tr class="this"><td>Leaderless with quorums</td><td>Fast replies beat slow ones. Hedging reduces tail latency.</td><td>Slow or failed nodes are common, and writes must keep working</td></tr>
+<tr><td>Sloppy quorum</td><td>Reachable nodes outside the usual replicas accept writes.</td><td>A failed write is worse than a write that may not be read yet</td></tr>
+</tbody></table>
+<p>Choose a leaderless design when slow or failed nodes are common and writes must keep working.</p>
+
+<h2 id="multi-region-operation">Multi-Region Operation</h2>
+<div class="tldr"><p>Leaderless systems also run across regions. A coordinator in the client’s region sends one request across the region boundary. The consistency level decides how many replies a request must wait for.</p></div>
+
+<h3 class="q" data-step="what">What is multi-region operation?</h3>
+<p>A region is a group of data centers in one part of the world. Multi-region operation means one database runs across several regions.</p>
+<p>It was first discussed as a use case for multi-leader replication. Leaderless replication also suits it, because it is designed to tolerate conflicting writes, network interruptions, and latency spikes.</p>
+<p>A latency spike is a sudden rise in the time a request takes.</p>
+
+<h3 class="q" data-step="how">How does a multi-region write travel?</h3>
+<p>In Cassandra and ScyllaDB, a client that writes across regions first chooses a coordinator node in its local region. It sends the write to that node.</p>
+<p>The coordinator forwards the write to all replicas in its own region, and to one replica in every other region. That replica forwards it to the other replicas in its region. This avoids sending the cross-region request several times.</p>
+<figure class="diagram arch" id="dg-ch06-multi-region"><svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Multi-region write: the client sends the write to a local coordinator in region 1. The coordinator writes to its local replicas and sends one cross-region request to a replica in region 2. That replica forwards the write to the other replicas in region 2.">
+<use href="#ic-user" class="ic i1" x="30" y="140" width="48" height="48"/><text class="mid t-b" x="54" y="208">Client</text><text class="mid t-sm t-mute" x="54" y="226">in region 1</text>
+<path class="ln arr" d="M80 164 H166"/>
+<rect class="b1" x="130" y="20" width="260" height="280" rx="12"/><use href="#ic-datacenter" class="ic i1" x="146" y="28" width="28" height="28"/><text class="t-b" x="182" y="48">Region 1 (local)</text>
+<rect class="b1" x="170" y="60" width="200" height="50" rx="8"/><use href="#ic-replica" class="ic i2" x="182" y="67" width="36" height="36"/><text class="t-b" x="228" y="90">Local replica</text>
+<rect class="b1" x="170" y="230" width="200" height="50" rx="8"/><use href="#ic-replica" class="ic i2" x="182" y="237" width="36" height="36"/><text class="t-b" x="228" y="260">Local replica</text>
+<rect class="b4" x="170" y="134" width="200" height="60" rx="10"/><use href="#ic-lb" class="ic i4" x="182" y="146" width="36" height="36"/><text class="t-b" x="228" y="164">Coordinator</text><text class="t-sm" x="228" y="182">chosen by the client</text>
+<path class="ln2 arr2" d="M270 134 V112"/><path class="ln2 arr2" d="M270 194 V228"/>
+<rect class="b7" x="450" y="20" width="260" height="280" rx="12"/><use href="#ic-datacenter" class="ic i7" x="466" y="28" width="28" height="28"/><text class="t-b" x="502" y="48">Region 2 (remote)</text>
+<rect class="b2" x="470" y="60" width="220" height="50" rx="8"/><use href="#ic-replica" class="ic i2" x="482" y="67" width="36" height="36"/><text class="t-b" x="528" y="90">Replica</text>
+<rect class="b2" x="470" y="230" width="220" height="50" rx="8"/><use href="#ic-replica" class="ic i2" x="482" y="237" width="36" height="36"/><text class="t-b" x="528" y="260">Replica</text>
+<rect class="b4" x="470" y="134" width="220" height="60" rx="10"/><use href="#ic-replica" class="ic i4" x="482" y="146" width="36" height="36"/><text class="t-b" x="528" y="164">Entry replica</text><text class="t-sm" x="528" y="182">gets one request</text>
+<path class="ln4 arr4" d="M580 134 V112"/><path class="ln4 arr4" d="M580 194 V228"/>
+<path class="ln6 arr6 thick" d="M372 170 H466"/>
+<use href="#ic-globe" class="ic i6" x="402" y="112" width="36" height="36"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One cross-region request per region.</b> The coordinator writes to its local replicas and sends a single request across the region boundary. The receiving replica fans the write out inside region 2, so the expensive link is crossed only once.</figcaption>
+<div class="legend"><span><i class="l1"></i>Region 1</span><span><i class="l7"></i>Region 2</span><span><i class="l4"></i>Coordinator or entry replica</span><span><i class="l2"></i>Replica</span><span><i class="l6"></i>Cross-region request</span></div>
+</figure>
+<ol class="steps">
+<li>The client sends its write to a coordinator in region 1.</li>
+<li>The coordinator writes to its local replicas.</li>
+<li>The coordinator sends one request across to an entry replica in region 2.</li>
+<li>The entry replica copies the write to the other replicas in region 2.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does one cross-region write look like?</h3>
+<div class="example illustrative" data-title="One write from region 1 to region 2"><p>A client in region 1 writes x = 5. Its coordinator stores x = 5 on the local replicas. One request then crosses to region 2, which stores x = 5 on its replicas.</p><p>The client gets its reply once enough replicas answer at its chosen consistency level, which is explained below.</p></div>
+
+<h3 class="q" data-step="how">How many replies must a multi-region request wait for?</h3>
+<p>You can choose a consistency level. A consistency level sets how many replies a request must get before it counts as successful.</p>
+<div class="compare">
+<div class="c1"><h4>Quorum across all regions</h4><p>Waits for replicas in every region, which can mean waiting for slow cross-region requests.</p></div>
+<div class="c2"><h4>Quorum in each region</h4><p>Each region must reach its own quorum before success is reported.</p></div>
+<div class="c4"><h4>Local quorum</h4><p>Only the client’s region is waited for. For example, a client in Paris waits only for European replicas. This avoids slow requests to other regions, but it is more likely to return stale results.</p></div>
+</div>
+<p>Riak keeps all communication between clients and database nodes local to one region. So n describes the number of replicas within one region.</p>
+<p>Cross-region replication between database clusters happens asynchronously in the background. Its style is similar to multi-leader replication.</p>
+<div class="block when">
+<p>Leaderless, Dynamo-style databases, such as Riak, Cassandra, and ScyllaDB, are generally optimized for use cases that can tolerate eventual consistency.</p>
+<p>They suit applications that need high availability and writes that continue during node failures, network interruptions, and latency spikes. Tuning n, w, and r lets you trade latency and availability against the chance of stale reads.</p>
+</div>
+
+<h2 id="detecting-concurrent-writes">Detecting Concurrent Writes</h2>
+<div class="tldr"><p>Leaderless writes to the same key can conflict. Two operations are concurrent when neither one knows about the other. Version vectors let the server tell an overwrite from a concurrent write.</p></div>
+
+<h3 id="happens-before-and-concurrency" class="q" data-step="what">What does it mean for two writes to be concurrent?</h3>
+<p>How do we decide whether two operations are concurrent? Two examples help to build intuition:</p>
+<ul>
+<li>In Figure 6-8, the two writes are not concurrent. Client A’s insert happens before client B’s increment, because B increments the value that A inserted. B builds on A, so B must have happened later. We say B is <em>causally dependent</em> on A. That means B builds on A.</li>
+<li>The two writes in Figure 6-14 are concurrent. When each client starts, it does not know that the other is working on the same key. No causal dependency exists between them.</li>
+</ul>
+<div class="block definition" id="c-happens-before" data-def="Operation A happens before operation B if B knows about A, depends on A, or builds upon A in some way, and two operations are concurrent when neither happens before the other.">
+<p>An operation <strong>A happens before</strong> another operation B if B knows about A, depends on A, or builds on A in some way. Two operations are <strong>concurrent</strong> if neither happens before the other.</p>
+</div>
+<p>For any two operations A and B, there are three possibilities. Either A happened before B, B happened before A, or A and B are concurrent.</p>
+<p>We need an algorithm that tells us which case holds. If one operation happened before the other, the later one should overwrite the earlier one. If the operations are concurrent, there is a conflict to resolve.</p>
+<figure class="diagram" id="dg-ch06-happens"><svg class="dg" viewBox="0 0 720 190" role="img" aria-label="Three small panels. In the first, write B knows about write A, so A happened before B. In the second, A knows about B, so B happened before A. In the third, neither write knows about the other, so they are concurrent.">
+<text class="mid t-b" x="120" y="30">A before B</text>
+<rect class="b1" x="30" y="50" width="80" height="44" rx="10"/><text class="mid t-b" x="70" y="77">A</text>
+<rect class="b2" x="150" y="50" width="80" height="44" rx="10"/><text class="mid t-b" x="190" y="77">B</text>
+<path class="ln arr" d="M114 72 H146"/>
+<text class="mid t-sm t-mute" x="120" y="122">B knows about A</text>
+<text class="mid t-b" x="360" y="30">B before A</text>
+<rect class="b2" x="255" y="50" width="80" height="44" rx="10"/><text class="mid t-b" x="295" y="77">B</text>
+<rect class="b1" x="385" y="50" width="80" height="44" rx="10"/><text class="mid t-b" x="425" y="77">A</text>
+<path class="ln arr" d="M339 72 H381"/>
+<text class="mid t-sm t-mute" x="360" y="122">A knows about B</text>
+<text class="mid t-b" x="600" y="30">Concurrent</text>
+<rect class="b1" x="500" y="50" width="72" height="44" rx="10"/><text class="mid t-b" x="536" y="77">A</text>
+<rect class="b2" x="628" y="50" width="72" height="44" rx="10"/><text class="mid t-b" x="664" y="77">B</text>
+<path class="ln dash" d="M578 72 H622"/>
+<text class="mid t-sm t-mute" x="600" y="122">neither knows the other</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three possibilities.</b> If one operation knows about the other, the first one happened before it. If neither knows about the other, the two operations are concurrent.</figcaption>
+</figure>
+
+<h4 id="concurrency-time-and-relativity" class="q">Does concurrency mean happening at the same time?</h4>
+<p>No. It is not important whether two operations literally overlap in time. Clocks in distributed systems make it hard to tell whether two things happened at exactly the same moment (see Chapter 9).</p>
+<p>For defining concurrency, exact time does not matter. Two operations are concurrent if both are unaware of each other, regardless of the physical time at which they occurred.</p>
+<p>Some people link this idea to the special theory of relativity. In that theory, information cannot travel faster than light.</p>
+<p>Computer operations can be concurrent even when light would have had time to link them. For example, if the network was slow or down, neither operation could learn about the other.</p>
+
+<h3 class="q" data-step="why">Why do concurrent writes happen without a leader?</h3>
+<p>As with multi-leader replication, leaderless databases allow concurrent writes to the same key. These writes cause conflicts that must be resolved. Some conflicts are detected as the writes happen, but not always.</p>
+<p>Conflicts can also be detected later, during read repair, hinted handoff, or anti-entropy. The root problem is that events can reach different nodes in different orders.</p>
+<p>Network delays and partial failures cause this. Figure 6-14 shows two clients, A and B, writing to key X at the same time in a three-node datastore.</p>
+
+<figure class="book-fig" id="fig-6-14" data-viz="seq" data-seq-why="Time order at each node decides the value it keeps, so the sequence is the lesson."><div class="fig-frame"><img src="assets/figures/fig-6-14.png" alt="Sequence diagram with client A and client B writing to three nodes, where node 1 is unresponsive for one write. Node 2 receives A then B, node 3 receives B then A, and node 1 misses B. A later get X returns A from node 1, B from node 2, and A from node 3." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-14</span><b>Concurrent writes with no well-defined order.</b> Node 1 never receives B, so it keeps A. Node 2 ends with B, while node 3 ends with A. The final get returns different values from different nodes.</figcaption>
+<div class="fig-notes"><ol>
+<li>Client A (top) sends “set X = A” to nodes 1, 2 and 3.</li>
+<li>Client B (bottom) sends “set X = B” to the same nodes. Node 1 is unresponsive, so its arrow is crossed out.</li>
+<li>Node 2 gets A first, then B. Node 3 gets B first, then A.</li>
+<li>At the right, “get X” returns A from node 1, B from node 2, and A from node 3.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Three nodes, two clients, one key (Figure 6-14)"><ol class="steps"><li>Node 1 is unresponsive for the write from B, so it never receives B and keeps A.</li><li>Node 2 receives A first and then B, so its final value is B.</li><li>Node 3 receives B first and then A, so its final value is A.</li></ol></div>
+
+<h3 class="q" data-step="problem">What problem do different final values cause?</h3>
+<p>If each node simply overwrote the value for a key whenever it received a write, the nodes would stay permanently inconsistent. In Figure 6-14, node 2 says the final value of X is B, while the other nodes say A.</p>
+<p>To become eventually consistent, all replicas must end with the same value. Several methods can choose that value, and they are compared in the alternatives below.</p>
+<p>Last write wins is easy to implement. Each write has a timestamp, and a higher timestamp always overwrites a lower one.</p>
+<p>However, a timestamp does not show whether two values conflict. It does not show whether they were written concurrently or one after the other. To resolve conflicts explicitly, the system must detect concurrent writes more carefully.</p>
+
+<h3 id="capturing-the-happens-before-relationship" class="q" data-step="how">How can a server detect concurrent writes?</h3>
+<p>Start with a database that has only one replica. Once that works, you can generalize the approach to a leaderless database with several replicas. The algorithm works as follows:</p>
+<ol class="steps">
+<li>The server keeps a version number for every key. It increments the number each time the key is written, and it stores the new number with the value.</li>
+<li>When a client reads a key, the server returns all siblings (values that have not been overwritten) and the latest version number. A client must read a key before writing it.</li>
+<li>When a client writes a key, it includes the version number from its prior read. It also merges all the values it received, for example with a CRDT and user input if needed. The write’s reply returns all siblings, so several writes can be chained.</li>
+<li>When the server receives a write with a version number, it overwrites all values with that version number or lower. Those values were already merged into the new value. It keeps every value with a higher version number, because those values are concurrent with the write.</li>
+</ol>
+<p>The server can tell whether two operations are concurrent by looking at the version numbers. It never needs to interpret the value, so the value can be any data structure.</p>
+<p>A write that includes a version number shows which earlier state it is based on. A write with no version number is concurrent with all other writes. It overwrites nothing, and it comes back as one of the values on later reads.</p>
+
+<h4 id="shopping-cart-walkthrough" class="q" data-step="example">How does a shopping cart show this?</h4>
+<p>In this example, two clients add items to the same shopping cart at the same time. If that seems too trivial, imagine two air traffic controllers adding aircraft to the sector they track.</p>
+<p>The cart starts empty. Between them, the clients make five writes to the database.</p>
+<div class="example book" data-title="Two clients editing one shopping cart">
+<ol class="steps">
+<li><strong>Client 1 adds milk.</strong> This is the first write to that key. The server stores it, assigns version 1, and echoes the value and version back to the client.</li>
+<li><strong>Client 2 adds eggs,</strong> unaware that client 1 added milk. It thinks eggs are the only item, so it sends [eggs] with no version, because it has not read the key. The server assigns version 2 and keeps [eggs] and [milk] as siblings, then returns both with version 2.</li>
+<li><strong>Client 1 adds flour.</strong> It is unaware of client 2’s write and assumes the cart is [milk, flour]. It sends that with version 1, the version from its earlier read. The server sees that [milk, flour] supersedes [milk] but is concurrent with [eggs]. It assigns version 3, overwrites [milk], keeps [eggs], and returns both values with version 3.</li>
+<li><strong>Client 2 adds ham.</strong> Its last response held [milk] and [eggs], so it merges them and adds ham, giving [eggs, milk, ham]. It sends that with version 2. The server sees that version 2 overwrites [eggs] but is concurrent with [milk, flour] at version 3. The two remaining values are [milk, flour] at version 3 and [eggs, milk, ham] at version 4.</li>
+<li><strong>Client 1 adds bacon.</strong> Its last response held [milk, flour] and [eggs] at version 3, so it merges them and adds bacon, giving [milk, flour, eggs, bacon]. It sends that with version 3. This overwrites [milk, flour]. [eggs] was already overwritten in step 4. The value is concurrent with [eggs, milk, ham], so the server keeps that one. The result is two siblings: [milk, flour, eggs, bacon] at version 5, and [eggs, milk, ham] at version 4.</li>
+</ol>
+</div>
+
+<figure class="book-fig" id="fig-6-15" data-viz="seq" data-seq-why="Each write names the version it read, so the order of the writes decides which values survive."><div class="fig-frame"><img src="assets/figures/fig-6-15.png" alt="Sequence diagram of two clients editing a shopping cart key through one database. Client 1 writes milk, version 1. Client 2 writes eggs with no version, and the database keeps milk and eggs as siblings at version 2. Client 1 writes milk and flour at version 3. Client 2 writes eggs, milk, and ham at version 2, and the database keeps two siblings at version 4. Client 1 writes milk, flour, eggs, and bacon at version 3, and the database keeps two siblings at version 5." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-15</span><b>Two clients editing one shopping cart.</b> Each write names the version it read. A write with no version overwrites nothing, so it is kept as a sibling. No write is lost.</figcaption>
+<div class="fig-notes"><ol>
+<li>Client 1 (top row) sets the cart to [milk]. The database returns version 1.</li>
+<li>Client 2 (bottom row) sets [eggs] with no version. The database keeps [milk] and [eggs] as siblings at version 2.</li>
+<li>Client 1 sends [milk, flour] with version 1. The database keeps it at version 3, next to [eggs].</li>
+<li>Client 2 sends [eggs, milk, ham] with version 2. It is kept at version 4, next to [milk, flour].</li>
+<li>Client 1 sends [milk, flour, eggs, bacon] with version 3. The database keeps it at version 5, next to [eggs, milk, ham].</li>
+</ol></div></figure>
+
+<table>
+<thead><tr><th>Step</th><th>Client writes</th><th>Version sent</th><th>Server now holds (version)</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>[milk]</td><td>none (first write)</td><td>[milk] (1)</td></tr>
+<tr><td>2</td><td>[eggs]</td><td>none (no prior read)</td><td>[milk], [eggs] (2)</td></tr>
+<tr><td>3</td><td>[milk, flour]</td><td>1</td><td>[milk, flour], [eggs] (3)</td></tr>
+<tr><td>4</td><td>[eggs, milk, ham]</td><td>2</td><td>[milk, flour] (3), [eggs, milk, ham] (4)</td></tr>
+<tr><td>5</td><td>[milk, flour, eggs, bacon]</td><td>3</td><td>[milk, flour, eggs, bacon] (5), [eggs, milk, ham] (4)</td></tr>
+</tbody>
+</table>
+
+<figure class="book-fig" id="fig-6-16"><div class="fig-frame"><img src="assets/figures/fig-6-16.png" alt="Directed graph of the five cart writes. Empty leads to plus milk, which leads to plus flour and then plus bacon. Empty also leads to plus eggs, which leads to plus ham and to plus bacon. Plus milk also leads to plus ham. Arrows mark which write knew about which." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-16</span><b>Causal graph of the five cart writes.</b> An arrow runs from a write to a later write that knew about it. Where two arrows meet, the later write saw both earlier values. Boxes with no path between them are concurrent.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each box is one write. The bracketed values show the whole cart after that write.</li>
+<li>Follow the arrows from “Empty”. Each arrow points to a later write that knew about the earlier one.</li>
+<li>Where two arrows meet, the later write saw both earlier values, as “+ ham” does.</li>
+<li>Boxes with no path between them, such as “+ flour” and “+ eggs”, are concurrent.</li>
+</ol></div></figure>
+
+<p>In this example, the clients are never fully up to date, because another operation is always running concurrently. Old versions of the value are eventually overwritten, though, and no writes are lost.</p>
+
+<h3 id="version-vectors" class="q" data-step="solution">How do version vectors handle several replicas?</h3>
+<p>The cart example used only one replica. How does the algorithm change when there are several replicas and no leader?</p>
+<p>A single version number captures dependencies on one replica. It is not enough when several replicas accept writes at the same time. Each replica needs its own version number for each key.</p>
+<p>Each replica increments its own number when it processes a write. It also tracks the version numbers it has seen from each of the other replicas. This information shows which values to overwrite and which to keep as siblings.</p>
+
+<figure class="diagram arch" id="dg-arch-ch06-version-vectors"><svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture of version vectors. A client sends its write with the version vector it read to replicas 1, 2 and 3. Each replica stores values with their vectors and sends the write to a compare step. The compare step overwrites when the new vector is greater or equal on every entry, and keeps both values when the vectors are concurrent.">
+<rect class="zone" x="270" y="20" width="250" height="290" rx="12"/>
+<text class="t-sm t-mute t-b" x="286" y="42">REPLICAS</text>
+<rect class="b1" x="40" y="140" width="180" height="76" rx="10"/><use href="#ic-user" class="ic i1" x="54" y="158" width="40" height="40"/><text class="t-b" x="104" y="172">Client</text><text class="t-sm t-mute" x="104" y="194">sends its vector</text>
+<rect class="b2" x="290" y="56" width="210" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="302" y="68" width="32" height="32"/><text class="t-b" x="344" y="82">Replica 1</text><text class="t-sm" x="344" y="100">stores values + vectors</text>
+<rect class="b2" x="290" y="140" width="210" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="302" y="152" width="32" height="32"/><text class="t-b" x="344" y="166">Replica 2</text><text class="t-sm" x="344" y="184">stores values + vectors</text>
+<rect class="b2" x="290" y="224" width="210" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="302" y="236" width="32" height="32"/><text class="t-b" x="344" y="250">Replica 3</text><text class="t-sm" x="344" y="268">stores values + vectors</text>
+<path class="ln arr" d="M222 168 L286 88"/><path class="ln arr" d="M222 178 H286"/><path class="ln arr" d="M222 188 L286 248"/>
+<text class="mid t-sm" x="232" y="124">write</text>
+<rect class="b4" x="550" y="110" width="150" height="116" rx="10"/><use href="#ic-gear" class="ic i4" x="609" y="120" width="32" height="32"/><text class="mid t-b" x="625" y="170">Compare vectors</text><text class="mid t-sm" x="625" y="190">newer: overwrite</text><text class="mid t-sm" x="625" y="210">concurrent: keep both</text>
+<path class="ln4 arr4" d="M502 84 L546 136"/><path class="ln4 arr4" d="M502 168 H546"/><path class="ln4 arr4" d="M502 252 L546 200"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the version vectors live.</b> Each replica stores values for a key with their vectors. The client sends the vector it read with each write. The server compares vectors to decide whether to overwrite or keep siblings.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client and writes</span><span><i class="l2"></i>Replica</span><span><i class="l4"></i>Compare step</span></div>
+</figure>
+<div class="block definition" id="c-version-vector" data-def="A version vector is the collection of version numbers from all replicas for one key, which the database uses to tell whether one write overwrites another or whether the two are concurrent.">
+<p>The collection of version numbers from all the replicas is called a <strong>version vector</strong>.</p>
+</div>
+<p>A few variants of this idea are in use. The most interesting is probably the <strong>dotted version vector</strong>, which Riak 2.0 uses. Its details are beyond this discussion, but it works much like the cart example.</p>
+
+<h4 class="q">How do version vectors travel between clients and replicas?</h4>
+<p>Like the version numbers in the cart example, version vectors are sent to clients on reads. They must be sent back to the database when the value is written. Riak encodes the version vector as a string that it calls the causal context (the information a client sends back with its write).</p>
+<p>The version vector lets the database distinguish overwrites from concurrent writes. It also makes it safe to read from one replica and write back to another.</p>
+<p>This may create siblings, but no data is lost as long as the siblings are merged correctly.</p>
+<div class="block note" data-label="Version vectors and vector clocks">
+<p>A version vector is sometimes also called a vector clock, even though the two are not quite the same. The difference is subtle. When comparing the state of replicas, version vectors are the right data structure to use.</p>
+</div>
+
+<h4 class="q" data-step="how">How are two version vectors compared?</h4>
+<p>An incoming write supersedes the stored value when its version vector is greater than or equal to the stored vector on every replica. If the vectors are higher in different places, neither supersedes the other.</p>
+<p>In that case the writes are concurrent. The server keeps both values as siblings, so the application can merge them.</p>
+<figure class="diagram" id="dg-ch06-vv-compare"><svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three comparisons of a stored version vector with an incoming write. In the first, the incoming vector is greater or equal on every entry, so it overwrites the stored value. In the second, the incoming vector is again greater or equal on every entry, so it overwrites. In the third, the incoming vector is higher on B but lower on A, so the writes are concurrent and both values are kept as siblings.">
+<rect class="b1" x="20" y="22" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="105" y="42">stored value</text><text class="mid t-mono" x="105" y="64">{A:2, B:1}</text>
+<rect class="b0" x="250" y="22" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="335" y="42">incoming write</text><text class="mid t-mono" x="335" y="64">{A:3, B:1}</text>
+<path class="ln arr" d="M192 50 H246"/>
+<rect class="b2" x="460" y="22" width="240" height="56" rx="10"/><text class="mid t-sm" x="580" y="44">incoming ≥ stored on every entry</text><text class="mid t-sm" x="580" y="64">so overwrite the stored value</text>
+<path class="ln arr" d="M422 50 H456"/>
+<rect class="b1" x="20" y="122" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="105" y="142">stored value</text><text class="mid t-mono" x="105" y="164">{A:2, B:1}</text>
+<rect class="b0" x="250" y="122" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="335" y="142">incoming write</text><text class="mid t-mono" x="335" y="164">{A:2, B:2}</text>
+<path class="ln arr" d="M192 150 H246"/>
+<rect class="b2" x="460" y="122" width="240" height="56" rx="10"/><text class="mid t-sm" x="580" y="144">incoming ≥ stored on every entry</text><text class="mid t-sm" x="580" y="164">so overwrite the stored value</text>
+<path class="ln arr" d="M422 150 H456"/>
+<rect class="b1" x="20" y="222" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="105" y="242">stored value</text><text class="mid t-mono" x="105" y="264">{A:2, B:1}</text>
+<rect class="b0" x="250" y="222" width="170" height="56" rx="10"/><text class="mid t-sm t-mute" x="335" y="242">incoming write</text><text class="mid t-mono" x="335" y="264">{A:1, B:2}</text>
+<path class="ln arr" d="M192 250 H246"/>
+<rect class="b5" x="460" y="222" width="240" height="56" rx="10"/><text class="mid t-sm" x="580" y="244">A lower, B higher: concurrent</text><text class="mid t-sm" x="580" y="264">so keep both values as siblings</text>
+<path class="ln arr" d="M422 250 H456"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Comparing version vectors.</b> One vector supersedes another when it is greater than or equal on every replica entry. When each vector is higher somewhere, neither supersedes the other, so the writes are concurrent and the server keeps both.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="Comparing two version vectors"><p>Take a stored value with the vector {A:2, B:1}. An incoming write with {A:3, B:1} is equal or greater on every entry, so it overwrites the stored value. An incoming write with {A:1, B:2} is higher on B but lower on A, so both values are kept as siblings.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of version vectors?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>The server can tell an overwrite from a concurrent write without reading the value.</li>
+<li>No writes are silently lost, because concurrent values are kept as siblings.</li>
+<li>A client can read from one replica and write back to another safely.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li>Siblings appear, so the application must merge them correctly.</li>
+<li>Each replica keeps its own version number for each key, so the metadata grows with the number of replicas.</li>
+<li>The version vector must travel with every read and write.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to version vectors?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Version vectors</td><td>Keep siblings for concurrent writes. The application merges them.</td><td>Losing any write is not acceptable</td></tr>
+<tr><td><a data-ref="last-write-wins">Last write wins</a></td><td>The highest timestamp wins. Cassandra and ScyllaDB use it.</td><td>Simple code matters more than keeping every write</td></tr>
+<tr><td>Manual resolution</td><td>The application or a user picks the final value.</td><td>Merging needs human judgement</td></tr>
+<tr><td><a data-ref="crdt">CRDTs</a></td><td>Data types that merge concurrent changes by themselves. Riak uses them.</td><td>The data fits a type that can merge safely, such as a set</td></tr>
+</tbody></table>
+<p>Choose version vectors when losing a write is not acceptable and the application can merge siblings.</p>
+
+<div class="takeaways"><ul>
+<li>Leaderless replication lets any replica accept writes. There is no failover, so one slow or unavailable replica has little effect on response times.</li>
+<li>With n replicas, a write confirmed by w nodes and a read from r nodes overlap when w + r &gt; n. Quorums tolerate unavailable nodes, but they are not absolute guarantees.</li>
+<li>Stale replicas are repaired by read repair, hinted handoff, and anti-entropy. These guarantees are eventual, not immediate.</li>
+<li>Sloppy quorums keep writes succeeding during partitions, but reads may not see them until the hints are delivered.</li>
+<li>The happens-before relation defines concurrency. Two operations are concurrent when neither knows about the other, whatever their physical times.</li>
+<li>Version vectors keep one counter per replica. They let the server decide whether a write overwrites a value or is concurrent with it, so no writes are silently lost.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="leaderless">Leaderless replication</a> · <a data-ref="read-repair">Read repair and anti-entropy</a> · <a data-ref="quorum">Quorums (w + r &gt; n)</a> · <a data-ref="sloppy-quorum">Sloppy quorum and hinted handoff</a> · <a data-ref="happens-before">Happens-before and concurrency</a> · <a data-ref="version-vector">Version vectors</a> · <a data-ref="write-conflict">Write conflicts</a> · <a data-ref="last-write-wins">Last write wins</a> · <a data-ref="crdt">CRDTs</a> · <a data-ref="eventual-consistency">Eventual consistency</a></p></div>

@@ -1,0 +1,1397 @@
+<h1>Processing Streams</h1>
+<p class="lead">Once events are flowing, a stream processor can change them, find patterns in them, and keep other systems up to date. This section covers the main uses. It also covers three harder topics: time, joins, and fault tolerance.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What can you do with a stream once you have it?</li>
+<li>What are the main uses of stream processing?</li>
+<li>Why is “the last five minutes” hard to define when events arrive late?</li>
+<li>What are the three kinds of stream join?</li>
+<li>How does a stream processor get exactly-once results after a fault?</li>
+</ul></div>
+
+<h2 id="three-options">Three options for a stream</h2>
+<div class="tldr"><p>Once you have a stream, you can store it, push it to people, or process it into a new stream. This section focuses on the third option.</p></div>
+
+<h3 class="q">How do streams reach a system?</h3>
+<p>Streams come from user activity, sensors, and database writes. They travel in three ways: direct messaging, message brokers, or event logs.</p>
+<p>A message broker is a service that holds messages until readers take them. An event log is a list of events that only grows at the end.</p>
+<p>The next question is what to do with a stream once you have it.</p>
+
+<h3 class="q" data-step="what">What can you do with a stream?</h3>
+<p>There are three main options.</p>
+<ol class="steps">
+<li><b>Store it.</b> Write the events to a database, a cache, or a search index. A cache is a fast copy of data. Other clients can then query the data.</li>
+<li><b>Push it to people.</b> Send email alerts, push notifications, or a live dashboard. A human is the final consumer.</li>
+<li><b>Process it.</b> Turn one or more input streams into one or more output streams. The output can pass through several stages before it reaches option 1 or option 2. Each stage is one step in a pipeline.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-ch12-3-three-options">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: an input stream feeds three paths. Option 1 stores the events, option 3 processes them into a derived stream, and option 2 pushes them to people. The derived stream can feed option 1 or 2 again.">
+  <rect class="b6" x="20" y="96" width="170" height="70" rx="10"/>
+  <use href="#ic-stream" class="ic i6" x="30" y="111" width="40" height="40"/>
+  <text class="t-b" x="80" y="124">Input stream</text>
+  <text class="t-sm" x="80" y="146">events, sensors</text>
+  <path class="ln arr" d="M190 118 H230 V52 H270"/>
+  <path class="ln arr" d="M190 131 H270"/>
+  <path class="ln arr" d="M190 144 H230 V208 H270"/>
+  <rect class="b2" x="270" y="22" width="220" height="60" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="282" y="32" width="40" height="40"/>
+  <text class="t-b" x="332" y="46">1. Store it</text>
+  <text class="t-sm" x="332" y="66">database, search index</text>
+  <rect class="b4" x="270" y="100" width="220" height="62" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="282" y="111" width="40" height="40"/>
+  <text class="t-b" x="332" y="126">3. Process it</text>
+  <text class="t-sm" x="332" y="146">make new streams</text>
+  <rect class="b3" x="270" y="178" width="220" height="60" rx="10"/>
+  <use href="#ic-users" class="ic i3" x="282" y="188" width="40" height="40"/>
+  <text class="t-b" x="332" y="202">2. Push to people</text>
+  <text class="t-sm" x="332" y="222">alerts, dashboards</text>
+  <path class="ln arr" d="M490 131 H520"/>
+  <rect class="b1" x="520" y="100" width="180" height="62" rx="10"/>
+  <use href="#ic-stream" class="ic i1" x="530" y="111" width="40" height="40"/>
+  <text class="t-b" x="580" y="126">Derived stream</text>
+  <text class="t-sm" x="580" y="146">feeds 1 or 2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three things to do with a stream.</b> Options 1 and 2 use the stream directly. Option 3 creates a new derived stream, which is a new stream made from another stream. That derived stream can then feed option 1 or option 2.</figcaption>
+<div class="legend"><span><i class="l6"></i>Input stream</span><span><i class="l2"></i>Storage</span><span><i class="l3"></i>People</span><span><i class="l4"></i>Processing</span><span><i class="l1"></i>Derived stream</span></div>
+</figure>
+
+<h3 class="q">Why is option 1 useful?</h3>
+<p>Option 1 keeps a database in sync with changes made elsewhere. “In sync” means both hold the same current data. Figure 12-5 showed this idea.</p>
+<p>It works best when the stream consumer is the only client writing to that database.</p>
+<p>Writing to a storage system is the streaming version of the batch use cases in Chapter 11. In those batch jobs, a job writes its results to a storage system.</p>
+<div class="example illustrative" data-title="Price changes in a search index">
+<p><strong>Problem.</strong> A shop must show the newest price in search results.</p>
+<p><strong>Applying the concept.</strong> The product service writes each price change as an event. A consumer reads these events and updates the search index.</p>
+<p><strong>Expected output.</strong> A price change for SKU-771, from 139.00 to 129.00, becomes one event. Shoppers see 129.00 in search soon after.</p>
+</div>
+
+<h3 class="q" data-step="how">How does option 3 work, and how is it different from a batch job?</h3>
+<p>This section focuses on option 3. Code that processes streams this way is called an <b>operator</b> or a <b>job</b>.</p>
+<p>An operator reads its input, does one kind of work, and writes its output. For example, a filter operator keeps only card payments above 100 and drops the rest.</p>
+<p>This kind of code is closely related to the Unix processes and MapReduce jobs of Chapter 11.</p>
+<p>A stream processor reads its input in a read-only way. It never changes the input. It writes its output in an append-only way, which means it only adds new records to the end.</p>
+<p>Sharding means splitting the data into parts for different machines. Parallelism means running those parts at the same time.</p>
+<p>Mapping changes each record, and filtering drops some records. These work just as they do in batch jobs.</p>
+
+<p>The biggest difference from batch jobs is that <b>a stream never ends</b>. This has two main consequences.</p>
+<ul class="points">
+<li><b>No sorting</b>Sorting needs the whole input before it can give any output. A stream never has a whole input, so sort-merge joins (see <a data-ref="sort-merge-join">sort-merge joins</a>) cannot be used. A sort-merge join sorts both inputs by key, then merges them.</li>
+<li><b>Different recovery</b>A batch job that ran for a few minutes can restart from the beginning after a failure. A stream job that has run for years may not be practical to restart from the beginning.</li>
+</ul>
+
+<h2 id="uses-of-stream-processing">Uses of Stream Processing</h2>
+<div class="tldr"><p>Stream processing watches events as they happen. It can raise alerts, find patterns, compute statistics, keep views up to date, and match new items against saved searches.</p></div>
+
+<figure class="diagram arch" id="dg-arch-ch12-3-uses">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Architecture: one event stream feeds four uses. Pattern detection and stream search send alerts and notifications to people. Stream analytics feeds dashboards. Materialized views keep derived systems up to date.">
+  <text class="t-sm t-mute t-b" x="20" y="150">SOURCE</text>
+  <rect class="b6" x="20" y="169" width="170" height="90" rx="10"/>
+  <use href="#ic-stream" class="ic i6" x="30" y="190" width="36" height="36"/>
+  <text class="mid t-b" x="128" y="205">Event stream</text>
+  <text class="mid t-sm t-mute" x="128" y="225">activity, sensors</text>
+  <path class="ln6" d="M190 214 H208"/>
+  <path class="ln6" d="M208 100 V328"/>
+  <path class="ln6 arr6" d="M208 100 H234"/>
+  <path class="ln6 arr6" d="M208 176 H234"/>
+  <path class="ln6 arr6" d="M208 252 H234"/>
+  <path class="ln6 arr6" d="M208 328 H234"/>
+  <text class="t-sm t-mute t-b" x="236" y="56">PROCESSING</text>
+  <text class="t-sm t-mute t-b" x="498" y="56">RESULTS</text>
+  <rect class="b4" x="236" y="70" width="210" height="60" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="246" y="82" width="36" height="36"/>
+  <text class="mid t-b" x="366" y="96">Pattern detection</text>
+  <text class="mid t-sm t-mute" x="366" y="116">finds event patterns</text>
+  <rect class="b4" x="236" y="146" width="210" height="60" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="246" y="158" width="36" height="36"/>
+  <text class="mid t-b" x="366" y="172">Stream search</text>
+  <text class="mid t-sm t-mute" x="366" y="192">saved queries, new items</text>
+  <rect class="b4" x="236" y="222" width="210" height="60" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="246" y="234" width="36" height="36"/>
+  <text class="mid t-b" x="366" y="248">Stream analytics</text>
+  <text class="mid t-sm t-mute" x="366" y="268">averages, percentiles</text>
+  <rect class="b4" x="236" y="298" width="210" height="60" rx="10"/>
+  <use href="#ic-cache" class="ic i4" x="246" y="310" width="36" height="36"/>
+  <text class="mid t-b" x="366" y="324">Materialized views</text>
+  <text class="mid t-sm t-mute" x="366" y="344">derived data kept fresh</text>
+  <path class="ln arr" d="M446 100 H496"/>
+  <path class="ln arr" d="M446 176 H496"/>
+  <path class="ln arr" d="M446 252 H496"/>
+  <path class="ln arr" d="M446 328 H496"/>
+  <rect class="b3" x="498" y="70" width="202" height="60" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="508" y="82" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="96">Alerts</text>
+  <text class="mid t-sm t-mute" x="623" y="116">act on a complex event</text>
+  <rect class="b3" x="498" y="146" width="202" height="60" rx="10"/>
+  <use href="#ic-user" class="ic i3" x="508" y="158" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="172">Notifications</text>
+  <text class="mid t-sm t-mute" x="623" y="192">matched users are told</text>
+  <rect class="b3" x="498" y="222" width="202" height="60" rx="10"/>
+  <use href="#ic-chart" class="ic i3" x="508" y="234" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="248">Dashboards</text>
+  <text class="mid t-sm t-mute" x="623" y="268">trends, unusual values</text>
+  <rect class="b2" x="498" y="298" width="202" height="60" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="508" y="310" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="324">Derived systems</text>
+  <text class="mid t-sm t-mute" x="623" y="344">caches, search indexes</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Four uses of one stream.</b> Pattern detection, stream search, analytics, and materialized views all read the same event stream. Each one produces a different result: alerts, notifications, dashboards, or derived systems.</figcaption>
+<div class="legend"><span><i class="l6"></i>Event stream</span><span><i class="l4"></i>Processing</span><span><i class="l3"></i>People</span><span><i class="l2"></i>Stored data</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is stream processing used for in monitoring?</h3>
+<p>Monitoring means that an organization wants an alert when certain things happen. Stream processing has been used this way for a long time. The book gives four examples:</p>
+<ul class="points">
+<li><b>Fraud detection</b>Checks whether the way a card is used suddenly changes. It blocks the card if it may have been stolen.</li>
+<li><b>Trading</b>Watches price changes in a financial market. It carries out trades according to set rules.</li>
+<li><b>Manufacturing</b>Watches the status of machines in a factory. It finds a malfunction (a fault) quickly.</li>
+<li><b>Military and intelligence</b>Tracks what a possible attacker is doing. It raises an alarm at any sign of an attack.</li>
+</ul>
+<p>These uses need advanced pattern matching. Pattern matching means finding events that form a known shape. They also need correlation, which means finding links between different events.</p>
+<p>Other uses have appeared over time. The next parts compare some of them.</p>
+
+<h3 id="c-complex-event-processing" data-def="Complex event processing (CEP) finds patterns across many events by storing each pattern as a standing query that runs on every new event.">Complex event processing</h3>
+<h4 class="q" data-step="what">What is complex event processing?</h4>
+<p><strong>Complex event processing</strong> (CEP) is a method for analyzing event streams. It was developed in the 1990s. It suits applications that look for certain patterns of events.</p>
+<p>A regular expression is a rule that finds patterns of characters in text, such as every email address. CEP lets you write rules that find patterns of events in a stream.</p>
+
+<h4 class="q" data-step="how">How does a CEP engine find a pattern?</h4>
+<ol class="steps">
+<li>You describe the pattern in a high-level language (one that is easier to read), such as SQL, or with a graphical tool.</li>
+<li>The query goes to a processing engine, which reads the input streams.</li>
+<li>The engine keeps a state machine. This is a set of states, such as “one event seen”, that changes as new events arrive. It tracks partial matches, which are parts of the pattern seen so far.</li>
+<li>When the whole pattern matches, the engine emits (sends out) a <b>complex event</b>. The complex event holds the details of the pattern.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-ch12-3-cep" data-seq-why="The order of events over time is the pattern. Each event moves the match one step forward.">
+<svg class="dg" viewBox="0 0 720 450" role="img" aria-label="Sequence: three events arrive at a CEP engine. The engine keeps partial matches after the first two. After the third event completes the pattern, the engine emits a complex event to the alert consumer.">
+  <rect class="b6" x="20" y="20" width="180" height="44" rx="10"/><use href="#ic-stream" class="ic i6" x="28" y="24" width="36" height="36"/><text class="mid t-b" x="130" y="39">Event stream</text><text class="mid t-sm t-mute" x="130" y="56">one event at a time</text>
+  <rect class="b4" x="270" y="20" width="180" height="44" rx="10"/><use href="#ic-gear" class="ic i4" x="278" y="24" width="36" height="36"/><text class="mid t-b" x="380" y="39">CEP engine</text><text class="mid t-sm t-mute" x="380" y="56">keeps partial matches</text>
+  <rect class="b3" x="520" y="20" width="180" height="44" rx="10"/><use href="#ic-user" class="ic i3" x="528" y="24" width="36" height="36"/><text class="mid t-b" x="630" y="39">Alert consumer</text><text class="mid t-sm t-mute" x="630" y="56">a person or a system</text>
+  <path class="life" d="M110 64 V430"/><path class="life" d="M360 64 V430"/><path class="life" d="M610 64 V430"/>
+  <rect class="act" x="354" y="104" width="12" height="296" rx="3"/>
+  <path class="ln6 arr6" d="M110 112 H352"/><text class="mid t-sm" x="235" y="104">event 1 arrives</text>
+  <path class="ln4 arr4" d="M366 140 H392 V162 H368"/><text class="t-sm" x="402" y="155">partial match kept</text>
+  <path class="ln6 arr6" d="M110 212 H352"/><text class="mid t-sm" x="235" y="204">event 2 arrives</text>
+  <path class="ln4 arr4" d="M366 240 H392 V262 H368"/><text class="t-sm" x="402" y="255">state machine advances</text>
+  <path class="ln6 arr6" d="M110 312 H352"/><text class="mid t-sm" x="235" y="304">event 3 arrives</text>
+  <path class="ln4 arr4" d="M366 340 H392 V362 H368"/><text class="t-sm" x="402" y="355">pattern complete</text>
+  <path class="ln3 arr3" d="M366 398 H608"/><text class="mid t-sm" x="485" y="390">complex event</text><text class="mid t-sm t-mute" x="485" y="416">with the pattern details</text>
+  <circle class="step" cx="34" cy="112" r="11"/><text class="step-t" x="34" y="116">1</text>
+  <circle class="step" cx="34" cy="212" r="11"/><text class="step-t" x="34" y="216">2</text>
+  <circle class="step" cx="34" cy="312" r="11"/><text class="step-t" x="34" y="316">3</text>
+  <circle class="step" cx="34" cy="398" r="11"/><text class="step-t" x="34" y="402">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>How a standing query fires.</b> A standing query is a saved query that runs on every new event. Illustrative: three events for one pattern. The engine keeps partial matches between events. When the last event completes the pattern, the engine emits a complex event to the consumer.</figcaption>
+<div class="legend"><span><i class="l6"></i>Event</span><span><i class="l4"></i>Engine step</span><span><i class="l3"></i>Complex event</span></div>
+</figure>
+
+<h4 class="q">How is CEP different from a normal database?</h4>
+<p>In CEP, the roles of queries and data are reversed. A normal database stores data for a long time. It treats each query as short-lived.</p>
+<p>A CEP engine does the opposite. It stores its queries for a long time. As each event arrives, it checks whether the event completes a pattern from one of its standing queries.</p>
+
+<figure class="diagram" id="dg-ch12-3-cep">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Left: a normal database. A query searches stored data, returns a result, and is then forgotten. Right: a CEP engine. Events flow through a standing query that stays in place, and a complex event is emitted when a pattern matches.">
+  <rect class="b0" x="10" y="8" width="340" height="284" rx="12"/>
+  <text class="mid t-b" x="180" y="34">Normal database</text>
+  <text class="mid t-sm t-mute" x="180" y="52">the query runs once</text>
+  <rect class="b1" x="60" y="66" width="240" height="56" rx="10"/>
+  <use href="#ic-search" class="ic i1" x="70" y="76" width="36" height="36"/>
+  <text class="mid t-b" x="204" y="88">Query</text>
+  <text class="mid t-sm" x="204" y="108">searches stored data</text>
+  <path class="ln arr" d="M180 122 V 138"/>
+  <rect class="b2" x="60" y="140" width="240" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="70" y="150" width="36" height="36"/>
+  <text class="mid t-b" x="204" y="162">Stored data</text>
+  <text class="mid t-sm" x="204" y="182">kept persistently</text>
+  <path class="ln arr" d="M180 196 V 212"/>
+  <rect class="b7" x="60" y="214" width="240" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i7" x="70" y="224" width="36" height="36"/>
+  <text class="mid t-b" x="204" y="236">Result</text>
+  <text class="mid t-sm" x="204" y="256">then the query is forgotten</text>
+
+  <rect class="b0" x="370" y="8" width="340" height="284" rx="12"/>
+  <text class="mid t-b" x="540" y="34">CEP engine</text>
+  <text class="mid t-sm t-mute" x="540" y="52">the queries stay in place</text>
+  <rect class="b6" x="420" y="66" width="240" height="56" rx="10"/>
+  <use href="#ic-event" class="ic i6" x="430" y="76" width="36" height="36"/>
+  <text class="mid t-b" x="564" y="88">Events</text>
+  <text class="mid t-sm" x="564" y="108">arrive one at a time</text>
+  <path class="ln arr" d="M540 122 V 138"/>
+  <rect class="b4" x="420" y="140" width="240" height="56" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="430" y="150" width="36" height="36"/>
+  <text class="mid t-b" x="564" y="162">Standing query</text>
+  <text class="mid t-sm" x="564" y="182">checks each new event</text>
+  <path class="ln arr" d="M540 196 V 212"/>
+  <rect class="b5" x="420" y="214" width="240" height="56" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="430" y="224" width="36" height="36"/>
+  <text class="mid t-b" x="564" y="236">Complex event</text>
+  <text class="mid t-sm" x="564" y="256">emitted on a match</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Queries and data swap roles.</b> A database stores data and answers each query once. A CEP engine stores the queries and checks every new event against them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Query</span><span><i class="l2"></i>Stored data</span><span><i class="l6"></i>Events</span><span><i class="l4"></i>Standing query</span><span><i class="l5"></i>Complex event</span></div>
+</figure>
+
+<h4 class="q">Which tools support CEP?</h4>
+<p>Several products implement CEP. They include Esper, Apama, and TIBCO StreamBase. Distributed stream processors (systems that run across many machines), such as Flink and Spark Streaming, also support SQL queries on streams.</p>
+
+<div class="example illustrative" data-title="Card fraud pattern at Acme Bank">
+<p><strong>Problem.</strong> Acme Bank wants to block a card when a stolen-card pattern appears. The pattern is three declined authorizations within two minutes, followed by an approved purchase above 500 in a different country. A declined authorization is a card payment that the bank refused.</p>
+<p><strong>Applying the concept.</strong> The engine keeps a small state machine for each card. Each declined authorization moves the card toward a “suspicious” state.</p>
+<p>When a sequence matches the full pattern, the engine emits a <code>possible_card_theft</code> complex event. It does not need to store every transaction forever. It stores only the partial matches.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-text">10:01:12 card 8812 DECLINED   Toronto
+10:01:40 card 8812 DECLINED   Toronto
+10:02:05 card 8812 DECLINED   Toronto
+10:02:30 card 8812 APPROVED   Lagos, 640.00</code></pre></div>
+<div><b>Output</b><pre><code class="lang-text">possible_card_theft card=8812 at=10:02:30
+action: block card 8812, notify fraud team</code></pre></div></div>
+</div>
+
+<h3 id="stream-analytics">Stream analytics</h3>
+<p>Stream processing is also used for analytics. Analytics means calculating summary numbers from data. The line between CEP and stream analytics is blurry.</p>
+<p>As a general rule, analytics cares less about exact event sequences. It cares more about aggregations (totals or summaries) and statistics over large volumes of events.</p>
+
+<h4 class="q">What kinds of analytics are common?</h4>
+<ul class="points">
+<li><b>Rate</b>How often one type of event happens in each time interval. For example, page views per minute.</li>
+<li><b>Rolling average</b>The average of a value over a recent period. For example, the average order value over the last hour.</li>
+<li><b>Comparison</b>Current numbers compared with earlier ones. This can show trends. It can also raise an alert when a number is unusually high or low, compared with the same time last week.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch12-3-analytics">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Requests per minute for ten minutes. The last five minutes form a window. The rate is 10 in minute 10. The rolling average of the window is 24. The comparison is 24 now versus 12 before.">
+  <text class="t-b" x="30" y="40">Requests per minute</text>
+  <rect class="zone" x="350" y="28" width="346" height="118" rx="12"/>
+  <text class="t-sm t-mute t-b" x="366" y="50">LAST 5 MINUTES</text>
+  <rect class="b7" x="30" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="58" y="92">12</text><text class="mid t-sm t-mute" x="58" y="130">min 1</text>
+  <rect class="b7" x="96" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="124" y="92">14</text><text class="mid t-sm t-mute" x="124" y="130">min 2</text>
+  <rect class="b7" x="162" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="190" y="92">10</text><text class="mid t-sm t-mute" x="190" y="130">min 3</text>
+  <rect class="b7" x="228" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="256" y="92">14</text><text class="mid t-sm t-mute" x="256" y="130">min 4</text>
+  <rect class="b7" x="294" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="322" y="92">10</text><text class="mid t-sm t-mute" x="322" y="130">min 5</text>
+  <rect class="b1" x="360" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="388" y="92">15</text><text class="mid t-sm t-mute" x="388" y="130">min 6</text>
+  <rect class="b3" x="426" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="454" y="92">40</text><text class="mid t-sm t-mute" x="454" y="130">min 7</text>
+  <rect class="b3" x="492" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="520" y="92">40</text><text class="mid t-sm t-mute" x="520" y="130">min 8</text>
+  <rect class="b1" x="558" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="586" y="92">15</text><text class="mid t-sm t-mute" x="586" y="130">min 9</text>
+  <rect class="b1" x="624" y="62" width="56" height="48" rx="8"/><text class="mid t-b" x="652" y="92">10</text><text class="mid t-sm t-mute" x="652" y="130">min 10</text>
+  <path class="ln" d="M30 170 H 690"/>
+  <text class="t-b" x="30" y="200">Rate</text><text x="170" y="200">10 requests in minute 10</text>
+  <text class="t-b" x="30" y="232">Rolling average</text><text x="170" y="232">(15 + 40 + 40 + 15 + 10) ÷ 5 = 24</text>
+  <text class="t-b" x="30" y="264">Comparison</text><text x="170" y="264">24 now vs 12 in minutes 1 to 5</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Rate, rolling average, and comparison.</b> The same ten minutes of counts, with illustrative numbers. The rate counts one minute. The rolling average covers the last five minutes. The comparison sets that window against earlier minutes, so a jump stands out.</figcaption>
+<div class="legend"><span><i class="l7"></i>Earlier minutes</span><span><i class="l1"></i>Recent minutes</span><span><i class="l3"></i>Unusual spike</span></div>
+</figure>
+
+<h4 class="q">Why are these statistics taken over fixed windows?</h4>
+<p>Such statistics are usually computed over fixed time intervals. For example, you might want the average number of queries per second to a service over the last five minutes. You might also want the 99th percentile response time for that period (see <a data-ref="percentiles">percentiles</a>).</p>
+<p>The 99th percentile is the response time that 99 out of 100 requests are faster than.</p>
+<p>Averaging over a few minutes smooths out small changes from one second to the next. It still shows changes in traffic over time. The time interval you average over is called a <strong>window</strong>.</p>
+
+<h4 class="q">Can stream analytics give approximate answers?</h4>
+<p>Some analytics systems use probabilistic algorithms. A probabilistic algorithm gives an estimate that is close, but not exact.</p>
+<p>It needs much less memory than exact methods. The book names three kinds:</p>
+<ul class="points">
+<li><b>Bloom filters</b>Answer set membership: is this item in the set? They can sometimes say “yes” by mistake (see <a data-ref="bloom-filter">Bloom filters</a>).</li>
+<li><b>HyperLogLog</b>Estimates cardinality. Cardinality means how many distinct (different) items there are. For example, how many different visitors came today.</li>
+<li><b>Percentile algorithms</b>Estimate percentiles, such as the 99th percentile.</li>
+</ul>
+<p>Some people think stream processing always loses data and gives inexact results. That is wrong.</p>
+<p>Stream processing is not approximate by nature. Probabilistic algorithms are only an optimization. An optimization is a way to use less memory or time.</p>
+<p>Many open source frameworks, which are free tools that anyone can use, are built with analytics in mind. They include Apache Storm, Spark Streaming, Flink, Samza, Apache Beam, and Kafka Streams. Hosted services, which a cloud company runs for you, include Google Cloud Dataflow and Azure Stream Analytics.</p>
+
+<div class="example illustrative" data-title="Search latency at ShopNow">
+<p><strong>Problem.</strong> The ShopNow search team wants a live view of search latency. Latency is how long a search takes to answer. An average can hide a few very slow searches.</p>
+<p><strong>Applying the concept.</strong> The team needs the 99th percentile over the last five minutes. It must update every minute.</p>
+<p>Each search request sends an event with its latency. A stream job groups these events into five-minute windows. Each window moves forward one minute at a time.</p>
+<p>For each window, the job computes the average and the approximate p99 (the 99th percentile).</p>
+<p><strong>Expected output.</strong> A new row appears every minute, such as <code>12:40 avg=92 ms p99=410 ms n=18,340</code>. Here n is the number of searches in the window.</p>
+<p>One quiet minute barely moves the window. So brief spikes are smoothed out, but a long slowdown still shows.</p>
+</div>
+
+<h3 id="materialized-views">Maintaining materialized views</h3>
+<h4 class="q">What is a materialized view?</h4>
+<p>A stream of database changes can keep derived systems up to date. A derived system holds data built from a main database. Examples are caches, search indexes, and data warehouses (large stores for reports and analysis).</p>
+<p>Each of these is a <a data-ref="materialized-view">materialized view</a>. A materialized view is a different view of a dataset, stored so that you can query it quickly. It updates whenever the data underneath it changes.</p>
+
+<div class="example illustrative" data-title="A product cache as a materialized view">
+<p><strong>Problem.</strong> A shop shows product prices on every page. Reading them from the main database for each page is slow.</p>
+<p><strong>Applying the concept.</strong> A cache holds a ready copy of each product’s price and stock count. When a price changes in the main database, a change event updates that one cache row.</p>
+<p><strong>Expected output.</strong> SKU-552 is stored as <code>price=149.00, stock=0</code>. After a restock, the event sets it to <code>price=149.00, stock=12</code>. Pages read the cache, not the main database.</p>
+</div>
+
+<h4 class="q">Why does a time window not work for these views?</h4>
+<p>In event sourcing, every change is stored as an event in a log. The app builds its current state by applying those events in order. So the app state is also a kind of materialized view.</p>
+<p>Here a time window is not enough. Building the view may need events from any past period, back to the very first event.</p>
+<p>You can skip only events that are out of date. Log compaction removes old events that a newer event for the same key (the ID of a record) has replaced. So the window still has to stretch all the way back.</p>
+
+<h4 class="q">Which systems can maintain these views?</h4>
+<p>In principle, any stream processor could maintain them. But many analytics frameworks only work on windows of limited length. Keeping events forever goes against their design.</p>
+<p>Kafka Streams and Confluent’s ksqlDB support this use. Both build on Kafka’s support for log compaction. Kafka is a system that stores events in ordered logs.</p>
+
+<h3 id="incremental-view-maintenance">Incremental view maintenance</h3>
+<h4 class="q">Why are database views not enough?</h4>
+<p>Databases seem a good fit for this job. They are built to keep copies of data, and many support materialized views. Analytical queries can be stored as OLAP cubes, which are pre-computed summaries of data (see <a data-ref="data-cube">data cubes</a>).</p>
+<p>But databases often refresh a view with a periodic batch job, or only when someone asks. To refresh means to rebuild the view with the newest data. PostgreSQL’s <code>REFRESH MATERIALIZED VIEW</code> is one example.</p>
+<p>They do not refresh the view on every change. That causes two problems for stream processing.</p>
+<div class="compare">
+<div class="c1"><h4>Poor efficiency</h4><p>Every refresh reprocesses all the data. Most of that data has not changed.</p></div>
+<div class="c2"><h4>Poor freshness</h4><p>Freshness means how up to date the view is. A change in the source does not show in the view until the next scheduled refresh.</p></div>
+</div>
+
+<figure class="diagram" id="dg-ch12-3-ivm">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Two rows. Batch refresh: all source rows are fully recomputed, and the view is out of date until the next run. Incremental maintenance: one new sale updates one row of the view, so the view is always fresh.">
+  <text class="t-b" x="20" y="62">Batch refresh</text>
+  <text class="t-sm t-mute" x="20" y="82">runs on a schedule</text>
+  <rect class="b1" x="210" y="40" width="150" height="54" rx="10"/>
+  <text class="mid t-b" x="285" y="63">All source rows</text>
+  <text class="mid t-sm" x="285" y="82">whole dataset</text>
+  <path class="ln arr" d="M360 67 H410"/>
+  <rect class="b7" x="414" y="40" width="130" height="54" rx="10"/>
+  <text class="mid t-b" x="479" y="63">Full recompute</text>
+  <text class="mid t-sm" x="479" y="82">reprocesses all</text>
+  <path class="ln arr" d="M544 67 H574"/>
+  <rect class="b0" x="578" y="40" width="122" height="54" rx="10"/>
+  <text class="mid t-b" x="639" y="63">View</text>
+  <text class="mid t-sm" x="639" y="82">out of date</text>
+  <text class="mid t-sm t-mute" x="479" y="118">cost grows with data size</text>
+
+  <text class="t-b" x="20" y="172">Incremental (IVM)</text>
+  <text class="t-sm t-mute" x="20" y="192">runs on each change</text>
+  <rect class="b1" x="210" y="150" width="150" height="54" rx="10"/>
+  <text class="mid t-b" x="285" y="173">One new sale</text>
+  <text class="mid t-sm" x="285" y="192">a single change</text>
+  <path class="ln arr" d="M360 177 H410"/>
+  <rect class="b2" x="414" y="150" width="130" height="54" rx="10"/>
+  <text class="mid t-b" x="479" y="173">Update 1 row</text>
+  <text class="mid t-sm" x="479" y="192">only changed data</text>
+  <path class="ln arr" d="M544 177 H574"/>
+  <rect class="b2" x="578" y="150" width="122" height="54" rx="10"/>
+  <text class="mid t-b" x="639" y="173">View</text>
+  <text class="mid t-sm" x="639" y="192">always fresh</text>
+  <text class="mid t-sm t-mute" x="479" y="228">cost depends on the change</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Refreshing a view in two ways.</b> A batch refresh redoes all the work and leaves the view out of date in between. Incremental view maintenance updates only the rows that changed, so the view stays fresh.</figcaption>
+<div class="legend"><span><i class="l1"></i>Change or source</span><span><i class="l7"></i>Full recompute</span><span><i class="l2"></i>Fresh view</span></div>
+</figure>
+
+<h4 class="q">Can database triggers solve the problem?</h4>
+<p>A trigger is a rule that runs by itself when data changes. Triggers can update a materialized view efficiently. This works when the data is easy to split into separate groups (partitioned) and the work can be done in small steps.</p>
+<p>For example, a view of total sales revenue per day can update the row for one day each time a sale occurs. Such custom solutions work in a few cases. Many SQL queries are hard to convert to incremental computation (small, step-by-step updates).</p>
+
+<h4 class="q">What is incremental view maintenance?</h4>
+<p><strong>Incremental view maintenance</strong> (IVM) is a general solution to this problem. IVM methods turn a query into operators (steps in a processing plan) that work on changes only. The query can be written in SQL or another language.</p>
+<p>Instead of processing the whole dataset, IVM updates only the data that has changed. The view becomes far cheaper to update, so updates can run much more often. That greatly improves freshness.</p>
+
+<div class="example illustrative" data-title="Customer totals kept up to date">
+<p><strong>Problem.</strong> A shop wants a view that shows each customer’s total spending. It must stay fresh after every sale.</p>
+<p><strong>Applying the concept.</strong> Each sale is a change. IVM adds only that sale’s amount to the customer’s row.</p>
+<p>It does not recalculate the total from all past sales.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-text">sale 9001  customer 4411  amount 35.00</code></pre></div>
+<div><b>Output</b><pre><code class="lang-text">customer 4411 total: 240.00 -&gt; 275.00</code></pre></div></div>
+</div>
+
+<h4 class="q">Which databases use IVM?</h4>
+<p>Materialize, RisingWave, ClickHouse, and Feldera use IVM to keep materialized views up to date. They take in streams of events to show views in real time.</p>
+<p>Recent events are kept in memory, which is fast but temporary. The database now and then uses them to update the views on disk. A read combines the recent events with the stored data, so the reader gets one real-time view.</p>
+<p>Reads are often written in SQL, and views are often stored in OLAP-style formats. OLAP-style formats are layouts built for large summary queries. So these systems also support the large data warehouse-style queries of Chapter 11.</p>
+
+<h3 id="search-on-streams">Search on streams</h3>
+<h4 class="q">What does it mean to search a stream?</h4>
+<p>CEP looks for patterns across several events. Sometimes you need to search single events with complex rules. An example is a full-text query, which searches all the words in a text.</p>
+<p>Media monitoring services sign up to receive news feeds. They search for mentions of companies or topics.</p>
+<p>Real estate sites notify users when a new listing matches their criteria. The percolator feature of Elasticsearch, a search engine, is one option for this kind of stream search.</p>
+
+<figure class="diagram html-dg" id="dg-ch12-3-stream-search">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-event"/></svg>New item arrives<small>article, listing, event</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Test against stored queries<small>saved searches</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-filter"/></svg>Does it match?<small>all terms and filters</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-user"/></svg>Notify the user<small>email or push</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Stream search runs in reverse.</b> The queries are stored first. Each new item is tested against them, instead of searching a stored index.</figcaption>
+</figure>
+
+<h4 class="q">How is this different from a normal search engine?</h4>
+<p>A normal search engine first builds an index of the documents. An index is a lookup list that makes search fast. Then it runs each query over the index.</p>
+<p>Searching a stream turns this around. The queries are stored first. Each new document is checked against them, as in CEP.</p>
+<p>In the simplest case, you test every document against every query. This gets slow when there are many queries.</p>
+<p>To make it faster, you can index the queries too. Then only the queries that might match are checked.</p>
+
+<div class="example illustrative" data-title="Back-in-stock alerts at ShopNow">
+<p><strong>Problem.</strong> Shoppers want an alert when a product that matches their saved search comes back in stock.</p>
+<p><strong>Applying the concept.</strong> Each saved search is a stored query, such as <code>"noise cancelling" AND price &lt; 150</code>.</p>
+<p>Every <code>inventory_updated</code> event from the inventory service is checked against the stored queries. A match sends a notification to the user.</p>
+<p><strong>Expected output.</strong> SKU-552 (a product code) goes from out of stock to 12 units. Its title and price match a saved search.</p>
+<p>The shopper is notified within seconds. The queries are indexed by keyword, so each event checks only the queries that could match it.</p>
+</div>
+
+<h3 id="event-driven-architectures-and-rpc">Event-driven architectures and RPC</h3>
+<h4 class="q">Are message-passing systems stream processors?</h4>
+<p>Chapter 5 discussed message-passing systems as an alternative to RPC. RPC means remote procedure call, where one program calls a function on another machine.</p>
+<p>The actor model is one example of message passing. An actor is a unit that receives messages and handles them one at a time.</p>
+<p>These systems are also based on messages and events. But we usually do not think of them as stream processors, for three reasons.</p>
+<table>
+<thead><tr><th>Question</th><th>Actor frameworks</th><th>Stream processors</th></tr></thead>
+<tbody>
+<tr><td>Main purpose</td><td>Manage work that runs at the same time across machines</td><td>A way to manage and process data</td></tr>
+<tr><td>Communication</td><td>Often temporary and one-to-one</td><td>Durable (saved) event logs with many subscribers</td></tr>
+<tr><td>Shape</td><td>Any pattern, including loops of request and response</td><td>Usually one-way pipelines (no loops), where each stream comes from defined inputs</td></tr>
+</tbody>
+</table>
+
+<h4 class="q">Is there any overlap?</h4>
+<p>Some overlap exists. Apache Storm, a stream processor, has a feature called distributed RPC. It sends user queries to nodes (machines) that also process event streams.</p>
+<p>The queries are mixed in with events from the input streams. Results are combined (aggregated) and sent back to the user. For example, a user could ask for the total number of errors in the last hour.</p>
+<p>Actor frameworks can also process streams. But many do not guarantee that messages arrive after a crash. So processing is not fault-tolerant (able to survive faults) unless you add retry logic (code that tries again).</p>
+
+<h2 id="reasoning-about-time">Reasoning About Time</h2>
+<div class="tldr"><p>“The last five minutes” depends on which clock you use. Event time is when the event happened. Processing time is when the processor handled it.</p></div>
+
+<h3 class="q" data-step="what">What is processing time, and when does it break down?</h3>
+<p>Many stream frameworks use the system clock of the processing machine. This is called <strong>processing time</strong>. It is simple, and it works well when the delay between creating an event and processing it is tiny.</p>
+<p>It breaks down when processing falls noticeably behind the time the events happened.</p>
+
+<h3 class="q" data-step="why">Why is “the last five minutes” tricky?</h3>
+<p>Stream processors often deal with time. Analytics often uses windows, such as “the average over the last five minutes.” A window is a time period, such as the last five minutes.</p>
+<p>The meaning seems clear. But the idea is surprisingly tricky. The next sections explain why.</p>
+
+<h3 class="q">How does a batch job handle time?</h3>
+<p>A batch job works through a large set of old events. If it groups events by time, it reads the timestamp inside each event. It does not look at the clock of the machine running the job.</p>
+<p>A batch job may read a year of events in a few minutes. The timeline that matters is the year of history. The few minutes of processing do not matter.</p>
+<p>Using event timestamps also makes the job deterministic. Deterministic means the same input always gives the same result.</p>
+
+
+<h3 id="c-event-time" data-def="Event time is when an event really happened, read from its own timestamp, while processing time is when a stream processor handles it.">Event time versus processing time</h3>
+<h4 class="q" data-step="problem">Why do events arrive out of order?</h4>
+<p>Processing can be delayed for many reasons. Some reasons are queueing (waiting in line), network faults, and contention (many requests competing for one resource) in the broker or processor. Others are a restart of the stream consumer, or reprocessing of old events after a fault or a bug fix.</p>
+<p>These delays make the order of messages hard to predict.</p>
+
+<div class="example book" data-title="Web servers A and B">
+<p>A user first makes one web request, handled by server A. Then the user makes a second request, handled by server B. Both servers send events that describe the requests they handled.</p>
+<p>However, B’s event reaches the message broker before A’s event does. The stream processor sees the B event first, even though the requests happened in the opposite order.</p>
+</div>
+
+<figure class="diagram" id="dg-ch12-3-order">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Two rows. What happened: request A happens first, then request B. What the processor sees: event B arrives at the broker first, then event A.">
+  <text class="t-b" x="20" y="66">What happened</text>
+  <text class="t-sm t-mute" x="20" y="84">real order of requests</text>
+  <rect class="b1" x="220" y="40" width="130" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="228" y="48" width="28" height="28"/>
+  <text class="mid t-b" x="303" y="67">Request A</text>
+  <rect class="b1" x="400" y="40" width="130" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="408" y="48" width="28" height="28"/>
+  <text class="mid t-b" x="483" y="67">Request B</text>
+  <circle class="step" cx="220" cy="26" r="11"/><text class="step-t" x="220" y="30">1</text>
+  <circle class="step" cx="400" cy="26" r="11"/><text class="step-t" x="400" y="30">2</text>
+  <path class="ln arr" d="M200 100 H 700"/>
+  <text class="end t-sm t-mute" x="700" y="118">time</text>
+
+  <text class="t-b" x="20" y="166">Processor sees</text>
+  <text class="t-sm t-mute" x="20" y="184">order of arrival</text>
+  <rect class="b3" x="220" y="140" width="130" height="44" rx="10"/>
+  <use href="#ic-event" class="ic i3" x="228" y="148" width="28" height="28"/>
+  <text class="mid t-b" x="303" y="167">Event B</text>
+  <rect class="b3" x="400" y="140" width="130" height="44" rx="10"/>
+  <use href="#ic-event" class="ic i3" x="408" y="148" width="28" height="28"/>
+  <text class="mid t-b" x="483" y="167">Event A</text>
+  <circle class="step" cx="220" cy="126" r="11"/><text class="step-t" x="220" y="130">1</text>
+  <circle class="step" cx="400" cy="126" r="11"/><text class="step-t" x="400" y="130">2</text>
+  <path class="ln arr" d="M200 200 H 700"/>
+  <text class="end t-sm t-mute" x="700" y="218">arrival</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same events, different order.</b> The requests happened as A, then B. The broker delivers B first, so the processor sees B, then A.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request event</span><span><i class="l3"></i>Event as the processor sees it</span></div>
+</figure>
+
+<h4 class="q">Why does this order problem matter?</h4>
+<div class="analogy"><p>The book uses an analogy. Star Wars Episode IV came out in 1977, Episode V in 1980, and Episode VI in 1983.</p><p>Episodes I, II, and III came in 1999, 2002, and 2005. Episodes VII, VIII, and IX came in 2015, 2017, and 2019.</p><p>If you watch the films in the order they were released, that order does not match the story. The episode number is like the event timestamp. The day you watch is like the processing time.</p></div>
+<p>People can cope with such jumps in time. Stream algorithms must be written to handle these timing and ordering problems.</p>
+
+<h4 class="q" data-step="problem">What goes wrong if you use processing time?</h4>
+<p>Mixing up event time and processing time gives wrong numbers. Suppose a stream processor measures the request rate. It counts requests per second.</p>
+<p>If you redeploy the processor (install a new version), it may stop for a minute. When it restarts, it works through the backlog (events waiting to be processed).</p>
+<p>Measured by processing time, the backlog looks like a sudden spike. In reality, the request rate was steady.</p>
+
+<figure class="book-fig" id="fig-12-8"><div class="fig-frame"><img src="assets/figures/fig-12-8.png" alt="Four rows. The top row, Web server, sends requests at a steady pace. The second row, Stream processor, has a box labelled Restarting. The third row, the rate measured by processing time, drops to 0 under Restarting, then rises above 10. The bottom row, the actual request rate, stays flat at 10." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-8</span><b>Measured rate versus actual rate.</b> Measuring by processing time makes false patterns. The measured line drops to 0 during the restart, then jumps above 10. The actual rate stays flat at 10.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top row, Web server. Its requests arrive at a steady pace.</li>
+<li>In the second row, Stream processor, find the box labelled "Restarting". The processor is restarting during this time.</li>
+<li>After that box, the processor catches up on the backlog. Dotted lines link each request to the event that handles it.</li>
+<li>In the third row, the measured rate falls to 0 under "Restarting". It then rises above the dotted line at 10.</li>
+<li>In the bottom row, the actual rate stays flat at 10. The spike comes from how time was measured, not from the traffic.</li>
+</ol></div></figure>
+
+<h3 id="handling-stragglers">Handling straggler events</h3>
+<h4 class="q">When can a window be closed?</h4>
+<p>With event time, you can never be sure you have every event for a window. Some events may still be on the way.</p>
+<p>Suppose you group events into one-minute windows to count requests per minute. You have counted events with timestamps in minute 37.</p>
+<p>Most new events now have timestamps in minutes 38 and 39. When can you say that minute 37 is finished and send out its count?</p>
+<p>You can use a timeout. A window is declared ready once no new events have arrived for it for a while.</p>
+<p>However, some events may wait in a buffer on another machine, delayed by a network interruption. These late events are called <strong>straggler events</strong>. They arrive after their window was already declared complete.</p>
+
+<h4 class="q" data-step="solution">What should you do with a straggler?</h4>
+<p>The book describes two options.</p>
+<div class="compare">
+<div class="c1"><h4>Ignore the stragglers</h4><p>They are probably only a small share of events. Count the dropped events as a metric, which is a number you track over time. Raise an alert if a large amount of data starts to drop.</p></div>
+<div class="c2"><h4>Publish a correction</h4><p>Send an updated value for the window that includes the stragglers. You may also need to retract (take back) the old output.</p></div>
+</div>
+
+<div class="example illustrative" data-title="A late phone event at ShopNow">
+<p><strong>Problem.</strong> The ShopNow app counts page views per minute. At 10:38:00, the processor closes minute 37 with a count of 1,204 views.</p>
+<p><strong>Applying the concept.</strong> A phone app that was offline sends 6 page views stamped 10:37:20.</p>
+<p>They arrive at 10:52:00, after minute 37 closed. The processor can drop the 6 late views and count them as dropped.</p>
+<p>Or it can publish a corrected count of 1,210 and retract the old 1,204.</p>
+<p><strong>Expected output.</strong> Option (a) gives <code>minute 37 = 1204, dropped = 6</code>. Option (b) gives <code>minute 37 = 1210 (replaces 1204)</code>.</p>
+</div>
+
+<h4 class="q">Can a special message help close windows?</h4>
+<p>Sometimes a special message can say: “from now on, no message will have a timestamp earlier than t.” Consumers can use this message to close (trigger) windows.</p>
+<p>If several producers (senders) run on different machines, each has its own minimum timestamp. Consumers must track each producer separately. Adding or removing producers gets harder.</p>
+
+<p>The sequence below shows the same idea over time (illustrative).</p>
+<figure class="diagram seq" id="dg-seq-ch12-3-straggler" data-seq-why="A late event arrives after its window closed. The order of timeout, late arrival and decision matters.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: the processor emits the count for minute 37 after a timeout. A late event stamped minute 37 then arrives. The processor either drops it and counts the drop, or publishes a corrected count.">
+  <rect class="b1" x="35" y="20" width="190" height="44" rx="10"/><use href="#ic-phone" class="ic i1" x="43" y="24" width="36" height="36"/><text class="mid t-b" x="152" y="39">Mobile app</text><text class="mid t-sm t-mute" x="152" y="56">buffers while offline</text>
+  <rect class="b4" x="265" y="20" width="190" height="44" rx="10"/><use href="#ic-gear" class="ic i4" x="273" y="24" width="36" height="36"/><text class="mid t-b" x="382" y="39">Stream processor</text><text class="mid t-sm t-mute" x="382" y="56">window for minute 37</text>
+  <rect class="b3" x="495" y="20" width="190" height="44" rx="10"/><use href="#ic-user" class="ic i3" x="503" y="24" width="36" height="36"/><text class="mid t-b" x="612" y="39">Consumer</text><text class="mid t-sm t-mute" x="612" y="56">gets window results</text>
+  <path class="life" d="M130 64 V455"/><path class="life" d="M360 64 V455"/><path class="life" d="M590 64 V455"/>
+  <path class="ln1 arr1" d="M130 112 H352"/><text class="mid t-sm" x="245" y="104">minute 37 events</text>
+  <path class="ln1 arr1" d="M130 156 H352"/><text class="mid t-sm" x="245" y="148">minutes 38 and 39</text>
+  <rect class="b0" x="260" y="186" width="200" height="46" rx="8"/><text class="mid t-b" x="360" y="204">Timeout</text><text class="mid t-sm" x="360" y="222">no new minute-37 events</text>
+  <path class="ln4 arr4" d="M362 266 H588"/><text class="mid t-sm" x="475" y="258">count for minute 37</text>
+  <path class="ln3 dash arr3" d="M132 324 H352"/><text class="mid t-sm" x="245" y="316">late event: minute 37</text><text class="mid t-sm t-mute" x="245" y="340">window 37 already closed</text>
+  <path class="ln4 arr4" d="M362 372 H392 V392 H364"/><text class="t-sm" x="402" y="386">(a) drop and count</text>
+  <path class="ln2 arr2" d="M362 432 H588"/><text class="mid t-sm" x="475" y="424">(b) corrected count</text><text class="mid t-sm t-mute" x="475" y="448">may retract the old one</text>
+  <circle class="step" cx="34" cy="112" r="11"/><text class="step-t" x="34" y="116">1</text>
+  <circle class="step" cx="34" cy="156" r="11"/><text class="step-t" x="34" y="160">2</text>
+  <circle class="step" cx="34" cy="266" r="11"/><text class="step-t" x="34" y="270">3</text>
+  <circle class="step" cx="34" cy="324" r="11"/><text class="step-t" x="34" y="328">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A straggler arrives after its window closed.</b> Time flows down. The processor emits the count for minute 37 after a timeout. Later, an offline event stamped minute 37 arrives. The processor either (a) drops it and counts the drop, or (b) publishes a corrected count that may retract the old one.</figcaption>
+<div class="legend"><span><i class="l1"></i>Events in time</span><span><i class="l3"></i>Late event</span><span><i class="l4"></i>Window output</span><span><i class="l2"></i>Correction</span></div>
+</figure>
+
+<p>The list below gives the same steps in words.</p>
+<div class="timeline">
+<div><b>Window 37 is open</b>Events with timestamps in minute 37 are being counted. Most new events now carry timestamps in minutes 38 and 39.</div>
+<div><b>Timeout</b>No new minute-37 events have arrived for a while. So the processor sends out the count for minute 37 and closes the window.</div>
+<div><b>Straggler arrives</b>A mobile app that was offline sends an event timestamped in minute 37. The window is already closed.</div>
+<div><b>Decision</b>Either drop the event and increase a dropped-events counter by one, or publish a corrected count for minute 37 and retract the old value.</div>
+</div>
+
+<h3 id="whose-clock">Whose clock are you using, anyway?</h3>
+<h4 class="q">Why are timestamps hard on mobile devices?</h4>
+<p>Giving timestamps is even harder when events wait in buffers at several points. Consider a mobile app that reports usage metrics (usage numbers) to a server.</p>
+<p>The app may be used while the device is offline (has no internet). It stores events locally in a buffer. It sends them when a connection returns.</p>
+<p>That can be hours or even days later. To any consumer, these events look like very late stragglers.</p>
+
+<figure class="diagram arch" id="dg-arch-ch12-3-time-sources">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Architecture: a mobile app stamps events with its device clock and keeps them in a local buffer while offline. The server stamps the time it receives them. The stream processor windows events by event time or processing time.">
+  <rect class="zone" x="20" y="20" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">DEVICE</text>
+  <rect class="b1" x="60" y="56" width="250" height="56" rx="10"/><use href="#ic-phone" class="ic i1" x="72" y="66" width="36" height="36"/><text class="mid t-b" x="209" y="80">Mobile app</text><text class="mid t-sm t-mute" x="209" y="100">device clock: t1 and t2</text>
+  <rect class="b3" x="410" y="56" width="250" height="56" rx="10"/><use href="#ic-disk" class="ic i3" x="422" y="66" width="36" height="36"/><text class="mid t-b" x="559" y="80">Local buffer</text><text class="mid t-sm t-mute" x="559" y="100">holds events while offline</text>
+  <path class="ln3 arr3" d="M310 84 H408"/><text class="mid t-sm" x="359" y="76">stores</text>
+  <rect class="zone" x="20" y="160" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="182">SERVER</text>
+  <rect class="b2" x="410" y="196" width="250" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="422" y="203" width="36" height="36"/><text class="mid t-b" x="559" y="218">Server</text><text class="mid t-sm t-mute" x="559" y="238">server clock: t3 on arrival</text>
+  <path class="ln3 arr3" d="M535 112 V194"/><text class="t-sm" x="548" y="150">sent when online</text>
+  <rect class="zone" x="20" y="290" width="680" height="90" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="312">STREAM PROCESSOR</text>
+  <rect class="b4" x="110" y="318" width="500" height="48" rx="10"/><use href="#ic-gear" class="ic i4" x="124" y="324" width="36" height="36"/><text class="mid t-b" x="388" y="338">Stream processor</text><text class="mid t-sm t-mute" x="388" y="356">windows by event time or processing time</text>
+  <path class="ln arr" d="M535 246 V316"/><text class="t-sm" x="548" y="284">events</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where each timestamp comes from.</b> The app stamps events with its own clock, which may be wrong. Offline events wait in a local buffer until a connection returns. The server records when it gets them. The processor then groups events into windows by event time or by processing time.</figcaption>
+<div class="legend"><span><i class="l1"></i>Device</span><span><i class="l3"></i>Offline buffer</span><span><i class="l2"></i>Server</span><span><i class="l4"></i>Stream processor</span></div>
+</figure>
+
+<h4 class="q">Which clock should the timestamp come from?</h4>
+<p>The best timestamp is the time the user acted, read from the device’s own clock. But a clock on a device that the user controls often cannot be trusted. It may be set wrong by accident or on purpose (see Clock Synchronization and Accuracy in Chapter 9).</p>
+<p>The time the server got the event, from the server’s clock, is more likely to be accurate. The server is under your control. But that time says less about when the user acted.</p>
+
+<h4 class="q" data-step="how">How can you correct a wrong device clock?</h4>
+<p>One approach is to log three timestamps:</p>
+<ol class="steps">
+<li>The time the event occurred, according to the device clock.</li>
+<li>The time the event was sent to the server, according to the device clock.</li>
+<li>The time the event was received by the server, according to the server clock.</li>
+</ol>
+
+<figure class="diagram" id="dg-ch12-3-clock-offset">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Three timestamps. The device clock records when the event occurred and when it was sent. The server clock records when it was received. The offset is the received time minus the sent time. Adding the offset to the event time estimates the true time.">
+  <rect class="b1" x="20" y="50" width="190" height="70" rx="10"/>
+  <use href="#ic-clock" class="ic i1" x="30" y="67" width="36" height="36"/>
+  <text class="mid t-b" x="136" y="78">Event occurred</text>
+  <text class="mid t-sm" x="136" y="100">device clock: t1</text>
+  <path class="ln arr" d="M210 85 H 255"/>
+  <rect class="b1" x="265" y="50" width="190" height="70" rx="10"/>
+  <use href="#ic-message" class="ic i1" x="275" y="67" width="36" height="36"/>
+  <text class="mid t-b" x="381" y="78">Sent to server</text>
+  <text class="mid t-sm" x="381" y="100">device clock: t2</text>
+  <path class="ln arr" d="M455 85 H 500"/>
+  <rect class="b2" x="510" y="50" width="190" height="70" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="520" y="67" width="36" height="36"/>
+  <text class="mid t-b" x="628" y="78">Server receives</text>
+  <text class="mid t-sm" x="628" y="100">server clock: t3</text>
+
+  <path class="ln4 arr4" d="M360 120 V 160 H 605 V 120"/>
+  <text class="mid t-b t-c4" x="482" y="184">offset = t3 − t2</text>
+  <text class="mid t-sm t-mute" x="482" y="204">server clock minus device clock</text>
+
+  <rect class="b4" x="170" y="222" width="380" height="50" rx="10"/>
+  <text class="mid t-b" x="360" y="245">True time ≈ t1 + offset</text>
+  <text class="mid t-sm" x="360" y="263">assumes the device offset stayed constant</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Estimating the true event time.</b> The offset is the server’s receive time minus the device’s send time. Adding that offset to the event time gives an estimate of when the event really happened.</figcaption>
+<div class="legend"><span><i class="l1"></i>Device clock</span><span><i class="l2"></i>Server clock</span><span><i class="l4"></i>Estimate</span></div>
+</figure>
+
+<p>Subtract the second timestamp from the third. This gives the offset between the device clock and the server clock. It assumes that network delay is tiny compared with the accuracy you need.</p>
+<p>Add the offset to the event timestamp to estimate when the event really happened. This assumes the device clock’s error did not change between the event and the send.</p>
+
+<div class="example illustrative" data-title="A phone clock one hour slow">
+<p><strong>Problem.</strong> A phone’s clock runs one hour behind the server’s clock. A user taps a button at true time 15:00:00, but the phone records 14:00:00.</p>
+<p>The phone sends the event at its clock time 14:00:02. The server receives it at 15:00:03 on its own clock.</p>
+<p><strong>Applying the concept.</strong> Offset = 15:00:03 − 14:00:02 = 1 hour 1 second. Estimated true time = 14:00:00 + 1 hour 1 second = 15:00:01.</p>
+<p><strong>Expected output.</strong> The estimate, 15:00:01, is within one second of the true time, 15:00:00.</p>
+</div>
+
+<p>This problem is not unique to streams. Batch processing has the same time issues. They are just easier to notice in streaming, where time is always moving.</p>
+
+<h3 id="c-windowing" data-def="A window is a time interval that groups events so you can aggregate them, using tumbling, hopping, sliding, or session windows.">Types of windows</h3>
+<h4 class="q">What is a window used for?</h4>
+<p>Once you know how an event’s timestamp is set, you decide how to define windows. A window is a time period. Each window is used for aggregations, such as counting events or averaging values inside it.</p>
+<p>An aggregation combines many values into one, such as a count or an average.</p>
+<p>Four types of window are in common use. The figure shows all four on the same events.</p>
+
+<figure class="diagram" id="dg-ch12-3-windows">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Four window types over a ten-minute timeline with events e1 to e6. Tumbling: fixed two-minute windows with no overlap. Hopping: four-minute windows that advance every two minutes and overlap. Sliding: groups of events less than two minutes apart, so the windows follow the events. Session: windows that close after two minutes with no events.">
+  <text class="t-b" x="20" y="38">Events</text>
+  <circle class="f7" cx="177" cy="46" r="4"/><circle class="f7" cx="204" cy="46" r="4"/><circle class="f7" cx="231" cy="46" r="4"/>
+  <circle class="f7" cx="420" cy="46" r="4"/><circle class="f7" cx="447" cy="46" r="4"/><circle class="f7" cx="582" cy="46" r="4"/>
+  <text class="mid t-sm" x="177" y="34">e1</text><text class="mid t-sm" x="204" y="34">e2</text><text class="mid t-sm" x="231" y="34">e3</text>
+  <text class="mid t-sm" x="420" y="34">e4</text><text class="mid t-sm" x="447" y="34">e5</text><text class="mid t-sm" x="582" y="34">e6</text>
+
+  <text class="t-b" x="20" y="86">Tumbling</text><text class="t-sm t-mute" x="20" y="104">fixed, no overlap</text>
+  <rect class="b1" x="150" y="72" width="106" height="26" rx="5"/><text class="mid t-sm" x="203" y="89">0–2</text>
+  <rect class="b1" x="258" y="72" width="106" height="26" rx="5"/><text class="mid t-sm" x="311" y="89">2–4</text>
+  <rect class="b1" x="366" y="72" width="106" height="26" rx="5"/><text class="mid t-sm" x="419" y="89">4–6</text>
+  <rect class="b1" x="474" y="72" width="106" height="26" rx="5"/><text class="mid t-sm" x="527" y="89">6–8</text>
+  <rect class="b1" x="582" y="72" width="106" height="26" rx="5"/><text class="mid t-sm" x="635" y="89">8–10</text>
+
+  <text class="t-b" x="20" y="150">Hopping</text><text class="t-sm t-mute" x="20" y="168">4 min, every 2 min</text>
+  <rect class="b3" x="150" y="124" width="214" height="24" rx="5"/><text class="mid t-sm" x="257" y="140">0–4 min</text>
+  <rect class="b3" x="366" y="124" width="214" height="24" rx="5"/><text class="mid t-sm" x="473" y="140">4–8 min</text>
+  <rect class="b4" x="258" y="156" width="214" height="24" rx="5"/><text class="mid t-sm" x="365" y="172">2–6 min</text>
+  <rect class="b4" x="474" y="156" width="214" height="24" rx="5"/><text class="mid t-sm" x="581" y="172">6–10 min</text>
+
+  <text class="t-b" x="20" y="218">Sliding</text><text class="t-sm t-mute" x="20" y="236">less than 2 min apart</text>
+  <rect class="b2" x="167" y="200" width="74" height="24" rx="5"/><text class="mid t-sm" x="204" y="216">e1–e3</text>
+  <rect class="b2" x="408" y="200" width="51" height="24" rx="5"/><text class="mid t-sm" x="433.5" y="216">e4, e5</text>
+  <rect class="b2" x="570" y="200" width="24" height="24" rx="5"/><text class="mid t-sm" x="582" y="216">e6</text>
+
+  <text class="t-b" x="20" y="274">Session</text><text class="t-sm t-mute" x="20" y="292">closes after 2 min idle</text>
+  <rect class="b6" x="177" y="256" width="162" height="24" rx="5"/><text class="mid t-sm" x="258" y="272">session 1</text>
+  <rect class="b6" x="420" y="256" width="135" height="24" rx="5"/><text class="mid t-sm" x="487.5" y="272">session 2</text>
+  <rect class="b6" x="582" y="256" width="108" height="24" rx="5"/><text class="mid t-sm" x="636" y="272">session 3</text>
+
+  <path class="ln" d="M150 306 H690"/>
+  <text class="mid t-sm" x="150" y="324">0</text><text class="mid t-sm" x="258" y="324">2</text><text class="mid t-sm" x="366" y="324">4</text>
+  <text class="mid t-sm" x="474" y="324">6</text><text class="mid t-sm" x="582" y="324">8</text><text class="mid t-sm" x="690" y="324">10 min</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Four window types on the same events.</b> Tumbling windows are two minutes long, have fixed start and end times, and put each event in exactly one window. Hopping windows are four minutes long and move every two, so they overlap. Sliding windows follow the events. Session windows end after two minutes with no new event.</figcaption>
+</figure>
+
+<h4 class="q" data-step="how">How does each window type work?</h4>
+<ul class="points">
+<li><b>Tumbling window</b>Fixed length. Every event belongs to exactly one window. A one-minute window puts 10:03:00 to 10:03:59 in one window, and 10:04:00 to 10:04:59 in the next. To find the window, round each timestamp down to the nearest minute.</li>
+<li><b>Hopping window</b>Fixed length, but neighboring windows overlap. The overlap smooths the results. The hop size is how far the window moves each time. A five-minute window with a one-minute hop covers 10:03:00 to 10:07:59. The next covers 10:04:00 to 10:08:59. You can build it from one-minute tumbling windows.</li>
+<li><b>Sliding window</b>Holds all events that are within a set interval of each other. A five-minute sliding window covers events at 10:03:39 and 10:08:12, because they are less than five minutes apart. Fixed-edge windows would not group them together. To build it, keep a buffer of events sorted by time. Remove old events when they expire.</li>
+<li><b>Session window</b>Has no fixed length. It groups a user’s events that happen close together. It ends when the user is inactive for a while, such as 30 minutes. Sessionization (grouping events into sessions) is a common need in website analytics.</li>
+</ul>
+
+<div class="block how">
+<p><strong>State costs.</strong> Window operations usually keep temporary state. State is the data a processor must remember between events. Sometimes the state has a fixed size.</p>
+<p>A counting operation needs only one counter, whatever the window size. For example, a one-hour window on 10,000 events per second must hold about 36 million events (10,000 × 3,600 seconds) if it keeps every event.</p>
+<p>Sliding windows and stream joins must buffer events until the window finishes. Large windows or fast streams can therefore need a lot of state. Make sure the machines have enough capacity to hold it, in memory or on disk.</p>
+</div>
+
+<div class="example illustrative" data-title="Session-based shopping analytics">
+<p><strong>Problem.</strong> ShopNow wants to know how many products a shopper views before buying. It also wants to know how often shoppers leave without buying.</p>
+<p><strong>Applying the concept.</strong> The stream job groups <code>page_viewed</code> and <code>purchase</code> events by user, into session windows with a 30-minute gap. A session closes after 30 minutes with no events.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-text">user 4411  10:00  page_viewed  SKU-220
+user 4411  10:04  page_viewed  SKU-310
+user 4411  10:19  purchase     order 7731
+user 4411  11:50  page_viewed  SKU-905</code></pre></div>
+<div><b>Output</b><pre><code class="lang-text">session A  10:00-10:19  views=2  converted=true
+session B  11:50-(open) views=1  converted=false</code></pre></div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of event time?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Results follow when events really happened, not when they were processed.</li>
+<li>Reprocessing old events gives the same result each time.</li>
+<li>A slow processor does not distort the window results.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>You can never be sure that every event for a window has arrived.</li>
+<li>Late events need extra rules, such as drop or correct.</li>
+<li>Device clocks can be wrong, so timestamps may need correcting.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to event time?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Event time</td><td>Uses the time the event happened, from its timestamp.</td><td>Results must match the real timeline, or old data is rerun.</td></tr>
+<tr><td>Processing time</td><td>Uses the processor’s own clock.</td><td>The delay before processing is negligible.</td></tr>
+<tr><td>Server receive time</td><td>Uses the time the server got the event.</td><td>Device clocks cannot be trusted, and the user’s exact action time matters less.</td></tr>
+</tbody></table>
+<p>Choose event time when results must match when things really happened. Use the server’s receive time only when device clocks cannot be trusted.</p>
+
+<h2 id="stream-joins">Stream Joins</h2>
+<div class="tldr"><p>A stream join combines events from two inputs that share a key. It is harder than a batch join, because new events can arrive at any time.</p></div>
+
+<h3 class="q" data-step="why">Why do we need joins on streams?</h3>
+<p>In Chapter 11, batch jobs joined datasets by key. A key is a shared value, such as a user ID.</p>
+<p>These joins are an important part of data pipelines (see Joins and Grouping in Chapter 11). A data pipeline is a chain of steps that moves and changes data.</p>
+<p>Stream processing extends pipelines to work on unbounded datasets (datasets with no end). So streams need the same kinds of joins.</p>
+<p id="c-stream-join" data-def="A stream join combines events from two inputs that share a key, and it keeps state from one input to look up when the other input sends an event.">Joins on streams are harder than joins in batch jobs. New events can appear at any time. There are three types of join: stream–stream, stream–table, and table–table.</p>
+
+<h4 class="q" data-step="what">What are the three kinds of stream join?</h4>
+<p>In this section, a <strong>table</strong> means the latest state of some data. A <strong>changelog</strong> is the list of changes that builds that table.</p>
+<table>
+<thead><tr><th>Join type</th><th>Inputs</th><th>What the processor keeps</th><th>Typical use</th></tr></thead>
+<tbody>
+<tr><td>Stream–stream (window join)</td><td>Two event streams</td><td>Events from both sides, within a time window</td><td>Click-through rate from search and click events</td></tr>
+<tr><td>Stream–table (enrichment)</td><td>Activity events and a table changelog</td><td>A local copy of the table</td><td>Adding a user profile to each event</td></tr>
+<tr><td>Table–table (materialized join)</td><td>Two table changelogs</td><td>The latest state of both tables</td><td>A timeline cache for each user</td></tr>
+</tbody>
+</table>
+
+<figure class="diagram arch" id="dg-ch12-3-joins">
+<svg class="dg" viewBox="0 0 720 272" role="img" aria-label="Architecture: three kinds of stream join side by side. Stream–stream: two event streams feed a joined output. Stream–table: an activity stream and a profile changelog feed an enriched stream. Table–table: posts and follows changelogs feed a timeline view.">
+  <rect class="b0" x="10" y="8" width="220" height="256" rx="12"/>
+  <text class="mid t-b" x="120" y="30">Stream–stream</text>
+  <text class="mid t-sm" x="120" y="46">window join</text>
+  <rect class="b1" x="20" y="64" width="96" height="76" rx="8"/><use href="#ic-search" class="ic i1" x="52" y="70" width="32" height="32"/><text class="mid t-sm" x="68" y="118">Search</text><text class="mid t-sm" x="68" y="132">events</text>
+  <rect class="b1" x="124" y="64" width="96" height="76" rx="8"/><use href="#ic-event" class="ic i1" x="156" y="70" width="32" height="32"/><text class="mid t-sm" x="172" y="118">Click</text><text class="mid t-sm" x="172" y="132">events</text>
+  <path class="ln arr" d="M68 140 L 100 170"/><path class="ln arr" d="M172 140 L 140 170"/>
+  <rect class="b4" x="20" y="172" width="200" height="44" rx="8"/><use href="#ic-chart" class="ic i4" x="28" y="180" width="28" height="28"/><text class="mid t-sm" x="138" y="198">Click-through pairs</text>
+  <text class="mid t-sm t-mute" x="120" y="234">matched on session ID</text>
+  <text class="mid t-sm t-mute" x="120" y="250">within a time window</text>
+
+  <rect class="b0" x="250" y="8" width="220" height="256" rx="12"/>
+  <text class="mid t-b" x="360" y="30">Stream–table</text>
+  <text class="mid t-sm" x="360" y="46">enrichment</text>
+  <rect class="b1" x="260" y="64" width="96" height="76" rx="8"/><use href="#ic-stream" class="ic i1" x="292" y="70" width="32" height="32"/><text class="mid t-sm" x="308" y="118">Activity</text><text class="mid t-sm" x="308" y="132">events</text>
+  <rect class="b3" x="364" y="64" width="96" height="76" rx="8"/><use href="#ic-table" class="ic i3" x="396" y="70" width="32" height="32"/><text class="mid t-sm" x="412" y="118">Profile</text><text class="mid t-sm" x="412" y="132">table</text>
+  <path class="ln arr" d="M308 140 L 340 170"/><path class="ln arr" d="M412 140 L 380 170"/>
+  <rect class="b4" x="260" y="172" width="200" height="44" rx="8"/><use href="#ic-event" class="ic i4" x="268" y="180" width="28" height="28"/><text class="mid t-sm" x="378" y="198">Enriched events</text>
+  <text class="mid t-sm t-mute" x="360" y="234">table side: current state</text>
+  <text class="mid t-sm t-mute" x="360" y="250">stream side: one lookup each</text>
+
+  <rect class="b0" x="490" y="8" width="220" height="256" rx="12"/>
+  <text class="mid t-b" x="600" y="30">Table–table</text>
+  <text class="mid t-sm" x="600" y="46">materialized join</text>
+  <rect class="b3" x="500" y="64" width="96" height="76" rx="8"/><use href="#ic-table" class="ic i3" x="532" y="70" width="32" height="32"/><text class="mid t-sm" x="548" y="118">Posts</text><text class="mid t-sm" x="548" y="132">changelog</text>
+  <rect class="b3" x="604" y="64" width="96" height="76" rx="8"/><use href="#ic-users" class="ic i3" x="636" y="70" width="32" height="32"/><text class="mid t-sm" x="652" y="118">Follows</text><text class="mid t-sm" x="652" y="132">changelog</text>
+  <path class="ln arr" d="M548 140 L 580 170"/><path class="ln arr" d="M652 140 L 620 170"/>
+  <rect class="b4" x="500" y="172" width="200" height="44" rx="8"/><use href="#ic-cache" class="ic i4" x="508" y="180" width="28" height="28"/><text class="mid t-sm" x="618" y="198">Timeline cache</text>
+  <text class="mid t-sm t-mute" x="600" y="234">each change joins the</text>
+  <text class="mid t-sm t-mute" x="600" y="250">other side’s current state</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three kinds of stream join.</b> In each case the join keeps state from one input and looks it up when the other input produces an event. In the stream–stream join, both sides are event streams matched within a time window. In the other two, one side is a changelog that stands for a table.</figcaption>
+<div class="legend"><span><i class="l1"></i>Event stream</span><span><i class="l3"></i>Changelog (table)</span><span><i class="l4"></i>Derived result</span></div>
+</figure>
+
+<h3 id="stream-stream-join">Stream–stream join (window join)</h3>
+<h4 class="q" data-step="problem">What problem does a window join solve?</h4>
+<p>Suppose your website has a search feature. You want to detect recent trends in searched-for URLs. Each search logs an event with the query and the results.</p>
+<p>Each click on a result logs another event. The click-through rate is how often a search result gets clicked.</p>
+<p>To find the click-through rate for each URL, you must bring the search and click events together. They share a session ID (a code for one user visit). Advertising systems need similar analyses.</p>
+
+<div class="example book" data-title="Search and click events">
+<p>The click may never come if the user gives up on the search. When it does come, the gap can vary widely.</p>
+<p>It might be a few seconds. It could also be days or weeks, if the user comes back to the tab later.</p>
+<p>Network delays can even make the click arrive before the search. So you choose a window for the join. For example, you may join a click with a search if they happen at most one hour apart.</p>
+<p>Putting the search details inside the click event is not the same as joining. That would show only searches that got a click, and miss searches with no click. To measure search quality, you need both kinds of event.</p>
+</div>
+
+<h4 class="q" data-step="how">How does the processor do the join?</h4>
+<div class="block how">
+<p>The processor keeps state. For example, it keeps all events from the last hour.</p>
+<p>It stores them in indexes by session ID (an index is a lookup table). When a search or click arrives, it goes into the matching index. Then the processor checks the other index for the same session ID.</p>
+<ol class="steps">
+<li>A search event arrives. Add it to the search index under its session ID.</li>
+<li>Check the click index for the same session ID. If a click is already there, send a joined event that says which result was clicked.</li>
+<li>When a click arrives, do the same check against the search index.</li>
+<li>If a search event leaves the window with no matching click, send an event that says which results were not clicked.</li>
+</ol>
+</div>
+
+<p>The two inputs can even be the same stream. This is called a <strong>self join</strong>. For example, it can match two actions by the same user that happen within 30 minutes of each other.</p>
+
+<figure class="diagram" id="dg-ch12-3-window-join">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two timelines from 10:00 to 11:30. Search A gets a click at 10:20, so the processor emits a joined result. Search B gets no click. When its one-hour window expires at 11:30, the processor emits a not-clicked result.">
+  <text class="t-b" x="60" y="58">Search A, with a click</text>
+  <rect class="b0" x="60" y="68" width="280" height="32" rx="6"/>
+  <circle class="b1" cx="60" cy="84" r="9"/>
+  <circle class="b3" cx="153" cy="84" r="9"/>
+  <text class="t-sm" x="60" y="120">search 10:00</text>
+  <text class="t-sm" x="153" y="120">click 10:20</text>
+  <rect class="b2" x="520" y="68" width="180" height="32" rx="8"/>
+  <text class="mid t-sm" x="610" y="88">joined with the click</text>
+
+  <text class="t-b" x="60" y="158">Search B, no click</text>
+  <rect class="b0" x="200" y="168" width="280" height="32" rx="6"/>
+  <circle class="b1" cx="200" cy="184" r="9"/>
+  <circle class="b7" cx="480" cy="184" r="9"/>
+  <text class="t-sm" x="200" y="220">search 10:30</text>
+  <text class="end t-sm" x="480" y="220">window ends 11:30</text>
+  <rect class="b7" x="520" y="168" width="180" height="32" rx="8"/>
+  <text class="mid t-sm" x="610" y="188">emit: not clicked</text>
+
+  <path class="ln" d="M60 250 H 480"/>
+  <path class="ln" d="M60 244 V 256"/><path class="ln" d="M200 244 V 256"/><path class="ln" d="M340 244 V 256"/><path class="ln" d="M480 244 V 256"/>
+  <text class="mid t-sm" x="60" y="274">10:00</text><text class="mid t-sm" x="200" y="274">10:30</text>
+  <text class="mid t-sm" x="340" y="274">11:00</text><text class="mid t-sm" x="480" y="274">11:30</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A one-hour join window.</b> Search A gets its click 20 minutes later, so the join sends a match. Search B gets no click, so when its window expires the processor sends a not-clicked result.</figcaption>
+<div class="legend"><span><i class="l1"></i>Search event</span><span><i class="l3"></i>Click event</span><span><i class="l2"></i>Joined result</span><span><i class="l7"></i>Expired, no click</span></div>
+</figure>
+
+<h3 id="stream-table-join">Stream–table join (stream enrichment)</h3>
+<h4 class="q" data-step="what">What is enrichment?</h4>
+<p>Chapter 11 showed a batch job joining user activity events with a database of user profiles (Figure 11-2). Activity events can also be treated as a stream. You can run the same join all the time in a stream processor.</p>
+<p>The output is a stream of activity events. Each user ID gets extra profile information added. This is called <strong>enriching</strong> the events with data from the database.</p>
+
+<h4 class="q" data-step="problem">Why not query the database for each event?</h4>
+<p>The processor could look up each event’s user ID in a remote database. But a remote query for every event is slow. As Chapter 11 explained, it also risks overloading the database (sending it too many requests).</p>
+<p>A better option is to load a copy of the database into the stream processor. Then it can look up data locally. There is no network round trip (no trip across the network and back).</p>
+<p>This is called a <strong>hash join</strong>. The local copy can be an in-memory hash table (a fast lookup structure in RAM) if it is small enough. Otherwise it can be an index on local disk.</p>
+
+<figure class="diagram html-dg" id="dg-ch12-3-enrich">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-event"/></svg>Activity event<small>user ID 4411</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Look up the user ID<small>in the local copy</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-table"/></svg>Add profile fields<small>from the copy</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-stream"/></svg>Enriched event<small>sent downstream</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Enrichment, one event at a time.</b> The lookup happens on the processor itself, in memory or on local disk. So no network call is needed for each event.</figcaption>
+</figure>
+
+<h4 class="q" data-step="how">How does the local copy stay up to date?</h4>
+<p>A batch job uses a snapshot (a copy taken at one moment) of the database as input. A stream processor runs for a long time, and the data changes. So its local copy must be kept up to date.</p>
+<p>Change data capture (CDC) solves this. CDC turns each change in a database into an event. The processor subscribes to this changelog of the profile database, as well as to the activity stream.</p>
+<p>When a profile is created or changed, the processor updates its local copy. The result is a join between two streams: activity events and profile updates.</p>
+<p>A stream–table join is very similar to a stream–stream join. The biggest difference is the table changelog.</p>
+<p>On the table side, the window reaches back to the “beginning of time.” Newer versions of a record replace older ones. On the stream side, the join might not keep a window at all.</p>
+
+<div class="example illustrative" data-title="Enriching ShopNow order lines">
+<p><strong>Problem.</strong> The analytics team wants each <code>order_line</code> event to carry the product’s category and current list price. It does not want to query the product service for every line.</p>
+<p><strong>Applying the concept.</strong> A CDC stream of the <code>products</code> table keeps a local table in the stream job, keyed by SKU (product code). Each order line looks up its SKU in that table and sends an enriched event.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-json">{"order_id":7731,"sku":"SKU-220","qty":2}</code></pre></div>
+<div><b>Output</b><pre><code class="lang-json">{"order_id":7731,"sku":"SKU-220","qty":2,
+ "category":"headphones","list_price":19.99}</code></pre></div></div>
+<p>When the product’s price changes, the CDC stream updates the local table. Later order lines get the new price. Earlier events keep the price that was current when they were processed, which is what analytics usually wants.</p>
+</div>
+
+<h3 id="table-table-join">Table–table join (materialized view maintenance)</h3>
+<h4 class="q" data-step="why">Why keep a timeline cache?</h4>
+<p>Consider the social network home timeline from Chapter 2. A home timeline shows posts from the people a user follows. To build it, the system would visit each followed person, find their recent posts, and merge them.</p>
+<p>That is too expensive to do every time someone reads a timeline.</p>
+<p>Instead, the system keeps a <strong>timeline cache</strong>. A cache is a fast copy of data.</p>
+<p>A timeline cache is a per-user inbox that receives each post as it is sent. Reading the timeline is then one lookup.</p>
+
+<figure class="diagram arch" id="dg-arch-ch12-3-timeline">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Architecture: posts and follows changelogs feed one stream processor, which writes each change to the timeline cache. Reading a timeline is one lookup.">
+  <rect class="zone" x="20" y="20" width="680" height="92" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">INPUTS</text>
+  <rect class="b6" x="60" y="52" width="250" height="52" rx="10"/><use href="#ic-message" class="ic i6" x="72" y="62" width="32" height="32"/><text class="mid t-b" x="207" y="74">Posts changelog</text><text class="mid t-sm t-mute" x="207" y="92">sends and deletes</text>
+  <rect class="b6" x="410" y="52" width="250" height="52" rx="10"/><use href="#ic-users" class="ic i6" x="422" y="62" width="32" height="32"/><text class="mid t-b" x="557" y="74">Follows changelog</text><text class="mid t-sm t-mute" x="557" y="92">follow and unfollow</text>
+  <rect class="zone" x="20" y="150" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="172">PROCESSOR</text>
+  <rect class="b4" x="200" y="184" width="320" height="60" rx="10"/><use href="#ic-gear" class="ic i4" x="212" y="198" width="32" height="32"/><text class="mid t-b" x="382" y="208">Stream processor</text><text class="mid t-sm t-mute" x="382" y="230">keeps each user’s followers</text>
+  <path class="ln6 arr6" d="M185 104 V 138 H 260 V 182"/>
+  <path class="ln6 arr6" d="M535 104 V 138 H 460 V 182"/>
+  <text class="mid t-sm" x="222" y="132">changes</text>
+  <text class="mid t-sm" x="498" y="132">follows</text>
+  <rect class="zone" x="20" y="290" width="680" height="80" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="312">RESULT</text>
+  <path class="ln4 arr4" d="M360 244 V 304"/>
+  <text class="t-sm" x="372" y="280">writes each change to inboxes</text>
+  <rect class="b2" x="150" y="306" width="280" height="52" rx="10"/><use href="#ic-cache" class="ic i2" x="162" y="316" width="32" height="32"/><text class="mid t-b" x="312" y="328">Timeline cache</text><text class="mid t-sm t-mute" x="312" y="346">one inbox per user</text>
+  <text class="end t-sm t-mute" x="684" y="336">reading a timeline is one lookup</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Keeping timelines up to date.</b> Two changelogs feed one stream processor. The processor uses its follower list to find which inboxes each change affects. It then writes the change to the timeline cache, so reading a timeline is one lookup.</figcaption>
+<div class="legend"><span><i class="l6"></i>Changelog (events)</span><span><i class="l4"></i>Processor</span><span><i class="l2"></i>Timeline cache</span></div>
+</figure>
+
+<h4 class="q" data-step="how">Which events must update the cache?</h4>
+<table>
+<thead><tr><th>Event</th><th>What happens to the timelines</th></tr></thead>
+<tbody>
+<tr><td>User u sends a new post</td><td>It is added to the timeline of every user who follows u.</td></tr>
+<tr><td>A user deletes a post or their account</td><td>The post is removed from all timelines.</td></tr>
+<tr><td>User u1 starts following user u2</td><td>Recent posts by u2 are added to u1’s timeline.</td></tr>
+<tr><td>User u1 unfollows user u2</td><td>Posts by u2 are removed from u1’s timeline.</td></tr>
+</tbody>
+</table>
+<p>To keep the cache up to date, the stream processor needs two streams. One carries posts (new posts and deletes).</p>
+<p>The other carries follows (follow and unfollow events). The processor also keeps a database of each user’s followers. That tells it which timelines to update.</p>
+
+<div class="example illustrative" data-title="Alice follows Bob and Carol">
+<p><strong>Problem.</strong> Alice follows Bob and Carol. Her timeline must update when Bob posts, and when she unfollows Carol.</p>
+<p><strong>Applying the concept.</strong> The processor writes each change to Alice’s cache row. A new post from Bob is added to the top.</p>
+<p>An unfollow removes Carol’s posts from the row.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-text">timeline[alice] before: [877 by Carol]
+bob posts 881          -&gt; add 881 to alice
+alice unfollows carol  -&gt; remove 877 from alice</code></pre></div>
+<div><b>Output</b><pre><code class="lang-text">timeline[alice] after bob posts: [881, 877]
+timeline[alice] after unfollow:  [881]</code></pre></div></div>
+</div>
+
+<h4 class="q">How does this match a SQL join?</h4>
+<p>The processor keeps a materialized view of a query. The query joins two tables, posts and follows.</p>
+<p>A join combines rows from two tables that match on a shared field. The query looks like this:</p>
+<pre><code class="lang-sql">SELECT follows.follower_id AS timeline_id,
+  array_agg(posts.* ORDER BY posts.timestamp DESC)
+FROM posts
+JOIN follows ON follows.followee_id = posts.sender_id
+GROUP BY follows.follower_id
+</code></pre>
+<p>The join of the two streams matches the join of the two tables in this query. The timelines are in effect a cache of the query result. The cache updates every time the tables change.</p>
+
+<h4 class="q">What does the product rule mean here?</h4>
+<p>If you treat a stream as the changes to a table (called the derivative, written with a dash), something interesting happens. Figure 12-7 shows this idea. A join is like the product of two tables, u·v.</p>
+<p>The changes to the joined result follow the product rule, a rule from calculus: (u·v)′ = u′v + uv′.</p>
+<p>In plain words, any change to posts is joined with the current followers. Any change to follows is joined with the current posts.</p>
+
+<h3 id="time-dependence-of-joins">Time dependence of joins</h3>
+<h4 class="q">What do the three join types have in common?</h4>
+<p>All three need the processor to keep state, which is the data it remembers between events. That state is built from one join input. It can be search and click events, user profiles, or a follower list.</p>
+<p>The processor looks up this state when a record arrives from the other input.</p>
+
+<h4 class="q" data-step="problem">Does the order of events matter?</h4>
+<p>Yes. The order of events changes the state. It matters whether you follow a user and then unfollow, or unfollow first and then follow.</p>
+<p>In a sharded event log like Kafka, events keep their order inside one shard (a part of the log, also called a partition). But there is usually no order promise across different streams or shards.</p>
+
+<h4 class="q">Which version of a profile should a join use?</h4>
+<p>If events on different streams happen at about the same time, which one is processed first? In the stream–table example, suppose a user updates their profile. Which activity events join the old profile, and which join the new one?</p>
+<p>Put another way: the state changes over time. So which point in time should the join use?</p>
+
+<div class="example book" data-title="Tax rates on invoices">
+<p>Time dependence is everywhere. If you sell things, you apply a tax rate to each invoice (bill). The rate depends on the country or state, the type of product, and the date of sale, because tax rates change from time to time.</p>
+<p>When you join sales with a table of tax rates, you usually want the rate in effect at the time of the sale. That may differ from the current rate, especially when you reprocess historical data (run the job again on past events).</p>
+</div>
+
+<figure class="diagram" id="dg-ch12-3-time-dependence">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Three rows. Order 1: the rate change is processed first, so the sale joins the new rate. Order 2: the sale is processed first, so it joins the old rate. Fix: each rate gets a version ID, and each sale stores that ID, so every rerun gives the same result.">
+  <text class="t-b" x="20" y="64">Order 1</text>
+  <text class="t-sm t-mute" x="20" y="82">rate change first</text>
+  <rect class="b3" x="170" y="46" width="150" height="48" rx="10"/><text class="mid t-b" x="245" y="75">Rate change</text>
+  <path class="ln arr" d="M320 70 H 350"/>
+  <rect class="b1" x="354" y="46" width="150" height="48" rx="10"/><text class="mid t-b" x="429" y="75">Sale joins</text>
+  <path class="ln arr" d="M504 70 H 534"/>
+  <rect class="b4" x="538" y="46" width="162" height="48" rx="10"/><text class="mid t-b" x="619" y="75">Uses new rate</text>
+
+  <text class="t-b" x="20" y="144">Order 2</text>
+  <text class="t-sm t-mute" x="20" y="162">sale first</text>
+  <rect class="b1" x="170" y="126" width="150" height="48" rx="10"/><text class="mid t-b" x="245" y="155">Sale joins</text>
+  <path class="ln arr" d="M320 150 H 350"/>
+  <rect class="b3" x="354" y="126" width="150" height="48" rx="10"/><text class="mid t-b" x="429" y="155">Rate change</text>
+  <path class="ln arr" d="M504 150 H 534"/>
+  <rect class="b4" x="538" y="126" width="162" height="48" rx="10"/><text class="mid t-b" x="619" y="155">Uses old rate</text>
+
+  <text class="t-b" x="20" y="224">Fix</text>
+  <text class="t-sm t-mute" x="20" y="242">version IDs</text>
+  <rect class="b2" x="150" y="200" width="160" height="48" rx="10"/><text class="mid t-b" x="230" y="222">Version each rate</text><text class="mid t-sm" x="230" y="240">new ID per change</text>
+  <path class="ln arr" d="M310 224 H 340"/>
+  <rect class="b2" x="340" y="200" width="160" height="48" rx="10"/><text class="mid t-b" x="420" y="222">Sale stores ID</text><text class="mid t-sm" x="420" y="240">rate used at sale</text>
+  <path class="ln arr" d="M500 224 H 530"/>
+  <rect class="b2" x="530" y="200" width="160" height="48" rx="10"/><text class="mid t-b" x="610" y="222">Same result</text><text class="mid t-sm" x="610" y="240">on every rerun</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same events, different order.</b> If the rate change is processed first, the sale uses the new rate. If the sale comes first, it uses the old rate. Giving each rate version an ID makes every rerun give the same result.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sale</span><span><i class="l3"></i>Rate change</span><span><i class="l4"></i>Join result</span><span><i class="l2"></i>Deterministic</span></div>
+</figure>
+
+<h4 class="q" data-step="problem">Why does the order make a join nondeterministic?</h4>
+<p>If the order across streams is not fixed, the join becomes nondeterministic, which means the result can change between runs. You cannot always rerun the same job on the same input and get the same result. The events may mix together in a different order the next time.</p>
+
+<h4 class="q" data-step="solution">How do data warehouses avoid this?</h4>
+<p>In data warehouses, this problem is called a slowly changing dimension (SCD). That is data, such as a tax rate, that changes now and then. It is often handled with a unique ID for each version of the record.</p>
+<p>Each time the tax rate changes, it gets a new ID. Each invoice records the ID of the rate in effect at the time of sale.</p>
+<p>This makes the join deterministic. The cost is that log compaction (removing old versions) is no longer possible, because every version must be kept.</p>
+<p>The other option is to denormalize the data (copy the needed values into each record). You can put the tax rate directly into every sale event.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of stream joins?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A join result appears as soon as the matching event arrives.</li>
+<li>A local copy of a table avoids a network call for each event.</li>
+<li>A time window limits how long the join keeps events.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The processor must keep a copy of one input in memory or on disk.</li>
+<li>Events on different streams have no fixed order, so results can change between runs.</li>
+<li>An event may join the old profile or the new one, depending on processing order.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to stream joins?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Stream join with local state</td><td>The processor keeps one input and looks up the other.</td><td>Results must come in real time, and the state fits on the processor.</td></tr>
+<tr><td>Remote query per event</td><td>Each event asks a database for its data.</td><td>There are few events, and the database can take the extra load.</td></tr>
+<tr><td>Denormalized event</td><td>Copy the needed values, such as a tax rate, into each event.</td><td>The copied data is small, and reruns must give the same result.</td></tr>
+<tr><td>Batch join</td><td>Run the join over a fixed snapshot of the data.</td><td>Results can wait, and you can rerun the job on a snapshot.</td></tr>
+</tbody></table>
+<p>Keep a local copy when results must be live and the processor can store the table. A batch join is simpler when results can wait.</p>
+
+<h2 id="fault-tolerance">Fault Tolerance</h2>
+<div class="tldr"><p>A stream processor must count each event once in the output, even when tasks fail. A stream never ends, so it cannot wait for a finished result. Instead, it uses microbatches or checkpoints.</p></div>
+
+<h3 class="q">How do batch jobs tolerate faults?</h3>
+<p>Batch frameworks tolerate faults fairly easily. To tolerate a fault means to keep giving correct results after something fails.</p>
+<p>If a task fails, it can start again on another machine. The output of the failed run is thrown away.</p>
+<p>This retry is safe for three reasons. Input files are immutable, which means they never change. Each task writes its output to a separate file.</p>
+<p>Output also becomes visible only when a task completes successfully.</p>
+
+<div class="example illustrative" data-title="A batch job with four tasks">
+<p>A batch job has four tasks. Task 3 fails halfway through and leaves a partial file. The job starts task 3 again on another machine.</p>
+<p>The partial file is discarded. Only the complete output of the new run is used.</p>
+</div>
+
+<figure class="diagram html-dg" id="dg-ch12-3-batch-retry">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-crash"/></svg>Task fails<small>partial output is not shown</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-file"/></svg>Discard its output<small>separate file, never visible</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-server"/></svg>Restart elsewhere<small>input files are immutable</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-check"/></svg>Output appears once<small>only on success</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Batch retry.</b> A failed task leaves no visible output behind. Its retry on another machine produces the only output that anyone sees.</figcaption>
+</figure>
+
+<h3 class="q" data-step="what">What is exactly-once semantics?</h3>
+<p>The output of a batch job looks as if nothing went wrong, even when some tasks failed. Every input record looks processed exactly once. No record is skipped, and none looks processed twice.</p>
+<p>Restarting tasks can process some records more than once. But the visible output shows each record processed once.</p>
+<p>This principle is called <strong>exactly-once semantics</strong>. A more accurate name would be <em>effectively-once</em>, because a record may run more than once inside the job. Only the visible result counts once.</p>
+
+<div class="example illustrative" data-title="Counting three orders with a retry">
+<p>A job counts three orders. The task handles order 2, then fails before it saves its result. The retry handles order 2 again.</p>
+<p>The saved output shows 3 orders, each counted once. Order 2 ran twice inside the job, but only one result was kept.</p>
+</div>
+
+<h3 class="q" data-step="why">Why is this harder for streams?</h3>
+<p>The same concern applies to stream processing, but it is harder to handle.</p>
+<p>A batch task can finish, and only then is its output shown. A stream is endless, so it never finishes. So you cannot wait for the end to show any output.</p>
+
+<h3 id="c-microbatching" data-def="Microbatching cuts a stream into small blocks that are processed like miniature batch jobs, while checkpointing saves snapshots of operator state so a crashed operator can restart from the last one.">Microbatching and checkpointing</h3>
+<h4 class="q" data-step="solution">What is microbatching?</h4>
+<p>One solution is to cut the stream into small blocks. Each block is handled like a miniature batch job. This is <strong>microbatching</strong>, which Spark Streaming uses.</p>
+<p>The batch size is usually about one second. This is a performance compromise, meaning a balance between two costs.</p>
+<p>Smaller batches add more scheduling and coordination work (overhead). Larger batches mean a longer delay before results appear.</p>
+<p>Microbatching also gives a tumbling window that is as long as one batch. That window uses processing time, not event timestamps. Jobs that need larger windows must carry state from one microbatch to the next (keep the data between batches).</p>
+
+<div class="example illustrative" data-title="One-second microbatches">
+<p><strong>Problem.</strong> A stream job gets about 1,000 events per second. It must count them without waiting for the stream to end.</p>
+<p><strong>Applying the concept.</strong> The job cuts the stream into one-second batches.</p>
+<p>Each batch is counted like a small batch job, which writes its count. If a crash happens during batch 5, only batch 5 runs again.</p>
+</div>
+
+<figure class="diagram" id="dg-ch12-3-microbatch">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Two lanes. Microbatching cuts the stream into one-second batches, and a crash during batch 5 reprocesses that batch. Checkpointing takes barriers in a continuous stream at checkpoints 1 and 2. After a crash, the operator restarts from checkpoint 2 and discards output produced after it.">
+  <text class="t-b" x="20" y="60">Microbatching</text>
+  <text class="t-sm t-mute" x="20" y="78">about 1 s each</text>
+  <rect class="b1" x="150" y="46" width="60" height="34" rx="6"/><text class="mid t-sm" x="180" y="67">batch 1</text>
+  <rect class="b1" x="220" y="46" width="60" height="34" rx="6"/><text class="mid t-sm" x="250" y="67">batch 2</text>
+  <rect class="b1" x="290" y="46" width="60" height="34" rx="6"/><text class="mid t-sm" x="320" y="67">batch 3</text>
+  <rect class="b1" x="360" y="46" width="60" height="34" rx="6"/><text class="mid t-sm" x="390" y="67">batch 4</text>
+  <rect class="b1" x="430" y="46" width="60" height="34" rx="6"/><text class="mid t-sm" x="460" y="67">batch 5</text>
+
+  <text class="t-b" x="20" y="140">Checkpointing</text>
+  <text class="t-sm t-mute" x="20" y="158">barriers in the stream</text>
+  <rect class="b2" x="150" y="122" width="540" height="28" rx="6"/><text class="t-sm" x="170" y="141">continuous stream of events</text>
+  <path class="ln1 dash" d="M250 150 V 166"/><path class="ln1 dash" d="M370 150 V 166"/>
+  <text class="mid t-b" x="250" y="184">checkpoint 1</text>
+  <text class="mid t-b" x="370" y="184">checkpoint 2</text>
+
+  <path class="ln5 thick" d="M470 92 V 206"/>
+  <use href="#ic-crash" class="ic i5" x="480" y="96" width="28" height="28"/>
+  <text class="t-b t-c5" x="518" y="116">crash</text>
+  <path class="ln5 arr5" d="M466 214 H 374"/>
+  <text class="mid t-sm" x="420" y="236">restart from checkpoint 2; output after it is discarded</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Microbatches and checkpoints.</b> A microbatch processor reruns the batch that was running at the crash. A checkpointing processor restarts from the last checkpoint barrier and discards the output that followed it.</figcaption>
+</figure>
+
+<h4 class="q" data-step="how">How does checkpointing work?</h4>
+<p>Apache Flink uses a different method. It creates checkpoints of state now and then, on a rolling basis.</p>
+<p>A checkpoint is a saved snapshot of an operator’s state. Checkpoints are written to durable storage, which means storage that survives a crash.</p>
+<ol class="steps">
+<li>A barrier is a special marker that travels in the message stream. Each barrier starts a checkpoint.</li>
+<li>If a stream operator crashes, it restarts from its most recent checkpoint.</li>
+<li>It discards any output generated between that checkpoint and the crash.</li>
+</ol>
+<p>Barriers are like the edges between microbatches. But checkpoints do not force a fixed window size.</p>
+
+<figure class="diagram seq" id="dg-seq-ch12-3-checkpoint" data-seq-why="The order matters: checkpoints, then a crash, then a restart, then a repeated write.">
+<svg class="dg" viewBox="0 0 720 600" role="img" aria-label="Sequence: an operator takes checkpoints at barriers and writes an external output after checkpoint 2. It then crashes, restarts from checkpoint 2, and discards its internal output. The external write happens again.">
+  <rect class="b2" x="35" y="20" width="190" height="44" rx="10"/><use href="#ic-disk" class="ic i2" x="43" y="24" width="36" height="36"/><text class="mid t-b" x="152" y="39">Checkpoint store</text><text class="mid t-sm t-mute" x="152" y="56">durable storage</text>
+  <rect class="b4" x="265" y="20" width="190" height="44" rx="10"/><use href="#ic-gear" class="ic i4" x="273" y="24" width="36" height="36"/><text class="mid t-b" x="382" y="39">Operator</text><text class="mid t-sm t-mute" x="382" y="56">stream task</text>
+  <rect class="b0" x="495" y="20" width="190" height="44" rx="10"/><use href="#ic-database" class="ic i7" x="503" y="24" width="36" height="36"/><text class="mid t-b" x="612" y="39">Database</text><text class="mid t-sm t-mute" x="612" y="56">external system</text>
+  <path class="life" d="M130 64 V580"/><path class="life" d="M360 64 V580"/><path class="life" d="M590 64 V580"/>
+  <path class="ln6 arr6" d="M366 92 H392 V112 H368"/><text class="t-sm" x="402" y="106">barrier 1 arrives</text>
+  <path class="ln4 arr4" d="M352 150 H134"/><text class="mid t-sm" x="245" y="142">snapshot 1</text>
+  <path class="ln3 arr3" d="M368 200 H588"/><text class="mid t-sm" x="475" y="192">write output</text>
+  <path class="ln6 arr6" d="M366 232 H392 V252 H368"/><text class="t-sm" x="402" y="246">barrier 2 arrives</text>
+  <path class="ln4 arr4" d="M352 296 H134"/><text class="mid t-sm" x="245" y="288">snapshot 2</text>
+  <path class="ln3 arr3" d="M368 346 H588"/><text class="mid t-sm" x="475" y="338">write output</text>
+  <rect class="b5" x="280" y="372" width="160" height="32" rx="8"/><text class="mid t-b" x="360" y="393">Crash</text>
+  <path class="ln4 arr4" d="M352 440 H134"/><text class="mid t-sm" x="245" y="432">read checkpoint 2</text>
+  <rect class="b0" x="250" y="458" width="220" height="44" rx="8"/><text class="mid t-sm" x="360" y="476">discard internal output</text><text class="mid t-sm t-mute" x="360" y="494">external writes stay</text>
+  <path class="ln5 arr5" d="M368 540 H588"/><text class="mid t-sm" x="475" y="532">write output again</text>
+  <rect class="b5" x="250" y="556" width="220" height="30" rx="8"/><text class="mid t-sm" x="360" y="576">duplicate side effect</text>
+  <circle class="step" cx="34" cy="102" r="11"/><text class="step-t" x="34" y="106">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <circle class="step" cx="34" cy="242" r="11"/><text class="step-t" x="34" y="246">4</text>
+  <circle class="step" cx="34" cy="296" r="11"/><text class="step-t" x="34" y="300">5</text>
+  <circle class="step" cx="34" cy="346" r="11"/><text class="step-t" x="34" y="350">6</text>
+  <circle class="step" cx="34" cy="388" r="11"/><text class="step-t" x="34" y="392">7</text>
+  <circle class="step" cx="34" cy="440" r="11"/><text class="step-t" x="34" y="444">8</text>
+  <circle class="step" cx="34" cy="480" r="11"/><text class="step-t" x="34" y="484">9</text>
+  <circle class="step" cx="34" cy="540" r="11"/><text class="step-t" x="34" y="544">10</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Checkpoints, a crash, and a repeated write.</b> Time flows down. The operator restarts from checkpoint 2 and discards its internal output. The database write it made after checkpoint 2 cannot be discarded, so it happens again. The fix is an atomic commit (all or nothing) or an idempotent write.</figcaption>
+<div class="legend"><span><i class="l6"></i>Stream barrier</span><span><i class="l4"></i>Operator step</span><span><i class="l2"></i>Checkpoint store</span><span><i class="l3"></i>External write</span><span><i class="l5"></i>Failure or duplicate</span></div>
+</figure>
+
+<h4 class="q" data-step="problem">What still goes wrong with side effects?</h4>
+<p>Inside the framework, microbatching and checkpointing give the same exactly-once semantics as batch processing.</p>
+<p>However, once output leaves the stream processor, the framework cannot take it back. This happens when the processor writes to a database, publishes to an outside broker, or sends an email. A change made outside the processor is called a side effect.</p>
+<p>If a task restarts, the side effect can happen twice.</p>
+
+<div class="example illustrative" data-title="A shipping email sent twice">
+<p><strong>Problem.</strong> A stream job sends an email when an order ships.</p>
+<p><strong>Applying the concept.</strong> The job sends the email, then crashes before it saves its checkpoint. After the restart, it reads the same event again and sends the email again.</p>
+<p><strong>Expected output.</strong> The customer receives two shipping emails for one order.</p>
+</div>
+
+<div class="block warn"><p>Microbatching and checkpointing alone cannot stop duplicate side effects. Two fixes exist: an atomic commit (all-or-nothing save) that covers the side effect, or an idempotent write (a write that is safe to repeat).</p></div>
+
+<h3 id="atomic-commit-revisited">Atomic commit revisited</h3>
+<h4 class="q" data-step="solution">What must happen all together?</h4>
+<p>To look exactly-once after a fault, all outputs and side effects of an event must be saved together. They are saved only if processing succeeds. The book lists four kinds of output.</p>
+<ul class="points">
+<li><b>Messages</b>Messages sent to downstream operators (the next steps) or to external systems. This includes email and push notifications.</li>
+<li><b>Database writes</b>Records written to a database.</li>
+<li><b>Operator state</b>Changes to the processor’s own saved data, which is its state.</li>
+<li><b>Acknowledgments</b>Replies that say “I handled this input message.” In a log-based broker, moving the consumer offset forward is one of these. The offset is the consumer’s position in the log.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch12-3-atomic">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="One input event leads to four outputs: messages, database writes, operator state, and the offset moved. If processing succeeds, all four persist. If processing fails, none of them persist.">
+  <rect class="b1" x="260" y="16" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="360" y="46">One input event</text>
+  <path class="ln" d="M360 66 V 90"/>
+  <path class="ln" d="M111 90 H 609"/>
+  <path class="ln arr" d="M111 90 V 108"/>
+  <path class="ln arr" d="M277 90 V 108"/>
+  <path class="ln arr" d="M443 90 V 108"/>
+  <path class="ln arr" d="M609 90 V 108"/>
+
+  <rect class="b3" x="36" y="110" width="150" height="80" rx="10"/>
+  <use href="#ic-message" class="ic i3" x="97" y="116" width="28" height="28"/>
+  <text class="mid t-b" x="111" y="162">Messages sent</text>
+  <text class="mid t-sm" x="111" y="180">email, push, queues</text>
+  <rect class="b2" x="202" y="110" width="150" height="80" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="263" y="116" width="28" height="28"/>
+  <text class="mid t-b" x="277" y="162">Database writes</text>
+  <text class="mid t-sm" x="277" y="180">rows and records</text>
+  <rect class="b4" x="368" y="110" width="150" height="80" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="429" y="116" width="28" height="28"/>
+  <text class="mid t-b" x="443" y="162">Operator state</text>
+  <text class="mid t-sm" x="443" y="180">counters, windows</text>
+  <rect class="b7" x="534" y="110" width="150" height="80" rx="10"/>
+  <use href="#ic-log" class="ic i7" x="595" y="116" width="28" height="28"/>
+  <text class="mid t-b" x="609" y="162">Offset moved</text>
+  <text class="mid t-sm" x="609" y="180">consumer offset</text>
+
+  <text class="mid t-b" x="360" y="212">all or none</text>
+  <rect class="b2" x="36" y="220" width="300" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="48" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="208" y="244">Processing succeeds</text>
+  <text class="mid t-sm" x="208" y="264">all four outputs persist</text>
+  <rect class="b5" x="384" y="220" width="300" height="56" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="396" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="556" y="244">Processing fails</text>
+  <text class="mid t-sm" x="556" y="264">none of the outputs persist</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>All or nothing.</b> The four outputs of one event must be committed (saved) together. If the processing succeeds, all of them persist. If it fails, none of them do.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input event</span><span><i class="l3"></i>Outgoing messages</span><span><i class="l2"></i>Storage or success</span><span><i class="l4"></i>Operator state</span><span><i class="l5"></i>Failure</span><span><i class="l7"></i>Offset</span></div>
+</figure>
+
+<div class="example illustrative" data-title="All or nothing for one order event">
+<p><strong>Problem.</strong> A job reads an order event. It must save a database row, send a receipt email, update its state, and move its offset. Any of these steps may fail.</p>
+<p><strong>Applying the concept.</strong> The four outputs are committed in one atomic (all-or-nothing) step.</p>
+<p>If the job crashes before the commit, none of them are saved. The job then reads the same event again and does all four steps.</p>
+<div class="io"><div><b>Crash before commit</b><pre><code class="lang-text">row: no    email: no    state: no    offset: not moved</code></pre></div>
+<div><b>Retry and commit</b><pre><code class="lang-text">row: yes   email: yes   state: yes   offset: moved past 1042</code></pre></div></div>
+</div>
+
+<p>This is the same idea as exactly-once message processing, which uses distributed transactions and two-phase commit (see <a data-ref="two-phase-commit">two-phase commit</a>). Two-phase commit is a way for several machines to agree, in two steps, to save a change. The book discusses it on page 329.</p>
+
+<h4 class="q">Can atomic commit work in practice?</h4>
+<p>Chapter 8 discussed the problems of traditional distributed transactions, such as XA. XA is a standard for transactions across many systems. But in more limited settings, an atomic commit can be built efficiently.</p>
+<p>Google Cloud Dataflow, VoltDB, and Apache Kafka use this approach. Unlike XA, they do not provide transactions across different technologies.</p>
+<p>They keep transactions inside the stream framework. The framework manages state changes and messages. The cost of the protocol can be spread out by processing several input messages in one transaction.</p>
+
+<h3 id="idempotence">Idempotence</h3>
+<h4 class="q" data-step="what">What is an idempotent operation?</h4>
+<p>Distributed transactions are one way to throw away the partial output of failed tasks. That makes retries safe. Another way is to rely on <a data-ref="idempotence">idempotence</a>, which the book also discussed under durable execution and workflows in Chapter 5.</p>
+<p>An idempotent operation gives the same result if you do it many times. The effect is the same as doing it once.</p>
+<div class="compare">
+<div class="c1"><h4>Idempotent</h4><p>Deleting a key in a key-value store (a database that stores values by key). Deleting it again has no further effect.</p></div>
+<div class="c2"><h4>Not idempotent</h4><p>Incrementing a counter. Repeating the increment adds again, so the value goes up twice.</p></div>
+</div>
+
+<h4 class="q" data-step="solution">Can a non-idempotent write be made safe?</h4>
+<p>Often, yes, by adding a little extra data, called metadata. When you read messages from Kafka, each message has an offset. The offset is a fixed number that only goes up (monotonically increasing).</p>
+<p>When you write a value to an external database, also store the offset of the message that caused that write. Then you can tell if an update was already applied. If it was, skip it.</p>
+<p>The state handling in Storm’s Trident uses a similar idea. Trident is a higher-level tool for Apache Storm.</p>
+
+<div class="example illustrative" data-title="A counter that is safe to retry">
+<p><strong>Problem.</strong> A database row counts page views. It holds 500 views and was last written with offset 1041.</p>
+<p><strong>Applying the concept.</strong> The job reads message 1042, which adds one view.</p>
+<p>It saves the new count and offset 1042 in the same write. If the job crashes and reads message 1042 again, it sees that the stored offset is already 1042.</p>
+<div class="io"><div><b>Input</b><pre><code class="lang-text">message offset 1042 (add one view)
+stored row: count=501, offset=1042</code></pre></div>
+<div><b>Output on the retry</b><pre><code class="lang-text">skip: offset 1042 already applied
+count stays at 501</code></pre></div></div>
+</div>
+
+<figure class="diagram html-dg" id="dg-ch12-3-idempotent-write">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-message"/></svg>Read message<small>offset 1042</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-table"/></svg>Read stored offset<small>saved with the row</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-filter"/></svg>Offset already applied?<small>stored ≥ 1042</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-database"/></svg>Apply write and save offset<small>in one transaction</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>An idempotent write using the offset.</b> If the stored offset is already 1042 or higher, the update was applied before the crash, and the message is skipped. Otherwise the write and the new offset are saved together.</figcaption>
+</figure>
+
+<h4 class="q" data-step="how">What must be true for idempotence to work?</h4>
+<p>Relying on idempotence depends on three assumptions:</p>
+<ul>
+<li>A restarted task must replay (read again) the same messages in the same order. A log-based broker does this.</li>
+<li>The processing must be deterministic. The same input gives the same output.</li>
+<li>No other node may update the same value at the same time. A node is one machine.</li>
+</ul>
+<p>When work fails over (moves) from one processing node to another, fencing may be needed. Fencing blocks a node that seems dead, but is still alive, from interfering. See <a data-ref="fencing-token">fencing tokens</a> and <a data-ref="lease">leases</a>.</p>
+<p>Even with these limits, idempotent operations can give exactly-once results with only a small extra cost (overhead).</p>
+<div class="block warn"><p>Idempotence protects you only if the offset is saved in the same all-or-nothing step as the write. If the offset is saved in a different system, a crash between the two writes can cause a duplicate or a lost update.</p></div>
+
+<h3 id="rebuilding-state-after-a-failure">Rebuilding state after a failure</h3>
+<h4 class="q" data-step="problem">Which state must survive a failure?</h4>
+<p>Any stream process that needs state must be able to recover it after a failure. This includes window totals, such as counters, averages, and histograms (counts of values that fall into ranges). It also includes the tables and indexes used for joins.</p>
+
+<h4 class="q">Where should the state live?</h4>
+<p>One option is to keep the state in a remote datastore (a database on another machine) and copy it there. But querying a remote database for each message can be slow.</p>
+<p>The other option is to keep state local to the processor, on the same machine. Copy it now and then.</p>
+<p>When a task recovers, the new task reads the copy and resumes processing without data loss.</p>
+
+<figure class="diagram arch" id="dg-ch12-3-state-recovery">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: top path: the stream processor copies its local state to a replica. After a crash, a new task restores the state from the replica and resumes. Bottom path: the state is rebuilt by replaying the input stream into the new task.">
+  <rect class="b1" x="20" y="90" width="170" height="70" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="28" y="109" width="28" height="28"/>
+  <text class="t-b" x="64" y="118">Stream task</text>
+  <text class="t-sm" x="64" y="140">keeps local state</text>
+  <path class="ln arr" d="M190 125 H 254"/>
+  <text class="mid t-sm" x="222" y="116">copy</text>
+  <rect class="b2" x="254" y="90" width="170" height="70" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="262" y="109" width="28" height="28"/>
+  <text class="t-b" x="298" y="118">Replica</text>
+  <text class="t-sm" x="298" y="140">log or filesystem</text>
+  <path class="ln arr" d="M424 125 H 488"/>
+  <text class="mid t-sm" x="456" y="116">restore</text>
+  <rect class="b4" x="488" y="90" width="210" height="70" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="496" y="109" width="28" height="28"/>
+  <text class="t-b" x="532" y="118">New task after crash</text>
+  <text class="t-sm" x="532" y="140">reads replica, resumes</text>
+
+  <rect class="b6" x="20" y="190" width="170" height="50" rx="10"/>
+  <use href="#ic-stream" class="ic i6" x="28" y="201" width="28" height="28"/>
+  <text class="t-b" x="64" y="220">Input stream</text>
+  <path class="ln4 arr4 dash" d="M190 215 H 254"/>
+  <text class="mid t-sm" x="222" y="206">replay</text>
+  <rect class="b7" x="254" y="190" width="170" height="50" rx="10"/>
+  <use href="#ic-memory" class="ic i7" x="262" y="201" width="28" height="28"/>
+  <text class="t-b" x="298" y="212">Rebuilt state</text>
+  <text class="t-sm" x="298" y="230">replays the input</text>
+  <path class="ln dash arr" d="M424 215 H 593 V 160"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two ways to recover state.</b> The top path restores a periodic replica (a copy made now and then). The bottom path rebuilds the state by replaying the input, which works when the state can be recomputed quickly.</figcaption>
+<div class="legend"><span><i class="l1"></i>Stream processor</span><span><i class="l2"></i>Replica</span><span><i class="l4"></i>New task</span><span><i class="l6"></i>Input stream</span><span><i class="l7"></i>Rebuilt state</span></div>
+</figure>
+
+<h4 class="q">How do real systems replicate state?</h4>
+<ul class="points">
+<li><b>Flink</b>Takes snapshots of operator state now and then. It writes them to durable storage, such as a distributed filesystem (files spread across many machines).</li>
+<li><b>Kafka Streams</b>Sends each state change to its own Kafka topic (a named stream of events) that uses log compaction. This is similar to CDC.</li>
+<li><b>VoltDB</b>Runs each input message on several nodes, so each node keeps the same state (see Actual Serial Execution in Chapter 8).</li>
+</ul>
+
+<h4 class="q">Can the state be rebuilt instead?</h4>
+<p>Sometimes copying is not needed, because the state can be rebuilt from the input streams. If the state sums up a short window, replaying the input events for that window may be fast enough.</p>
+<p>For example, a page-view counter for the last five minutes can be rebuilt by reading the last five minutes of page-view events again. If that is quick, no copy is needed.</p>
+<p>If the state is a local copy of a database that CDC maintains, it can be rebuilt from the compacted change stream. A compacted change stream keeps only the latest change for each key.</p>
+
+<h4 class="q">Which option is best?</h4>
+<p>It depends on the speed of the infrastructure (the machines and the network). In some systems, network delay (the wait before data arrives) is lower than disk access time. Network bandwidth (how much data moves each second) may be close to disk bandwidth.</p>
+<p>No solution is ideal everywhere. The best balance between local and remote state can shift as storage and networking technology change.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of microbatching and checkpointing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Results are exactly-once inside the framework, like a batch job.</li>
+<li>Each small batch works like a miniature batch job.</li>
+<li>Checkpoints do not force a fixed window size.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Larger batches mean a longer wait before results appear.</li>
+<li>Smaller batches add more scheduling work.</li>
+<li>Side effects outside the framework can still happen twice.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to microbatching and checkpointing?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Microbatching or checkpointing</td><td>The framework restarts from a saved point and drops the output after it.</td><td>All work stays inside the framework. Microbatches suit a delay of about one second.</td></tr>
+<tr><td>Atomic commit</td><td>Messages, writes, state and the offset are saved together, or not at all.</td><td>All outputs can be written inside the framework, as in Kafka or Google Cloud Dataflow.</td></tr>
+<tr><td>Idempotent write</td><td>The offset is saved with each write, so a repeated message is skipped.</td><td>The outside database can store the offset in the same write.</td></tr>
+<tr><td>Batch-style retry</td><td>A failed task’s output is thrown away and the task runs again.</td><td>The input is finite. A stream never ends, so this does not fit.</td></tr>
+</tbody></table>
+<p>Microbatching and checkpointing alone cannot stop duplicate side effects. Atomic commit and idempotent writes are the fixes for side effects that leave the framework.</p>
+
+<div class="takeaways"><ul>
+<li>A stream processor reads input streams and writes derived output streams. A stream job never ends, so sorting and restart-from-scratch recovery do not work as they do in batch jobs.</li>
+<li>Common uses are CEP, which stores patterns as standing queries, stream analytics over windows, materialized views, and search over stored queries.</li>
+<li>Materialized views need the full history, and incremental view maintenance recomputes only what changed.</li>
+<li>Processing time is simple but distorts results when there is lag. Event time gives deterministic results but needs a way to handle stragglers.</li>
+<li>Events from offline devices need a corrected timestamp, using the device clock and the server clock together.</li>
+<li>Tumbling, hopping, sliding, and session windows differ in whether they overlap and whether their length is fixed.</li>
+<li>Stream–stream joins need a time window. Stream–table joins keep a local copy of the table, usually from CDC. Table–table joins maintain a materialized view.</li>
+<li>Join results depend on the order of events across streams. Use versioned records or denormalized events to keep joins deterministic.</li>
+<li>Microbatching and checkpointing give exactly-once results inside the framework. External side effects need atomic commit or idempotent writes.</li>
+<li>Stream state is rebuilt from a replicated snapshot, from replayed input, or from a log-compacted change stream.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="complex-event-processing">Complex event processing</a> · <a data-ref="event-time">Event time vs processing time</a> · <a data-ref="windowing">Windows</a> · <a data-ref="stream-join">Stream joins</a> · <a data-ref="microbatching">Microbatching and checkpointing</a> · <a data-ref="materialized-view">Materialized view</a> · <a data-ref="change-data-capture">Change data capture</a> · <a data-ref="exactly-once">Exactly-once processing</a> · <a data-ref="idempotence">Idempotence</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="stream-processing">Stream processing</a></p></div>
+

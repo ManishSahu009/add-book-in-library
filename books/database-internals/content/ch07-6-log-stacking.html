@@ -1,0 +1,264 @@
+<h1>Log Stacking</h1>
+<p class="lead">Many layers of a system can each keep a log. When these logs are stacked, they can repeat work and fragment data. This part explains the SSD flash translation layer, filesystem logging, and why aligned writes matter.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does an <a data-ref="ssd">SSD</a> need a log-structured mapping layer?</li>
+<li>How does the flash translation layer clean up blocks?</li>
+<li>Why can stacked logs waste work?</li>
+<li>Why do aligned writes matter?</li>
+</ul></div>
+
+<p>Many modern filesystems are log-structured. They collect writes in a memory segment, which is a buffer. When the segment is full, they write it to disk.</p>
+<p>They only add data at the end of the log. This is called append-only.</p>
+<p><a data-ref="ssd">SSDs</a> also use log-structured storage. This design handles small random writes, reduces write overhead, improves wear leveling, and increases the device lifetime.</p>
+<p id="c-log-stacking" data-def="Log stacking happens when several log-structured layers sit on top of each other, such as a database, a filesystem, and an SSD. Each layer does its own bookkeeping, which can cause write amplification, fragmentation, and poor performance.">When several log-structured systems are stacked, problems can appear. Among them are <a data-ref="write-amplification">write amplification</a> (extra writes beyond what the program asked for), <a data-ref="fragmentation">fragmentation</a> (data split into scattered pieces), and poor performance.</p>
+<p>This combination of layered logs is called <b>log stacking</b>.</p>
+<p>Log-structured storage (LSS) systems became popular around the time SSDs became affordable. <a data-ref="lsm-tree">LSM Trees</a> and SSDs are a good match. Sequential, append-only writes reduce the extra writes caused by in-place updates (changing data where it already sits), which hurt SSD performance.</p>
+<p>At the very least, developers must keep the SSD flash translation layer and the filesystem in mind when they build applications.</p>
+
+<h2 id="flash-translation-layer">Flash Translation Layer</h2>
+<div class="tldr"><p>The flash translation layer (FTL) maps logical pages to physical pages inside an SSD. It batches small writes and reclaims space with garbage collection, which is cleanup of pages that are no longer used.</p></div>
+
+<figure class="diagram arch" id="dg-arch-ftl-mapping">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: the host sends page writes with logical page addresses to the FTL inside the SSD. The FTL maps them to physical pages in flash blocks, and tracks each page as live, discarded, or empty.">
+  <rect class="b1" x="230" y="20" width="260" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="246" y="30" width="36" height="36"/>
+  <text class="t-b" x="296" y="46">Host</text><text class="t-sm t-mute" x="296" y="66">logical page addresses</text>
+  <path class="ln1 arr1" d="M360 76 V128"/><text class="t-sm" x="372" y="106">page writes</text>
+  <rect class="zone" x="20" y="130" width="680" height="210" rx="12"/>
+  <use href="#ic-ssd" class="ic i7" x="36" y="140" width="26" height="26"/>
+  <text class="t-sm t-mute t-b" x="70" y="158">SSD</text>
+  <rect class="b4" x="230" y="162" width="260" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i4" x="246" y="172" width="36" height="36"/>
+  <text class="t-b" x="296" y="188">FTL</text><text class="t-sm t-mute" x="296" y="208">logical to physical map</text>
+  <path class="ln4 arr4" d="M300 218 V226 H150 V240"/>
+  <path class="ln4 arr4" d="M360 218 V240"/>
+  <path class="ln4 arr4" d="M420 218 V226 H570 V240"/>
+  <rect class="b0" x="60" y="240" width="180" height="88" rx="10"/>
+  <use href="#ic-files" class="ic i7" x="133" y="246" width="34" height="34"/>
+  <text class="mid t-b" x="150" y="300">Block 0</text><text class="mid t-sm t-mute" x="150" y="318">live, discarded, empty</text>
+  <rect class="b0" x="270" y="240" width="180" height="88" rx="10"/>
+  <use href="#ic-files" class="ic i7" x="343" y="246" width="34" height="34"/>
+  <text class="mid t-b" x="360" y="300">Block 1</text><text class="mid t-sm t-mute" x="360" y="318">live, discarded, empty</text>
+  <rect class="b0" x="480" y="240" width="180" height="88" rx="10"/>
+  <use href="#ic-files" class="ic i7" x="553" y="246" width="34" height="34"/>
+  <text class="mid t-b" x="570" y="300">Block N</text><text class="mid t-sm t-mute" x="570" y="318">live, discarded, empty</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The FTL sits between the host and the flash.</b> It maps each logical page to a physical page in a block. It also tracks whether each page is live, discarded, or empty.</figcaption>
+<div class="legend"><span><i class="l1"></i>Host</span><span><i class="l4"></i>FTL</span><span><i></i>Flash block</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is the flash translation layer?</h3>
+<p id="c-flash-translation-layer" data-def="The flash translation layer (FTL) is the mapping layer inside an SSD. It translates logical page addresses to physical locations, tracks page states, and runs garbage collection.">The <b>flash translation layer (FTL)</b> is a mapping layer inside an SSD. It translates logical page addresses to physical locations. It also tracks the state of each page.</p>
+
+<h3 class="q" data-step="example">Example: rewriting one logical page</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>The host writes logical page 10, then logical page 52. The FTL does not overwrite a fixed spot.</p>
+<p>It writes both into the next empty physical pages, for example physical pages 0 and 1. Its map then says: logical 10 is at physical 0, and logical 52 is at physical 1.</p>
+<p>Later, the host rewrites logical page 10. The FTL writes the new copy to physical page 2 and marks physical page 0 as discarded. Physical page 0 is not erased yet.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why does an SSD need a log-structured mapping layer?</h3>
+<p>Two things make this layer necessary. First, small random writes have to be batched together into one physical page. Second, an SSD works with program (write) and erase cycles.</p>
+<p>A page can be written only if it is empty. An empty page was erased before. A single page cannot be erased alone.</p>
+<p>Only a group of pages, called an <a data-ref="erase-block">erase block</a>, can be erased together. An erase block typically holds 64 to 512 pages.</p>
+
+<h3 class="q" data-step="how">What does the flash translation layer do?</h3>
+<p>The FTL translates logical page addresses to their physical locations. It keeps track of each page’s state, which is live, discarded, or empty.</p>
+
+<figure class="book-fig" id="fig-7-13"><div class="fig-frame"><img src="assets/figures/fig-7-13.png" alt="Two grids of small squares, labelled Block 0 and Block N, with an ellipsis (...) between them. Labels on the left point to a live page, a discarded page, and an empty page." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-13</span><b>Pages grouped into blocks.</b> Each small square is one page. The labels point to a live, a discarded, and an empty page. Pages can be erased only as a whole block.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each grid is one block, and each small square is one page.</li>
+<li>The three labels on the left name the page states: live, discarded, and empty.</li>
+<li>Each label’s dot marks one example page: top-left for live, second row for discarded, bottom-left for empty.</li>
+<li>Block N, on the right, has the same layout. The three dots between the blocks mean more blocks are left out.</li>
+</ol></div></figure>
+
+<ul class="points">
+<li><b>Live.</b> The page holds current data.</li>
+<li><b>Discarded.</b> The page holds old data that is no longer needed.</li>
+<li><b>Empty.</b> The page was erased and is ready to be written.</li>
+</ul>
+<p>When the FTL runs out of free pages, it has to run garbage collection. Garbage collection clears the discarded pages so that they can be written again.</p>
+
+<h3 class="q" data-step="how">How does garbage collection move live pages?</h3>
+<p>A block about to be erased may still hold live pages. Nothing guarantees that all of its pages are discarded.</p>
+<p>So before the block is erased, the FTL relocates (moves) its live pages to a block that has empty pages. Figure 7-14 shows these moves.</p>
+
+<figure class="book-fig" id="fig-7-14"><div class="fig-frame"><img src="assets/figures/fig-7-14.png" alt="A grid of four by four pages with six dots marking live pages. Arrows from the dots lead to six empty pages in a second grid on the right: four in its top row and two in its second row." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-14</span><b>Live pages move before a block is erased.</b> Six live pages, marked with dots, are copied to empty pages in another block. The old block can then be erased.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left grid is the block to be erased. The six dots mark its live pages.</li>
+<li>Each arrow copies one live page to a new place.</li>
+<li>The arrows fill the top row of the right grid, then two cells in its second row.</li>
+<li>After the copies, the left block holds no live pages, so the FTL can erase it.</li>
+</ol></div></figure>
+
+<ol class="steps">
+<li>Relocate the live pages of the block to empty pages in other blocks.</li>
+<li>When all live pages are relocated, erase the block.</li>
+<li>The erased pages are now empty, so they are available for writes.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages for an SSD?</h3>
+<p>Log-structured writes suit an SSD because small random writes are batched together. The goal is to amortize I/O costs. To amortize means to spread a fixed cost over many operations.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Batching means fewer write operations reach the flash.</li>
+<li>Fewer operations also mean garbage collection runs less often.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Garbage collection copies live pages before an erase, which adds extra writes.</li>
+<li>The FTL must track the state of every page, which is extra bookkeeping.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="how">How does wear leveling work?</h3>
+<p>The FTL knows the state of every page and every change. So it is also responsible for SSD <b>wear leveling</b>.</p>
+<p>Wear leveling spreads the writes evenly across the medium. This avoids hotspots. A hotspot is a block that is used much more than the others, so it fails early because of many program-erase cycles.</p>
+<p>Flash memory cells can go through only a limited number of program-erase cycles. Using the cells evenly extends the life of the device.</p>
+
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>The host keeps rewriting logical page 10. Without wear leveling, the same physical cells would take every write and wear out first.</p>
+<p>With wear leveling, the FTL writes each new copy to a different empty page. The writes are spread across many blocks, so no single block wears out early.</p>
+</div></div>
+
+<figure class="diagram" id="dg-wear-leveling">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two rows of six blocks. Without wear leveling, block 1 takes every write and wears out, and the other blocks get none. With wear leveling, the writes are shared evenly by all six blocks.">
+  <text class="t-b" x="24" y="34">Without wear leveling</text>
+  <rect class="b5" x="24" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="59" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="75" y="108">Block 1</text><text class="mid t-sm" x="75" y="126">every write</text>
+  <rect class="b0" x="138" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i7" x="173" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="189" y="108">Block 2</text><text class="mid t-sm t-mute" x="189" y="126">no writes</text>
+  <rect class="b0" x="252" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i7" x="287" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="303" y="108">Block 3</text><text class="mid t-sm t-mute" x="303" y="126">no writes</text>
+  <rect class="b0" x="366" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i7" x="401" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="417" y="108">Block 4</text><text class="mid t-sm t-mute" x="417" y="126">no writes</text>
+  <rect class="b0" x="480" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i7" x="515" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="531" y="108">Block 5</text><text class="mid t-sm t-mute" x="531" y="126">no writes</text>
+  <rect class="b0" x="594" y="46" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i7" x="629" y="54" width="32" height="32"/>
+  <text class="mid t-b" x="645" y="108">Block 6</text><text class="mid t-sm t-mute" x="645" y="126">no writes</text>
+  <text class="t-b" x="24" y="180">With wear leveling</text>
+  <rect class="b2" x="24" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="59" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="75" y="254">Block 1</text><text class="mid t-sm" x="75" y="272">a fair share</text>
+  <rect class="b2" x="138" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="173" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="189" y="254">Block 2</text><text class="mid t-sm" x="189" y="272">a fair share</text>
+  <rect class="b2" x="252" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="287" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="303" y="254">Block 3</text><text class="mid t-sm" x="303" y="272">a fair share</text>
+  <rect class="b2" x="366" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="401" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="417" y="254">Block 4</text><text class="mid t-sm" x="417" y="272">a fair share</text>
+  <rect class="b2" x="480" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="515" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="531" y="254">Block 5</text><text class="mid t-sm" x="531" y="272">a fair share</text>
+  <rect class="b2" x="594" y="192" width="102" height="92" rx="10"/>
+  <use href="#ic-ssd" class="ic i2" x="629" y="200" width="32" height="32"/>
+  <text class="mid t-b" x="645" y="254">Block 6</text><text class="mid t-sm" x="645" y="272">a fair share</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Wear leveling, in simple terms.</b> Without it, one block takes every write and wears out early. With it, all blocks share the writes, so the device lasts longer.</figcaption>
+<div class="legend"><span><i class="l5"></i>Worn out early</span><span><i class="l2"></i>Shares the writes</span><span><i></i>Gets no writes</span></div>
+</figure>
+
+<h2 id="filesystem-logging">Filesystem Logging</h2>
+<div class="tldr"><p>Filesystems also buffer writes in logs. When logs are stacked, each layer repeats bookkeeping, and misaligned segments cause fragmentation.</p></div>
+
+<h3 class="q" data-step="what">What does a stack of logs look like?</h3>
+<p>A stack has layers, and each layer keeps its own log. The application keeps a log, the filesystem keeps one, and the SSD keeps one.</p>
+
+<figure class="diagram arch" id="dg-stack-logs">
+<svg class="dg" viewBox="0 0 720 436" role="img" aria-label="Three stacked layers: the application, the filesystem, and the SSD. Each layer keeps its own log and writes to the layer below. Three notes on the right show repeated bookkeeping, segment edges that do not line up, and extra copying.">
+  <rect class="b1" x="40" y="36" width="360" height="100" rx="12"/>
+  <use href="#ic-database" class="ic i1" x="60" y="64" width="44" height="44"/>
+  <text class="t-b" x="124" y="90">Application</text><text class="t-sm t-mute" x="124" y="110">its own log, in segments</text>
+  <path class="ln1 arr1" d="M220 136 V176"/><text class="t-sm" x="232" y="162">writes</text>
+  <rect class="b4" x="40" y="176" width="360" height="100" rx="12"/>
+  <use href="#ic-files" class="ic i4" x="60" y="204" width="44" height="44"/>
+  <text class="t-b" x="124" y="230">Filesystem</text><text class="t-sm t-mute" x="124" y="250">its own log, in segments</text>
+  <path class="ln1 arr1" d="M220 276 V316"/><text class="t-sm" x="232" y="302">writes</text>
+  <rect class="b2" x="40" y="316" width="360" height="100" rx="12"/>
+  <use href="#ic-ssd" class="ic i2" x="60" y="344" width="44" height="44"/>
+  <text class="t-b" x="124" y="370">SSD</text><text class="t-sm t-mute" x="124" y="390">its own log, in pages</text>
+  <path class="ln dash" d="M400 86 H440"/>
+  <path class="ln dash" d="M400 226 H440"/>
+  <path class="ln dash" d="M400 366 H440"/>
+  <rect class="b0 dash" x="440" y="54" width="260" height="64" rx="10"/>
+  <use href="#ic-gear" class="ic i3" x="454" y="70" width="32" height="32"/>
+  <text class="t-b" x="498" y="82">Own bookkeeping</text><text class="t-sm t-mute" x="498" y="102">tracks which data is live</text>
+  <rect class="b0 dash" x="440" y="194" width="260" height="64" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="454" y="210" width="32" height="32"/>
+  <text class="t-b" x="498" y="222">Edges do not line up</text><text class="t-sm t-mute" x="498" y="242">a discard hits many segments</text>
+  <rect class="b0 dash" x="440" y="334" width="260" height="64" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="454" y="350" width="32" height="32"/>
+  <text class="t-b" x="498" y="362">Extra copying</text><text class="t-sm t-mute" x="498" y="382">copies pages before erase</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three logs stacked on each other.</b> Each layer keeps its own log and writes to the layer below. The layers do not share their work, so some of it repeats.</figcaption>
+</figure>
+
+<h3 class="q" data-step="why">Why do filesystems use logging too?</h3>
+<p>Many filesystems also use logging techniques to buffer writes. This reduces write amplification and makes good use of the hardware underneath.</p>
+
+<h3 class="q" data-step="how">How does log stacking waste work?</h3>
+<p>Log stacking shows up in several ways. First, each layer does its own bookkeeping (tracking which data is live). The layer below usually does not share the information needed to avoid repeating that work.</p>
+<p>Figure 7-15 shows a higher-level log, such as the application’s, placed on a lower-level log, such as the filesystem’s. The two logs create redundant (duplicate) logging. They also follow different garbage collection patterns.</p>
+
+<figure class="book-fig" id="fig-7-15" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-15.png" alt="Two horizontal strips. The top strip shows application log segments: a live segment, a discarded segment, and another live segment. The bottom strip shows filesystem log segments whose edges fall at other places. Dashed lines link the edges." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-15</span><b>Application segments do not line up with filesystem segments.</b> The application log has a live segment, a discarded segment, and another live segment. Dashed lines show where its edges fall in the filesystem log.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top strip is the application log. Its first segment is labelled live, and its second is labelled discarded.</li>
+<li>The bottom strip is the filesystem log. Its segments start and end at other places.</li>
+<li>Dashed lines drop from the application’s segment edges to the filesystem strip.</li>
+<li>The discarded application segment reaches into two filesystem segments, so discarding it touches both.</li>
+</ol></div></figure>
+
+<p>Misaligned segments make this worse. Misaligned means the edges of one log’s segments do not line up with the other log’s edges.</p>
+<p>Discarding a higher-level segment may cause fragmentation. It may also force relocation (copying) of parts of the neighboring segments.</p>
+<ul class="points">
+<li><b>No shared scheduling.</b> Layers do not communicate about log tasks, such as discarding or relocating segments. So a lower layer may do redundant work on data that is discarded or about to be discarded.</li>
+<li><b>No standard segment size.</b> An unaligned higher-level segment can spread across several lower-level segments.</li>
+</ul>
+<p>All of these overheads can be reduced or avoided completely.</p>
+
+<h3 class="q" data-step="example">Example: a discarded application segment</h3>
+<div class="example book" data-title="Misaligned segments (Figure 7-15)"><p>The application discards its second segment. In the figure, that segment covers parts of two filesystem segments.</p><p>Discarding it therefore touches both. The filesystem may have to copy neighbouring parts, which is extra work.</p></div>
+
+<h3 class="q" data-step="problem">What happens when several write streams share a device?</h3>
+<p>Log-structured storage depends on sequential I/O. I/O means reading and writing data, and sequential means in order. But a database may have several write streams, such as log writes running in parallel with data record writes.</p>
+<p>For example, the database may send a data record, then a log record, then another data record. The device receives them mixed together, in one stream.</p>
+<p>At the hardware level, interleaved (mixed) sequential streams may not stay sequential. Blocks are not always placed in the order they were written.</p>
+
+<figure class="book-fig" id="fig-7-16"><div class="fig-frame"><img src="assets/figures/fig-7-16.png" alt="Four record boxes above a strip of pages. Two data records and two log records have different widths. Dashed lines show where they land in the strip, and a bracket labelled Page marks one page." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-16</span><b>Records do not match page boundaries.</b> Data records and log records are written at the same time, so they mix on disk. Some records end in the middle of a page, and others cross into the next page.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top row shows four records. The two on the left are data records, and the two on the right are log records.</li>
+<li>The labels mark one data record and one log record.</li>
+<li>Dashed lines show where each record lands in the strip below.</li>
+<li>The bracket labelled Page marks one page. Some records start in one page and end in the next.</li>
+</ol></div></figure>
+
+<p>This results in the fragmentation that log-structured storage tries to avoid. Some database vendors recommend a separate device for the log.</p>
+
+<h3 class="q" data-step="solution">Should the log be on a separate device?</h3>
+<p>To reduce interleaving, some database vendors recommend keeping the log on a separate device. This isolates each workload. So its performance and access pattern are easier to reason about on its own.</p>
+<p>It is more important to keep partitions aligned to the underlying hardware. It is also important to keep writes aligned to the page size, which is the size of one page.</p>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>An SSD uses a log-structured mapping layer, the flash translation layer, because pages can only be written after they are erased.</li>
+<li>Pages are erased in blocks, so the FTL first copies live pages out of a block, then erases it.</li>
+<li>The FTL also spreads writes evenly for wear leveling, so no block wears out early.</li>
+<li>Batching small random writes reduces the number of operations and garbage collection runs.</li>
+<li>Filesystem logs and application logs can repeat bookkeeping, especially when their segments are misaligned.</li>
+<li>Interleaved write streams may not stay sequential on the hardware.</li>
+<li>Keeping partitions and writes aligned to the hardware matters more than a separate log device.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="log-stacking">Log stacking</a> · <a data-ref="flash-translation-layer">Flash translation layer</a> · <a data-ref="ssd">SSD</a> · <a data-ref="erase-block">Erase block</a> · <a data-ref="write-amplification">Write amplification</a> · <a data-ref="fragmentation">Fragmentation</a></p></div>

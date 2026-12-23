@@ -1,0 +1,224 @@
+<h1>Replication</h1>
+<p class="lead">Replication keeps copies of the same data on several machines, so a system can survive failures, serve users from nearby copies, and handle more reads. This chapter covers the three ways of copying changes and the anomalies, conflicts, and trade-offs that come with each one.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why do we keep copies of data on several machines?</li>
+<li>Why is copying changes harder than copying data?</li>
+<li>What are the three replication approaches?</li>
+<li>Do backups still matter when replication exists?</li>
+<li>What trade-offs come with each approach?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>Replication keeps the same data on several machines. Copying data that never changes is easy. The hard part is copying the changes.</p></div>
+<div class="block quote">
+<p>The major difference between a thing that might go wrong and a thing that cannot possibly go wrong is that when a thing that cannot possibly go wrong goes wrong, it usually turns out to be impossible to get at or repair.</p>
+<p>—Douglas Adams, <em>Mostly Harmless</em> (1992)</p>
+</div>
+
+<h3 class="q">What is replication?</h3>
+<p><a data-ref="replication"><strong>Replication</strong></a> means keeping a copy of the same data on multiple machines. These machines are connected via a network.</p>
+
+<h3 class="q">Why do we replicate data?</h3>
+<p>There are three main reasons. Each one solves a different problem.</p>
+<ul class="points">
+<li><b>Lower latency</b>Keeping data close to users makes each request faster.</li>
+<li><b>Higher availability</b>The system keeps working when some parts fail. This also raises durability.</li>
+<li><b>More read capacity</b>More machines can answer read queries. This raises read throughput.</li>
+</ul>
+
+<h3 class="q">What does this chapter assume?</h3>
+<p>This chapter assumes each machine can hold a full copy of the dataset. Chapter 7 relaxes that assumption and covers sharding, which splits data that is too big for one machine. Later chapters cover faults in replicated systems.</p>
+
+<h3 class="q">Why is replication hard?</h3>
+<p>If data never changes, replication is easy. You copy it to every node once. All the difficulty comes from changes, so this chapter focuses on handling them.</p>
+
+<h3 class="q">What are the three approaches?</h3>
+<p>Almost all distributed databases use one of three approaches to copy changes between nodes. Each one has pros and cons, which the next three sections examine.</p>
+<ul class="points">
+<li><b>Single-leader</b>Clients send all writes to one leader. The leader streams data change events to the followers.</li>
+<li><b>Multi-leader</b>Clients send each write to one of several leaders. The leaders stream changes to each other and to any followers.</li>
+<li><b>Leaderless</b>Any replica accepts writes from clients. Clients send each write to several nodes and read from several nodes in parallel.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-ch06-roadmap"><svg class="dg" viewBox="0 0 720 272" role="img" aria-label="Roadmap of chapter 6. Three replication families sit at the top, each with the problems it creates below, and all of them aim at copies that stay in step through failures">
+<rect class="b1" x="20" y="18" width="210" height="58" rx="12"/><text class="mid t-b" x="125" y="42">6.1 Single-leader</text><text class="mid t-sm t-mute" x="125" y="62">one leader, many followers</text>
+<rect class="b3" x="255" y="18" width="210" height="58" rx="12"/><text class="mid t-b" x="360" y="42">6.2 Multi-leader</text><text class="mid t-sm t-mute" x="360" y="62">many nodes accept writes</text>
+<rect class="b4" x="490" y="18" width="210" height="58" rx="12"/><text class="mid t-b" x="595" y="42">6.3 Leaderless</text><text class="mid t-sm t-mute" x="595" y="62">any replica accepts writes</text>
+<path class="ln1 arr1" d="M125 78 V104"/><path class="ln3 arr3" d="M360 78 V104"/><path class="ln4 arr4" d="M595 78 V104"/>
+<rect class="b1" x="20" y="106" width="210" height="58" rx="12"/><text class="mid t-b" x="125" y="130">Lag and read guarantees</text><text class="mid t-sm t-mute" x="125" y="150">read-after-write, monotonic</text>
+<rect class="b3" x="255" y="106" width="210" height="58" rx="12"/><text class="mid t-b" x="360" y="130">Write conflicts</text><text class="mid t-sm t-mute" x="360" y="150">LWW, siblings, CRDTs, OT</text>
+<rect class="b4" x="490" y="106" width="210" height="58" rx="12"/><text class="mid t-b" x="595" y="130">Quorums and versions</text><text class="mid t-sm t-mute" x="595" y="150">w + r &gt; n, version vectors</text>
+<path class="ln arr" d="M125 164 V192"/><path class="ln arr" d="M360 164 V192"/><path class="ln arr" d="M595 164 V192"/>
+<rect class="b7" x="20" y="194" width="680" height="62" rx="12"/><text class="mid t-b" x="360" y="218">Goal: copies stay in step through failures</text><text class="mid t-sm" x="360" y="240">readers see sensible results, with trade-offs</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter 6 at a glance.</b> The three replication families each create a characteristic set of problems. Read top to bottom: pick a family, then its problems, then the goal they all serve. The rest of the chapter explains how to manage those problems, and each family is covered in its own section.</figcaption>
+</figure>
+
+<h3 class="q">What decides how replication behaves?</h3>
+<p>Many trade-offs depend on two choices. One is whether replication is synchronous or asynchronous. The other is how failed replicas are handled.</p>
+<p>These choices are often configuration options in a database. The details vary by database, but the general principles are similar across many systems.</p>
+
+<h3 class="q">Do I still need backups if I have replication?</h3>
+<p>Yes, because backups and replicas do different jobs. Replicas quickly copy writes from one node to the others. Backups keep old snapshots, so you can go back in time.</p>
+<p>Replication does not protect you from mistakes. If you delete data by accident, the deletion is copied to the replicas too. Only a backup can restore the deleted data.</p>
+
+<figure class="diagram" id="dg-ch06-backup"><svg class="dg" viewBox="0 0 720 268" role="img" aria-label="Two rows. In the replication row, a leader deletes row A and the replica copies the delete, so row A is gone from every copy. In the backup row, an old backup still has row A, and a restore brings it back.">
+<text class="t-b" x="20" y="34">Replication copies every change</text>
+<rect class="b1" x="20" y="48" width="180" height="66" rx="10"/><text class="mid t-b" x="110" y="74">Leader</text><text class="mid t-sm" x="110" y="96">row A deleted</text>
+<path class="ln arr" d="M204 81 H300"/><text class="mid t-sm" x="252" y="74">copies delete</text>
+<rect class="b1" x="324" y="48" width="180" height="66" rx="10"/><text class="mid t-b" x="414" y="74">Replica</text><text class="mid t-sm" x="414" y="96">row A deleted</text>
+<path class="ln arr" d="M508 81 H540"/>
+<rect class="b5" x="544" y="48" width="156" height="66" rx="10"/><text class="mid t-b" x="622" y="74">Row A is gone</text><text class="mid t-sm" x="622" y="96">on every copy</text>
+<text class="t-b" x="20" y="158">Backups keep old snapshots</text>
+<rect class="b3" x="20" y="172" width="180" height="66" rx="10"/><text class="mid t-b" x="110" y="198">Old backup</text><text class="mid t-sm" x="110" y="220">row A still here</text>
+<path class="ln arr" d="M204 205 H300"/><text class="mid t-sm" x="252" y="198">restore</text>
+<rect class="b2" x="324" y="172" width="180" height="66" rx="10"/><text class="mid t-b" x="414" y="198">Restored data</text><text class="mid t-sm" x="414" y="220">row A comes back</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replication versus backup.</b> A delete is copied to every replica, so replication cannot undo it. An old backup still holds the row, so a restore can bring it back.</figcaption>
+<div class="legend"><span><i class="l1"></i>Live copy</span><span><i class="l3"></i>Old snapshot</span><span><i class="l5"></i>Data lost</span><span><i class="l2"></i>Restored data</span></div>
+</figure>
+
+<p>Replication and backups often work together. Backups are sometimes part of setting up a new follower, as shown in <a href="ch06-1-single-leader-replication.html#setting-up-new-followers">Setting Up New Followers</a>. Archiving replication logs can also be part of a backup process.</p>
+<p>Some databases keep immutable snapshots of past states inside themselves. This works like an internal backup. However, the old versions sit on the same storage as the current data.</p>
+<p>For large datasets, it can be cheaper to keep old backups in an object store. An object store is built for data that is rarely read. Then only the current state stays on primary storage.</p>
+
+<h3 class="q">What does eventual consistency mean here?</h3>
+<p>Replication is an old topic. Its main principles were studied in the 1970s, because the basic limits of networks have not changed. Still, the idea of <a data-ref="eventual-consistency">eventual consistency</a> causes confusion.</p>
+<p>The section on <a href="ch06-1-single-leader-replication.html#problems-with-replication-lag">problems with replication lag</a> makes this precise. It explains the <a data-ref="read-your-writes">read-your-writes</a> and <a data-ref="monotonic-reads">monotonic reads</a> guarantees.</p>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>Chapter 6 has three sections. Each one covers one way of copying changes.</p></div>
+<h3 class="q">In what order does the chapter go?</h3>
+<p>The sections follow the three approaches from the big picture. Writes move from one leader, to several leaders, to any replica.</p>
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1">6.1 Single-leader<small>one leader, many followers</small></div>
+<div class="arrow">→</div>
+<div class="node n3">6.2 Multi-leader<small>many nodes accept writes</small></div>
+<div class="arrow">→</div>
+<div class="node n4">6.3 Leaderless<small>any replica accepts writes</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading path.</b> Read the sections in this order. Each one allows writes in more places than the one before.</figcaption>
+</figure>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch06-1-single-leader-replication.html"><span class="num">6.1</span><span class="title">Single-Leader Replication</span><span class="desc">How one leader streams changes to read-only followers, how failover works, and why replication lag causes surprising reads.</span><span class="subs">Synchronous vs asynchronous · Setting up new followers · Handling node outages · Replication logs · Problems with replication lag · Solutions for replication lag</span></a>
+  <a class="sec-card" href="ch06-2-multi-leader-replication.html"><span class="num">6.2</span><span class="title">Multi-Leader Replication</span><span class="desc">Accepting writes in several regions or on several devices, sync engines for local-first apps, and how conflicting writes are resolved.</span><span class="subs">Geographically distributed operation · Sync engines and local-first software · Dealing with conflicting writes</span></a>
+  <a class="sec-card" href="ch06-3-leaderless-replication.html"><span class="num">6.3</span><span class="title">Leaderless Replication</span><span class="desc">Dynamo-style replication, quorums, how stale replicas are repaired, and how version vectors detect concurrent writes.</span><span class="subs">Writing when a node is down · Single-leader vs leaderless performance · Multi-region operation · Detecting concurrent writes</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Replication copies data to several machines for several purposes. The hard part is keeping those copies in step when faults happen and data changes.</p></div>
+
+<h3 class="q">What is replication used for?</h3>
+<p>Replication can serve five purposes.</p>
+<ul class="points">
+<li><b>High availability</b>The system keeps running when one machine, several machines, a zone, or a whole region goes down.</li>
+<li><b>Durability</b>Data is not lost, even when a whole machine or region fails for good.</li>
+<li><b>Disconnected operation</b>An application keeps working during a network interruption.</li>
+<li><b>Latency</b>Data sits close to users, so they can interact with it faster.</li>
+<li><b>Scalability</b>Reads can be served by replicas, so the system handles more reads than one machine could.</li>
+</ul>
+
+<h3 class="q">Why is replication hard?</h3>
+<p>Keeping a copy of the same data on several machines sounds simple. In practice, it needs careful thinking about concurrency and about everything that can go wrong.</p>
+<p>At a minimum, you must handle unavailable nodes and network interruptions. Other faults are more insidious. One example is silent data corruption caused by software bugs or hardware errors.</p>
+
+<h3 class="q">How do the three approaches compare?</h3>
+<p>Each approach has advantages and disadvantages. The diagram below shows the main points for each one.</p>
+<figure class="diagram" id="dg-ch06-approaches"><svg class="dg" viewBox="0 0 720 316" role="img" aria-label="Three columns compare the approaches. Single-leader has one leader that takes writes, reads may be stale, and it is easy to understand with strong consistency. Multi-leader has several leaders that exchange changes. Leaderless has replicas that all accept writes. Multi-leader and leaderless are robust to faults but need conflict resolution and give weaker guarantees.">
+<rect class="b0" x="20" y="20" width="200" height="276" rx="12"/>
+<rect class="b0" x="260" y="20" width="200" height="276" rx="12"/>
+<rect class="b0" x="500" y="20" width="200" height="276" rx="12"/>
+<text class="mid t-b" x="120" y="50">Single-leader</text>
+<text class="mid t-b" x="360" y="50">Multi-leader</text>
+<text class="mid t-b" x="600" y="50">Leaderless</text>
+<rect class="b1" x="80" y="62" width="80" height="36" rx="8"/><text class="mid t-sm" x="120" y="85">Leader</text>
+<path class="ln arr" d="M100 98 L68 120"/><path class="ln arr" d="M140 98 L172 120"/>
+<rect class="b0" x="30" y="120" width="76" height="34" rx="8"/><text class="mid t-sm" x="68" y="142">Follower</text>
+<rect class="b0" x="134" y="120" width="76" height="34" rx="8"/><text class="mid t-sm" x="172" y="142">Follower</text>
+<rect class="b3" x="276" y="62" width="68" height="36" rx="8"/><text class="mid t-sm" x="310" y="85">Leader</text>
+<rect class="b3" x="376" y="62" width="68" height="36" rx="8"/><text class="mid t-sm" x="410" y="85">Leader</text>
+<path class="ln arr" d="M344 74 H376"/><path class="ln arr" d="M376 88 H344"/>
+<text class="mid t-sm t-mute" x="360" y="130">leaders exchange changes</text>
+<rect class="b4" x="560" y="62" width="80" height="36" rx="8"/><text class="mid t-sm" x="600" y="85">Replica</text>
+<rect class="b4" x="510" y="122" width="76" height="34" rx="8"/><text class="mid t-sm" x="548" y="144">Replica</text>
+<rect class="b4" x="614" y="122" width="76" height="34" rx="8"/><text class="mid t-sm" x="652" y="144">Replica</text>
+<path class="ln" d="M600 98 L548 122"/><path class="ln" d="M600 98 L652 122"/><path class="ln" d="M586 139 H614"/>
+<path class="ln" d="M36 178 H204"/><path class="ln" d="M276 178 H444"/><path class="ln" d="M516 178 H684"/>
+<text class="mid t-sm" x="120" y="204">Writes: one leader</text><text class="mid t-sm" x="120" y="228">Reads: may be stale</text><text class="mid t-sm" x="120" y="252">Easy to understand</text><text class="mid t-sm" x="120" y="276">Strong consistency</text>
+<text class="mid t-sm" x="360" y="204">Writes: several leaders</text><text class="mid t-sm" x="360" y="228">Robust to faults</text><text class="mid t-sm" x="360" y="252">Conflicts to resolve</text><text class="mid t-sm" x="360" y="276">Weaker guarantees</text>
+<text class="mid t-sm" x="600" y="204">Writes: any replica</text><text class="mid t-sm" x="600" y="228">Robust to faults</text><text class="mid t-sm" x="600" y="252">Conflicts to resolve</text><text class="mid t-sm" x="600" y="276">Weaker guarantees</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three ways to copy changes.</b> Single-leader is popular and easy to reason about. Multi-leader and leaderless handle faults and network problems better, but they need conflict resolution.</figcaption>
+<div class="legend"><span><i class="l1"></i>Single-leader</span><span><i class="l3"></i>Multi-leader</span><span><i class="l4"></i>Leaderless</span></div>
+</figure>
+<p>Single-leader replication is popular. It is fairly easy to understand, and it offers strong consistency. Reads from followers, however, may be stale.</p>
+<p>Multi-leader and leaderless replication can be more robust. They handle faulty nodes, network interruptions, and latency spikes better. The cost is conflict resolution and weaker consistency guarantees.</p>
+
+<h3 class="q">What about synchronous and asynchronous replication?</h3>
+<p>Replication can be synchronous or asynchronous. This choice has a big effect on the system when a fault happens.</p>
+<p>Asynchronous replication can be fast when the system runs smoothly. But you must plan for rising replication lag and for server failures. If a leader fails and an asynchronous follower becomes the new leader, recently committed data may be lost.</p>
+
+<h3 class="q">What can replication lag do to reads?</h3>
+<p>Replication lag can cause strange effects. Consistency models help an application decide how to behave when lag exists.</p>
+<ul class="points">
+<li><b>Read-after-write consistency</b>Users always see data that they submitted themselves.</li>
+<li><b>Monotonic reads</b>After users see data at one point in time, they never later see older data.</li>
+<li><b>Consistent prefix reads</b>Users see data in a state that makes causal sense. For example, a question and its reply appear in the right order.</li>
+</ul>
+
+<h3 class="q">How do multi-leader and leaderless replicas agree?</h3>
+<p>They ensure that all replicas eventually converge to the same state. They use a version vector, or a similar algorithm, to detect which writes are concurrent. A version vector keeps one counter per replica, which shows what each replica has seen.</p>
+<p>Then they use a conflict resolution algorithm, such as a CRDT, to merge the concurrent values. A CRDT is a data type that merges concurrent changes automatically. Last write wins and manual conflict resolution are also possible.</p>
+
+<h3 class="q">What is the limit of this chapter?</h3>
+<p>This chapter assumed every replica stores a full copy of the whole database. That is unrealistic for large datasets. The next chapter covers sharding, which lets each machine store only a subset of the data.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>Use these bullets to check what you remember. Each one is a key idea from the chapter.</p></div>
+  <ul>
+    <li>Replication keeps copies of the same data on several machines for high availability, durability, disconnected operation, latency, and read scalability. It is not a backup: replicas copy deletes too.</li>
+    <li>There are three approaches: single-leader, multi-leader, and leaderless. Almost all distributed databases use one of them.</li>
+    <li>Synchronous replication keeps a follower up to date but blocks writes when that follower fails. Asynchronous replication is fast but can lose acknowledged writes on failover. Semisynchronous replication, with one synchronous follower, is the common compromise.</li>
+    <li>Failover detects the failure, usually by timeout, elects the most up-to-date follower, and reconfigures clients. Watch for lost writes, split brain, and badly chosen timeouts.</li>
+    <li>Statement-based replication is fragile when statements are nondeterministic. WAL shipping is tied to the storage format. Logical row logs allow version-tolerant upgrades and change data capture.</li>
+    <li>Replication lag makes followers return stale data, which can make a user’s own write seem to vanish, or make time appear to run backward.</li>
+    <li>Read-after-write consistency: read your own writes from the leader or from a replica that has applied them.</li>
+    <li>Monotonic reads: send each user to the same replica so their reads never go back in time.</li>
+    <li>Consistent prefix reads: keep causally related writes on one shard, or track their dependencies.</li>
+    <li>Multi-leader replication keeps each region or device writable, but it brings conflicts and weaker guarantees for constraints that span leaders.</li>
+    <li>Sync engines keep a local replica on each device, so apps respond instantly and keep working offline. Local-first apps keep working even if their vendor disappears.</li>
+    <li>Conflict strategies in order: avoid conflicts by routing writes, accept last write wins only when losing writes is acceptable, merge automatically with CRDTs or OT, and otherwise keep siblings for manual resolution.</li>
+    <li>Leaderless replication: any replica accepts writes. With n replicas, a write confirmed by w nodes and a read from r nodes overlap when w + r &gt; n.</li>
+    <li>Read repair, hinted handoff, and anti-entropy bring stale replicas up to date. Sloppy quorums keep writes available during partitions, at the cost of weaker read guarantees.</li>
+    <li>Two operations are concurrent when neither happens before the other. Version vectors, one counter per replica, tell the server whether a write overwrites a value or is concurrent with it.</li>
+  </ul>
+
+  <h4 class="q">Which conflict strategy should I try first?</h4>
+  <figure class="diagram html-dg">
+  <div class="flow">
+  <div class="node n1">1. Avoid conflicts<small>send all writes for a record to one leader</small></div>
+  <div class="arrow">→</div>
+  <div class="node n2">2. Last write wins<small>only if losing some writes is fine</small></div>
+  <div class="arrow">→</div>
+  <div class="node n3">3. Merge<small>CRDTs or operational transformation</small></div>
+  <div class="arrow">→</div>
+  <div class="node n5">4. Keep siblings<small>keep every version, resolve later</small></div>
+  </div>
+  <figcaption><span class="fig-tag new">New diagram</span><b>Conflict strategies.</b> Read from left to right and use the first option that fits your data.</figcaption>
+  </figure>
+
+  <h4>Key terms</h4>
+  <p><a data-ref="replication">Replication</a> · <a data-ref="leader-follower">Single-leader replication</a> · <a data-ref="sync-async-replication">Synchronous vs asynchronous replication</a> · <a data-ref="failover">Failover</a> · <a data-ref="split-brain">Split brain</a> · <a data-ref="replication-log">Replication logs</a> · <a data-ref="replication-lag">Replication lag</a> · <a data-ref="read-your-writes">Read-after-write consistency</a> · <a data-ref="monotonic-reads">Monotonic reads</a> · <a data-ref="consistent-prefix">Consistent prefix reads</a> · <a data-ref="eventual-consistency">Eventual consistency</a> · <a data-ref="multi-leader">Multi-leader replication</a> · <a data-ref="local-first">Local-first software and sync engines</a> · <a data-ref="write-conflict">Write conflicts</a> · <a data-ref="last-write-wins">Last write wins</a> · <a data-ref="crdt">CRDTs</a> · <a data-ref="operational-transformation">Operational transformation</a> · <a data-ref="leaderless">Leaderless replication</a> · <a data-ref="read-repair">Read repair and anti-entropy</a> · <a data-ref="quorum">Quorums</a> · <a data-ref="sloppy-quorum">Sloppy quorum and hinted handoff</a> · <a data-ref="happens-before">Happens-before and concurrency</a> · <a data-ref="version-vector">Version vectors</a></p>
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>Why can’t you set up a new follower by copying the leader’s data files?</summary><div><p>Clients keep writing, so a plain file copy captures different parts of the database at different times, and the result may not make sense. You need a consistent snapshot tied to an exact position in the leader’s replication log, then you replay the changes that happened after that position.</p></div></details>
+    <details class="deep"><summary>What is the main risk of making every follower synchronous?</summary><div><p>If any synchronous follower stops responding, the leader must block writes until that replica is available again. One node outage would halt the whole system. That is why systems typically keep one synchronous follower and the rest asynchronous.</p></div></details>
+    <details class="deep"><summary>Why can asynchronous replication lose writes during failover, and how do you limit the loss?</summary><div><p>Writes the old leader accepted but had not yet replicated are not on the new leader. If the old leader rejoins, those writes are usually discarded. To limit the loss, promote the follower with the highest log position, which is the most up-to-date one.</p></div></details>
+    <details class="deep"><summary>How does a quorum ensure that a read sees the latest successful write?</summary><div><p>If a write is confirmed by w nodes and a read queries r nodes, and w + r is greater than n, then the two sets of nodes must overlap in at least one replica. That replica holds the latest write, so the read can return it.</p></div></details>
+    <details class="deep"><summary>Why does last write wins lose data when clocks are skewed, and how do version vectors avoid this?</summary><div><p>Last write wins keeps only the value with the greatest timestamp, so a write from a node whose clock is ahead can hide a later write from a node with a slower clock. Version vectors do not depend on physical time. They record which writes each replica has seen, so concurrent writes are kept as siblings instead of being silently discarded.</p></div></details>
+    <details class="deep"><summary>Do I still need backups if I already have replication?</summary><div><p>Yes. Replication copies every change, including an accidental delete, so the replicas lose the data too. A backup keeps an older snapshot, so you can restore data that was deleted by mistake.</p></div></details>
+  </div>
+</section>

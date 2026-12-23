@@ -1,0 +1,811 @@
+<h1>Instruction Tuning with QLoRA</h1>
+<p class="lead">A pretrained model can predict text, but it cannot yet follow instructions. In this section you fine-tune (train further on new examples) TinyLlama, a small open model, with QLoRA. After this, it answers like a chat assistant.</p>
+<p>Each step comes with the book's code, explained in plain words.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How does a chat template mark what the user wrote and what the model wrote?</li>
+<li>How does 4-bit quantization shrink the model in memory?</li>
+<li>What do the main LoRA and training settings control?</li>
+<li>How do you merge the trained weights back into the model?</li>
+</ul></div>
+
+<h2 id="templating-instruction-data">Templating Instruction Data</h2>
+<div class="tldr"><p>Instruction data must follow a fixed <a data-ref="chat-template">chat template</a>. The template marks which text the user wrote and which text the model wrote.</p></div>
+
+<h3 class="q" data-step="what">What is a chat template?</h3>
+<div class="block definition" id="c-chat-template" data-def="A chat template is a fixed format of tags that marks which text came from the user and which text came from the model."><b>Chat template.</b> A fixed format of tags. It shows which text is the user's and which is the model's answer. The tags are <a data-ref="special-token">special tokens</a>, which are marker words with a fixed meaning.</div>
+
+<figure class="diagram" id="dg-template-flow">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Left: a user says Hi and the model replies Hello. Right: the same two turns as one text string, with tags and end tokens between them.">
+  <text class="t-b" x="30" y="34">Conversation</text>
+  <text class="t-b" x="410" y="34">Text for training</text>
+  <rect class="b0" x="30" y="46" width="300" height="268" rx="14"/>
+  <use href="#ic-user" class="ic i1" x="54" y="76" width="48" height="48"/>
+  <rect class="b1" x="120" y="78" width="180" height="44" rx="14"/>
+  <text class="mid t-b" x="210" y="105">Hi</text>
+  <use href="#ic-model" class="ic i2" x="54" y="180" width="48" height="48"/>
+  <rect class="b2" x="120" y="182" width="180" height="44" rx="14"/>
+  <text class="mid t-b" x="210" y="209">Hello!</text>
+  <text class="mid t-sm t-mute" x="180" y="272">Each speaker takes a turn</text>
+  <path class="ln thick arr" d="M338 170 H398"/>
+  <text class="mid t-sm t-mute" x="368" y="160">adds tags</text>
+  <rect class="b0" x="410" y="46" width="280" height="268" rx="14"/>
+  <rect class="b4" x="436" y="66" width="228" height="32" rx="8"/>
+  <text class="mid t-mono" x="550" y="87">&lt;|user|&gt;</text>
+  <rect class="b1" x="436" y="106" width="228" height="32" rx="8"/>
+  <text class="mid t-b" x="550" y="127">Hi</text>
+  <rect class="b3" x="436" y="146" width="228" height="32" rx="8"/>
+  <text class="mid t-mono" x="550" y="167">&lt;/s&gt;</text>
+  <rect class="b4" x="436" y="186" width="228" height="32" rx="8"/>
+  <text class="mid t-mono" x="550" y="207">&lt;|assistant|&gt;</text>
+  <rect class="b2" x="436" y="226" width="228" height="32" rx="8"/>
+  <text class="mid t-b" x="550" y="247">Hello!</text>
+  <rect class="b3" x="436" y="266" width="228" height="32" rx="8"/>
+  <text class="mid t-mono" x="550" y="287">&lt;/s&gt;</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Who said what.</b> Each turn gets its own tags. The template turns the whole conversation into one text string.</figcaption>
+<div class="legend"><span><i class="l1"></i>User text</span><span><i class="l2"></i>Model text</span><span><i class="l4"></i>Tags</span><span><i class="l3"></i>End token</span></div>
+</figure>
+
+<p>Figure 12-19 shows the chat template used in this chapter. It separates the user's text from the model's answer.</p>
+
+<figure class="book-fig" id="fig-12-19"><div class="fig-frame"><img src="assets/figures/fig-12-19.png" alt="The book's chat template as four rows. The top row holds the tag &lt;|user|&gt;. The next row holds the question What is 1 + 1, then an end token &lt;/s&gt;. The third row holds the tag &lt;|assistant|&gt;. The bottom row holds the answer and another end token." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-19</span>The chat template used throughout this chapter. Each turn starts with a tag and ends with an end token.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top row: the tag <code>&lt;|user|&gt;</code> starts the user's turn. The question follows in the row below.</li>
+<li>The small <code>&lt;/s&gt;</code> box next to the question is the end-of-sequence (eos) token. It means "this text is finished".</li>
+<li>Third row: the tag <code>&lt;|assistant|&gt;</code> starts the model's answer. The labels on the right name each part.</li>
+<li>Bottom row: the answer ends with another <code>&lt;/s&gt;</code> token.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="Illustrative: a short chat in the template"><p>A user asks "Hi". The model answers "Hello!". The template writes the chat like this, with the same tags as Figure 12-19:</p><pre><code class="lang-text">&lt;|user|&gt;
+Hi&lt;/s&gt;
+&lt;|assistant|&gt;
+Hello!&lt;/s&gt;</code></pre></div>
+
+<h3 class="q" data-step="why">Why does the model need a chat template?</h3>
+<p>To learn to follow instructions, the model needs examples of conversations. These examples are called instruction data. Each example must show who said what.</p>
+<p>Without tags, the model sees one block of text. It cannot tell the user's question from its own answer.</p>
+<p>The chat template adds a clear tag to each part of the conversation. The tags show where the user speaks and where the model answers.</p>
+
+<h3 class="q">Which model and data do we use?</h3>
+<p>We use TinyLlama, a completely open source and smaller version of Llama. TinyLlama is a <a data-ref="base-model">base model</a>.</p>
+<p>A base model was trained only to predict the next token, a small piece of text. So it cannot yet follow instructions.</p>
+<p>We chose this chat template because the chat version of TinyLlama uses the same format. Our data is a small subset of the UltraChat dataset, a collection of chat conversations.</p>
+<p>The filtered version of UltraChat contains almost 200k conversations between a user and an LLM (large language model).</p>
+
+<h3 class="q" data-step="how">How do we format each conversation?</h3>
+<p>A function called <code>format_prompt</code> makes sure every conversation follows the template. It uses the chat template of the TinyLlama tokenizer.</p>
+<p>A tokenizer turns text into tokens, the small pieces that the model reads. The formatted text is stored in a column named <code>text</code>.</p>
+
+<figure class="diagram arch" id="dg-arch-template-data">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: the UltraChat dataset is subset to 3,000 rows, then format_prompt applies the chat template from the TinyLlama tokenizer, and the result is a text column.">
+  <rect class="b2" x="24" y="56" width="128" height="150" rx="10"/>
+  <use href="#ic-dataset" class="ic i2" x="66" y="68" width="44" height="44"/>
+  <text class="mid t-b" x="88" y="138">UltraChat</text>
+  <text class="mid t-sm t-mute" x="88" y="158">almost 200k</text>
+  <text class="mid t-sm t-mute" x="88" y="176">conversations</text>
+  <rect class="b2" x="204" y="56" width="128" height="150" rx="10"/>
+  <use href="#ic-filter" class="ic i2" x="246" y="68" width="44" height="44"/>
+  <text class="mid t-b" x="268" y="138">Subset</text>
+  <text class="mid t-sm t-mute" x="268" y="158">3,000 rows</text>
+  <text class="mid t-sm t-mute" x="268" y="176">after shuffle</text>
+  <rect class="b1" x="384" y="56" width="128" height="150" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="426" y="68" width="44" height="44"/>
+  <text class="mid t-b" x="448" y="138">format_prompt</text>
+  <text class="mid t-sm t-mute" x="448" y="158">adds the tags</text>
+  <text class="mid t-sm t-mute" x="448" y="176">to each row</text>
+  <rect class="b2" x="564" y="56" width="128" height="150" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="606" y="68" width="44" height="44"/>
+  <text class="mid t-b" x="628" y="138">Text column</text>
+  <text class="mid t-sm t-mute" x="628" y="158">one string each</text>
+  <text class="mid t-sm t-mute" x="628" y="176">for training</text>
+  <rect class="b4" x="384" y="240" width="128" height="100" rx="10"/>
+  <use href="#ic-token" class="ic i4" x="426" y="248" width="44" height="44"/>
+  <text class="mid t-b" x="448" y="312">Chat template</text>
+  <text class="mid t-sm t-mute" x="448" y="330">from TinyLlama</text>
+  <path class="ln arr" d="M154 131 H202"/>
+  <circle class="step" cx="178" cy="106" r="11"/><text class="step-t" x="178" y="110">1</text>
+  <path class="ln arr" d="M334 131 H382"/>
+  <circle class="step" cx="358" cy="106" r="11"/><text class="step-t" x="358" y="110">2</text>
+  <path class="ln arr" d="M514 131 H562"/>
+  <circle class="step" cx="538" cy="106" r="11"/><text class="step-t" x="538" y="110">3</text>
+  <path class="ln4 arr4" d="M448 238 V208"/>
+  <circle class="step" cx="466" cy="224" r="11"/><text class="step-t" x="466" y="228">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The data path.</b> The dataset is shuffled and cut to 3,000 rows. The chat template adds the tags that mark each speaker. The result is one text column for training.</figcaption>
+<div class="legend"><span><i class="l2"></i>Data</span><span><i class="l1"></i>Our code</span><span><i class="l4"></i>Chat template</span></div>
+</figure>
+
+<pre><code class="lang-python">from transformers import AutoTokenizer
+from datasets import load_dataset
+
+# Load a tokenizer to use its chat template
+template_tokenizer = AutoTokenizer.from_pretrained(
+    "TinyLlama/TinyLlama-1.1BChat-v1.0"
+)
+
+def format_prompt(example):
+    """Format the prompt to using the &lt;|user|&gt; template TinyLLama is using"""
+    chat = example["messages"]
+    prompt = template_tokenizer.apply_chat_template(chat, tokenize=False)
+    return {"text": prompt}
+
+# Load and format the data using the template TinyLLama is using
+dataset = (
+    load_dataset("HuggingFaceH4/ultrachat_200k", split="test_sft")
+      .shuffle(seed=42)
+      .select(range(3_000))
+)
+dataset = dataset.map(format_prompt)</code></pre>
+<ul class="points">
+<li><b>load_dataset</b>Loads the data from the Hugging Face Hub, a site that shares models and datasets.</li>
+<li><b>shuffle(seed=42)</b>Mixes the rows in random order. The seed number 42 gives the same mix every time.</li>
+<li><b>select(range(3_000))</b>Keeps 3,000 documents. Fewer documents means shorter training. A larger number can give more accurate results.</li>
+<li><b>apply_chat_template</b>Turns each list of messages into one text string that follows the template.</li>
+</ul>
+
+<h3 class="q" data-step="example">What does a formatted example look like?</h3>
+<p>Here is one formatted example from the book. The tag <code>&lt;|user|&gt;</code> starts the user's turn.</p>
+<p>The tag <code>&lt;|assistant|&gt;</code> starts the model's turn. The end token <code>&lt;/s&gt;</code> closes each turn.</p>
+<div class="example book" data-title="A formatted training example (from the book)"><pre><code class="lang-text">&lt;|user|&gt;
+Given the text: Knock, knock. Who's there? Hike.
+Can you continue the joke based on the given text material "Knock, knock.
+Who's there? Hike"?&lt;/s&gt;
+&lt;|assistant|&gt;
+Sure! Knock, knock. Who's there? Hike. Hike who? Hike up your pants, it's cold
+outside!&lt;/s&gt;
+&lt;|user|&gt;
+Can you tell me another knock-knock joke based on the same text material
+"Knock, knock. Who's there? Hike"?&lt;/s&gt;
+&lt;|assistant|&gt;
+Of course! Knock, knock. Who's there? Hike. Hike who? Hike your way over here
+and let's go for a walk!</code></pre></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a chat template?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The model sees a clear line between user text and model text.</li>
+<li>Training and prompting use the same tags, so the model sees a familiar structure.</li>
+<li>The tokenizer builds the format for you with <code>apply_chat_template</code>.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each model family may use its own tags. Other models can need a different template.</li>
+<li>A wrong template can confuse the model, so the format must match the model.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a chat template?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Chat template (this chapter)</td><td>Tags mark each speaker and each end of a turn.</td><td>Your base model uses this format, as the TinyLlama chat version does.</td></tr>
+<tr><td>Plain text, no tags</td><td>Questions and answers are joined with no markers.</td><td>You want the model to continue text, not follow chat instructions.</td></tr>
+<tr><td>Your own tags</td><td>You invent your own markers.</td><td>No standard template fits, and you can use the same tags when prompting.</td></tr>
+<tr><td>Another standard template</td><td>Uses other tags, such as ChatML's <code>&lt;|im_start|&gt;</code>.</td><td>The base model you train was built with that format.</td></tr>
+</tbody></table>
+<p>Pick the template that your base model was built for. A different format can make the model answer poorly.</p>
+
+<h2 id="model-quantization">Model Quantization</h2>
+<div class="tldr"><p><a data-ref="quantization">Quantization</a> stores the model's numbers with fewer bits. A 4-bit model needs much less memory than the original model.</p></div>
+
+<h3 class="q" data-step="what">What is quantization?</h3>
+<p>Quantization stores a model's numbers with fewer bits. Each number then takes less memory.</p>
+<p>A bit is one 0 or 1 of computer memory. A float is a number with a decimal point. A 16-bit float uses 16 bits to store one number.</p>
+<p>Earlier in this chapter you learned blockwise quantization and normalization. Together, they store high-precision values in low-precision form. The model's performance drops only a little.</p>
+<p>The result is a 4-bit normalized float. It uses only 4 bits per number, instead of 16.</p>
+
+<figure class="diagram" id="dg-bits-compare">
+<svg class="dg" viewBox="0 0 720 190" role="img" aria-label="Two rows of bit boxes. A 16-bit float has 16 boxes. A 4-bit normalized float has only 4 boxes.">
+  <rect class="b5" x="250" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="261" y="63">1</text>
+  <rect class="b5" x="278" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="289" y="63">0</text>
+  <rect class="b5" x="306" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="317" y="63">1</text>
+  <rect class="b5" x="334" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="345" y="63">1</text>
+  <rect class="b5" x="362" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="373" y="63">0</text>
+  <rect class="b5" x="390" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="401" y="63">1</text>
+  <rect class="b5" x="418" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="429" y="63">0</text>
+  <rect class="b5" x="446" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="457" y="63">0</text>
+  <rect class="b5" x="474" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="485" y="63">1</text>
+  <rect class="b5" x="502" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="513" y="63">1</text>
+  <rect class="b5" x="530" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="541" y="63">0</text>
+  <rect class="b5" x="558" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="569" y="63">1</text>
+  <rect class="b5" x="586" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="597" y="63">0</text>
+  <rect class="b5" x="614" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="625" y="63">0</text>
+  <rect class="b5" x="642" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="653" y="63">1</text>
+  <rect class="b5" x="670" y="40" width="22" height="36" rx="4"/><text class="mid t-sm" x="681" y="63">0</text>
+  <text class="t-b" x="24" y="52">16-bit float</text>
+  <text class="t-sm t-mute" x="24" y="72">16 bits per number</text>
+  <rect class="b2" x="250" y="124" width="22" height="36" rx="4"/><text class="mid t-sm" x="261" y="147">1</text>
+  <rect class="b2" x="278" y="124" width="22" height="36" rx="4"/><text class="mid t-sm" x="289" y="147">0</text>
+  <rect class="b2" x="306" y="124" width="22" height="36" rx="4"/><text class="mid t-sm" x="317" y="147">1</text>
+  <rect class="b2" x="334" y="124" width="22" height="36" rx="4"/><text class="mid t-sm" x="345" y="147">1</text>
+  <text class="t-b" x="24" y="136">4-bit normalized float</text>
+  <text class="t-sm t-mute" x="24" y="156">4 bits per number</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fewer bits per number.</b> Each box is one bit. The 4-bit form stores each number in a quarter of the space.</figcaption>
+<div class="legend"><span><i class="l5"></i>16-bit float (before)</span><span><i class="l2"></i>4-bit normalized float (after)</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need quantization?</h3>
+<p>Training a model needs a lot of memory on the graphics card. A 4-bit representation greatly reduces the memory the LLM needs during training.</p>
+<p>Quantization also helps when you generate text, because a smaller model needs less <a data-ref="vram">VRAM</a>. VRAM is the memory on the graphics card.</p>
+
+<h3 class="q" data-step="solution">How does QLoRA solve this problem?</h3>
+<p>The Q in QLoRA stands for quantization. LoRA trains only a small set of new weights, called the adapter.</p>
+<div class="block definition" id="c-qlora" data-def="QLoRA extends LoRA with quantization. The base model is compressed to 4 bits and only the small LoRA adapter is trained."><b>QLoRA.</b> LoRA extended with quantization. The base model is compressed to 4 bits. The small <a data-ref="lora">LoRA</a> adapter is the part that is trained.</div>
+<p>Why combine them? A 4-bit base model needs much less memory during training. That saving is the main reason for QLoRA.</p>
+<div class="example illustrative" data-title="Illustrative: the memory saving in this chapter"><p>The book's numbers for TinyLlama: loading the model takes about 1 GB of VRAM in 4 bits, instead of about 4 GB without quantization. Only the small LoRA adapter is trained, so the trainable part stays small.</p></div>
+
+<h3 class="q" data-step="how">How do we load the model in 4 bits?</h3>
+<p>We use the <code>bitsandbytes</code> package to compress the pretrained model to 4 bits. A <code>BitsAndBytesConfig</code> object defines the quantization scheme, which is the set of rules for the compression. The book follows the steps of the original QLoRA paper.</p>
+
+<figure class="diagram arch" id="dg-arch-quant-load">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: a BitsAndBytesConfig with four settings is passed to the model loader, which loads the model in 4 bits into GPU memory at about 1 GB of VRAM.">
+  <rect class="b4" x="40" y="50" width="250" height="220" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="147" y="62" width="36" height="36"/>
+  <text class="mid t-b" x="165" y="122">BitsAndBytesConfig</text>
+  <text class="mid t-mono" x="165" y="156">load_in_4bit</text>
+  <text class="mid t-mono" x="165" y="186">nf4 quant type</text>
+  <text class="mid t-mono" x="165" y="216">float16 compute</text>
+  <text class="mid t-mono" x="165" y="246">double quantization</text>
+  <path class="ln1 arr1" d="M292 160 H344"/>
+  <rect class="b1" x="346" y="100" width="160" height="130" rx="10"/>
+  <use href="#ic-cpu" class="ic i1" x="406" y="112" width="40" height="40"/>
+  <text class="mid t-b" x="426" y="180">Model loader</text>
+  <text class="mid t-sm t-mute" x="426" y="200">uses bitsandbytes</text>
+  <path class="ln2 arr2" d="M508 160 H548"/>
+  <rect class="zone" x="550" y="40" width="150" height="220" rx="12"/>
+  <text class="t-sm t-mute t-b" x="566" y="66">GPU MEMORY</text>
+  <use href="#ic-gpu" class="ic i2" x="606" y="76" width="36" height="36"/>
+  <rect class="b2" x="566" y="132" width="118" height="100" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="610" y="138" width="30" height="30"/>
+  <text class="mid t-b" x="625" y="194">4-bit model</text>
+  <text class="mid t-sm" x="625" y="214">about 1 GB</text>
+  <circle class="step" cx="40" cy="50" r="13"/><text class="step-t" x="40" y="55">1</text>
+  <circle class="step" cx="346" cy="100" r="13"/><text class="step-t" x="346" y="105">2</text>
+  <circle class="step" cx="566" cy="132" r="13"/><text class="step-t" x="566" y="137">3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The 4-bit load path.</b> The config holds the quantization settings. The model loader uses them to load TinyLlama in 4 bits. The result takes about 1 GB of GPU memory (VRAM, the memory on the graphics card).</figcaption>
+<div class="legend"><span><i class="l4"></i>Settings</span><span><i class="l1"></i>Loader</span><span><i class="l2"></i>Model in GPU memory</span></div>
+</figure>
+
+<pre><code class="lang-python">import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+model_name = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
+
+# 4-bit quantization configuration - Q in QLoRA
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,                 # Use 4-bit precision model loading
+    bnb_4bit_quant_type="nf4",         # Quantization type
+    bnb_4bit_compute_dtype="float16",  # Compute dtype
+    bnb_4bit_use_double_quant=True,    # Apply nested quantization
+)
+
+# Load the model to train on the GPU
+model = AutoModelForCausalLM.from_pretrained(
+    model_name,
+    device_map="auto",
+    quantization_config=bnb_config,    # Leave this out for regular SFT
+)
+model.config.use_cache = False
+model.config.pretraining_tp = 1
+
+# Load LLaMA tokenizer
+tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+tokenizer.pad_token = "&lt;PAD&gt;"
+tokenizer.padding_side = "left"</code></pre>
+
+<p>The table explains each setting in the config.</p>
+<table>
+<thead><tr><th>Setting</th><th>Value</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>load_in_4bit</code></td><td><code>True</code></td><td>Loads the model with 4-bit precision.</td></tr>
+<tr><td><code>bnb_4bit_quant_type</code></td><td><code>"nf4"</code></td><td>Sets the quantization type to a normalized float (a number format).</td></tr>
+<tr><td><code>bnb_4bit_compute_dtype</code></td><td><code>"float16"</code></td><td>The number format used for the math steps.</td></tr>
+<tr><td><code>bnb_4bit_use_double_quant</code></td><td><code>True</code></td><td>Applies nested quantization, also called double quantization (a second round of compression).</td></tr>
+</tbody>
+</table>
+
+<div class="block tip" data-label="Further optimizations"><p>The book notes that there are more advanced ways to optimize this. Examples are double quantization and paged optimizers, which the QLoRA paper describes.</p><p>The book also points to a blog post, a complete and visual guide to quantization.</p></div>
+
+<h3 class="q" data-step="example">Example: the memory numbers for TinyLlama</h3>
+<figure class="diagram" id="dg-memory-bars">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Two bars drawn to scale. Without quantization the model needs about 4 GB of VRAM. With 4-bit quantization it needs about 1 GB.">
+  <use href="#ic-gpu" class="ic i5" x="24" y="30" width="36" height="36"/>
+  <text class="t-b" x="70" y="48">Without quantization</text>
+  <text class="t-sm t-mute" x="70" y="68">GPU memory (VRAM)</text>
+  <rect class="b5" x="290" y="30" width="400" height="52" rx="10"/>
+  <text class="mid t-b" x="490" y="62">About 4 GB of VRAM</text>
+  <use href="#ic-gpu" class="ic i2" x="24" y="122" width="36" height="36"/>
+  <text class="t-b" x="70" y="140">With 4-bit quantization</text>
+  <text class="t-sm t-mute" x="70" y="160">GPU memory (VRAM)</text>
+  <rect class="b2" x="290" y="122" width="100" height="52" rx="10"/>
+  <text class="t-b" x="402" y="154">About 1 GB of VRAM</text>
+  <path class="ln" d="M290 14 V 186"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Memory to load the model.</b> The bar lengths are drawn to scale with the book's numbers: 4 GB and 1 GB.</figcaption>
+<div class="legend"><span><i class="l5"></i>Without quantization</span><span><i class="l2"></i>With 4-bit quantization</span></div>
+</figure>
+<p>Training needs more VRAM than loading. Do not plan only for the 1 GB needed to load the model.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of quantization?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The model needs much less memory, about 1 GB instead of 4 GB for TinyLlama.</li>
+<li>Smaller models also need less VRAM when they generate text.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The numbers are less precise, so the model can lose a little performance.</li>
+<li>Training still needs more memory than loading, so plan for more VRAM.</li>
+<li>There are more settings to choose, such as the quantization type.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to 4-bit quantization?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>4-bit quantization (this chapter)</td><td>Stores each number in 4 bits, using the nf4 type.</td><td>GPU memory is tight and a small loss in performance is acceptable.</td></tr>
+<tr><td>8-bit quantization</td><td>Stores each number in 8 bits, a middle step.</td><td>You want less memory than full precision, with less loss than 4-bit.</td></tr>
+<tr><td>No quantization</td><td>Keeps full-precision numbers. About 4 GB of VRAM for TinyLlama.</td><td>You have enough GPU memory and want the simplest setup.</td></tr>
+</tbody></table>
+<p>Pick the lowest precision that fits your GPU memory and still gives good answers.</p>
+
+<h2 id="lora-configuration">LoRA Configuration</h2>
+<div class="tldr"><p>The LoRA configuration sets how the small trainable adapter is built. The main settings are the rank <code>r</code>, the scaling <code>lora_alpha</code>, and the list of <code>target_modules</code>.</p></div>
+
+<h3 class="q" data-step="what">What is a LoRA configuration?</h3>
+<p>A LoRA configuration is the set of settings that builds the adapter. These settings are hyperparameters, which are values you choose before training starts.</p>
+<p>We define the settings with the <a data-ref="peft">PEFT</a> library (Parameter-Efficient Fine-Tuning). The three main settings are the rank <code>r</code>, the scaling <code>lora_alpha</code>, and the list of <code>target_modules</code>.</p>
+
+<h3 class="q" data-step="why">Why do we need these settings?</h3>
+<p>The adapter is the only part that trains. Its settings decide how much it can learn and how fast training runs.</p>
+<p>The book suggests trying different values. This helps you learn which values work well.</p>
+
+<h3 class="q" data-step="how">How do we define the LoRA configuration in code?</h3>
+<p>We create a <code>LoraConfig</code> object with the settings. Then the code prepares the model and adds the adapter to it.</p>
+<pre><code class="lang-python">from peft import LoraConfig, prepare_model_for_kbit_training, get_peft_model
+
+# Prepare LoRA Configuration
+peft_config = LoraConfig(
+    lora_alpha=32,        # LoRA Scaling
+    lora_dropout=0.1,     # Dropout for LoRA Layers
+    r=64,                 # Rank
+    bias="none",
+    task_type="CAUSAL_LM",
+    target_modules=[      # Layers to target
+        "k_proj", "gate_proj", "v_proj", "up_proj",
+        "q_proj", "o_proj", "down_proj"
+    ],
+)
+
+# Prepare model for training
+model = prepare_model_for_kbit_training(model)
+model = get_peft_model(model, peft_config)</code></pre>
+
+<h3 class="q">What is the rank r?</h3>
+<p>The rank <code>r</code> is the size of the compressed matrices. These are the two smaller matrices that replace a large weight matrix, as in the earlier LoRA section.</p>
+<p>A higher <code>r</code> makes the compressed matrices bigger. That means less compression.</p>
+<p>It also gives more representative power, which is the ability to capture what the new task needs. The book says values typically range between 4 and 64.</p>
+<figure class="diagram" id="dg-rank-compare">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Two cards. Small r, such as 4, gives a thin strip between a small matrix and a big matrix, so more compression and less representative power. Large r, such as 64, gives a wider strip, less compression and more representative power.">
+  <rect class="b1" x="20" y="40" width="310" height="320" rx="12"/>
+  <text class="mid t-b" x="175" y="72">Small r, such as 4</text>
+  <rect class="b4" x="140" y="120" width="120" height="8" rx="2"/>
+  <rect class="b4" x="120" y="140" width="8" height="120" rx="2"/>
+  <rect class="b7" x="140" y="140" width="120" height="120" rx="6"/>
+  <text class="end t-b" x="134" y="129">A</text>
+  <text class="t-b" x="268" y="129">r = 4</text>
+  <text class="mid t-b" x="124" y="282">B</text>
+  <text class="mid t-b" x="200" y="196">Big matrix</text>
+  <text class="mid t-sm" x="200" y="216">not trained</text>
+  <text class="mid t-sm" x="175" y="302">Smaller matrices</text>
+  <text class="mid t-sm" x="175" y="322">More compression</text>
+  <text class="mid t-sm" x="175" y="342">Less representative power</text>
+  <rect class="b2" x="390" y="40" width="310" height="320" rx="12"/>
+  <text class="mid t-b" x="545" y="72">Large r, such as 64</text>
+  <rect class="b4" x="510" y="100" width="120" height="28" rx="2"/>
+  <rect class="b4" x="470" y="140" width="28" height="120" rx="2"/>
+  <rect class="b7" x="510" y="140" width="120" height="120" rx="6"/>
+  <text class="end t-b" x="504" y="119">A</text>
+  <text class="t-b" x="638" y="119">r = 64</text>
+  <text class="mid t-b" x="484" y="282">B</text>
+  <text class="mid t-b" x="570" y="196">Big matrix</text>
+  <text class="mid t-sm" x="570" y="216">not trained</text>
+  <text class="mid t-sm" x="545" y="302">Larger matrices</text>
+  <text class="mid t-sm" x="545" y="322">Less compression</text>
+  <text class="mid t-sm" x="545" y="342">More representative power</text>
+  <path class="ln thick arr" d="M334 200 H386"/>
+  <text class="mid t-sm t-mute" x="360" y="192">r grows</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ends of the rank range.</b> Raising r trades compression for representative power. The strip widths are a sketch, not to scale.</figcaption>
+<div class="legend"><span><i class="l4"></i>Small matrices A and B (trained)</span><span><i class="l7"></i>Big matrix (not trained)</span></div>
+</figure>
+<div class="example illustrative" data-title="Illustrative: what a larger r does"><p>Take r = 4 and r = 64. The number of values in the two small matrices grows in step with r. Going from 4 to 64 gives 16 times as many values (64 ÷ 4 = 16).</p></div>
+
+<h3 class="q">What does lora_alpha do?</h3>
+<p><code>lora_alpha</code> controls how much change is added to the original weights. It balances what the original model knows with what the new task teaches. The book's rule of thumb is to choose a value twice the size of <code>r</code>.</p>
+<div class="example illustrative" data-title="Illustrative: the rule of thumb applied"><p>With r = 64, twice r gives lora_alpha = 128. The book's code uses lora_alpha = 32 instead. You can test both values and compare the results.</p></div>
+<div class="block note" data-label="Check this value before you run it"><p>The book's code sets <code>r=64</code> and <code>lora_alpha=32</code>. That is half of <code>r</code>, not twice. The book does not explain this difference, so test the values yourself.</p></div>
+
+<h3 class="q">What do target_modules control?</h3>
+<p><code>target_modules</code> chooses the layers that the LoRA procedure changes. It can skip specific layers, such as some projection layers.</p>
+<p>Skipping layers can speed up training. It can also reduce performance. Targeting more layers works the other way round: it can improve performance, but training may take longer.</p>
+<p>The book's list has seven names, and each one is a projection layer. A projection layer multiplies its input by a grid of numbers called a weight matrix. The names fall into two groups: attention layers and feed-forward layers.</p>
+
+<figure class="diagram arch" id="dg-target-modules">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="One Transformer block with two groups. Attention holds q_proj, k_proj, v_proj and o_proj. Feed-forward holds gate_proj, up_proj and down_proj. All seven names are in the book's target_modules list.">
+  <rect class="b0" x="40" y="18" width="640" height="284" rx="14"/>
+  <text class="mid t-b" x="360" y="48">One Transformer block</text>
+  <rect class="b1" x="66" y="70" width="280" height="206" rx="10"/>
+  <text class="mid t-b" x="206" y="100">Attention layers</text>
+  <rect class="b2" x="92" y="120" width="112" height="44" rx="8"/>
+  <text class="mid t-mono" x="148" y="147">q_proj</text>
+  <rect class="b2" x="216" y="120" width="112" height="44" rx="8"/>
+  <text class="mid t-mono" x="272" y="147">k_proj</text>
+  <rect class="b2" x="92" y="180" width="112" height="44" rx="8"/>
+  <text class="mid t-mono" x="148" y="207">v_proj</text>
+  <rect class="b2" x="216" y="180" width="112" height="44" rx="8"/>
+  <text class="mid t-mono" x="272" y="207">o_proj</text>
+  <rect class="b4" x="374" y="70" width="280" height="206" rx="10"/>
+  <text class="mid t-b" x="514" y="100">Feed-forward layers</text>
+  <rect class="b2" x="420" y="120" width="188" height="36" rx="8"/>
+  <text class="mid t-mono" x="514" y="144">gate_proj</text>
+  <rect class="b2" x="420" y="166" width="188" height="36" rx="8"/>
+  <text class="mid t-mono" x="514" y="190">up_proj</text>
+  <rect class="b2" x="420" y="212" width="188" height="36" rx="8"/>
+  <text class="mid t-mono" x="514" y="236">down_proj</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The seven target layers.</b> Each green name is in the book's <code>target_modules</code> list. The layout is a simplified sketch, not the exact model structure.</figcaption>
+<div class="legend"><span><i class="l2"></i>In the target_modules list</span><span><i class="l1"></i>Attention group</span><span><i class="l4"></i>Feed-forward group</span></div>
+</figure>
+
+<div class="analogy"><p><b>Illustrative analogy.</b> Think of LoRA as a set of small sticky notes added to the pages of a large book. The book stays the same, and the notes add the new knowledge. (This comparison is ours, not the book's.)</p></div>
+
+<p>Trying different parameter values helps you learn which values work well. The book points to more LoRA tips in the Ahead of AI newsletter by Sebastian Raschka.</p>
+<div class="block tip" data-label="Full fine-tuning instead"><p>Full fine-tuning trains all the model's weights, not only the small adapter. To run it, remove the <code>quantization_config</code> parameter when loading the model. Also skip the creation of <code>peft_config</code>.</p><p>The book then calls this full instruction tuning, not instruction tuning with QLoRA.</p></div>
+
+<h3 class="q" data-step="example">What do these settings look like in the book's code?</h3>
+<p>The book uses the values below. Each row explains one setting.</p>
+<table>
+<thead><tr><th>Setting</th><th>Value here</th><th>What the book says</th></tr></thead>
+<tbody>
+<tr><td><code>r</code> (rank)</td><td>64</td><td>The rank of the small (compressed) matrices. A higher value means less compression and more representative power. Values typically range from 4 to 64.</td></tr>
+<tr><td><code>lora_alpha</code></td><td>32</td><td>Controls how much change is added to the original weights. It balances what the original model knows with what the new task teaches.</td></tr>
+<tr><td><code>lora_dropout</code></td><td>0.1</td><td>Dropout for the LoRA layers (from the code comment). Dropout randomly ignores some values during training. This can help prevent overfitting, which means memorizing the training data.</td></tr>
+<tr><td><code>target_modules</code></td><td>Seven layer names</td><td>Chooses which layers LoRA targets. Skipping layers can speed up training but may reduce performance.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these settings?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The adapter is small, so only a few new weights train.</li>
+<li>Rank <code>r</code> trades compression for power. <code>target_modules</code> trades speed for performance.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The book gives no set guidelines, so you must test values yourself.</li>
+<li>Skipping layers can speed up training, but it can reduce performance.</li>
+<li>Targeting more layers can improve performance, but training may take longer.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this LoRA setup?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>LoRA, r = 64, seven target layers (this chapter)</td><td>A small adapter that changes many layers.</td><td>You want strong results with a small adapter.</td></tr>
+<tr><td>Smaller r, such as 4</td><td>Smaller matrices, more compression, less representative power.</td><td>Memory is very tight and the task is simple.</td></tr>
+<tr><td>Fewer target layers</td><td>Faster training, but it may lose performance.</td><td>Training time matters more than the last bit of quality.</td></tr>
+<tr><td>Full fine-tuning</td><td>Trains every weight and skips LoRA and quantization.</td><td>You have enough memory for the whole model.</td></tr>
+</tbody></table>
+<p>Trying a few settings is the practical way to choose. Start with the book's values, then change one setting at a time.</p>
+
+<h2 id="training-configuration">Training Configuration</h2>
+<div class="tldr"><p>Training arguments control how the model learns from the data. The book sets them as in Chapter 11.</p><p>The main values are one epoch, a learning rate of 2e-4, and a cosine scheduler. One epoch is one full pass over the data. The learning rate sets the size of each weight update.</p></div>
+
+<h3 class="q" data-step="what">What are training arguments?</h3>
+<p>Training arguments are the settings that control how the model learns from the data. The <code>TrainingArguments</code> class holds all of them in one place.</p>
+<p>The book sets them the same way as in Chapter 11.</p>
+
+<h3 class="q" data-step="how">Which training arguments do we set?</h3>
+<p>We pass the settings to <code>TrainingArguments</code>. The code below shows the values for this example.</p>
+<pre><code class="lang-python">from transformers import TrainingArguments
+
+output_dir = "./results"
+
+# Training arguments
+training_arguments = TrainingArguments(
+    output_dir=output_dir,
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=4,
+    optim="paged_adamw_32bit",
+    learning_rate=2e-4,
+    lr_scheduler_type="cosine",
+    num_train_epochs=1,
+    logging_steps=10,
+    fp16=True,
+    gradient_checkpointing=True
+)</code></pre>
+
+<figure class="diagram arch" id="dg-arch-training-settings">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: TrainingArguments sets the optimizer and the learning-rate scheduler. The scheduler sets the learning rate for the optimizer, and the optimizer updates the LoRA adapter weights.">
+  <rect class="b1" x="40" y="100" width="200" height="110" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="122" y="108" width="36" height="36"/>
+  <text class="mid t-b" x="140" y="162">TrainingArguments</text>
+  <text class="mid t-sm t-mute" x="140" y="184">the settings in one place</text>
+  <rect class="b4" x="300" y="30" width="180" height="100" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="372" y="38" width="36" height="36"/>
+  <text class="mid t-b" x="390" y="92">Optimizer</text>
+  <text class="mid t-sm t-mute" x="390" y="112">paged_adamw_32bit</text>
+  <rect class="b4" x="300" y="180" width="180" height="100" rx="10"/>
+  <use href="#ic-clock" class="ic i4" x="372" y="188" width="36" height="36"/>
+  <text class="mid t-b" x="390" y="242">LR scheduler</text>
+  <text class="mid t-sm t-mute" x="390" y="262">cosine</text>
+  <rect class="b2" x="540" y="100" width="150" height="110" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="597" y="108" width="36" height="36"/>
+  <text class="mid t-b" x="615" y="162">LoRA adapter</text>
+  <text class="mid t-sm t-mute" x="615" y="184">trainable weights</text>
+  <path class="ln1 arr1" d="M240 155 H270 V80 H298"/>
+  <path class="ln1 arr1" d="M240 155 H270 V230 H298"/>
+  <path class="ln4 dash arr4" d="M390 178 V132"/>
+  <text class="t-sm" x="400" y="160">sets the rate</text>
+  <path class="ln4 arr4" d="M480 80 H615 V98"/>
+  <text class="mid t-sm" x="548" y="70">weight updates</text>
+  <circle class="step" cx="40" cy="100" r="13"/><text class="step-t" x="40" y="105">1</text>
+  <circle class="step" cx="300" cy="30" r="13"/><text class="step-t" x="300" y="35">2</text>
+  <circle class="step" cx="300" cy="180" r="13"/><text class="step-t" x="300" y="185">3</text>
+  <circle class="step" cx="540" cy="100" r="13"/><text class="step-t" x="540" y="105">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Which parts use the settings.</b> TrainingArguments sets the optimizer and the scheduler. The scheduler sets the learning rate. The optimizer uses that rate to update the LoRA adapter weights.</figcaption>
+<div class="legend"><span><i class="l1"></i>Settings</span><span><i class="l4"></i>Optimizer and scheduler</span><span><i class="l2"></i>Adapter weights</span></div>
+</figure>
+
+<h3 class="q">What do the main settings mean?</h3>
+<table>
+<thead><tr><th>Setting</th><th>Value</th><th>What the book says</th></tr></thead>
+<tbody>
+<tr><td><code>num_train_epochs</code></td><td>1</td><td>The total number of passes over the training data. Higher values tend to degrade performance, so the book keeps this low.</td></tr>
+<tr><td><code>learning_rate</code></td><td>2e-4</td><td>Sets how big each weight update is. A weight update is a small change to the model's numbers. The QLoRA authors found that higher learning rates work better for larger models (more than 33 billion parameters).</td></tr>
+<tr><td><code>lr_scheduler_type</code></td><td><code>"cosine"</code></td><td>Adjusts the learning rate during training. See the chart below.</td></tr>
+<tr><td><code>optim</code></td><td><code>"paged_adamw_32bit"</code></td><td>An optimizer is the rule that updates the weights. This is a paged optimizer, as used in the original QLoRA paper.</td></tr>
+</tbody>
+</table>
+<div class="block note" data-label="Other settings"><p>The book does not explain the other settings in the block. These are the batch size, gradient accumulation, <code>fp16</code>, and gradient checkpointing.</p><p>In general, <code>fp16</code> uses 16-bit numbers for the math in training. Gradient checkpointing saves memory by recalculating some values when they are needed. (This is general background, not from the book.)</p></div>
+
+<h3 class="q" data-step="example">Example: how the batch settings add up</h3>
+<p>Gradient accumulation adds up several small batches before each weight update. This lets a small GPU act like it has a bigger batch.</p>
+<figure class="diagram" id="dg-grad-accum">
+<svg class="dg" viewBox="0 0 720 160" role="img" aria-label="Four small batches of 2 examples each feed into one weight update that uses 8 examples in total.">
+  <rect class="b1" x="24" y="40" width="100" height="90" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="56" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="74" y="102">Batch 1</text><text class="mid t-sm t-mute" x="74" y="120">2 examples</text>
+  <rect class="b1" x="148" y="40" width="100" height="90" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="180" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="198" y="102">Batch 2</text><text class="mid t-sm t-mute" x="198" y="120">2 examples</text>
+  <rect class="b1" x="272" y="40" width="100" height="90" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="304" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="322" y="102">Batch 3</text><text class="mid t-sm t-mute" x="322" y="120">2 examples</text>
+  <rect class="b1" x="396" y="40" width="100" height="90" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="428" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="446" y="102">Batch 4</text><text class="mid t-sm t-mute" x="446" y="120">2 examples</text>
+  <path class="ln arr" d="M126 85 H146"/>
+  <path class="ln arr" d="M250 85 H270"/>
+  <path class="ln arr" d="M374 85 H394"/>
+  <path class="ln4 arr4" d="M498 85 H534"/>
+  <rect class="b4" x="536" y="40" width="160" height="90" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="598" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="616" y="102">One update</text><text class="mid t-sm t-mute" x="616" y="120">8 examples in total</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Gradient accumulation (illustrative).</b> Four batches of 2 examples are added up before one weight update. A batch is a small group of examples processed together.</figcaption>
+<div class="legend"><span><i class="l1"></i>Batch of 2 examples</span><span><i class="l4"></i>Weight update</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: what the batch settings mean together"><p>With 2 examples per device and 4 accumulation steps, one weight update uses 2 × 4 = 8 examples on one device. This arithmetic is our illustration, not a book result.</p></div>
+
+<h3 class="q">How does the cosine scheduler change the learning rate?</h3>
+<p>The learning rate starts at zero. It rises in a straight line to the set value. Then it falls along a cosine curve, which is a smooth, wave-shaped curve.</p>
+
+<figure class="diagram" id="dg-cosine-lr">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="A learning-rate curve. It rises in a straight line from zero to the set value, then falls along a smooth cosine curve toward zero by the end of training.">
+  <path class="ln" d="M80 40 V 214 H 690"/>
+  <path class="ln dash" d="M80 50 H 690"/>
+  <text class="end t-sm t-mute" x="688" y="42">Set learning rate, 2e-4</text>
+  <text class="t-sm t-mute" x="48" y="208">0</text>
+  <path class="ln1 thick" d="M80 200 L200 50"/>
+  <path class="ln4 thick" d="M200 50 L210 50.2 L220 50.6 L230 51.4 L240 52.6 L250 54 L260 55.7 L270 57.7 L280 60 L290 62.6 L300 65.5 L310 68.6 L320 72 L330 75.5 L340 79.3 L350 83.3 L360 87.5 L370 91.8 L380 96.3 L390 100.9 L400 105.6 L410 110.4 L420 115.2 L430 120.1 L440 125 L450 129.9 L460 134.8 L470 139.6 L480 144.4 L490 149.1 L500 153.7 L510 158.2 L520 162.5 L530 166.7 L540 170.7 L550 174.5 L560 178 L570 181.4 L580 184.5 L590 187.4 L600 190 L610 192.3 L620 194.3 L630 196 L640 197.4 L650 198.6 L660 199.4 L670 199.8 L680 200"/>
+  <text class="mid t-sm" x="140" y="238">Linear rise from zero</text>
+  <text class="mid t-sm" x="450" y="238">Cosine decay</text>
+  <text class="mid t-sm t-mute" x="385" y="262">Training steps</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The cosine learning-rate shape.</b> The book describes the shape but not the exact step counts, so the timing here is illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Linear rise</span><span><i class="l4"></i>Cosine decay</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What makes these values hard to choose?</h3>
+<p>The book says there are no set guidelines for these settings. The best values depend on the dataset, the model size, and the task you want the model to learn. You need to experiment to find what works.</p>
+
+<h3 class="q">Can QLoRA do other tasks too?</h3>
+<p>This section describes instruction tuning, but QLoRA can do more. You could fine-tune a chat model to generate specific SQL code. SQL is the language used to query databases.</p>
+<p>You could also teach it to output JSON in a set format. JSON is a simple text format for structured data.</p>
+<p>As long as you have query-response data, QLoRA can adjust a chat model to suit your use case. A query-response pair is one question and its correct answer.</p>
+<div class="example illustrative" data-title="Illustrative example: JSON output for an order app"><p><b>Problem.</b> An app needs the order status as JSON.</p><p><b>Apply.</b> Collect pairs of customer questions and JSON answers. Format them with the chat template.</p><pre><code class="lang-text">Question: Where is my order 1234?
+Answer:   {"order_id": "1234", "status": "shipped"}</code></pre><p><b>Steps.</b> Load the model in 4 bits, add LoRA, and train with the settings above. (The task and data are our example, not the book's.)</p></div>
+
+<h2 id="training">Training</h2>
+<div class="tldr"><p>Calling <code>trainer.train()</code> starts fine-tuning. When training ends, the QLoRA weights are saved to a folder.</p></div>
+
+<h3 class="q" data-step="what">What does training do?</h3>
+<p>Training changes only the small LoRA adapter, using the 3,000 formatted examples. The 4-bit base model stays fixed.</p>
+<p>This is <a data-ref="sft">supervised fine-tuning (SFT)</a>. The model learns from examples of good answers.</p>
+
+<h3 class="q" data-step="how">How do we start the training?</h3>
+<p>We load <code>SFTTrainer</code> from the trl library. It is the trainer for supervised fine-tuning.</p>
+<p>We pass in the model, the data, the tokenizer, and the settings. Then we run <code>trainer.train()</code> to start the training.</p>
+
+<figure class="diagram arch" id="dg-arch-training-run">
+<svg class="dg" viewBox="0 0 720 292" role="img" aria-label="Architecture: formatted data, the 4-bit model with LoRA, and the training settings feed the SFTTrainer. Training changes the LoRA adapter, and the output is the QLoRA weights folder.">
+  <rect class="b2" x="40" y="40" width="240" height="64" rx="10"/>
+  <use href="#ic-dataset" class="ic i2" x="56" y="56" width="32" height="32"/>
+  <text class="t-b" x="102" y="68">Formatted data</text>
+  <text class="t-sm t-mute" x="102" y="88">text column, 3,000 rows</text>
+  <rect class="b1" x="40" y="124" width="240" height="64" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="56" y="140" width="32" height="32"/>
+  <text class="t-b" x="102" y="152">4-bit model + LoRA</text>
+  <text class="t-sm t-mute" x="102" y="172">only the adapter trains</text>
+  <rect class="b1" x="40" y="208" width="240" height="64" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="56" y="224" width="32" height="32"/>
+  <text class="t-b" x="102" y="236">Training settings</text>
+  <text class="t-sm t-mute" x="102" y="256">TrainingArguments</text>
+  <rect class="b4" x="320" y="100" width="170" height="120" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="387" y="108" width="36" height="36"/>
+  <text class="mid t-b" x="405" y="168">SFTTrainer</text>
+  <text class="mid t-sm t-mute" x="405" y="188">supervised fine-tuning</text>
+  <text class="mid t-sm t-mute" x="405" y="206">runs trainer.train()</text>
+  <rect class="b2" x="540" y="100" width="150" height="120" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="595" y="110" width="40" height="40"/>
+  <text class="mid t-b" x="615" y="176">QLoRA weights</text>
+  <text class="mid t-sm t-mute" x="615" y="196">saved to a folder</text>
+  <path class="ln arr" d="M280 72 H300 V118 H320"/>
+  <path class="ln arr" d="M280 156 H320"/>
+  <path class="ln arr" d="M280 240 H300 V202 H320"/>
+  <path class="ln4 arr4" d="M490 160 H538"/>
+  <circle class="step" cx="40" cy="40" r="13"/><text class="step-t" x="40" y="45">1</text>
+  <circle class="step" cx="40" cy="124" r="13"/><text class="step-t" x="40" y="129">2</text>
+  <circle class="step" cx="40" cy="208" r="13"/><text class="step-t" x="40" y="213">3</text>
+  <circle class="step" cx="540" cy="100" r="13"/><text class="step-t" x="540" y="105">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>What the trainer connects.</b> The trainer gets the formatted data, the 4-bit model with LoRA, and the training settings. Training changes only the small adapter. The output is the QLoRA weights folder.</figcaption>
+<div class="legend"><span><i class="l2"></i>Data or saved weights</span><span><i class="l1"></i>Model and settings</span><span><i class="l4"></i>Trainer</span></div>
+</figure>
+
+<pre><code class="lang-python">from trl import SFTTrainer
+
+# Set supervised fine-tuning parameters
+trainer = SFTTrainer(
+    model=model,
+    train_dataset=dataset,
+    dataset_text_field="text",       # Column with the formatted text
+    tokenizer=tokenizer,
+    args=training_arguments,
+    max_seq_length=512,
+    peft_config=peft_config,         # Leave this out for regular SFT
+)
+
+# Train model
+trainer.train()
+
+# Save QLoRA weights
+trainer.model.save_pretrained("TinyLlama-1.1B-qlora")</code></pre>
+
+<h3 class="q" data-step="example">What does training look like in practice?</h3>
+<p>The loss prints every 10 steps, as set by <code>logging_steps</code>. The loss is a number that shows how far the model's predictions are from the correct answers.</p>
+<p>A lower loss is better. Watching it shows how training is progressing.</p>
+<p>Google Colab is a free online service. Its free GPU, a Tesla T4 at the time of writing, may need up to an hour for this training. The book suggests a break.</p>
+<div class="block tip" data-label="Why keep the epochs low?"><p>The book sets one epoch to keep training short. Higher epoch counts tend to degrade performance, so the authors keep this value low.</p></div>
+
+<h3 class="q">What do we get at the end?</h3>
+<p>The QLoRA weights are saved to the folder <code>TinyLlama-1.1B-qlora</code>. These weights are not usable alone. They must be combined with the original weights first.</p>
+
+<h2 id="merge-weights">Merge Weights</h2>
+<div class="tldr"><p>Merging combines the trained QLoRA weights with the original model. The merged model then works with the same prompt template as before.</p></div>
+
+<h3 class="q" data-step="what">What does merging do?</h3>
+<p>Merging adds the trained LoRA weights to the base model. The result is one model, so the separate adapter is no longer needed.</p>
+
+<h3 class="q" data-step="why">Why do we need to merge?</h3>
+<p>After training, the QLoRA weights still need to be combined with the original weights. Only then can the model be used.</p>
+<p>The book reloads the model in 16 bits, instead of the quantized 4 bits, before merging.</p>
+<p>The tokenizer was not updated during training. Still, the book saves it in the same folder as the model, for easier access.</p>
+
+<h3 class="q" data-step="how">How do we merge the weights in code?</h3>
+<p>The diagram shows the parts. The code below follows the same path.</p>
+
+<figure class="diagram arch" id="dg-arch-merge">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: the 16-bit base model and the QLoRA weights go into the merge step, which outputs one merged model. A text-generation step then uses the merged model with the chat template.">
+  <rect class="b2" x="40" y="60" width="230" height="72" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="56" y="78" width="36" height="36"/>
+  <text class="t-b" x="104" y="90">QLoRA weights</text>
+  <text class="t-sm t-mute" x="104" y="110">saved in model folder</text>
+  <rect class="b1" x="40" y="200" width="230" height="72" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="56" y="218" width="36" height="36"/>
+  <text class="t-b" x="104" y="230">Base model, 16-bit</text>
+  <text class="t-sm t-mute" x="104" y="250">reloaded, not 4-bit</text>
+  <rect class="b4" x="318" y="100" width="180" height="100" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="390" y="110" width="36" height="36"/>
+  <text class="mid t-mono" x="408" y="172">merge_and_unload</text>
+  <text class="mid t-sm t-mute" x="408" y="190">adds LoRA to base</text>
+  <rect class="b2" x="548" y="110" width="150" height="80" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="609" y="116" width="28" height="28"/>
+  <text class="mid t-b" x="623" y="162">Merged model</text>
+  <text class="mid t-sm t-mute" x="623" y="180">one model</text>
+  <rect class="b0" x="548" y="226" width="150" height="80" rx="10"/>
+  <use href="#ic-chat" class="ic i7" x="609" y="232" width="28" height="28"/>
+  <text class="mid t-b" x="623" y="282">Text generation</text>
+  <text class="mid t-sm t-mute" x="623" y="300">uses chat template</text>
+  <path class="ln arr" d="M270 96 H294 V130 H318"/>
+  <path class="ln arr" d="M270 236 H294 V170 H318"/>
+  <path class="ln4 arr4" d="M498 150 H546"/>
+  <path class="ln arr" d="M623 192 V224"/>
+  <circle class="step" cx="40" cy="60" r="13"/><text class="step-t" x="40" y="65">1</text>
+  <circle class="step" cx="318" cy="100" r="13"/><text class="step-t" x="318" y="105">2</text>
+  <circle class="step" cx="548" cy="110" r="13"/><text class="step-t" x="548" y="115">3</text>
+  <circle class="step" cx="548" cy="226" r="13"/><text class="step-t" x="548" y="231">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Merging the two parts.</b> The 16-bit base model and the QLoRA weights go into the merge step. The result is one merged model. The merged model then answers prompts that use the chat template.</figcaption>
+<div class="legend"><span><i class="l2"></i>Saved weights or merged model</span><span><i class="l4"></i>Merge step</span><span><i class="l1"></i>Base model</span></div>
+</figure>
+
+<ol class="steps">
+<li>Load the QLoRA weights with <code>AutoPeftModelForCausalLM</code>. The book also sets <code>low_cpu_mem_usage=True</code> (it uses less CPU memory while loading) and <code>device_map="auto"</code> (the library picks where the model parts go).</li>
+<li>Call <code>merge_and_unload()</code>. It merges the LoRA weights with the base model into one model.</li>
+<li>Write the prompt in the same chat template, ending with the assistant tag.</li>
+<li>Run the prompt through a text-generation <a data-ref="hf-pipeline">pipeline()</a>.</li>
+</ol>
+<p><code>pipeline()</code> is a ready-made helper from the transformers library. It runs a model for one task, here text generation.</p>
+<pre><code class="lang-python">from peft import AutoPeftModelForCausalLM
+from transformers import pipeline
+
+model = AutoPeftModelForCausalLM.from_pretrained(
+    "TinyLlama-1.1B-qlora",
+    low_cpu_mem_usage=True,
+    device_map="auto",
+)
+
+# Merge LoRA and base model
+merged_model = model.merge_and_unload()
+
+# Use our predefined prompt template
+prompt = """&lt;|user|&gt;
+Tell me something about Large Language Models.&lt;/s&gt;
+&lt;|assistant|&gt;
+"""
+
+# Run our instruction-tuned model
+pipe = pipeline(task="text-generation", model=merged_model, tokenizer=tokenizer)
+print(pipe(prompt)[0]["generated_text"])</code></pre>
+
+<h3 class="q" data-step="example">What does the merged model answer?</h3>
+<div class="example book" data-title="Output of the instruction-tuned model (from the book, shortened)"><pre><code class="lang-text">Large Language Models (LLMs) are artificial intelligence (AI) models that
+learn language and understand what it means to say things in a particular
+language. They are trained on huge amounts of text…</code></pre></div>
+<p>The merged model now follows the instruction. The base model cannot do this, because it was trained only to predict text.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of merging?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>You get one model, so the adapter is not needed to run it.</li>
+<li>The merged model works with the same prompt template as before.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The base model must be reloaded in 16 bits, which needs more memory than the 4-bit load.</li>
+<li>The merged model is a full copy of the model, so it takes more disk space than the adapter.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to merging?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Merge into one model (this chapter)</td><td>One full model that loads like any other.</td><td>You want one model to share or serve.</td></tr>
+<tr><td>Keep the adapter separate</td><td>Load the base model and the small adapter together at run time.</td><td>You want to swap adapters on one base model, or save disk space.</td></tr>
+<tr><td>Full fine-tuning</td><td>No adapter and no merge step, because every weight is trained.</td><td>You have enough memory for the whole model.</td></tr>
+</tbody></table>
+<p>Merging is simple when you want one final model. Keeping the adapter separate helps when you have several tasks.</p>
+
+<div class="takeaways"><ul>
+<li>A chat template adds tags that mark the user's text and the model's answer.</li>
+<li>TinyLlama is a small open base model. Our instruction data is a 3,000-document subset of UltraChat.</li>
+<li>Quantization loads the model in 4 bits. The book reports about 1 GB of VRAM, compared with about 4 GB without quantization.</li>
+<li>In the LoRA configuration, a higher rank <code>r</code> gives less compression and more representative power.</li>
+<li>The book's <code>lora_alpha=32</code> with <code>r=64</code> does not match its own rule of twice r. Check the values.</li>
+<li>The training settings are one epoch, a learning rate of 2e-4, and a cosine scheduler. Their best values depend on your data.</li>
+<li><code>trainer.train()</code> runs the fine-tuning, and the QLoRA weights are saved to a folder.</li>
+<li>Merge the 16-bit model with the QLoRA weights, then prompt the merged model with the chat template.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="qlora">QLoRA</a> · <a data-ref="chat-template">Chat template</a> · <a data-ref="lora">LoRA</a> · <a data-ref="peft">PEFT</a> · <a data-ref="quantization">Quantization</a> · <a data-ref="vram">VRAM</a> · <a data-ref="sft">Supervised fine-tuning (SFT)</a> · <a data-ref="base-model">Base model</a> · <a data-ref="special-token">Special tokens</a> · <a data-ref="hf-pipeline">pipeline()</a></p></div>

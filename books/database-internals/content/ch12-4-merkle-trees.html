@@ -1,0 +1,457 @@
+<h1>Merkle Trees</h1>
+<p class="lead">Read repair only fixes the data that a client asks for. To find differences in a whole dataset, replicas compare hashes instead of every record, using a Merkle tree (a tree built from hashes). This section shows how the tree is built, how two replicas use it, and what it costs.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is comparing records one by one too expensive?</li>
+<li>What is anti-entropy, and how do background and foreground processes differ?</li>
+<li>How is a Merkle tree built from the data?</li>
+<li>How do two replicas use root hashes to find differing ranges?</li>
+<li>What trade-off does the size of a tree involve?</li>
+</ul></div>
+
+<h2 id="why-hashes-not-records">Why compare hashes instead of records?</h2>
+<div class="tldr"><p>Read repair can only fix data that is currently queried. Comparing records pair by pair (two at a time) is too costly for a whole dataset, so Merkle trees compare hashes instead.</p></div>
+
+<h3 class="q" data-step="what">What is anti-entropy?</h3>
+<p id="c-anti-entropy" data-def="Anti-entropy is a process that compares replicas and reconciles missing or conflicting records, so that nodes that have drifted apart are brought back in sync.">To keep nodes in sync, anti-entropy starts a background or a foreground process. That process compares records and fixes the ones that are missing or conflicting.</p>
+<p>A background process runs separately from client requests. A foreground process runs as part of them. For example, two copies of a product catalog can drift apart over time.</p>
+
+<figure class="diagram arch" id="dg-arch-anti-entropy">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: background anti-entropy runs apart from clients. It uses Merkle trees and update logs to compare replicas and repair them. Foreground repair rides on client reads and writes, as read repair and hinted handoff do.">
+  <rect class="zone" x="20" y="20" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">BACKGROUND</text>
+  <use href="#ic-clock" class="ic i4" x="102" y="62" width="56" height="56"/>
+  <text class="mid t-b" x="130" y="142">Background job</text>
+  <text class="mid t-sm t-mute" x="130" y="160">runs apart from clients</text>
+  <use href="#ic-tree" class="ic i7" x="332" y="62" width="56" height="56"/>
+  <text class="mid t-b" x="360" y="142">Merkle trees</text>
+  <text class="mid t-sm t-mute" x="360" y="160">and update logs</text>
+  <use href="#ic-replica" class="ic i2" x="562" y="62" width="56" height="56"/>
+  <text class="mid t-b" x="590" y="142">Replicas</text>
+  <text class="mid t-sm t-mute" x="590" y="160">compared and repaired</text>
+  <path class="ln4 arr4" d="M164 90 H 326"/>
+  <path class="ln4 arr4" d="M394 90 H 556"/>
+  <rect class="zone" x="20" y="190" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="214">FOREGROUND</text>
+  <use href="#ic-user" class="ic i1" x="102" y="232" width="56" height="56"/>
+  <text class="mid t-b" x="130" y="312">Client request</text>
+  <text class="mid t-sm t-mute" x="130" y="330">a read or a write</text>
+  <use href="#ic-sync" class="ic i4" x="332" y="232" width="56" height="56"/>
+  <text class="mid t-b" x="360" y="312">Read repair, hints</text>
+  <text class="mid t-sm t-mute" x="360" y="330">ride on the request</text>
+  <use href="#ic-replica" class="ic i2" x="562" y="232" width="56" height="56"/>
+  <text class="mid t-b" x="590" y="312">Replicas</text>
+  <text class="mid t-sm t-mute" x="590" y="330">repaired on the way</text>
+  <path class="ln1 arr1" d="M164 260 H 326"/>
+  <path class="ln4 arr4" d="M394 260 H 556"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two kinds of anti-entropy.</b> Background processes use structures such as Merkle trees and update logs to find divergence. Foreground processes ride on reads and writes, as read repair and hinted handoff do.</figcaption>
+<div class="legend"><span><i class="l4"></i>Anti-entropy process</span><span><i class="l7"></i>Auxiliary structure</span><span><i class="l2"></i>Replica</span><span><i class="l1"></i>Request</span></div>
+</figure>
+
+<p>Background processes use helper structures, such as Merkle trees and update logs (lists of recent changes). Foreground processes ride along with requests. Hinted handoff and read repair are foreground examples.</p>
+
+<h3 class="q" data-step="why">Why is read repair not enough?</h3>
+<p>Read repair can only fix inconsistencies (copies that do not match) in the data that is currently queried. Other mechanisms must find and repair inconsistencies in data that nobody reads.</p>
+<p>The <a data-ref="read-repair">read repair</a> page covers the query-time case.</p>
+
+<h3 class="q" data-step="problem">Why are record-by-record comparisons too costly?</h3>
+<p>Finding exactly which rows have diverged (no longer match) requires comparing the data records pair by pair. For a large dataset, this is slow and expensive.</p>
+<p>Many databases therefore use Merkle trees to reduce the cost of reconciliation (fixing the differences).</p>
+
+<figure class="diagram" id="dg-why-merkle">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two ways to compare two replicas. Left: record by record, every row is read and sent both ways, which is costly. Right: with Merkle trees, the replicas first compare one root hash, which is cheap.">
+  <rect class="zone" x="20" y="20" width="330" height="290" rx="12"/>
+  <text class="t-lg t-b" x="40" y="52">Record by record</text>
+  <rect class="b5" x="40" y="64" width="110" height="24" rx="6"/>
+  <text class="mid t-sm t-b" x="95" y="81">too costly</text>
+  <use href="#ic-server" class="ic i2" x="48" y="120" width="64" height="64"/>
+  <text class="mid t-b" x="80" y="206">Replica A</text>
+  <use href="#ic-server" class="ic i2" x="252" y="120" width="64" height="64"/>
+  <text class="mid t-b" x="284" y="206">Replica B</text>
+  <path class="ln1 arr1" d="M120 146 H 248"/>
+  <text class="mid t-sm" x="184" y="136">all rows</text>
+  <path class="ln2 arr2" d="M248 172 H 120"/>
+  <text class="mid t-sm" x="184" y="194">all rows</text>
+  <text class="mid t-sm t-mute" x="185" y="250">every record is read and sent</text>
+  <rect class="zone" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="t-lg t-b" x="390" y="52">Merkle tree hashes</text>
+  <rect class="b2" x="390" y="64" width="110" height="24" rx="6"/>
+  <text class="mid t-sm t-b" x="445" y="81">a few hashes</text>
+  <use href="#ic-server" class="ic i2" x="398" y="120" width="64" height="64"/>
+  <text class="mid t-b" x="430" y="206">Replica A</text>
+  <use href="#ic-server" class="ic i2" x="606" y="120" width="64" height="64"/>
+  <text class="mid t-b" x="638" y="206">Replica B</text>
+  <use href="#ic-hash" class="ic i4" x="515" y="100" width="40" height="40"/>
+  <path class="ln4 arr4" d="M466 160 H 602"/>
+  <text class="mid t-sm" x="534" y="182">one root hash</text>
+  <text class="mid t-sm t-mute" x="535" y="250">then narrow down the ranges</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to compare replicas.</b> Record by record, every row is read and sent. With hashes, replicas first compare one root hash, then narrow down.</figcaption>
+<div class="legend"><span><i class="l5"></i>Costly path</span><span><i class="l2"></i>Fast path</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How do hashes solve the cost problem?</h3>
+<p>A hash is a short fingerprint made from data. The same data always gives the same hash. Replicas can compare a few hashes instead of every record.</p>
+<p>Only the ranges whose hashes differ need a closer look.</p>
+
+<h3 class="q" data-step="how">How does comparing hashes work, step by step?</h3>
+<ol class="steps">
+<li>Each replica builds a Merkle tree over its data.</li>
+<li>The replicas compare their root hashes.</li>
+<li>If the roots match, the replicas hold the same data, and the process stops.</li>
+<li>If they differ, the replicas compare child hashes and go down only into the branches that differ.</li>
+<li>The records in the differing ranges are repaired.</li>
+</ol>
+
+<h3 class="q" data-step="example">Example: background and foreground repair of a catalog</h3>
+<div class="example illustrative" data-title="Background and foreground repair of a catalog (illustrative)"><p>A background job compares two replicas of a product catalog. It finds three products that are missing on replica B, and it copies them over.</p>
+<p>Meanwhile, a customer reads one product page. The read repairs that one product on the way, as a foreground process.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of comparing hashes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Replicas that match need only a few hashes compared.</li>
+<li>Only the differing ranges are read and repaired.</li>
+<li>It can find differences in data that nobody reads.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Building the tree means scanning the whole table.</li>
+<li>Background comparison runs later, so a difference can stay for a while.</li>
+<li>Both replicas must split the data into the same ranges, or the hashes never match.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to comparing hashes?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Merkle tree comparison</td><td>Compares hashes top down, in the background.</td><td>The data is large and differences are few.</td></tr>
+<tr><td>Record-by-record comparison</td><td>Sends and compares every record.</td><td>The dataset is very small.</td></tr>
+<tr><td><a data-ref="read-repair">Read repair</a></td><td>Fixes differences when a client reads the data.</td><td>Clients often read the data that differs.</td></tr>
+<tr><td><a data-ref="digest-read">Digest reads</a></td><td>One replica sends the full data, and the others send only hashes.</td><td>Reads should check replicas cheaply.</td></tr>
+<tr><td><a data-ref="bitmap-version-vector">Bitmap version vectors</a></td><td>Each node keeps a log of writes per peer, and the logs are compared.</td><td>You need to know which writes each replica has seen.</td></tr>
+</tbody></table>
+<p>Read repair and digest reads work only on data that clients query. Merkle trees and version vectors also find data that nobody reads.</p>
+
+<h2 id="how-a-merkle-tree-is-built">How a Merkle tree is built</h2>
+<div class="tldr"><p>A Merkle tree is a tree of hashes. The leaves (the bottom nodes) hash ranges of records. Each parent hashes its children (the nodes below it), and the top of the tree is a single root hash.</p></div>
+
+<h3 class="q" data-step="what">What is a Merkle tree?</h3>
+<p id="c-merkle-tree" data-def="A tree of hashes. The lowest level hashes ranges of data records, each higher level hashes the level below, and the root hash summarises the whole tree, so two replicas can compare it quickly.">A Merkle tree is a compact summary of the local data, made of hashes. A hash is a short fingerprint of some data.</p>
+<p>For example, a table is split into ranges, and each range gets a hash. The top hash then summarizes the whole table.</p>
+
+<h3 class="q" data-step="why">Why build a tree of hashes?</h3>
+<p>One hash for the whole table would only show that something differs. It would not show where. A tree lets replicas narrow down the differing range level by level.</p>
+
+<h3 class="q" data-step="how">How is the tree built?</h3>
+<p>The lowest level is built by scanning the whole table of data records. The scan computes one hash for each range of records.</p>
+<ol class="steps">
+<li>Scan the table, and hash each range of records. These hashes are the leaves.</li>
+<li>Hash the leaf hashes in pairs. Each result is a hash one level up.</li>
+<li>Repeat the pairing level by level, until one root hash remains at the top.</li>
+</ol>
+
+<figure class="book-fig" id="fig-12-2" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-2.png" alt="Merkle tree diagram: four data range boxes at the bottom, four hash boxes above them, two hashes above those, and one top hash at the top." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-2</span><b>Merkle tree.</b> The bottom row holds four data ranges. Each hash box above is computed from the boxes below it. The top hash summarizes the whole tree.</figcaption>
+<div class="fig-notes"><ol>
+<li>Bottom row: four boxes labelled Data Range 1 to Data Range 4. They hold the records.</li>
+<li>Row above: Hash 3 to Hash 6. Each one is the hash of one range.</li>
+<li>Next row: Hash 1 = hash(Hash 3 and Hash 4), and Hash 2 = hash(Hash 5 and Hash 6).</li>
+<li>Top: Top Hash = hash(Hash 1 and Hash 2). One hash summarizes all four ranges.</li>
+<li>The dashed frames separate the tree (top) from the data (bottom).</li>
+</ol></div></figure>
+
+<figure class="diagram" id="dg-build-tree">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="A table is split into four ranges, R1 to R4. Each range is hashed into a leaf hash. Leaves are hashed in pairs, H1 and H2. H1 and H2 are hashed into one top hash at the root.">
+  <rect class="b1" x="24" y="40" width="170" height="230" rx="10"/>
+  <use href="#ic-table" class="ic i1" x="38" y="54" width="30" height="30"/>
+  <text class="t-b" x="76" y="75">Table</text>
+  <rect class="b0" x="40" y="100" width="138" height="32" rx="6"/><text class="mid t-sm" x="109" y="121">R1: 250 rows</text>
+  <rect class="b0" x="40" y="140" width="138" height="32" rx="6"/><text class="mid t-sm" x="109" y="161">R2: 250 rows</text>
+  <rect class="b0" x="40" y="180" width="138" height="32" rx="6"/><text class="mid t-sm" x="109" y="201">R3: 250 rows</text>
+  <rect class="b0" x="40" y="220" width="138" height="32" rx="6"/><text class="mid t-sm" x="109" y="241">R4: 250 rows</text>
+  <path class="ln arr" d="M180 116 H 224"/>
+  <path class="ln arr" d="M180 156 H 224"/>
+  <path class="ln arr" d="M180 196 H 224"/>
+  <path class="ln arr" d="M180 236 H 224"/>
+  <use href="#ic-hash" class="ic i4" x="226" y="98" width="36" height="36"/>
+  <text class="t-sm" x="272" y="121">hash of R1</text>
+  <use href="#ic-hash" class="ic i4" x="226" y="138" width="36" height="36"/>
+  <text class="t-sm" x="272" y="161">hash of R2</text>
+  <use href="#ic-hash" class="ic i4" x="226" y="178" width="36" height="36"/>
+  <text class="t-sm" x="272" y="201">hash of R3</text>
+  <use href="#ic-hash" class="ic i4" x="226" y="218" width="36" height="36"/>
+  <text class="t-sm" x="272" y="241">hash of R4</text>
+  <path class="ln arr" d="M344 116 L 408 136"/>
+  <path class="ln arr" d="M344 156 L 408 136"/>
+  <path class="ln arr" d="M344 196 L 408 216"/>
+  <path class="ln arr" d="M344 236 L 408 216"/>
+  <use href="#ic-hash" class="ic i3" x="410" y="118" width="36" height="36"/>
+  <text class="mid t-sm" x="428" y="170">H1 = hash(R1, R2)</text>
+  <use href="#ic-hash" class="ic i3" x="410" y="198" width="36" height="36"/>
+  <text class="mid t-sm" x="428" y="250">H2 = hash(R3, R4)</text>
+  <path class="ln arr" d="M448 136 L 612 182"/>
+  <path class="ln arr" d="M448 216 L 612 198"/>
+  <use href="#ic-tree" class="ic i2" x="614" y="170" width="40" height="40"/>
+  <text class="mid t-b" x="634" y="232">Top hash</text>
+  <text class="mid t-sm t-mute" x="634" y="250">hash(H1, H2)</text>
+  <text class="mid t-sm" x="109" y="296">1. Scan the table</text>
+  <text class="mid t-sm" x="290" y="296">2. Hash each range</text>
+  <text class="mid t-sm" x="428" y="296">3. Hash pairs</text>
+  <text class="mid t-sm" x="634" y="296">4. Hash up to the top</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>From table to top hash.</b> The table is split into ranges. Each range is hashed, then the hashes are hashed in pairs, up to one top hash.</figcaption>
+<div class="legend"><span><i class="l1"></i>Table</span><span><i class="l4"></i>Hash of a range</span><span><i class="l3"></i>Hash of two hashes</span><span><i class="l2"></i>Top hash</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: four ranges of one table</h3>
+<div class="example illustrative" data-title="Four ranges of one table (illustrative)"><p>A table has 1,000 user rows. Split into four ranges, each range holds 250 rows. Each range gets one leaf hash, so the lowest level has four hashes.</p>
+<p>Two parent hashes each cover two leaves, and the root covers all four ranges.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a Merkle tree?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One root hash summarizes all the data.</li>
+<li>Comparing hashes is faster than comparing records.</li>
+<li>Each level narrows down where a difference is.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The lowest level needs a scan of the whole table.</li>
+<li>The tree must follow every change in the data.</li>
+<li>Until the hashes are recomputed, the tree describes old data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a Merkle tree?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Merkle tree</td><td>A tree of hashes that narrows down differences.</td><td>The data is large, and only a few ranges differ.</td></tr>
+<tr><td>One hash for the whole table</td><td>The simplest summary, with no levels.</td><td>The data is small, or a full comparison is cheap.</td></tr>
+<tr><td>One hash per record</td><td>Every record has its own hash, and there is no tree.</td><td>You need per-record checks, but every hash must still be sent.</td></tr>
+<tr><td><a data-ref="bitmap-version-vector">Bitmap version vectors</a></td><td>Each node keeps a per-peer log of writes.</td><td>You need to know which writes each replica is missing.</td></tr>
+</tbody></table>
+
+<h2 id="comparing-two-replicas">How two replicas find a difference</h2>
+<div class="tldr"><p>Replicas compare their root hashes first. If the roots match, nothing differs. If they do not, the comparison moves down the tree, through only the differing branch (one path of hashes).</p></div>
+
+<h3 class="q" data-step="what">What does comparing root hashes tell us?</h3>
+<p>To check whether two replicas are inconsistent (different), compare only the root hashes of their Merkle trees. If the roots are equal, the trees hold the same data.</p>
+<p>If the roots differ, some data differs somewhere.</p>
+
+<h3 class="q" data-step="why">Why start at the top?</h3>
+<p>One comparison at the top can rule out the whole dataset. Only branches with different hashes need more comparisons.</p>
+
+<h3 class="q" data-step="how">How are the differing ranges found?</h3>
+<p>By comparing hashes from top to bottom, two nodes can find the ranges that hold differences. The data records in those ranges can then be repaired.</p>
+<p>The comparison can go level by level, comparing subtrees (the smaller trees below a node). It can also compare entire trees.</p>
+
+<figure class="diagram arch" id="dg-arch-merkle-compare">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Three steps of comparing two replicas. Step 1: the root hashes differ. Step 2: the H1 branch matches, the H2 branch differs. Step 3: under H2, R3 matches and R4 differs, so range 4 is repaired.">
+<text class="mid t-b" x="130" y="36">1. Compare root hashes</text>
+<rect class="b5" x="85" y="63" width="90" height="34" rx="8"/><text class="mid t-b" x="130" y="85">Root</text>
+<rect class="b0" x="32" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="77" y="165">H1</text>
+<rect class="b0" x="138" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="183" y="165">H2</text>
+<rect class="b0" x="29" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="51" y="245">R1</text>
+<rect class="b0" x="81" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="103" y="245">R2</text>
+<rect class="b0" x="135" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="157" y="245">R3</text>
+<rect class="b0" x="187" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="209" y="245">R4</text>
+<path class="ln" d="M130 97 V 120 H 77 V 143"/>
+<path class="ln" d="M130 97 V 120 H 183 V 143"/>
+<path class="ln" d="M77 177 V 201 H 51 V 225"/>
+<path class="ln" d="M77 177 V 201 H 103 V 225"/>
+<path class="ln" d="M183 177 V 201 H 157 V 225"/>
+<path class="ln" d="M183 177 V 201 H 209 V 225"/>
+<text class="mid t-b" x="355" y="36">2. Compare the children</text>
+<rect class="b5" x="310" y="63" width="90" height="34" rx="8"/><text class="mid t-b" x="355" y="85">Root</text>
+<rect class="b2" x="257" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="302" y="165">H1</text>
+<rect class="b5" x="363" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="408" y="165">H2</text>
+<rect class="b0" x="254" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="276" y="245">R1</text>
+<rect class="b0" x="306" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="328" y="245">R2</text>
+<rect class="b0" x="360" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="382" y="245">R3</text>
+<rect class="b0" x="412" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="434" y="245">R4</text>
+<path class="ln" d="M355 97 V 120 H 302 V 143"/>
+<path class="ln" d="M355 97 V 120 H 408 V 143"/>
+<path class="ln" d="M302 177 V 201 H 276 V 225"/>
+<path class="ln" d="M302 177 V 201 H 328 V 225"/>
+<path class="ln" d="M408 177 V 201 H 382 V 225"/>
+<path class="ln" d="M408 177 V 201 H 434 V 225"/>
+<text class="mid t-b" x="580" y="36">3. Compare the leaves</text>
+<rect class="b5" x="535" y="63" width="90" height="34" rx="8"/><text class="mid t-b" x="580" y="85">Root</text>
+<rect class="b2" x="482" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="527" y="165">H1</text>
+<rect class="b5" x="588" y="143" width="90" height="34" rx="8"/><text class="mid t-b" x="633" y="165">H2</text>
+<rect class="b0" x="479" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="501" y="245">R1</text>
+<rect class="b0" x="531" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="553" y="245">R2</text>
+<rect class="b2" x="585" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="607" y="245">R3</text>
+<rect class="b5" x="637" y="225" width="44" height="30" rx="6"/><text class="mid t-b" x="659" y="245">R4</text>
+<path class="ln" d="M580 97 V 120 H 527 V 143"/>
+<path class="ln" d="M580 97 V 120 H 633 V 143"/>
+<path class="ln" d="M527 177 V 201 H 501 V 225"/>
+<path class="ln" d="M527 177 V 201 H 553 V 225"/>
+<path class="ln" d="M633 177 V 201 H 607 V 225"/>
+<path class="ln" d="M633 177 V 201 H 659 V 225"/>
+<rect class="b4" x="515" y="270" width="130" height="30" rx="8"/><text class="mid t-sm" x="580" y="290">Repair range 4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Narrowing down a difference.</b> Each step compares the hashes of the same ranges on both replicas. A red box means the two hashes differ, so only that branch is checked further.</figcaption>
+<div class="legend"><span><i class="l2"></i>Hashes match</span><span><i class="l5"></i>Hashes differ</span><span><i class="l4"></i>Repair</span></div>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-compare-roots" data-seq-why="Two replicas trade hashes level by level, so the order of the messages is the point.">
+<svg class="dg" viewBox="0 0 720 336" role="img" aria-label="Sequence: replica A sends its root hash to replica B, which replies that the roots differ. The replicas exchange child hashes and descend only into the differing branch, level by level, until the differing leaf hashes are found. Then the differing range is repaired.">
+  <rect class="b2" x="110" y="16" width="180" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="122" y="22" width="40" height="40"/>
+  <text class="t-b" x="172" y="48">Replica A</text>
+  <rect class="b2" x="430" y="16" width="180" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="442" y="22" width="40" height="40"/>
+  <text class="t-b" x="492" y="48">Replica B</text>
+  <path class="life" d="M200 68 V 320"/><path class="life" d="M520 68 V 320"/>
+  <path class="ln1 arr1" d="M202 104 H 518"/><text class="mid t-sm" x="360" y="96">send root hash</text>
+  <path class="ln2 arr2" d="M518 136 H 202"/><text class="mid t-sm" x="360" y="128">roots differ</text>
+  <path class="ln1 arr1" d="M202 168 H 518"/><text class="mid t-sm" x="360" y="160">send child hashes</text>
+  <rect class="b4" x="210" y="184" width="300" height="32" rx="8"/><text class="mid t-sm" x="360" y="205">descend only into the differing branch</text>
+  <path class="ln1 arr1" d="M202 246 H 518"/><text class="mid t-sm" x="360" y="238">request leaf hashes</text>
+  <path class="ln2 arr2" d="M518 278 H 202"/><text class="mid t-sm" x="360" y="270">leaf hashes show the difference</text>
+  <rect class="b2" x="210" y="290" width="300" height="28" rx="8"/><text class="mid t-sm" x="360" y="309">repair the differing range</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="136" r="11"/><text class="step-t" x="34" y="140">2</text>
+  <circle class="step" cx="34" cy="168" r="11"/><text class="step-t" x="34" y="172">3</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">4</text>
+  <circle class="step" cx="34" cy="246" r="11"/><text class="step-t" x="34" y="250">5</text>
+  <circle class="step" cx="34" cy="278" r="11"/><text class="step-t" x="34" y="282">6</text>
+  <circle class="step" cx="34" cy="304" r="11"/><text class="step-t" x="34" y="308">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Finding the differing range.</b> Time flows down. The replicas compare root hashes first. If the roots differ, they exchange child hashes and descend only into the differing branch, level by level. The leaf hashes then show which range to repair.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l4"></i>Comparison</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: only range 4 differs</h3>
+<div class="example illustrative" data-title="Replicas A and B with four ranges (illustrative)"><p>Replicas A and B each have four ranges, and only range 4 differs. The roots differ, so they compare the children H1 and H2.</p>
+<p>H1 matches, so ranges 1 and 2 are never checked. H2 differs, so they compare R3 and R4. R3 matches and R4 differs, so only range 4 is repaired.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of comparing top down?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Matching branches are skipped, so few hashes are compared.</li>
+<li>Only the differing ranges are sent and repaired.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The comparison needs several rounds of messages, one per level.</li>
+<li>Both replicas must split the data into the same ranges.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to comparing level by level?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Level by level</td><td>Compares the children only under differing hashes.</td><td>There are many ranges, and few of them differ.</td></tr>
+<tr><td>Compare entire trees</td><td>Exchanges whole trees and compares them at once.</td><td>The trees are small, and one exchange is simpler.</td></tr>
+<tr><td>Compare every record</td><td>Sends all records and compares them pairwise.</td><td>The dataset is very small.</td></tr>
+</tbody></table>
+
+<h2 id="cost-and-precision">What does a Merkle tree cost?</h2>
+<div class="tldr"><p>A change in the data forces the hashes above it to be recomputed. The size of the tree also trades off against precision (how small and exact the ranges are).</p></div>
+
+<h3 class="q" data-step="what">What costs come with a Merkle tree?</h3>
+<p>A tree is only useful if its hashes match the current data. So a Merkle tree has two costs: keeping the hashes up to date, and choosing its size.</p>
+
+<h3 class="q" data-step="why">Why must the hashes follow every change?</h3>
+<p>If the hashes are old, a comparison gives wrong answers. The tree must describe the data as it is now.</p>
+
+<h3 class="q" data-step="how">What happens when data changes?</h3>
+<p>Each hash is computed from the hashes below it. So the work runs from the bottom to the top. A change in data triggers recomputation of the entire subtree (the part of the tree that depends on that data).</p>
+
+<figure class="diagram arch" id="dg-arch-recompute-hashes">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: a changed record in range 3 makes its leaf hash out of date. The hashes above it, H2 and the root hash, are recomputed from the bottom up. The unchanged branch keeps its hashes.">
+  <rect class="b4" x="270" y="34" width="180" height="62" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="284" y="46" width="38" height="38"/>
+  <text class="t-b" x="332" y="62">Root hash</text>
+  <text class="t-sm t-mute" x="332" y="80">recomputed</text>
+  <rect class="b7" x="100" y="150" width="180" height="62" rx="10"/>
+  <use href="#ic-hash" class="ic i7" x="114" y="162" width="38" height="38"/>
+  <text class="t-b" x="162" y="178">H1</text>
+  <text class="t-sm t-mute" x="162" y="196">unchanged</text>
+  <rect class="b4" x="440" y="150" width="180" height="62" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="454" y="162" width="38" height="38"/>
+  <text class="t-b" x="502" y="178">H2</text>
+  <text class="t-sm t-mute" x="502" y="196">recomputed</text>
+  <rect class="b7" x="30" y="262" width="150" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i7" x="42" y="272" width="32" height="32"/>
+  <text class="t-b" x="82" y="290">Range 1</text>
+  <text class="t-sm t-mute" x="82" y="308">unchanged</text>
+  <rect class="b7" x="200" y="262" width="150" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i7" x="212" y="272" width="32" height="32"/>
+  <text class="t-b" x="252" y="290">Range 2</text>
+  <text class="t-sm t-mute" x="252" y="308">unchanged</text>
+  <rect class="b5" x="370" y="262" width="150" height="60" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="382" y="272" width="32" height="32"/>
+  <text class="t-b" x="422" y="290">Range 3</text>
+  <text class="t-sm t-mute" x="422" y="308">changed</text>
+  <rect class="b7" x="540" y="262" width="150" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i7" x="552" y="272" width="32" height="32"/>
+  <text class="t-b" x="592" y="290">Range 4</text>
+  <text class="t-sm t-mute" x="592" y="308">unchanged</text>
+  <path class="ln" d="M360 96 V 122 H 190 V 150"/>
+  <path class="ln" d="M190 212 V 236 H 105 V 262"/>
+  <path class="ln" d="M190 212 V 236 H 275 V 262"/>
+  <path class="ln" d="M530 212 V 236 H 615 V 262"/>
+  <path class="ln4 arr4" d="M445 262 V 236 H 530 V 212"/>
+  <path class="ln4 arr4" d="M530 150 V 122 H 360 V 96"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A change ripples upward.</b> A changed record makes the hash above it out of date. Each hash up to the root is recomputed, from the bottom to the top.</figcaption>
+<div class="legend"><span><i class="l5"></i>Changed record</span><span><i class="l4"></i>Recomputed hash</span><span><i class="l7"></i>Unchanged</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">How big should the tree be?</h3>
+<p>There is a trade-off between the size of the tree and its precision. The tree size sets the size of the messages exchanged between replicas. Precision sets how small and exact the data ranges are.</p>
+
+<h3 class="q" data-step="example">Example: 4 leaves or 1,024 leaves</h3>
+<div class="example illustrative" data-title="A bigger tree gives smaller ranges (illustrative)"><p>A tree with 4 leaves splits the data into 4 ranges. A tree with 1,024 leaves splits it into 1,024 smaller ranges.</p>
+<p>The bigger tree points to smaller ranges, but it also has many more hashes that can be sent between replicas.</p></div>
+
+<figure class="diagram" id="dg-merkle-tradeoff">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two trees over the same data. Left: 4 large ranges. Few hashes to send, but more rows to check for each difference. Right: many small ranges. Many hashes to send, but a difference is pinned down exactly.">
+  <rect class="zone" x="20" y="20" width="320" height="290" rx="12"/>
+  <text class="t-lg t-b" x="40" y="50">Small tree: 4 leaves</text>
+  <rect class="b1" x="40" y="72" width="66" height="78" rx="8"/><text class="mid t-b" x="73" y="118">R1</text>
+  <rect class="b1" x="116" y="72" width="66" height="78" rx="8"/><text class="mid t-b" x="149" y="118">R2</text>
+  <rect class="b1" x="192" y="72" width="66" height="78" rx="8"/><text class="mid t-b" x="225" y="118">R3</text>
+  <rect class="b1" x="268" y="72" width="66" height="78" rx="8"/><text class="mid t-b" x="301" y="118">R4</text>
+  <text class="mid t-sm t-mute" x="180" y="170">each range is large</text>
+  <use href="#ic-message" class="ic i2" x="40" y="196" width="36" height="36"/>
+  <text class="t-sm" x="88" y="218">Few hashes to send</text>
+  <use href="#ic-table" class="ic i5" x="40" y="246" width="36" height="36"/>
+  <text class="t-sm" x="88" y="268">More rows to check per difference</text>
+  <text class="mid t-b" x="360" y="176">vs</text>
+  <rect class="zone" x="380" y="20" width="320" height="290" rx="12"/>
+  <text class="t-lg t-b" x="400" y="50">Big tree: 1,024 leaves</text>
+  <rect class="b4" x="400" y="72" width="20" height="20" rx="4"/><rect class="b4" x="426" y="72" width="20" height="20" rx="4"/><rect class="b4" x="452" y="72" width="20" height="20" rx="4"/><rect class="b4" x="478" y="72" width="20" height="20" rx="4"/><rect class="b4" x="504" y="72" width="20" height="20" rx="4"/><rect class="b4" x="530" y="72" width="20" height="20" rx="4"/><rect class="b4" x="556" y="72" width="20" height="20" rx="4"/><rect class="b4" x="582" y="72" width="20" height="20" rx="4"/>
+  <rect class="b4" x="400" y="98" width="20" height="20" rx="4"/><rect class="b4" x="426" y="98" width="20" height="20" rx="4"/><rect class="b4" x="452" y="98" width="20" height="20" rx="4"/><rect class="b4" x="478" y="98" width="20" height="20" rx="4"/><rect class="b4" x="504" y="98" width="20" height="20" rx="4"/><rect class="b4" x="530" y="98" width="20" height="20" rx="4"/><rect class="b4" x="556" y="98" width="20" height="20" rx="4"/><rect class="b4" x="582" y="98" width="20" height="20" rx="4"/>
+  <rect class="b4" x="400" y="124" width="20" height="20" rx="4"/><rect class="b4" x="426" y="124" width="20" height="20" rx="4"/><rect class="b4" x="452" y="124" width="20" height="20" rx="4"/><rect class="b4" x="478" y="124" width="20" height="20" rx="4"/><rect class="b4" x="504" y="124" width="20" height="20" rx="4"/><rect class="b4" x="530" y="124" width="20" height="20" rx="4"/><rect class="b4" x="556" y="124" width="20" height="20" rx="4"/><rect class="b4" x="582" y="124" width="20" height="20" rx="4"/>
+  <rect class="b4" x="400" y="150" width="20" height="20" rx="4"/><rect class="b4" x="426" y="150" width="20" height="20" rx="4"/><rect class="b4" x="452" y="150" width="20" height="20" rx="4"/><rect class="b4" x="478" y="150" width="20" height="20" rx="4"/><rect class="b4" x="504" y="150" width="20" height="20" rx="4"/><rect class="b4" x="530" y="150" width="20" height="20" rx="4"/><rect class="b4" x="556" y="150" width="20" height="20" rx="4"/><rect class="b4" x="582" y="150" width="20" height="20" rx="4"/>
+  <text class="t-sm t-mute" x="400" y="194">many small ranges</text>
+  <use href="#ic-message" class="ic i5" x="400" y="210" width="36" height="36"/>
+  <text class="t-sm" x="448" y="232">Many hashes to send</text>
+  <use href="#ic-check" class="ic i2" x="400" y="256" width="36" height="36"/>
+  <text class="t-sm" x="448" y="278">Small ranges, exact repairs</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Tree size trades message size for precision.</b> A small tree sends few hashes, but each range is large. A big tree pins a difference down, but it sends many more hashes.</figcaption>
+<div class="legend"><span><i class="l1"></i>Few, large ranges</span><span><i class="l4"></i>Many, small ranges</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a bigger tree?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Smaller ranges show a difference more exactly.</li>
+<li>Less data is repaired for each difference.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>More hashes are sent, so the messages are bigger.</li>
+<li>More levels must be compared, so more rounds of messages are needed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to tuning the tree size?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Tune the tree size</td><td>Pick how many leaves the tree has.</td><td>You use Merkle trees and can balance message size and precision.</td></tr>
+<tr><td><a data-ref="bitmap-version-vector">Update logs or bitmap version vectors</a></td><td>Track writes per peer, with no tree size to tune.</td><td>You need to know which writes each replica is missing.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Read repair fixes only the data that is queried, so other mechanisms must find the rest.</li>
+<li>Anti-entropy compares replicas and reconciles missing or conflicting records.</li>
+<li>Background anti-entropy uses structures such as Merkle trees and update logs.</li>
+<li>A Merkle tree's lowest level hashes ranges of data records.</li>
+<li>Each higher level hashes the level below, up to a single root hash.</li>
+<li>Two replicas compare root hashes first, and only descend where the hashes differ.</li>
+<li>A change in the data triggers recomputation of the entire subtree.</li>
+<li>The tree size trades off against the precision of the data ranges.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="merkle-tree">Merkle tree</a> · <a data-ref="anti-entropy">Anti-entropy</a> · <a data-ref="read-repair">Read repair</a> · <a data-ref="bitmap-version-vector">Bitmap version vector</a></p></div>

@@ -1,0 +1,709 @@
+<h1>Distributed Transactions</h1>
+<p class="lead">When a transaction spans several database nodes, each node must either commit or abort. This section explains why that is hard, and how two-phase commit (2PC) tries to solve it. It also covers where 2PC breaks in practice, and why exactly-once processing needs atomic commit (all nodes commit together, or none do).</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why can a commit succeed on some nodes and fail on others?</li>
+<li>How does two-phase commit make all nodes agree?</li>
+<li>What is an in-doubt transaction, and why is it dangerous?</li>
+<li>Why are XA transactions hard to run in practice?</li>
+<li>How do message IDs give exactly-once processing without distributed commit?</li>
+</ul></div>
+
+<h2 id="why-distributed-transactions-are-hard">Why distributed transactions are hard</h2>
+<div class="tldr"><p>A distributed transaction touches several nodes, and each node can commit or fail on its own. The nodes can then disagree, so the system needs atomic commit: all nodes commit, or none do.</p></div>
+
+<figure class="diagram arch" id="dg-arch-distributed-nodes">
+<svg class="dg" viewBox="0 0 720 404" role="img" aria-label="One distributed transaction writes to three server nodes. Node 1 finds a conflict and aborts. Node 2 commits. Node 3 loses its commit request, times out and aborts. The nodes disagree.">
+  <rect class="b1" x="200" y="14" width="320" height="56" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="218" y="24" width="36" height="36"/>
+  <text class="t-b" x="268" y="37">One distributed transaction</text>
+  <text class="t-sm t-mute" x="268" y="56">writes to three nodes</text>
+  <path class="ln" d="M360 70 V 82 M146 82 H 574"/>
+  <path class="ln arr" d="M146 82 V 122"/>
+  <path class="ln arr" d="M360 82 V 122"/>
+  <path class="ln arr" d="M574 82 V 122"/>
+  <rect class="b7" x="51" y="122" width="190" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="126" y="128" width="40" height="40"/>
+  <text class="mid t-b" x="146" y="186">Node 1</text>
+  <text class="mid t-sm t-mute" x="146" y="204">holds some data</text>
+  <rect class="b7" x="265" y="122" width="190" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="340" y="128" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="186">Node 2</text>
+  <text class="mid t-sm t-mute" x="360" y="204">holds some data</text>
+  <rect class="b7" x="479" y="122" width="190" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="554" y="128" width="40" height="40"/>
+  <text class="mid t-b" x="574" y="186">Node 3</text>
+  <text class="mid t-sm t-mute" x="574" y="204">holds some data</text>
+  <path class="ln arr" d="M146 218 V 244"/>
+  <path class="ln arr" d="M360 218 V 244"/>
+  <path class="ln arr" d="M574 218 V 244"/>
+  <rect class="b5" x="51" y="244" width="190" height="76" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="131" y="250" width="30" height="30"/>
+  <text class="mid t-b" x="146" y="300">Aborts</text>
+  <text class="mid t-sm" x="146" y="314">conflict found</text>
+  <rect class="b2" x="265" y="244" width="190" height="76" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="345" y="250" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="300">Commits</text>
+  <text class="mid t-sm" x="360" y="314">no conflict here</text>
+  <rect class="b5" x="479" y="244" width="190" height="76" rx="10"/>
+  <use href="#ic-clock" class="ic i5" x="559" y="250" width="30" height="30"/>
+  <text class="mid t-b" x="574" y="300">Aborts</text>
+  <text class="mid t-sm" x="574" y="314">request lost, timed out</text>
+  <path class="ln dash" d="M146 320 V 332 H 574 V 320 M360 320 V 344"/>
+  <rect class="b3" x="200" y="344" width="320" height="40" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="214" y="350" width="28" height="28"/>
+  <text class="t-b" x="252" y="369">Result: the nodes disagree</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One transaction, three nodes.</b> Each node decides only for its own part. One node can commit while another aborts, so the result splits. A crash before the commit record causes the same kind of split.</figcaption>
+<div class="legend"><span><i class="l7"></i>Node</span><span><i class="l2"></i>Commits</span><span><i class="l5"></i>Aborts</span><span><i class="l3"></i>Mixed result</span></div>
+</figure>
+
+<h3 id="c-distributed-transaction" class="q" data-step="what" data-def="A distributed transaction reads and writes data on several nodes, so its atomic commit has to be coordinated across all of those nodes.">What is a distributed transaction?</h3>
+<p>A distributed transaction is any transaction whose reads and writes involve more than one node. A transaction may touch several shards, which are parts of the data, each stored on its own node. Or it may update a global secondary index (see <a data-ref="secondary-index">secondary index</a>), whose entries live on a different node.</p>
+<p>Concurrency control for it is broadly similar to single-node concurrency control. Serial execution works on sharded databases, two-phase locking works in a distributed setting, and there are distributed serializability checkers for SSI.</p>
+<p>Achieving atomicity is the new challenge, and the rest of this section focuses on it. For example, a ShopNow order writes to an orders shard on node 1 and reduces stock on node 2. Both writes must commit together, or neither may commit.</p>
+
+<h3 class="q" data-step="why">Why can a distributed commit go wrong?</h3>
+<p>In a distributed transaction, you cannot just send a commit request to each node. The commit can succeed on some nodes and fail on others, as Figure 8-12 shows. There are three common reasons:</p>
+<ul class="points">
+<li><b>Conflict or constraint</b>Some nodes detect a violation or conflict and must abort, while others can commit.</li>
+<li><b>Lost request</b>Some commit requests are lost in the network. They time out and abort, while others get through.</li>
+<li><b>Crash before the commit record</b>Some nodes crash before the commit record is fully written. They roll back on recovery, while others commit.</li>
+</ul>
+
+<h3 class="q" data-step="problem">What goes wrong when some nodes commit and others abort?</h3>
+<p>If some nodes commit and others abort, the nodes disagree with each other. A commit on one node cannot be taken back later, even if another node aborts.</p>
+<p>Under read committed or stronger isolation, other users see committed data right away. In Figure 8-12, user 1 learns that database 1 failed late. By then, user 2 has already read data from database 2.</p>
+<p>If user 1’s transaction were later aborted, user 2’s transaction would also have to be reverted. It was based on data that, after the fact, turned out never to have existed.</p>
+
+<figure class="book-fig" id="fig-8-12" data-viz="seq" data-seq-why="The order of the commit messages decides what user 2 can read, so timing is the lesson."><div class="fig-frame"><img src="assets/figures/fig-8-12.png" alt="Timeline with four rows. User 1 writes to database 1 and database 2, and both reply OK. On commit, database 1 replies error and aborted, while database 2 replies OK. User 1 then cannot abort. User 2 reads the data written by user 1 from database 2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-12</span><b>A partial commit.</b> User 1 writes to two databases. The commit fails on database 1 but succeeds on database 2. User 2 then reads data from a transaction that failed overall.</figcaption>
+<div class="fig-notes"><ol>
+<li>Time runs left to right. In the top row, user 1 sends two writes, and both databases reply OK.</li>
+<li>At “Commit”, database 1 replies “Error, aborted”. Database 2 replies OK.</li>
+<li>“Can’t abort” marks user 1’s attempt to abort. The dashed arrow shows that database 2 has already committed.</li>
+<li>In the bottom row, user 2 reads the data that user 1 wrote to database 2.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="solution">How can the nodes avoid a split?</h3>
+<p>A better approach is to make the nodes either all commit or all abort, never a mix. This goal is called the <dfn>atomic commitment problem</dfn>.</p>
+<p>The classic answer is <a href="#two-phase-commit">two-phase commit</a>, in the next section. It asks every node to vote before any node commits.</p>
+
+<h3 class="q" data-step="how">How does one node make its commit atomic?</h3>
+<p>On a single node, the storage engine often provides atomicity. Atomicity means that all of a transaction’s writes happen, or none do. When the client asks to commit, the database makes the writes durable, which means saved safely to disk.</p>
+<p>It does this with a <a data-ref="wal">write-ahead log</a>, which records each change before it is applied. Then it appends a commit record to the log on disk.</p>
+<p>If the node crashes during this process, the transaction is recovered from the log at restart. If the commit record reached the disk before the crash, the transaction is committed. If not, its writes are rolled back.</p>
+<p>Commitment depends on the order in which data reaches disk: first the data, then the commit record. The key moment is when the disk finishes writing the commit record.</p>
+<p>Before that moment, a crash can still abort the transaction. After it, the transaction is committed, even if the database crashes.</p>
+<p>One device makes the commit atomic: the controller of one disk drive, attached to one node.</p>
+
+<figure class="diagram html-dg" id="dg-single-node-commit">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-log"/></svg>Write changes<small>appended to the log</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-disk"/></svg>Write commit record<small>the key moment, on disk</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-check"/></svg>Committed<small>survives a crash</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Single-node commit.</b> The commit record on disk decides the outcome. A crash before it rolls the transaction back. A crash after it leaves the transaction committed.</figcaption>
+</figure>
+
+<p>For example, a bank transfer debits $50 from account A and credits $50 to account B. If the power fails before the commit record reaches disk, both writes are rolled back.</p>
+
+<h3 class="q" data-step="example">Example: a ShopNow order across two nodes</h3>
+<div class="example illustrative" data-title="A ShopNow order that one node cannot finish"><p>A customer buys two units of SKU-881. Node 1 stores the order. Node 2 holds the stock for SKU-881, which has only one unit left.</p><p>Node 2 finds the conflict and aborts. Node 1 must abort the order too, because neither change may stay on its own.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of atomic commit across nodes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>All nodes reach the same result, so no half-finished write is kept.</li>
+<li>The app can treat writes on several nodes as one step.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Extra network round trips and forced disk writes make each commit slower.</li>
+<li>A lost or slow message can hold up the whole transaction until it times out.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a distributed transaction?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Distributed transaction</td><td>All nodes commit or abort together.</td><td>Several nodes must change together, and the extra cost is acceptable.</td></tr>
+<tr><td>Single-node transaction</td><td>All writes go to one node, so one commit record decides.</td><td>The related data can live on one node.</td></tr>
+<tr><td>Idempotent retries</td><td>Each step can run twice with the same result (see <a data-ref="idempotence">idempotence</a>).</td><td>The other system cannot join a commit protocol.</td></tr>
+</tbody></table>
+<p>Choose a distributed transaction only when all nodes must agree at the same moment.</p>
+
+<h2 id="two-phase-commit">Two-Phase Commit</h2>
+<div class="tldr"><p>Two-phase commit (2PC) has a vote phase and a decision phase. A node that votes yes promises to commit, and the coordinator’s logged decision is final.</p></div>
+
+<figure class="diagram arch" id="dg-arch-2pc-parts">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: a coordinator asks two participant databases to prepare. Each participant votes yes and holds its locks. The coordinator writes its decision to a log, which is the commit point.">
+  <rect class="b4" x="270" y="20" width="180" height="170" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="340" y="32" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="94">Coordinator</text>
+  <text class="mid t-sm t-mute" x="360" y="112">asks each to prepare</text>
+  <rect class="b2" x="20" y="20" width="190" height="170" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="95" y="32" width="40" height="40"/>
+  <text class="mid t-b" x="115" y="94">Participant 1</text>
+  <text class="mid t-sm t-mute" x="115" y="112">a database with data</text>
+  <rect class="b3" x="36" y="124" width="158" height="52" rx="6"/>
+  <use href="#ic-lock" class="ic i3" x="44" y="137" width="26" height="26"/>
+  <text class="t-sm" x="78" y="146">locks held</text>
+  <text class="t-sm" x="78" y="163">until decided</text>
+  <rect class="b2" x="510" y="20" width="190" height="170" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="585" y="32" width="40" height="40"/>
+  <text class="mid t-b" x="605" y="94">Participant 2</text>
+  <text class="mid t-sm t-mute" x="605" y="112">a database with data</text>
+  <rect class="b3" x="526" y="124" width="158" height="52" rx="6"/>
+  <use href="#ic-lock" class="ic i3" x="534" y="137" width="26" height="26"/>
+  <text class="t-sm" x="568" y="146">locks held</text>
+  <text class="t-sm" x="568" y="163">until decided</text>
+  <path class="ln1 arr1" d="M268 80 H 212"/><text class="mid t-sm" x="240" y="72">prepare</text>
+  <path class="ln2 arr2" d="M212 130 H 268"/><text class="mid t-sm" x="240" y="122">yes</text>
+  <path class="ln1 arr1" d="M452 80 H 508"/><text class="mid t-sm" x="480" y="72">prepare</text>
+  <path class="ln2 arr2" d="M508 130 H 452"/><text class="mid t-sm" x="480" y="122">yes</text>
+  <path class="ln arr" d="M360 190 V 230"/><text class="t-sm t-mute" x="368" y="214">decision</text>
+  <rect class="b0" x="270" y="230" width="180" height="70" rx="10"/>
+  <use href="#ic-log" class="ic i7" x="288" y="246" width="26" height="26"/>
+  <text class="t-b" x="322" y="258">Decision log</text>
+  <text class="t-sm t-mute" x="322" y="276">commit point</text>
+  <rect class="b3" x="20" y="230" width="190" height="56" rx="8"/>
+  <text class="mid t-b" x="115" y="252">Yes vote</text>
+  <text class="mid t-sm" x="115" y="270">a promise to commit</text>
+  <rect class="b3" x="510" y="230" width="190" height="56" rx="8"/>
+  <text class="mid t-b" x="605" y="252">Yes vote</text>
+  <text class="mid t-sm" x="605" y="270">a promise to commit</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Coordinator and participants.</b> The coordinator asks each participant to prepare, then logs the decision. A participant that voted yes waits for that decision and keeps its locks until it arrives.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l2"></i>Participant</span><span><i class="l3"></i>Locks or promise</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is two-phase commit?</h3>
+<p id="c-two-phase-commit" data-def="Two-phase commit (2PC) is an algorithm that makes a transaction spanning several nodes commit or abort atomically: a prepare phase collects binding yes votes, and then a commit phase applies one decision everywhere.">Two-phase commit (<dfn>2PC</dfn>) is an algorithm for atomic transaction commit across multiple nodes. It is a classic algorithm in distributed databases, and some databases use it internally.</p>
+<p>For example, a transfer that debits one database and credits another needs 2PC.</p>
+<p>It is also available to applications as <a data-ref="xa">XA transactions</a>, which the Java Transaction API supports. It is also available via WS-AtomicTransaction for SOAP web services.</p>
+
+<h3 class="q" data-step="why">Why do we need two phases?</h3>
+<p>Sending one commit request to each node does not guarantee one outcome. The failure cases above show why. Two-phase commit first asks every node to vote, and only then decides.</p>
+<p>Instead of one commit request, as in a single-node transaction, the commit is split into two phases. This gives the protocol its name.</p>
+
+<h3 class="q" data-step="how">How do the two phases work?</h3>
+<p>Two roles take part. The coordinator, also called the transaction manager, runs the protocol. The nodes that hold the data are the <dfn>participants</dfn>.</p>
+<p>The coordinator is often a library inside the app process, for example in a Java EE container. It can also be a separate process or service. Examples of coordinators include Narayana, JOTM, BTM and MSDTC.</p>
+<p>A distributed transaction begins with the app reading and writing data on several participants, as usual. When the app is ready to commit, the coordinator starts phase 1. It sends a prepare request to each participant and asks whether it can commit.</p>
+<p>Then the coordinator tracks the replies. The outcome depends on the answers:</p>
+<ul class="points">
+<li><b>All say yes</b>The coordinator sends commit requests in phase 2, and the commit takes place.</li>
+<li><b>Any says no</b>The coordinator sends abort requests to all nodes in phase 2.</li>
+</ul>
+<p>Figure 8-13 shows the basic flow. The two phases are marked below the timeline.</p>
+
+<figure class="book-fig" id="fig-8-13" data-viz="seq" data-seq-why="Two-phase commit is a protocol, so the order of prepare, vote and commit decides the outcome."><div class="fig-frame"><img src="assets/figures/fig-8-13.png" alt="Timeline. The coordinator writes to database 1 and database 2, and both reply OK. It sends prepare, and both vote yes. It sends commit, and both reply OK. Grey bars show the locks held by the transaction." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-13</span><b>A successful two-phase commit.</b> Phase 1 collects the yes votes. The coordinator then sends commit, and phase 2 applies it. Each database holds its locks from the first write until the end.</figcaption>
+<div class="fig-notes"><ol>
+<li>Time runs left to right. The coordinator writes data to each database, and each replies OK.</li>
+<li>Phase 1 runs from “Prepare”. Both databases vote Yes.</li>
+<li>Phase 2 runs from “Commit”. Both databases reply OK.</li>
+<li>The grey bars show locks. Each one starts at the first write and lasts until the commit ends.</li>
+</ol></div></figure>
+
+<p>The process resembles a traditional wedding ceremony. The officiant (the person who marries the couple) asks each partner separately whether they agree.</p>
+<p>If both say “I do”, the officiant pronounces them married. That is the commit. If either partner does not say yes, the ceremony is aborted.</p>
+
+<h3 id="a-system-of-promises" class="q">Why does 2PC guarantee atomicity?</h3>
+<p>From this short description, it may not be clear why 2PC ensures atomicity. One-phase commit, which commits at once with no vote first, does not.</p>
+<p>The prepare and commit requests can be lost in the two-phase case too. So what makes 2PC different?</p>
+<p>To see why it works, look at the steps in more detail:</p>
+<ol class="steps">
+<li>When the app wants to begin a distributed transaction, it requests a globally unique transaction ID from the coordinator.</li>
+<li>The application begins a single-node transaction on each participant and attaches the global transaction ID to it. All reads and writes happen inside these single-node transactions. If anything goes wrong here, such as a node crash or a timeout, the coordinator or any participant can abort.</li>
+<li>When the app is ready to commit, the coordinator sends a prepare request, tagged with the global transaction ID, to all participants. If any request fails or times out, the coordinator sends an abort for that transaction ID to all participants.</li>
+<li>When a participant receives the prepare request, it must make sure it can definitely commit under all circumstances. It writes all transaction data to disk. A crash, a power failure or a full disk is no excuse to refuse later. It also checks for conflicts and constraint violations.</li>
+<li>By replying yes, the node promises to commit if asked. It gives up the right to abort on its own, but it has not committed yet.</li>
+<li>When the coordinator has all the responses, it decides. It commits only if each participant voted yes. It writes that decision to its transaction log on disk, so it knows the outcome after a crash. This write is the <dfn>commit point</dfn>.</li>
+<li>Once the decision is on disk, the commit or abort request goes to all participants. If a request fails or times out, the coordinator retries forever until it succeeds. If a participant crashed meanwhile, it commits when it recovers, because it already voted yes.</li>
+</ol>
+<p>The protocol has two crucial points of no return. When a participant votes yes, it promises to commit later, although the coordinator may still choose to abort. Once the coordinator decides, that decision cannot be undone.</p>
+<p>These two promises ensure the atomicity of 2PC. Single-node atomic commit combines both events into one: writing the commit record to the transaction log.</p>
+<p>Back to the wedding. Before saying “I do”, each partner can still abort by saying “No way!”. After “I do”, nobody can take it back.</p>
+<p>If you faint before hearing the pronouncement, the transaction is still committed. When you recover, you can ask the officiant for the status of your global transaction ID. Or you can wait for the officiant’s next retry of the commit request.</p>
+
+<figure class="diagram" id="dg-2pc-states">
+<svg class="dg" viewBox="0 0 720 356" role="img" aria-label="Two state diagrams. The coordinator goes from Preparing to Decided to Done. A participant goes from Working to Prepared, where it is in doubt and holds locks. From Prepared it goes to Committed, or to Aborted when the coordinator sends an abort.">
+  <use href="#ic-transaction" class="ic i4" x="20" y="14" width="28" height="28"/>
+  <text class="t-b" x="56" y="36">Coordinator</text>
+  <rect class="b0" x="20" y="60" width="160" height="52" rx="8"/><text class="mid t-b" x="100" y="91">Preparing</text>
+  <rect class="b3" x="280" y="60" width="160" height="52" rx="8"/><text class="mid t-b" x="360" y="86">Decided</text><text class="mid t-sm" x="360" y="104">decision logged</text>
+  <rect class="b2" x="540" y="60" width="160" height="52" rx="8"/><text class="mid t-b" x="620" y="91">Done</text>
+  <path class="ln arr" d="M180 86 H 278"/><text class="mid t-sm t-mute" x="229" y="78">all voted yes</text>
+  <path class="ln arr" d="M440 86 H 538"/><text class="mid t-sm t-mute" x="489" y="78">all acks</text>
+  <text class="mid t-sm t-mute" x="100" y="130">any no vote: decide abort</text>
+
+  <use href="#ic-database" class="ic i2" x="20" y="154" width="28" height="28"/>
+  <text class="t-b" x="56" y="176">Participant</text>
+  <rect class="b0" x="20" y="200" width="160" height="52" rx="8"/><text class="mid t-b" x="100" y="231">Working</text>
+  <rect class="b3" x="280" y="200" width="160" height="52" rx="8"/><text class="mid t-b" x="360" y="226">Prepared</text><text class="mid t-sm" x="360" y="244">in doubt, holds locks</text>
+  <rect class="b2" x="540" y="200" width="160" height="52" rx="8"/><text class="mid t-b" x="620" y="231">Committed</text>
+  <rect class="b5" x="20" y="290" width="160" height="44" rx="8"/><text class="mid t-b" x="100" y="317">Aborted</text>
+  <path class="ln arr" d="M180 226 H 278"/><text class="mid t-sm t-mute" x="229" y="218">yes vote</text>
+  <path class="ln arr" d="M440 226 H 538"/><text class="mid t-sm t-mute" x="489" y="218">commit</text>
+  <path class="ln arr" d="M360 112 V 198"/><text class="t-sm t-mute" x="372" y="160">decision sent to each participant</text>
+  <path class="ln arr" d="M100 252 V 288"/><text class="t-sm t-mute" x="108" y="274">no vote or abort</text>
+  <path class="ln dash arr" d="M360 252 V 312 H 182"/><text class="mid t-sm t-mute" x="270" y="304">abort request</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>States of the coordinator and a participant in 2PC.</b> A participant that votes yes is in doubt. It holds its locks until the coordinator’s decision arrives, and it cannot decide alone. The logged decision is the commit point.</figcaption>
+<div class="legend"><span><i class="l3"></i>Decided or in doubt</span><span><i class="l2"></i>Committed or done</span><span><i class="l5"></i>Aborted</span></div>
+</figure>
+
+<h3 id="coordinator-failure" class="q" data-step="problem">What happens if the coordinator crashes?</h3>
+<p>We have seen what happens when a participant or the network fails during 2PC. If a prepare request fails or times out, the coordinator aborts. If a commit or abort request fails, the coordinator retries it indefinitely.</p>
+<p>A coordinator crash is less clear. If the coordinator fails before sending prepare requests, a participant can safely abort.</p>
+<p>But after a participant has received a prepare request and voted yes, it cannot abort on its own. It must wait for the coordinator’s decision.</p>
+<p>If the coordinator crashes or the network fails, it can only wait. Such a participant is called <dfn>in doubt</dfn>, or uncertain.</p>
+<p id="c-in-doubt-transaction" data-label="In-doubt transaction" data-def="An in-doubt transaction is a participant transaction that has voted yes in 2PC but has not yet learned the coordinator’s decision, so it must keep its locks and cannot unilaterally commit or abort.">In-doubt transactions hold their locks until the coordinator’s decision arrives. Figure 8-14 shows this situation.</p>
+
+<figure class="book-fig" id="fig-8-14"><div class="fig-frame"><img src="assets/figures/fig-8-14.png" alt="Timeline. Both databases vote yes in phase 1. The coordinator sends commit to database 2, which replies OK. The coordinator then crashes before it sends commit to database 1. Database 1 is stuck in the prepared state." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-14</span><b>Coordinator crash during 2PC.</b> Both databases vote yes. The coordinator sends commit to database 2, which commits. The coordinator then crashes before it can send commit to database 1, so database 1 stays prepared and holds its locks.</figcaption>
+<div class="fig-notes"><ol>
+<li>Phase 1 runs as before: both databases vote Yes.</li>
+<li>Only database 2 receives “Commit”, and it replies OK.</li>
+<li>The starburst marks the coordinator crash. The commit to database 1 never leaves.</li>
+<li>Database 1 stays in the “prepared” state. It holds its locks while it waits.</li>
+</ol></div></figure>
+
+<p>Without hearing from the coordinator, a participant cannot know whether to commit or abort. A timeout does not help. If database 1 aborts after a timeout, it becomes inconsistent with database 2, which has committed.</p>
+<p>Committing alone is unsafe too, because another participant may have aborted. Participants could talk among themselves to learn how each one voted. That is not part of the 2PC protocol, though.</p>
+<p>So 2PC can only finish after the coordinator recovers. That is why the coordinator writes its decision to a log on disk before it sends commit or abort requests.</p>
+<p>When the coordinator recovers, it reads the log and finds the status of each in-doubt transaction. Any transaction without a commit record in the coordinator’s log is aborted. So the commit point of 2PC is a regular single-node atomic commit on the coordinator.</p>
+<p>If the coordinator’s disk fails and its log is lost, there is no automatic recovery. An administrator must commit or abort the in-doubt transactions by hand.</p>
+<p>If only the most recent part of the log is lost, the recovering coordinator may think committed transactions are not yet committed. It may then try to abort them, which violates atomicity.</p>
+
+<h3 class="q" data-step="example">Example: a transfer stuck in doubt</h3>
+<div class="example illustrative" data-title="A $100 transfer stuck in doubt"><p>Database 1 debits $100 from account A, and database 2 credits $100 to account B. Both vote yes. The coordinator sends commit to database 2, then crashes before it reaches database 1.</p><p>Database 2 has committed. Database 1 is in doubt, so it keeps its locks on account A and cannot decide alone.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of two-phase commit?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It gives atomic commit: every node commits, or every node aborts.</li>
+<li>A node that votes yes cannot change its mind alone, so the outcome is safe.</li>
+<li>It is widely available. XA gives apps access to it, and many databases use it inside.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Blocking: in-doubt nodes hold their locks until the coordinator recovers.</li>
+<li>The coordinator is a single point of failure unless it is replicated.</li>
+<li>Extra forced disk writes (fsync, which waits for data to reach disk) and network round trips slow each commit.</li>
+<li>If the coordinator’s log is lost, an administrator must repair stuck transactions by hand.</li>
+</ul></div></div>
+
+<h3 id="three-phase-commit" class="q" data-step="alternatives">What are the alternatives to two-phase commit?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Two-phase commit</td><td>Votes first, then decides. Nodes in doubt must wait.</td><td>All nodes can take part, and waiting during a coordinator failure is acceptable.</td></tr>
+<tr><td>One-phase commit</td><td>Commits at once, with no vote first. It does not guarantee atomicity.</td><td>Only one node is involved.</td></tr>
+<tr><td>Three-phase commit (3PC)</td><td>Adds a step so nodes need not wait forever. It assumes bounded delays.</td><td>Network delays and pauses have a known upper limit, which is rare in practice.</td></tr>
+<tr><td>Consensus-replicated coordinator</td><td>Runs the coordinator on replicas that agree through <a data-ref="consensus">consensus</a>, so it fails over.</td><td>You need automatic recovery. Chapter 10 explains consensus.</td></tr>
+</tbody></table>
+<p>2PC is called a <dfn>blocking</dfn> atomic commit protocol, because it can get stuck waiting for the coordinator to recover. A nonblocking protocol, which does not get stuck when a node fails, is possible in principle. But making it work in practice is hard.</p>
+<p>Three-phase commit (3PC) is one such alternative. However, 3PC assumes that network delays and response times have a known upper limit (bounded).</p>
+<p>Most practical systems have unbounded network delay (messages can take any amount of time) and process pauses (see <a data-ref="process-pause">process pauses</a>). In those systems, 3PC cannot guarantee atomicity.</p>
+<p>A better practical solution is to replace the single-node coordinator with a fault-tolerant <a data-ref="consensus">consensus</a> protocol. Consensus means the nodes agree on one decision, even when some fail. Chapter 10 shows how.</p>
+
+<h2 id="distributed-transactions-across-different-systems">Distributed Transactions Across Different Systems</h2>
+<div class="tldr"><p>Transactions across different systems are the hardest case. Examples are two vendors’ databases, or a database and a message broker (a system that passes messages between apps). XA is the standard way to attempt them, and it has serious limits.</p></div>
+
+<h3 class="q" data-step="what">What are the two types of distributed transactions?</h3>
+<p>First, be precise, because two quite different types are often confused:</p>
+<ul class="points">
+<li><b>Database-internal distributed transactions</b>Some distributed databases use replication and sharding in their standard setup. They support transactions among their own nodes, as YugabyteDB, TiDB, FoundationDB, Spanner, VoltDB, Cassandra and MySQL Cluster’s NDB engine do. Every node runs the same software.</li>
+<li><b>Heterogeneous distributed transactions</b>The participants are two or more different technologies. Examples are databases from different vendors, or message brokers. For example, an app might write to PostgreSQL and send a message to ActiveMQ. Atomic commit must work even though the systems are very different under the hood.</li>
+</ul>
+<p>Database-internal transactions do not have to work with other systems. They can use any protocol and apply optimizations for one technology, so they often work well. Transactions across different technologies are much more challenging.</p>
+<p>This section focuses on the heterogeneous kind. The next section covers database-internal transactions.</p>
+
+<h3 class="q" data-step="why">Why do we need atomic commit across different systems?</h3>
+<p>Many apps update a database and also send a message. If one part works and the other fails, the data disagrees.</p>
+<p>A message taken from a queue should be acknowledged only if its database work committed. Otherwise, a crash can lose work or repeat it.</p>
+
+<h3 class="q">Are distributed transactions worth the cost?</h3>
+<p>Distributed transactions and 2PC have a mixed reputation. On one hand, they provide a safety guarantee that is hard to achieve otherwise. On the other hand, they are criticized for causing operational problems, hurting performance, and promising more than they deliver.</p>
+<p>Many cloud services choose not to implement distributed transactions because of these operational problems. Some implementations carry a heavy performance penalty.</p>
+<p>Much of the cost of 2PC comes from extra <code>fsync</code> operations (forced writes to disk, needed for crash recovery) and from extra network round trips.</p>
+<p>Rather than dismissing distributed transactions, it is worth a closer look. They hold important lessons.</p>
+
+<h3 id="c-exactly-once" class="q" data-def="Exactly-once processing means that a message’s effects take place once even when processing is retried after a crash. It is achieved by committing the processing and the acknowledgment atomically, or by deduplicating with a message ID.">What is exactly-once message processing?</h3>
+<p>Heterogeneous distributed transactions let different systems work together in powerful ways. For example, a message taken from a queue can be acknowledged as processed only if the database transaction that handles it committed.</p>
+<p>The message acknowledgment and the database writes are committed atomically in one transaction. This works even when the broker and the database are unrelated technologies on different machines.</p>
+<p>If either the message delivery or the database transaction fails, both are aborted. The broker can then safely redeliver the message later.</p>
+<p>Committing the message and the side effects of processing together means the message is effectively processed <dfn>exactly once</dfn>. A side effect is any change that processing makes, such as a new row or an email. This holds even if it takes a few retries to succeed.</p>
+<p>If the transaction aborts, its side effects are discarded. This is known as exactly-once semantics.</p>
+<p>This only works if each affected system can use the same atomic commit protocol. Suppose processing a message sends an email, and the email server does not support 2PC. The email could be sent two or more times if processing fails and is retried.</p>
+<p>But if all side effects of a message are rolled back on abort, the processing step can safely be retried as if nothing had happened. We return to exactly-once semantics later in this section.</p>
+
+<h3 id="xa-transactions" class="q" data-step="how">What are XA transactions?</h3>
+<p id="c-xa" data-def="XA is the X/Open standard for two-phase commit across heterogeneous systems. It is implemented by many relational databases and message brokers, and exposed in Java through JTA, JDBC and JMS.">X/Open XA (short for eXtended Architecture) is a standard for implementing 2PC across heterogeneous technologies. It was introduced in 1991 and has been widely implemented.</p>
+<p>Many traditional relational databases support XA, including PostgreSQL, MySQL, Db2, SQL Server and Oracle. Message brokers that support it include ActiveMQ, HornetQ, MSMQ and IBM MQ.</p>
+
+<h3 class="q" data-step="example">Example: an order saved and a shipping message sent</h3>
+<div class="example illustrative" data-title="One XA transaction across Oracle and ActiveMQ"><p>A Java app saves an order to an Oracle database. In the same transaction, it sends a shipping message to ActiveMQ.</p><p>The JTA coordinator asks both systems to prepare. If both vote yes, it commits both. If either fails, both are aborted.</p></div>
+
+<h3 class="q">How do the app, driver and coordinator work together?</h3>
+<p>XA is not a network protocol. It is a C API (a set of functions) for talking to a transaction coordinator. Other languages have their own versions of it.</p>
+<p>In Java EE applications, XA is implemented through the Java Transaction API (JTA). JDBC (Java Database Connectivity) drivers for databases support JTA. JMS (Java Message Service) drivers do the same for message brokers.</p>
+<p>XA assumes the app talks to the participants through a driver or client library. If the driver supports XA, it calls the XA API to see whether an operation belongs to a distributed transaction.</p>
+<p>If it does, the driver sends the necessary information to the database server. The driver also exposes callbacks (functions the coordinator can call), so the coordinator can ask the participant to prepare, commit or abort.</p>
+<p>The transaction coordinator implements the XA API. The standard does not say how, but in practice the coordinator is often a library loaded into the application’s process, not a separate service.</p>
+<p>The coordinator tracks the participants and collects their prepare responses through driver callbacks. It also uses a log on local disk to record the commit or abort decision for each transaction.</p>
+
+<figure class="diagram arch" id="dg-xa-architecture">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture of XA: the application and the coordinator library run on the application server. The coordinator reaches each participant only through the JDBC or JMS driver. The participants are two databases and a message broker.">
+  <rect class="zone" x="20" y="20" width="430" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">APPLICATION SERVER</text>
+  <use href="#ic-server" class="ic i7" x="396" y="30" width="30" height="30"/>
+  <rect class="b1" x="40" y="60" width="390" height="50" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="56" y="67" width="36" height="36"/>
+  <text class="t-b" x="104" y="90">Application starts the transaction</text>
+  <path class="ln arr" d="M235 110 V 138"/>
+  <rect class="b4" x="40" y="140" width="170" height="60" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="54" y="152" width="36" height="36"/>
+  <text class="t-b" x="100" y="171">Coordinator</text>
+  <text class="t-sm t-mute" x="100" y="189">library, XA API</text>
+  <path class="ln arr" d="M210 170 H 248"/>
+  <rect class="b1" x="250" y="140" width="190" height="60" rx="10"/>
+  <use href="#ic-api" class="ic i1" x="264" y="152" width="36" height="36"/>
+  <text class="t-b" x="310" y="171">JDBC/JMS driver</text>
+  <text class="t-sm t-mute" x="310" y="189">XA callbacks</text>
+  <path class="ln dash arr" d="M125 200 V 226"/>
+  <rect class="b0" x="40" y="228" width="170" height="54" rx="10"/>
+  <use href="#ic-disk" class="ic i7" x="54" y="237" width="36" height="36"/>
+  <text class="t-b" x="100" y="258">Decision log</text>
+  <text class="t-sm t-mute" x="100" y="274">on local disk</text>
+  <rect class="zone" x="490" y="20" width="210" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="506" y="42">PARTICIPANTS</text>
+  <rect class="b2" x="506" y="60" width="178" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="516" y="68" width="32" height="32"/>
+  <text class="t-b" x="556" y="86">Database A</text>
+  <text class="t-sm t-mute" x="556" y="104">XA participant</text>
+  <rect class="b2" x="506" y="140" width="178" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="516" y="148" width="32" height="32"/>
+  <text class="t-b" x="556" y="166">Database B</text>
+  <text class="t-sm t-mute" x="556" y="184">XA participant</text>
+  <rect class="b2" x="506" y="220" width="178" height="56" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="516" y="228" width="32" height="32"/>
+  <text class="t-b" x="556" y="246">Message broker</text>
+  <text class="t-sm t-mute" x="556" y="264">XA participant</text>
+  <path class="ln" d="M440 170 H 470 M470 88 V 248"/>
+  <path class="ln arr" d="M470 88 H 504"/>
+  <path class="ln arr" d="M470 168 H 504"/>
+  <path class="ln arr" d="M470 248 H 504"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>XA architecture.</b> The coordinator lives with the application. It reaches each participant only through the driver, and the decision log sits on the app server’s disk.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application and driver</span><span><i class="l4"></i>Coordinator</span><span><i class="l2"></i>Participant</span></div>
+</figure>
+
+<p>If the app process crashes, or the machine it runs on dies, the coordinator dies with it. Participants with prepared but uncommitted transactions are then stuck in doubt.</p>
+<p>The coordinator’s log sits on the app server’s local disk. So that server must restart, and the coordinator library must read the log to recover each transaction’s outcome. Only then can it use the driver’s callbacks to ask participants to commit or abort.</p>
+<p>The database server cannot contact the coordinator directly, because all communication goes through its client library.</p>
+
+<h3 class="q" data-step="problem">Why does being in doubt hurt?</h3>
+<p>Why does a transaction stuck in doubt matter so much? Could the rest of the system carry on and ignore it until it is cleaned up? The problem is locking.</p>
+<p>Database transactions often take exclusive locks on the rows they change. An exclusive lock means no other transaction may change that row. This stops dirty writes (see <a data-ref="dirty-read">dirty writes</a>).</p>
+<p>Under serializable isolation with <a data-ref="two-phase-locking">two-phase locking (2PL)</a>, a transaction also takes shared locks on the rows it reads.</p>
+<p>The database cannot release these locks until the transaction commits or aborts. The grey bars in Figure 8-13 show this time. Under 2PC, a transaction holds its locks for the whole time it is in doubt.</p>
+
+<figure class="diagram" id="dg-in-doubt-locks">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="The coordinator crashes after database A votes yes. Database A holds the lock on account A, and transaction 2 waits for that lock. A coordinator restart can take 20 minutes.">
+  <rect class="b5" x="20" y="30" width="180" height="100" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="94" y="40" width="32" height="32"/>
+  <text class="mid t-b" x="110" y="94">Coordinator</text>
+  <text class="mid t-sm" x="110" y="112">crashed, no decision</text>
+  <rect class="b3" x="270" y="30" width="180" height="100" rx="10"/>
+  <use href="#ic-database" class="ic i3" x="344" y="40" width="32" height="32"/>
+  <use href="#ic-lock" class="ic i3" x="414" y="36" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="94">Database A</text>
+  <text class="mid t-sm" x="360" y="112">in doubt, holds lock</text>
+  <rect class="b1" x="520" y="30" width="180" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="594" y="40" width="32" height="32"/>
+  <text class="mid t-b" x="610" y="94">Transaction 2</text>
+  <text class="mid t-sm" x="610" y="112">waits for account A</text>
+  <path class="ln5 arr5" d="M518 80 H 452"/>
+  <text class="mid t-sm t-b" x="485" y="72">blocked</text>
+  <use href="#ic-clock" class="ic i5" x="40" y="158" width="34" height="34"/>
+  <text class="t-b" x="86" y="174">A coordinator restart can take 20 minutes</text>
+  <text class="t-sm" x="86" y="194">Lost log: locks stay until an admin acts.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why an in-doubt transaction hurts.</b> Database A cannot decide alone, so it keeps its lock. Other work on account A waits until the coordinator recovers.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failed</span><span><i class="l3"></i>Holds locks</span><span><i class="l1"></i>Waiting</span></div>
+</figure>
+
+<p>While the locks are held, no other transaction can modify those rows. Depending on the isolation level, other transactions may even be blocked from reading them. Work that touches those rows is blocked, so large parts of the app can become unavailable.</p>
+<p>If the coordinator takes 20 minutes to restart, those locks are held for 20 minutes. If the coordinator’s log is lost, the locks are held forever, or until an administrator resolves the situation.</p>
+
+<h3 class="q">What if the coordinator never recovers cleanly?</h3>
+<p>In theory, a crashed coordinator restarts, recovers its state from the log, and resolves each in-doubt transaction. In practice, orphaned in-doubt transactions do occur. These are transactions whose outcome the coordinator cannot decide, for example because its log was lost or corrupted by a software bug.</p>
+<p>Orphaned transactions cannot be resolved automatically. They sit in the database forever, holding locks and blocking other transactions. Rebooting the database servers does not fix this.</p>
+<p>A correct 2PC implementation must keep the locks of an in-doubt transaction even across restarts. Releasing them could violate atomicity.</p>
+<p>The only way out is for an administrator to decide whether to commit or roll back each transaction. The administrator checks each participant. If one has already committed or aborted, the others get the same outcome.</p>
+<p>This can take a lot of manual effort, often under stress during a serious production outage.</p>
+<p>Many XA implementations have an emergency escape hatch called <dfn>heuristic decisions</dfn>. A heuristic decision lets a participant commit or abort an in-doubt transaction on its own, without the coordinator’s decision. For example, database 1 may commit alone because database 2 has already committed.</p>
+<p>“Heuristic” is a polite way of saying the decision probably breaks atomicity. It breaks the promises made in 2PC. Use heuristic decisions only to escape catastrophic situations, never for regular work.</p>
+
+<h3 class="q">What are the main problems with XA?</h3>
+<p>A single-node coordinator is a single point of failure (one part whose failure stops everything). Putting it inside the app server adds a problem. The coordinator’s log on local disk becomes data that must survive crashes, as important as the databases themselves.</p>
+<p>In principle, an XA coordinator could be replicated and highly available, like any other important database. That still does not solve a basic problem. XA gives the coordinator and the participants no way to talk to each other directly.</p>
+<p>They can communicate only through the app code and the drivers. So even a replicated coordinator leaves the app code as a single point of failure.</p>
+<p>Fixing that would mean redesigning application code so that it is replicated or restartable. This could look like durable execution (see <a data-ref="durable-execution">durable execution</a>). In practice, no tools take that approach.</p>
+<p>XA must work with a wide range of data systems, so it is a lowest common denominator (the least that all systems can do). It cannot detect deadlocks across different systems. That would need a standard for exchanging lock information.</p>
+<p>It also does not work with SSI, because that needs a standard for identifying conflicts across systems.</p>
+<p>These problems are partly inherent in transactions across different technologies. Keeping several heterogeneous data systems consistent is still an important problem, though, so other solutions are needed.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of XA?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Standard interface, widely supported by databases and message brokers.</li>
+<li>Gives atomic commit across technologies that have nothing else in common.</li>
+<li>Makes exactly-once processing possible when each participant supports the protocol.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The coordinator and its log are a single point of failure, and recovery depends on application code.</li>
+<li>In-doubt transactions hold locks and can block large parts of the application.</li>
+<li>Lowest common denominator: no cross-system deadlock detection and no SSI.</li>
+<li>Heuristic decisions can break atomicity, and orphaned transactions need manual repair.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to XA?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>XA transactions</td><td>2PC across different systems through a standard API.</td><td>Every system supports XA, and atomic commit is essential.</td></tr>
+<tr><td>Idempotent processing with a message-ID table</td><td>Retries are safe, so no atomic commit across systems is needed (next section).</td><td>The other system cannot join 2PC, and you control the database.</td></tr>
+<tr><td><a data-ref="change-data-capture">Change data capture</a></td><td>Other systems follow the change log of one database, in order.</td><td>One database should feed other systems, as covered in Chapter 12.</td></tr>
+</tbody></table>
+
+<div class="block when">
+<p><strong>When to use it.</strong> Use XA only when atomicity across systems is essential, and each participant supports it reliably. Prefer a database-internal distributed transaction when all the data lives in one database.</p>
+<p>When the other system cannot take part in 2PC, prefer idempotent processing (doing the same work twice has the same effect as once), described below.</p>
+</div>
+
+<h2 id="database-internal-distributed-transactions">Database-Internal Distributed Transactions</h2>
+<div class="tldr"><p>When each node runs the same database, the database can use better protocols than XA. Consensus can replicate the coordinator and the shards. So a single failure does not block the system.</p></div>
+
+<h3 class="q" data-step="what">What are database-internal distributed transactions?</h3>
+<p>There is a big difference between distributed transactions that span heterogeneous technologies and those internal to one system. In an internal transaction, all participating nodes belong to the same database and run the same software.</p>
+<p>Internal distributed transactions are a defining feature of NewSQL databases. NewSQL databases are SQL databases built to scale across many nodes. Examples include CockroachDB, TiDB, Spanner, FoundationDB and YugabyteDB.</p>
+<p>Some message brokers, such as Kafka, also support them.</p>
+
+<figure class="diagram arch" id="dg-ch08-internal-flow">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Database-internal transactions: the application sends a transaction to a replicated coordinator. The coordinator talks directly to two replicated shards. Each group of replicas agrees through consensus.">
+  <rect class="b1" x="240" y="14" width="240" height="56" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="254" y="24" width="36" height="36"/>
+  <text class="t-b" x="300" y="37">Application</text>
+  <text class="t-sm t-mute" x="300" y="56">sends one transaction</text>
+  <rect class="zone" x="20" y="96" width="680" height="204" rx="12"/>
+  <text class="t-sm t-mute t-b end" x="684" y="118">ONE DATABASE</text>
+  <path class="ln1 arr1" d="M280 70 V 84 H 140 V 128"/>
+  <rect class="zone" x="50" y="130" width="180" height="120" rx="10"/>
+  <text class="mid t-b" x="140" y="152">Coordinator</text>
+  <use href="#ic-server" class="ic i4" x="84" y="162" width="32" height="32"/>
+  <use href="#ic-server" class="ic i4" x="124" y="162" width="32" height="32"/>
+  <use href="#ic-server" class="ic i4" x="164" y="162" width="32" height="32"/>
+  <text class="mid t-sm" x="100" y="210">R1</text>
+  <text class="mid t-sm" x="140" y="210">R2</text>
+  <text class="mid t-sm" x="180" y="210">R3</text>
+  <text class="mid t-sm t-mute" x="140" y="234">consensus</text>
+  <rect class="zone" x="300" y="130" width="170" height="120" rx="10"/>
+  <text class="mid t-b" x="385" y="152">Shard 1</text>
+  <use href="#ic-database" class="ic i2" x="329" y="162" width="32" height="32"/>
+  <use href="#ic-database" class="ic i2" x="369" y="162" width="32" height="32"/>
+  <use href="#ic-database" class="ic i2" x="409" y="162" width="32" height="32"/>
+  <text class="mid t-sm" x="345" y="210">R1</text>
+  <text class="mid t-sm" x="385" y="210">R2</text>
+  <text class="mid t-sm" x="425" y="210">R3</text>
+  <text class="mid t-sm t-mute" x="385" y="234">consensus</text>
+  <rect class="zone" x="510" y="130" width="170" height="120" rx="10"/>
+  <text class="mid t-b" x="595" y="152">Shard 2</text>
+  <use href="#ic-database" class="ic i2" x="539" y="162" width="32" height="32"/>
+  <use href="#ic-database" class="ic i2" x="579" y="162" width="32" height="32"/>
+  <use href="#ic-database" class="ic i2" x="619" y="162" width="32" height="32"/>
+  <text class="mid t-sm" x="555" y="210">R1</text>
+  <text class="mid t-sm" x="595" y="210">R2</text>
+  <text class="mid t-sm" x="635" y="210">R3</text>
+  <text class="mid t-sm t-mute" x="595" y="234">consensus</text>
+  <path class="ln1 arr1" d="M230 190 H 298"/>
+  <path class="ln1 arr1" d="M140 252 V 274 H 595 V 252"/>
+  <text class="mid t-sm" x="360" y="292">coordinator talks to shards directly</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Replicated coordinator and shards.</b> Consensus keeps each group of replicas in agreement, so a failed replica is replaced without a human. The coordinator talks to the shards directly, with no application code in between.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Coordinator replicas</span><span><i class="l2"></i>Shard replicas</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do they avoid the XA problems?</h3>
+<p>Many of these systems use 2PC to make transactions that write to multiple shards atomic. They do not suffer the same problems as XA transactions.</p>
+<p>Their transactions do not need to work with other technologies, so they avoid the lowest-common-denominator trap. Their designers are free to use more reliable and faster protocols.</p>
+
+<div class="compare">
+<div class="c1"><h4>XA across heterogeneous systems</h4><p>Coordinator in the app process, with a log on the app server’s disk. Participants reach it only through driver callbacks. Locks are held through in-doubt periods, and recovery can require an administrator.</p></div>
+<div class="c2"><h4>Database-internal</h4><p>Coordinator and shards are part of the same system and can talk directly. Replicated coordinators and shards fail over automatically. Deadlock detection and consistent cross-shard reads can be built in.</p></div>
+</div>
+
+<h3 class="q" data-step="example">Example: a ShopNow order across two shards</h3>
+<div class="example illustrative" data-title="A ShopNow order on two shards"><p>A ShopNow order writes an order row to shard 1 and reduces stock on shard 2. The coordinator is replicated across three nodes.</p><p>If one coordinator replica fails, another takes over through consensus. The commit still finishes, and no person must step in.</p></div>
+
+<h3 class="q" data-step="how">How do these systems fix the main XA problems?</h3>
+<p>The biggest problems with XA can be addressed in four ways:</p>
+<ul class="points">
+<li><b>Replicate the coordinator</b>Use automatic failover to another coordinator node if the primary crashes.</li>
+<li><b>Connect coordinator and shards directly</b>Let them communicate without intermediary application code.</li>
+<li><b>Replicate the shards</b>A fault in one shard is then less likely to force a transaction to abort.</li>
+<li><b>Add deadlock detection and consistent reads</b>Combine the atomic commit protocol with a concurrency control protocol. That protocol detects deadlocks and gives consistent reads across shards.</li>
+</ul>
+
+<h3 class="q">How do consensus and isolation work across shards?</h3>
+<p>Consensus algorithms are commonly used to replicate the coordinator and the database shards. Chapter 10 shows how atomic commitment for distributed transactions can be built on consensus.</p>
+<p>These algorithms tolerate faults. They fail over automatically, with no human help. They still guarantee strong consistency.</p>
+<p>The isolation levels offered for distributed transactions depend on the system. Snapshot isolation and serializable snapshot isolation are both possible across shards.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of database-internal transactions?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Avoids the XA problems: replicated coordinators and shards fail over automatically.</li>
+<li>Can use faster, more reliable protocols, because only one system is involved.</li>
+<li>Can add deadlock detection and consistent reads across shards.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Works only inside one database product, not across other technologies.</li>
+<li>Not every database offers it, and the isolation levels depend on the system.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to database-internal transactions?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Database-internal transactions</td><td>All nodes run the same software, so the protocol can be replicated and tuned.</td><td>All the data you change lives in one database system.</td></tr>
+<tr><td>XA across different systems</td><td>Works across vendors, but has the XA problems.</td><td>The other system is a different technology that supports XA.</td></tr>
+<tr><td>Idempotent processing with a message-ID table</td><td>Retries are safe, without a shared commit across systems.</td><td>The other system cannot join a commit protocol.</td></tr>
+</tbody></table>
+
+<h2 id="exactly-once-message-processing-revisited">Exactly-Once Message Processing Revisited</h2>
+<div class="tldr"><p>Exactly-once processing does not need distributed transactions. A table of processed message IDs, written in the same database transaction as the work, is enough.</p></div>
+
+<figure class="diagram arch" id="dg-arch-exactly-once">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: the message broker delivers a message to the message processor. The processor checks and inserts the message ID and writes its changes in one database transaction, then acknowledges the broker.">
+  <rect class="zone" x="490" y="40" width="210" height="200" rx="12"/>
+  <text class="t-sm t-mute t-b" x="506" y="62">DATABASE</text>
+  <rect class="b7" x="20" y="100" width="170" height="86" rx="10"/>
+  <use href="#ic-queue" class="ic i7" x="85" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="105" y="162">Message broker</text>
+  <text class="mid t-sm t-mute" x="105" y="178">redelivers if no ACK</text>
+  <rect class="b4" x="250" y="100" width="170" height="86" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="315" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="335" y="162">Message processor</text>
+  <text class="mid t-sm t-mute" x="335" y="178">one transaction each</text>
+  <rect class="b2" x="506" y="76" width="178" height="56" rx="10"/>
+  <use href="#ic-hash" class="ic i2" x="516" y="84" width="32" height="32"/>
+  <text class="t-b" x="556" y="100">Processed IDs</text>
+  <text class="t-sm t-mute" x="556" y="118">one row each</text>
+  <rect class="b2" x="506" y="160" width="178" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="516" y="168" width="32" height="32"/>
+  <text class="t-b" x="556" y="184">Business tables</text>
+  <text class="t-sm t-mute" x="556" y="202">same transaction</text>
+  <path class="ln1 arr1" d="M190 130 H 248"/><text class="mid t-sm" x="219" y="122">deliver</text>
+  <path class="ln1 arr1" d="M420 112 H 504"/><text class="mid t-sm" x="462" y="104">check ID</text>
+  <path class="ln1 arr1" d="M420 188 H 504"/><text class="mid t-sm" x="462" y="180">writes</text>
+  <path class="ln2 dash arr2" d="M250 164 H 192"/><text class="mid t-sm" x="221" y="182">ACK</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The message ID table lives in the database.</b> The processor checks and records the ID and writes its changes in one database transaction. The broker gets its ACK only after that commit.</figcaption>
+<div class="legend"><span><i class="l7"></i>Broker</span><span><i class="l4"></i>Processor</span><span><i class="l2"></i>Database</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is exactly-once processing, in short?</h3>
+<p>Exactly-once processing means a message has its effect once, even if it is retried. This section shows how to get that with database transactions only.</p>
+
+<h3 class="q" data-step="why">Why does exactly-once matter?</h3>
+<p>We saw that an important use of distributed transactions is making an operation take effect exactly once. This matters even if a crash happens during processing and the work must be retried.</p>
+<p>With an atomic commit across a broker and a database, you acknowledge (confirm) the message only if processing succeeded. The database writes must be committed as well.</p>
+
+<h3 class="q" data-step="how">Can you get the same result without distributed transactions?</h3>
+<p>Yes. You do not actually need distributed transactions for exactly-once semantics. The following approach needs only transactions within the database.</p>
+<ol class="steps">
+<li>Assume each message has a unique ID. The database has a table of message IDs that have been processed. When you start processing a message from the broker, begin a database transaction. Then check the message ID. If the ID is already in the table, the message was processed before. Acknowledge it to the broker and drop it.</li>
+<li>If the ID is not in the table, add it. Then process the message, which may cause more writes in the same transaction. When processing finishes, commit the database transaction.</li>
+<li>Once the database transaction has committed, acknowledge the message to the broker.</li>
+<li>Once the broker has acknowledged the message, it will not try to process it again. The message ID can then be deleted from the table, in a separate transaction.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-exactly-once-sequence" data-seq-why="A retry after a crash can repeat any step, so the order of ACK and COMMIT is the lesson.">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence of exactly-once processing: the broker delivers message 42. The processor begins a transaction and checks ID 42. If it is new, the processor writes the ID and its changes, commits, then acknowledges the broker. Later, a separate transaction deletes the ID.">
+  <rect class="b7" x="40" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-queue" class="ic i7" x="50" y="26" width="32" height="32"/>
+  <text class="t-b" x="90" y="47">Broker</text>
+  <rect class="b4" x="290" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="300" y="26" width="32" height="32"/>
+  <text class="t-b" x="340" y="47">Processor</text>
+  <rect class="b2" x="540" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="550" y="26" width="32" height="32"/>
+  <text class="t-b" x="590" y="47">Database</text>
+  <path class="life" d="M110 64 V 400"/><path class="life" d="M360 64 V 400"/><path class="life" d="M610 64 V 400"/>
+  <rect class="act" x="354" y="130" width="12" height="170" rx="3"/>
+  <path class="ln1 arr1" d="M110 100 H 354"/><text class="mid t-sm" x="235" y="92">deliver message 42</text>
+  <path class="ln1 arr1" d="M366 140 H 604"/><text class="mid t-sm" x="485" y="132">BEGIN, check ID 42</text>
+  <path class="ln2 dash arr2" d="M604 176 H 366"/><text class="mid t-sm" x="485" y="168">not found</text>
+  <path class="ln1 arr1" d="M366 212 H 604"/><text class="mid t-sm" x="485" y="204">insert ID 42, writes</text>
+  <path class="ln1 arr1" d="M366 252 H 604"/><text class="mid t-sm" x="485" y="244">COMMIT</text>
+  <path class="ln2 arr2" d="M354 292 H 116"/><text class="mid t-sm" x="235" y="284">ACK message 42</text>
+  <rect class="b3" x="124" y="318" width="222" height="44" rx="8"/><text class="mid t-sm t-b" x="235" y="337">If ID 42 is already there:</text><text class="mid t-sm" x="235" y="354">ACK and drop, no side effects</text>
+  <path class="ln1 arr1" d="M366 384 H 604"/><text class="mid t-sm" x="485" y="376">later, new txn: delete ID 42</text>
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">2</text>
+  <circle class="step" cx="34" cy="176" r="11"/><text class="step-t" x="34" y="180">3</text>
+  <circle class="step" cx="34" cy="212" r="11"/><text class="step-t" x="34" y="216">4</text>
+  <circle class="step" cx="34" cy="252" r="11"/><text class="step-t" x="34" y="256">5</text>
+  <circle class="step" cx="34" cy="292" r="11"/><text class="step-t" x="34" y="296">6</text>
+  <circle class="step" cx="34" cy="384" r="11"/><text class="step-t" x="34" y="388">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Exactly-once with a message ID table.</b> Every database write for message 42 sits in one transaction with its ID. The broker is acknowledged only after COMMIT. A crash before COMMIT means redelivery, and a crash after COMMIT means the retry finds ID 42 and drops the message.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply or ACK</span><span><i class="l3"></i>Duplicate delivery path</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What happens if a crash occurs at each step?</h3>
+<p>If the processor crashes before committing, the transaction aborts, and the broker redelivers the message. If it crashes after committing but before acknowledging, the broker redelivers too. This time the retry sees the message ID in the database and drops the message.</p>
+<p>If it crashes after acknowledging but before deleting the ID, an old ID stays in the table. That does no harm beyond a little storage.</p>
+<p>Sometimes a retry starts before the first transaction has aborted. For example, the connection to the database may have been cut. In that case, a uniqueness rule on the ID table stops both transactions from inserting the same ID.</p>
+
+<h3 class="q">Why is this approach safe to retry?</h3>
+<p>Exactly-once processing needs only transactions within the database. Atomicity across the database and the message broker is not necessary for this use case.</p>
+<p>Recording the message ID makes processing idempotent. It can be retried safely without duplicating its side effects (see <a data-ref="idempotence">idempotence</a>).</p>
+<p>A similar approach underlies exactly-once semantics in stream processing frameworks such as Kafka Streams, which Chapter 12 explores.</p>
+<p>Internal distributed transactions in the database remain useful for scalability. For example, message IDs could be stored on one shard, while the main data updated by the processing lives on other shards. The database can then keep the commit atomic across those shards.</p>
+
+<h3 class="q" data-step="example">Example: processing a ShopNow order event once</h3>
+<div class="example illustrative" data-title="Processing a ShopNow order event exactly once">
+<p>A worker consumes order events from a broker. Event <code>evt-7f3a</code> reduces stock for SKU-881 and creates a shipment. The broker may deliver the event twice if the first acknowledgment is lost.</p>
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+INSERT INTO processed_messages (message_id) VALUES ('evt-7f3a');
+-- A duplicate key error here means the event was already handled:
+-- roll back, acknowledge the broker, and stop.
+UPDATE inventory SET stock = stock - 2 WHERE sku = 'SKU-881';
+INSERT INTO shipments (order_id, sku, qty) VALUES (5521, 'SKU-881', 2);
+COMMIT;
+-- Only after COMMIT succeeds, acknowledge evt-7f3a to the broker.</code></pre>
+<div class="io"><div><b>Input</b>Event evt-7f3a is delivered twice, once before a lost acknowledgment and once after the retry.</div><div><b>Expected output</b>Stock is reduced by 2 once, and exactly one shipment row exists. The second delivery is acknowledged without side effects.</div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the message-ID table?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Needs only transactions inside one database, not an atomic commit across systems.</li>
+<li>Retries are safe, because a repeated message finds its ID and does nothing.</li>
+<li>Works even when the broker is a different technology from the database.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every message needs an extra table write and a lookup.</li>
+<li>The ID table grows, so old IDs must be deleted in a separate step.</li>
+<li>Side effects outside the database, such as an email, are not rolled back. They still need care.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the message-ID table?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Message-ID table</td><td>Records each processed ID in the same database transaction as the work.</td><td>Processing writes to one database, and each message has a unique ID.</td></tr>
+<tr><td>Atomic commit across broker and database</td><td>One transaction spans both systems, using 2PC or XA.</td><td>Both systems support XA, and you accept its costs.</td></tr>
+<tr><td>Stream-processing frameworks</td><td>Built-in exactly-once features, such as Kafka Streams, which use similar ideas.</td><td>You already run a stream processor (Chapter 12).</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>A distributed transaction must commit or abort on each node. One node’s commit record cannot decide this for several nodes, which is why a commit can partly succeed.</li>
+<li><a data-ref="two-phase-commit">Two-phase commit</a> works in two phases. Participants vote yes in prepare, and that vote is a promise. The coordinator’s logged decision is the commit point.</li>
+<li>A participant that has voted yes is in doubt. It holds its locks until the coordinator decides, so a coordinator crash can block the system.</li>
+<li><a data-ref="xa">XA</a> brings 2PC across different systems. But the coordinator, its log and the app code are single points of failure. Locks can be held for a long time, and recovery may need manual heuristic decisions.</li>
+<li>Database-internal distributed transactions avoid many XA problems. They replicate coordinators and shards with consensus. They also build in deadlock detection and consistent reads.</li>
+<li><a data-ref="exactly-once">Exactly-once processing</a> does not require distributed atomic commit across unrelated systems. A unique message ID stored in the same database transaction as the side effects makes retries safe.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="distributed-transaction">Distributed transactions</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="xa">XA transactions</a> · <a data-ref="exactly-once">Exactly-once processing</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="idempotence">Idempotence</a> · <a data-ref="message-broker">Message broker</a> · <a data-ref="durable-execution">Durable execution</a> · <a data-ref="fencing-token">Fencing tokens</a> · <a data-ref="process-pause">Process pauses</a></p></div>

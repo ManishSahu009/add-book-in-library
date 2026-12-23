@@ -1,0 +1,906 @@
+<h1>Unreliable Networks</h1>
+<p class="lead">Most distributed systems talk to each other over networks. A network makes no promise about when a message will arrive, or whether it will arrive at all. This page shows what a sender can and cannot learn from a missing reply, and why this uncertainty shapes every design choice.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What can go wrong when I send a request and get no reply?</li>
+<li>Does TCP remove this uncertainty?</li>
+<li>Which network faults really happen in datacenters?</li>
+<li>How do systems detect that a node has failed?</li>
+<li>How long should a timeout be?</li>
+<li>Why are network delays so hard to predict?</li>
+</ul></div>
+
+<h2 id="shared-nothing-and-the-network">Shared-nothing systems and the network</h2>
+<div class="tldr"><p>Machines in a distributed system talk only through the network. A missing reply can have several causes, and the sender cannot tell which one.</p></div>
+
+<h3 class="q" data-step="what">What is a shared-nothing system?</h3>
+<p>The distributed systems in this book are mostly <a data-ref="shared-nothing"><strong>shared-nothing</strong></a> systems. A shared-nothing system is a group of machines connected by a network. Each machine has its own memory and disk.</p>
+<p>One machine cannot read another machine’s memory or disk. For example, machine A must send a request over the network to get data from machine B’s disk. Even shared object storage (a cloud service that stores files) is reached over the network.</p>
+
+<figure class="diagram arch" id="dg-shared-nothing">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Architecture: three machines, each with its own memory and disk. All three connect only through one shared network">
+  <rect class="b7" x="40" y="30" width="200" height="180" rx="10"/>
+  <text class="mid t-b" x="140" y="58">Machine A</text>
+  <use href="#ic-server" class="ic i7" x="118" y="66" width="44" height="44"/>
+  <rect class="b2" x="60" y="122" width="160" height="34" rx="8"/><use href="#ic-memory" class="ic i2" x="70" y="126" width="26" height="26"/><text class="t-sm" x="104" y="144">Memory</text>
+  <rect class="b2" x="60" y="166" width="160" height="34" rx="8"/><use href="#ic-disk" class="ic i2" x="70" y="170" width="26" height="26"/><text class="t-sm" x="104" y="188">Disk</text>
+  <path class="ln6" d="M140 210 V 250"/>
+
+  <rect class="b7" x="260" y="30" width="200" height="180" rx="10"/>
+  <text class="mid t-b" x="360" y="58">Machine B</text>
+  <use href="#ic-server" class="ic i7" x="338" y="66" width="44" height="44"/>
+  <rect class="b2" x="280" y="122" width="160" height="34" rx="8"/><use href="#ic-memory" class="ic i2" x="290" y="126" width="26" height="26"/><text class="t-sm" x="324" y="144">Memory</text>
+  <rect class="b2" x="280" y="166" width="160" height="34" rx="8"/><use href="#ic-disk" class="ic i2" x="290" y="170" width="26" height="26"/><text class="t-sm" x="324" y="188">Disk</text>
+  <path class="ln6" d="M360 210 V 250"/>
+
+  <rect class="b7" x="480" y="30" width="200" height="180" rx="10"/>
+  <text class="mid t-b" x="580" y="58">Machine C</text>
+  <use href="#ic-server" class="ic i7" x="558" y="66" width="44" height="44"/>
+  <rect class="b2" x="500" y="122" width="160" height="34" rx="8"/><use href="#ic-memory" class="ic i2" x="510" y="126" width="26" height="26"/><text class="t-sm" x="544" y="144">Memory</text>
+  <rect class="b2" x="500" y="166" width="160" height="34" rx="8"/><use href="#ic-disk" class="ic i2" x="510" y="170" width="26" height="26"/><text class="t-sm" x="544" y="188">Disk</text>
+  <path class="ln6" d="M580 210 V 250"/>
+
+  <rect class="b6" x="40" y="250" width="640" height="40" rx="10"/>
+  <use href="#ic-network" class="ic i6" x="58" y="254" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="275">Network: the only link between machines</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A shared-nothing system.</b> Each machine has its own memory and disk. The only way for them to communicate is the network.</figcaption>
+<div class="legend"><span><i class="l7"></i>Machine</span><span><i class="l2"></i>Own memory and disk</span><span><i class="l6"></i>Network</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why not rely on one reliable machine?</h3>
+<p>Older computers, such as mainframes, were made reliable by making their parts redundant (having spare copies, so one part can fail). For example, <dfn>RAID</dfn> (a disk setup that keeps data safe when one disk fails) lets a computer keep working after one disk breaks.</p>
+<p>Shared-nothing systems use a different idea. They use replication across separate machines for redundancy. A replica is a copy of the same data on another machine.</p>
+
+<h3 class="q" data-step="problem">What problem does the network create?</h3>
+<p>The internet and most datacenter networks, often built on Ethernet (a common wired network standard), are <dfn>asynchronous packet networks</dfn>. Asynchronous means there is no fixed timing. A packet is a small chunk of data, and one node sends a packet to another node.</p>
+<p>The network makes no promise about when the packet will arrive, or whether it will arrive at all. For example, a packet might take a slow route, arrive late, or never arrive. This is why distributed systems need extra care.</p>
+
+<h3 class="q">What can go wrong with one request?</h3>
+<p>If you send a request and expect a reply, many things can go wrong. From your side, every case looks the same: no reply yet.</p>
+<ul class="points">
+<li><b>Lost request</b>Someone unplugged a network cable, so the request never arrives.</li>
+<li><b>Queued request</b>The request waits in a queue and arrives later, because the network or the receiver is overloaded.</li>
+<li><b>Failed node</b>The remote node crashed, or it was powered down.</li>
+<li><b>Paused node</b>The remote node stops responding for a while, such as during a long garbage collection pause (the program cleaning up unused memory). Then it starts again.</li>
+<li><b>Lost reply</b>The node processed the request, but its reply was lost. A switch may be set up wrongly.</li>
+<li><b>Delayed reply</b>The node processed the request, but the reply arrives late. The network or your own machine may be overloaded.</li>
+</ul>
+
+<figure class="book-fig" id="fig-9-1" data-viz="seq" data-seq-why="each case is a timeline of messages that ends in silence"><div class="fig-frame"><img src="assets/figures/fig-9-1.png" alt="Three timelines, labelled (a), (b) and (c). Each has a client on the top row sending a request and ending in three question marks. In (a) the request is crossed out on the network row. In (b) the request ends at a service marked Node unresponsive. In (c) the service replies OK, but the reply is crossed out on the network row." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-1</span><b>Three cases, one silence.</b> In each case the client sends a request and sees only “???”. In (a) the request is lost in the network. In (b) the node never answers. In (c) the node replies “OK”, but the reply is lost. The sender cannot tell which case happened.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read each row as a timeline. Time moves to the right, from the client to the service.</li>
+<li>Case (a): the request line ends in an X on the network row. The service never gets it.</li>
+<li>Case (b): the request reaches the service, but the box “Node unresponsive” shows that no answer comes back.</li>
+<li>Case (c): the service replies “OK”, but the reply is cut off on the network row.</li>
+<li>In all three cases the client line ends in “???”. The client cannot tell the cases apart.</li>
+</ol></div></figure>
+
+<h3 class="q">Why can’t the sender tell what happened?</h3>
+<p>The sender cannot even tell whether its packet was delivered. The only way to find out is for the receiver to send a reply. That reply can also be lost or delayed.</p>
+<p>In an asynchronous network, these cases look identical to the sender. The only fact it has is that no reply has arrived yet.</p>
+
+<h3 class="q" data-step="how">How does a sender handle silence?</h3>
+<p>The usual way is a <a data-ref="timeout">timeout</a>. A timeout is a fixed waiting period. After it passes, you stop waiting and assume the reply will not come.</p>
+<p>A timeout does not tell you what happened. The request may still be sitting in a queue. It may reach the node after you have given up.</p>
+
+<figure class="diagram html-dg" id="dg-timeout-steps">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-message"/></svg>Send request<small>start the clock</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-clock"/></svg>Wait for reply<small>nothing arrives</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-cross"/></svg>Timeout expires<small>you stop waiting</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-warning"/></svg>Outcome unknown<small>did it run or not?</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A timeout ends the wait, not the doubt.</b> When the timeout expires you know only that no reply came in time.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">Example: what does a missing payment reply look like?</h3>
+<div class="example illustrative" data-title="A checkout that waits for payment">
+<p>A checkout waits 2 seconds for a reply from the payment service. If no reply comes in that time, the checkout stops waiting.</p>
+<div class="io">
+<div><b>Input</b>The checkout sends a payment request and sees no reply after 2 seconds.</div>
+<div><b>Expected output</b>The checkout stops waiting. It does not know whether the payment was made.</div>
+</div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a shared-nothing system?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each machine works with its own memory and disk, so it does not compete for shared hardware.</li>
+<li>More machines can add capacity, and one failed machine need not stop the others.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every exchange crosses the network, so every request can be lost, late or unanswered.</li>
+<li>A missing reply does not show which machine or link failed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a shared-nothing system?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Shared-nothing</td><td>Each machine has its own memory and disk. Machines talk only over the network.</td><td>You need to add many independent machines to grow.</td></tr>
+<tr><td>Shared-memory</td><td>One large machine with many CPU cores and one pool of RAM. Its threads share that memory.</td><td>The work fits on one machine, and a bigger machine costs less than a redesign.</td></tr>
+<tr><td>Shared-disk</td><td>Several machines with their own CPUs and RAM use one shared disk array over a fast network.</td><td>Many machines must see the same data, and lock contention is acceptable.</td></tr>
+</tbody></table>
+<p>The book calls shared-memory scaling “vertical” and shared-nothing scaling “horizontal”. Shared-nothing is the approach this chapter assumes.</p>
+
+<h2 id="the-limitations-of-tcp">The limitations of TCP</h2>
+<div class="tldr"><p>TCP makes delivery look reliable. It cannot tell you whether the other application handled your data.</p></div>
+
+<h3 class="q" data-step="what">What is TCP?</h3>
+<p>Applications usually use <dfn>TCP</dfn>, the Transmission Control Protocol. TCP opens a connection, breaks a large stream of data into packets, and puts the packets back together at the other end. For example, a 1 MB file is split into many small packets, and TCP joins them again on the receiving side.</p>
+<p>Most of this section also applies to other transport protocols. A transport protocol is a set of rules for sending data across a network. Examples are QUIC, SCTP (used in WebRTC) and BitTorrent’s uTP.</p>
+
+<h3 class="q" data-step="why">Why do applications need TCP?</h3>
+<p>Network packets have a maximum size, usually a few kilobytes. Many applications must send messages that are larger than that, such as large requests or responses.</p>
+<p>TCP does the splitting and joining, so the application can send one large message.</p>
+
+<h3 class="q" data-step="how">How does TCP make delivery look reliable?</h3>
+<p>TCP hides four kinds of network problem from the application:</p>
+<ul class="points">
+<li><b>Retransmission</b>TCP detects dropped packets and sends them again.</li>
+<li><b>Ordering</b>TCP detects reordered packets and puts them back in the right order.</li>
+<li><b>Checksums</b>TCP detects corrupted packets with a simple checksum (a small code that shows whether data changed).</li>
+<li><b>Speed control</b>Congestion control, flow control and backpressure slow the sender down when the network or the receiver is busy. This stops the sender from overloading them.</li>
+</ul>
+
+<h3 class="q">What happens when I write data to a socket?</h3>
+<p>A <dfn>socket</dfn> is the program’s connection to the network. For example, a web browser writes its request to a socket.</p>
+<p>When you write data to a socket, it does not leave straight away. It waits in a buffer (a small storage area) managed by your operating system (OS).</p>
+<p>When congestion control has room, the next packet leaves the buffer. The receiving OS stores the data and sends back an acknowledgment (a short reply that says “I got it”), or <strong>ACK</strong>. Only then does it tell the application that data has arrived.</p>
+
+<figure class="diagram arch" id="dg-tcp-send-path">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: on the sender, the application writes to the OS send buffer. The network carries the data to the receiver's OS, which buffers it and sends an ACK back. The receiving application is told only after that.">
+  <rect class="zone" x="20" y="20" width="220" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">SENDER</text>
+  <rect class="b1" x="40" y="60" width="180" height="90" rx="10"/><use href="#ic-browser" class="ic i1" x="112" y="66" width="36" height="36"/><text class="mid t-b" x="130" y="124">Your application</text><text class="mid t-sm t-mute" x="130" y="142">writes to a socket</text>
+  <rect class="b4" x="40" y="200" width="180" height="90" rx="10"/><use href="#ic-queue" class="ic i4" x="112" y="206" width="36" height="36"/><text class="mid t-b" x="130" y="264">Sender’s OS</text><text class="mid t-sm t-mute" x="130" y="282">send buffer</text>
+  <rect class="b6" x="270" y="190" width="180" height="110" rx="10"/><use href="#ic-network" class="ic i6" x="340" y="198" width="40" height="40"/><text class="mid t-b" x="360" y="268">Network</text><text class="mid t-sm t-mute" x="360" y="286">switches and routers</text>
+  <rect class="zone" x="480" y="20" width="220" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="496" y="44">RECEIVER</text>
+  <rect class="b1" x="500" y="60" width="180" height="90" rx="10"/><use href="#ic-server" class="ic i1" x="572" y="66" width="36" height="36"/><text class="mid t-b" x="590" y="124">Receiving app</text><text class="mid t-sm t-mute" x="590" y="142">told after the ACK</text>
+  <rect class="b4" x="500" y="200" width="180" height="90" rx="10"/><use href="#ic-queue" class="ic i4" x="572" y="206" width="36" height="36"/><text class="mid t-b" x="590" y="264">Receiver’s OS</text><text class="mid t-sm t-mute" x="590" y="282">buffers, then sends ACK</text>
+  <path class="ln arr" d="M130 150 V 200"/>
+  <path class="ln6 arr6" d="M220 232 H 270"/>
+  <path class="ln6 arr6" d="M450 232 H 500"/>
+  <path class="ln2 dash arr2" d="M500 268 H 450"/>
+  <path class="ln2 dash arr2" d="M270 268 H 220"/>
+  <path class="ln arr" d="M590 200 V 150"/>
+  <circle class="step" cx="160" cy="175" r="11"/><text class="step-t" x="160" y="179">1</text>
+  <circle class="step" cx="245" cy="212" r="11"/><text class="step-t" x="245" y="216">2</text>
+  <circle class="step" cx="475" cy="212" r="11"/><text class="step-t" x="475" y="216">3</text>
+  <circle class="step" cx="245" cy="292" r="11"/><text class="step-t" x="245" y="296">4</text>
+  <circle class="step" cx="620" cy="175" r="11"/><text class="step-t" x="620" y="179">5</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The path of a TCP send.</b> 1: the application writes to the OS buffer. 2 and 3: the packet crosses the network to the receiver’s OS. 4: the receiver’s OS sends an ACK back. 5: only then is the receiving application told.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Operating system</span><span><i class="l6"></i>Network</span><span><i class="l2"></i>ACK (dashed)</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Does TCP remove network uncertainty?</h3>
+<p>So if TCP provides reliability, do we no longer need to worry about unreliable networks? Unfortunately not. TCP assumes a packet is lost if no ACK arrives within a timeout.</p>
+<p>It cannot tell whether the outgoing packet or the ACK was lost. It can resend the packet, but it cannot guarantee that the new copy gets through.</p>
+<p>If a network cable is unplugged, TCP cannot plug it back in for you. After a timeout that you can configure, it gives up and reports an error.</p>
+
+<figure class="diagram seq" id="dg-tcp-ack-lost" data-seq-why="a lost ACK leaves the sender unsure, and the order of resend and duplicate check matters">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Sequence diagram: the client sends sequence 41, the server processes it but its ACK is lost, the client times out and retransmits, and the server drops the duplicate and ACKs again">
+  <use href="#ic-laptop" class="ic i1" x="104" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="120" y="54">Client</text>
+  <use href="#ic-server" class="ic i2" x="584" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="600" y="54">Server</text>
+  <path class="ln dash" d="M120 64 V 344"/>
+  <path class="ln dash" d="M600 64 V 344"/>
+
+  <circle class="step" cx="44" cy="104" r="11"/><text class="step-t" x="44" y="108">1</text>
+  <path class="ln1 arr1" d="M126 104 H 594"/>
+  <text class="mid t-sm" x="360" y="94">request, sequence 41</text>
+
+  <circle class="step" cx="44" cy="158" r="11"/><text class="step-t" x="44" y="162">2</text>
+  <path class="ln dash" d="M594 158 H 382"/>
+  <path class="ln5 thick" d="M362 150 L 378 166 M378 150 L 362 166"/>
+  <text class="mid t-sm" x="480" y="148">ACK sent, then lost</text>
+
+  <circle class="step" cx="44" cy="214" r="11"/><text class="step-t" x="44" y="218">3</text>
+  <text class="t-sm" x="144" y="218">no ACK arrives, timeout expires</text>
+
+  <circle class="step" cx="44" cy="274" r="11"/><text class="step-t" x="44" y="278">4</text>
+  <path class="ln3 arr3" d="M126 274 H 594"/>
+  <text class="mid t-sm" x="360" y="264">retransmit the same bytes, sequence 41</text>
+  <text class="mid t-sm t-mute" x="360" y="298">server drops the duplicate</text>
+
+  <circle class="step" cx="44" cy="330" r="11"/><text class="step-t" x="44" y="334">5</text>
+  <path class="ln2 arr2" d="M594 330 H 126"/>
+  <text class="mid t-sm" x="360" y="320">ACK for sequence 41</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A lost ACK makes the outcome unclear.</b> The server processed sequence 41, but the client never learned that. TCP resends within the same connection, and the server drops the duplicate. If the connection breaks instead, a reconnect and resend could process the request twice.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client sends</span><span><i class="l2"></i>Server ACK</span><span><i class="l5"></i>Lost</span><span><i class="l3"></i>Resend</span></div>
+</figure>
+
+<h3 class="q">What do I not know after a connection error?</h3>
+<p>If a TCP connection closes with an error, you have no way of knowing how much data the remote node processed. The node may have crashed, or the network may have been cut.</p>
+<p>An ACK only means the remote operating system kernel (the core of the OS) received the data. The application may have crashed before it handled that data.</p>
+<p>TCP’s deduplication (removing repeated copies) and retransmission work only inside one connection. If the application reconnects and sends again, the data can be duplicated.</p>
+
+<h3 class="q" data-step="solution">How can I be sure a request succeeded?</h3>
+<p>To be sure a request succeeded, you need a positive reply from the application itself. A positive reply is a message that says the work was done.</p>
+<p>This is an example of the <a data-ref="end-to-end-argument">end-to-end argument</a>, which says that the check that matters must happen at the two ends, in the application.</p>
+
+<h3 class="q" data-step="example">Example: what does a duplicate look like?</h3>
+<div class="example illustrative" data-title="A payment that is charged twice">
+<p>A client sends “charge 20 dollars” over a TCP connection. The server charges the card, but its ACK is lost. The connection then breaks, and the client reconnects and sends the same request again.</p>
+<div class="io">
+<div><b>Input</b>One charge request, one lost ACK, then a reconnect and a resend.</div>
+<div><b>Expected output</b>Without a check in the application, the card is charged twice. TCP removes duplicates only inside one connection.</div>
+</div>
+</div>
+
+<h3 class="q">Is TCP still worth using?</h3>
+<p>Yes. TCP is very useful, because it lets you send messages that are too big for one packet. Once a connection exists, you can send many requests and replies over it.</p>
+<p>Usually the sender first sends a header, which gives the message length in bytes. Then it sends the message. HTTP and many RPC protocols (ways to call functions on another machine) work this way.</p>
+
+<figure class="diagram" id="dg-length-header">
+<svg class="dg" viewBox="0 0 720 150" role="img" aria-label="A message on a TCP connection: a header with the length in bytes comes first, followed by the message body of that length">
+  <rect class="b3" x="40" y="50" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="140" y="76">Header</text>
+  <text class="mid t-sm" x="140" y="96">length = 42 bytes</text>
+  <rect class="b1" x="256" y="50" width="424" height="56" rx="10"/>
+  <text class="mid t-b" x="468" y="76">Message body</text>
+  <text class="mid t-sm" x="468" y="96">the 42 bytes that follow the header</text>
+  <path class="ln arr" d="M244 78 H 252"/>
+  <text class="mid t-sm t-mute" x="360" y="134">one TCP connection, many messages</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Message framing.</b> The header tells the receiver where each message ends, so many messages fit on one connection.</figcaption>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of TCP?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Reliable-looking delivery, with retransmission, ordering, checksums and flow control.</li>
+<li>Messages much larger than one packet can be sent over a single connection.</li>
+<li>Duplicates within one connection are removed automatically.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>An error can hide whether the remote side processed the data.</li>
+<li>Deduplication stops at the connection boundary, so retries after a reconnect can duplicate work.</li>
+<li>A kernel ACK does not mean the application handled the message.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to TCP?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>TCP</td><td>Reliable, ordered delivery inside one connection. Lost packets are resent.</td><td>The whole message must arrive, in order, and a late reply is still useful.</td></tr>
+<tr><td>UDP</td><td>No resending, no ordering and no connection. Each packet stands alone.</td><td>Late data is worthless, such as live voice. You accept some loss.</td></tr>
+<tr><td>QUIC, SCTP, uTP</td><td>Other transport protocols named in the book. Most of this section applies to them too.</td><td>You need one of their extra features. The same limits still apply.</td></tr>
+</tbody></table>
+
+<h2 id="network-faults-in-practice">Network faults in practice</h2>
+<div class="tldr"><p>Network faults are common, even inside one company’s datacenter. Software must assume that any network call can fail.</p></div>
+
+<h3 class="q" data-step="what">What is a network fault?</h3>
+<p>A network fault is any event that stops or changes a message on its way between machines. The message may be lost, delayed, cut off or delivered wrongly.</p>
+<p>A fault may affect one machine, a whole rack of machines, or only some paths between machines.</p>
+
+<h3 class="q" data-step="problem">How common are network faults?</h3>
+<p>We have been building computer networks for decades, so one might hope they would be reliable by now. Studies show that network problems are still surprisingly common. This holds even in a controlled environment, such as one company’s datacenter.</p>
+<ul class="points">
+<li><b>About 12 faults a month</b>One study of a medium-sized datacenter found about 12 network faults a month. Half disconnected one machine, and half disconnected a whole rack.</li>
+<li><b>Redundancy is not enough</b>Adding redundant networking gear (spare network devices) does not cut faults as much as you might expect. It does not guard against human error, such as switches set up wrongly. Human error is a major cause of outages (times when a service is down).</li>
+<li><b>Cows, beavers, sharks and people</b>Interruptions of long-distance fiber links (cables that carry data as light) have been blamed on cows, beavers and sharks. Shark bites became rarer as cables got better shielding. People cause faults through misconfiguration (wrong setup), scavenging (taking equipment) and sabotage (deliberate damage).</li>
+<li><b>Minutes of delay</b>Across cloud regions, round-trip times (time for a request and its reply) can reach up to several minutes at high percentiles. Inside one datacenter, a problem during a switch software upgrade can trigger a network reconfiguration. A reconfiguration is a change in how the network is wired together. It can delay packets by more than a minute.</li>
+<li><b>Partial interruptions</b>A can reach B, and B can reach C, but A cannot reach C. One network card may drop all inbound packets (incoming) while still sending outbound ones (outgoing).</li>
+<li><b>Long repercussions</b>A brief network interruption can have effects that last much longer than the original problem.</li>
+</ul>
+
+<h3 class="q" data-step="why">Why must my software assume these faults?</h3>
+<table>
+<caption>Observed network faults and what they imply for your software</caption>
+<thead><tr><th>Fault pattern</th><th>What was observed</th><th>What your software must assume</th></tr></thead>
+<tbody>
+<tr><td>Machine or rack disconnected</td><td>About 12 faults a month in one medium-sized datacenter</td><td>A node can disappear at any moment</td></tr>
+<tr><td>Human misconfiguration</td><td>A major cause of outages, even with redundant equipment</td><td>Redundancy does not protect against operator mistakes</td></tr>
+<tr><td>Arbitrary delay</td><td>Minutes of delay during a topology reconfiguration</td><td>There is no upper bound on how long a message takes</td></tr>
+<tr><td>Partial connectivity</td><td>A reaches B and B reaches C, but A cannot reach C</td><td>If A reaches B and B reaches C, A may still not reach C. Nodes may disagree about who is alive</td></tr>
+<tr><td>One-way failure</td><td>Inbound packets dropped while outbound packets succeed</td><td>A working link may be broken in one direction only</td></tr>
+<tr><td>Long repercussions</td><td>Effects that outlast the original interruption</td><td>Recovery can take far longer than the fault itself</td></tr>
+</tbody>
+</table>
+<p>Even if network faults are rare in your environment, your software must handle them. Whenever communication happens over a network, it may fail. There is no way around that.</p>
+
+<h3 class="q">What do partial connectivity and one-way failures look like?</h3>
+<p>Some faults cut only some paths. Figure (left) shows A and C unable to reach each other, even though both reach B. Figure (right) shows a link that works in one direction only.</p>
+
+<figure class="diagram arch" id="dg-partial-connectivity">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Left: nodes A and B can talk, B and C can talk, but A cannot reach C. Right: node D can send to E, but packets from E to D are dropped">
+  <text class="t-b" x="20" y="30">Partial connectivity</text>
+  <rect class="b7" x="40" y="60" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="75" y="66" width="30" height="30"/><text class="mid t-b" x="90" y="124">A</text>
+  <rect class="b7" x="250" y="60" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="285" y="66" width="30" height="30"/><text class="mid t-b" x="300" y="124">B</text>
+  <rect class="b7" x="145" y="180" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="180" y="186" width="30" height="30"/><text class="mid t-b" x="195" y="244">C</text>
+  <path class="ln2" d="M140 100 H 250"/>
+  <path class="ln2" d="M290 140 L 225 180"/>
+  <path class="ln5 dash" d="M90 140 L 165 180"/>
+  <path class="ln5 thick" d="M120 153 L 134 167 M134 153 L 120 167"/>
+  <text class="mid t-sm" x="195" y="92">reaches</text>
+  <text class="t-sm t-c5" x="40" y="284">A cannot reach C</text>
+
+  <text class="t-b" x="400" y="30">One-way failure</text>
+  <rect class="b7" x="410" y="80" width="110" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="450" y="86" width="30" height="30"/><text class="mid t-b" x="465" y="144">D</text>
+  <rect class="b7" x="580" y="80" width="110" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="620" y="86" width="30" height="30"/><text class="mid t-b" x="635" y="144">E</text>
+  <path class="ln2 arr2" d="M522 100 H 576"/>
+  <text class="mid t-sm" x="549" y="92">works</text>
+  <path class="ln5 dash" d="M576 130 H 522"/>
+  <path class="ln5 thick" d="M542 122 L 556 138 M556 122 L 542 138"/>
+  <text class="mid t-sm t-c5" x="549" y="162">dropped</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Partial and one-way faults.</b> Reachability is not always shared. A can reach B and B can reach C, but A cannot reach C. A link can also fail in just one direction.</figcaption>
+<div class="legend"><span><i class="l7"></i>Node</span><span><i class="l2"></i>Works</span><span><i class="l5"></i>Dropped or unreachable</span></div>
+</figure>
+
+<h3 id="network-partitions" class="q">What is a network partition?</h3>
+<div class="block definition" id="c-network-partition" data-def="A network partition, or netsplit, is a network fault that cuts one part of the network off from the rest. It is unrelated to sharding, which is also called partitioning.">
+<p>A <dfn>network partition</dfn>, or netsplit, is when one part of the network is cut off from the rest. It is not fundamentally different from other kinds of network interruption. The word has nothing to do with <a data-ref="sharding">sharding</a>, which is sometimes also called partitioning.</p>
+</div>
+
+<h3 class="q" data-step="example">What does a partition look like in practice?</h3>
+<div class="example illustrative" data-title="A partition inside one shop">
+<p>A shop has two groups of servers in one datacenter: group 1 (servers A and B) and group 2 (servers C and D). A cable fault cuts the link between the two groups.</p>
+<div class="io">
+<div><b>Input</b>Server A sends an order to server C.</div>
+<div><b>Expected output</b>The order never crosses the cut. A waits, times out, and may think C is dead. C may think A is dead too. Both groups still work inside.</div>
+</div>
+</div>
+
+<figure class="diagram arch" id="dg-partition">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="The network is split into two groups. Nodes A and B are in one group and nodes C and D in the other. The cut between them drops all traffic">
+  <rect class="b0" x="40" y="40" width="290" height="150" rx="14"/>
+  <text class="mid t-b" x="185" y="66">Group 1</text>
+  <rect class="b7" x="64" y="92" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="99" y="100" width="30" height="30"/><text class="mid t-b" x="114" y="160">A</text>
+  <rect class="b7" x="206" y="92" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="241" y="100" width="30" height="30"/><text class="mid t-b" x="256" y="160">B</text>
+  <path class="ln2" d="M164 132 H 206"/>
+
+  <rect class="b0" x="390" y="40" width="290" height="150" rx="14"/>
+  <text class="mid t-b" x="535" y="66">Group 2</text>
+  <rect class="b7" x="414" y="92" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="449" y="100" width="30" height="30"/><text class="mid t-b" x="464" y="160">C</text>
+  <rect class="b7" x="556" y="92" width="100" height="80" rx="10"/><use href="#ic-server" class="ic i7" x="591" y="100" width="30" height="30"/><text class="mid t-b" x="606" y="160">D</text>
+  <path class="ln2" d="M514 132 H 556"/>
+
+  <path class="ln5 thick dash" d="M360 30 V 214"/>
+  <path class="ln5 thick" d="M350 112 L 370 132 M370 112 L 350 132"/>
+  <text class="mid t-sm t-c5" x="360" y="246">network fault: no traffic crosses</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A network partition.</b> Each group still works inside. But the groups cannot reach each other, so each side may think the other has failed.</figcaption>
+<div class="legend"><span><i class="l7"></i>Node</span><span><i class="l2"></i>Working link</span><span><i class="l5"></i>Cut</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does each side react to a partition?</h3>
+<p>Each side sends requests and waits. Neither side gets a reply, so each side times out. Then each side may declare the other side dead.</p>
+
+<figure class="diagram seq" id="dg-seq-partition-silence" data-seq-why="the timeouts and the dropped messages happen in a fixed order, and that order causes both false alarms">
+<svg class="dg" viewBox="0 0 720 432" role="img" aria-label="Sequence: node A sends a request across a network partition and it is dropped. A times out and declares node C dead. C's message is dropped too, so C declares A dead. Both sides see only silence.">
+  <use href="#ic-server" class="ic i7" x="164" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="180" y="54">Node A</text>
+  <text class="mid t-sm t-mute" x="180" y="70">group 1</text>
+  <use href="#ic-server" class="ic i7" x="524" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="540" y="54">Node C</text>
+  <text class="mid t-sm t-mute" x="540" y="70">group 2</text>
+  <path class="life" d="M180 80 V 366"/><path class="life" d="M540 80 V 366"/>
+  <path class="ln5 thick dash" d="M360 80 V 366"/>
+  <text class="end t-sm t-c5" x="350" y="100">partition</text>
+
+  <circle class="step" cx="34" cy="126" r="11"/><text class="step-t" x="34" y="130">1</text>
+  <path class="ln1" d="M186 126 H 346"/>
+  <path class="ln5 thick" d="M352 118 L 368 134 M368 118 L 352 134"/>
+  <text class="mid t-sm" x="270" y="118">request</text>
+
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <text class="t-sm" x="196" y="190">timeout expires</text>
+
+  <circle class="step" cx="34" cy="226" r="11"/><text class="step-t" x="34" y="230">3</text>
+  <rect class="b3" x="56" y="210" width="260" height="34" rx="8"/><use href="#ic-warning" class="ic i3" x="68" y="215" width="24" height="24"/><text class="mid t-sm" x="186" y="232">A: C looks dead</text>
+
+  <circle class="step" cx="34" cy="286" r="11"/><text class="step-t" x="34" y="290">4</text>
+  <path class="ln1" d="M534 286 H 374"/>
+  <path class="ln5 thick" d="M352 278 L 368 294 M368 278 L 352 294"/>
+  <text class="mid t-sm" x="450" y="278">message</text>
+
+  <circle class="step" cx="34" cy="336" r="11"/><text class="step-t" x="34" y="340">5</text>
+  <rect class="b3" x="420" y="320" width="260" height="34" rx="8"/><use href="#ic-warning" class="ic i3" x="432" y="325" width="24" height="24"/><text class="mid t-sm" x="550" y="342">C: A looks dead</text>
+
+  <rect class="b0" x="200" y="378" width="320" height="34" rx="8"/><text class="mid t-sm" x="360" y="400">Each side sees only silence</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A partition makes each side see silence.</b> A’s request never crosses the cut, and C’s message never reaches A. Each side times out and may declare the other dead, even though both nodes are running.</figcaption>
+<div class="legend"><span><i class="l7"></i>Node</span><span><i class="l1"></i>Request or message</span><span><i class="l5"></i>Dropped at the cut</span><span><i class="l3"></i>Declared dead</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How should software handle network faults?</h3>
+<p>If the handling of network faults is not defined and tested, very bad things can happen. A cluster (a group of machines that work together) can become deadlocked, which means stuck with no way forward.</p>
+<p>It can stay unable to serve requests, even after the network recovers. It could even delete all of your data.</p>
+<p>Handling a network fault does not always mean tolerating it. If your network is normally reliable, a valid approach may be to show users an error message during a problem. You must still know how your software reacts, and check that it recovers.</p>
+<p>You can cause network problems on purpose and test the response. This is called fault injection (causing faults on purpose to test a system). It is covered in <a href="ch09-4-knowledge-truth-and-lies.html">Knowledge, Truth, and Lies</a>.</p>
+
+<div class="block warn">
+<p>The primary database is the main copy, and replicas are copies of the data. Ask a concrete question about your system: what if a partition cuts the primary database off from half of its replicas for ten minutes? If the honest answer is “we are not sure”, the error handling has not been designed yet.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of tolerating network faults in software?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The service can keep working through short faults.</li>
+<li>Retries and failover can recover without a human operator.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The handling code is complex and hard to test.</li>
+<li>Wrong handling can deadlock a cluster or even lose data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to tolerating network faults?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Tolerate faults in software</td><td>Define and test what happens during a fault. Use retries, failover and recovery.</td><td>Faults are frequent, or the service must stay up through them.</td></tr>
+<tr><td>Show an error to users</td><td>During a fault, the service stops and reports the problem. No automatic recovery.</td><td>The network is normally reliable, and a short error is acceptable.</td></tr>
+</tbody></table>
+<p>Choose one approach on purpose. Either way, test what your system does during a fault.</p>
+
+<h2 id="fault-detection">Fault detection</h2>
+<div class="tldr"><p>Systems must detect dead nodes so that work can move to other nodes. Detection is never certain, because a silent node may be dead, slow or cut off.</p></div>
+
+<h3 class="q" data-step="what">What is fault detection?</h3>
+<div class="block definition" id="c-fault-detection" data-def="Fault detection is how nodes decide that another node has failed. Because a missing reply could mean a dead node, a lost message or a slow network, detection usually relies on timeouts and is never certain.">
+<p><dfn>Fault detection</dfn> is the process by which nodes decide that another node has failed. Because the network is uncertain, detection cannot be perfect. A silent node could be dead, its messages could be lost, or the network could be slow.</p>
+</div>
+
+<h3 class="q" data-step="why">Why must systems detect faulty nodes?</h3>
+<p>Many systems must detect faulty nodes automatically. A load balancer (a device that spreads requests across servers) must stop sending requests to a dead node. It takes that node out of rotation, so the node gets no more requests.</p>
+<p>In a distributed database with single-leader replication, the leader (the copy that takes writes) can fail. One of the followers (copies that follow the leader) must then be promoted to be the new leader. This is called <a data-ref="failover">failover</a>.</p>
+<p>For example, if the leader server crashes, a monitor can promote standby B to lead.</p>
+
+<figure class="diagram arch" id="dg-arch-fault-detection">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: a load balancer sends requests to leader A. A monitor pings leader A. If the monitor declares A dead, it promotes standby B, which takes over.">
+  <rect class="b1" x="40" y="40" width="200" height="110" rx="10"/><use href="#ic-lb" class="ic i1" x="122" y="50" width="36" height="36"/><text class="mid t-b" x="140" y="112">Load balancer</text><text class="mid t-sm t-mute" x="140" y="130">drops dead nodes</text>
+  <rect class="b4" x="260" y="40" width="200" height="110" rx="10"/><use href="#ic-clock" class="ic i4" x="342" y="50" width="36" height="36"/><text class="mid t-b" x="360" y="112">Monitor</text><text class="mid t-sm t-mute" x="360" y="130">pings the leader</text>
+  <rect class="b2" x="40" y="200" width="200" height="110" rx="10"/><use href="#ic-leader" class="ic i2" x="122" y="210" width="36" height="36"/><text class="mid t-b" x="140" y="272">Leader A</text><text class="mid t-sm t-mute" x="140" y="290">serves requests</text>
+  <rect class="b2" x="480" y="200" width="200" height="110" rx="10"/><use href="#ic-replica" class="ic i2" x="562" y="210" width="36" height="36"/><text class="mid t-b" x="580" y="272">Standby B</text><text class="mid t-sm t-mute" x="580" y="290">promoted if A is dead</text>
+  <path class="ln1 arr1" d="M140 150 V 200"/>
+  <text class="t-sm" x="152" y="180">requests</text>
+  <path class="ln4 dash arr4" d="M300 150 L 214 200"/>
+  <text class="t-sm" x="272" y="170">pings</text>
+  <path class="ln4 arr4" d="M420 150 L 506 200"/>
+  <text class="t-sm" x="474" y="176">promote</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Who notices a dead node.</b> The monitor pings the leader. If the leader stops answering, the monitor can promote standby B. The load balancer stops sending requests to a dead node.</figcaption>
+<div class="legend"><span><i class="l1"></i>Load balancer</span><span><i class="l4"></i>Monitor</span><span><i class="l2"></i>Nodes</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">How long should I wait before declaring a node dead?</h3>
+<p>You can retry a few times, wait for the timeout to pass, and then declare the node dead. But the node may still be alive. So you must balance two kinds of mistake: a false alarm (declaring a live node dead) and slow recovery (noticing a dead node too late).</p>
+<p>A timeout that is too short wrongly suspects live nodes. A timeout that is too long delays the recovery from dead ones.</p>
+
+<h3 class="q" data-step="how">How does a system decide that a node is dead?</h3>
+<p>Most systems follow these steps:</p>
+<ol class="steps">
+<li>Each node is monitored by sending pings or heartbeats (regular check-in messages), or by waiting for requests to succeed.</li>
+<li>When a reply is late, retry a few times, then wait for the timeout to expire.</li>
+<li>If still no reply arrives, declare the node dead, and move its responsibilities to other nodes.</li>
+<li>If the node later responds, it does not automatically regain its old role. Its earlier authority must be revoked, for example by a fencing mechanism. Fencing is a way to block the old leader from acting. It is covered in <a href="ch09-4-knowledge-truth-and-lies.html">Knowledge, Truth, and Lies</a>.</li>
+</ol>
+
+<h3 class="q">When does a node give explicit feedback?</h3>
+<p>In a few special cases, you do get a clear signal that something is wrong.</p>
+<ul class="points">
+<li><b>Connection refused</b>The machine is reachable, but no process listens on the port, for example after a crash. A process is a running program. A port is a numbered door for network traffic. The OS replies with an RST or FIN packet (messages that reset or close a TCP connection).</li>
+<li><b>Crash notice</b>If a process crashed but its OS still runs, a script can tell the other nodes. One of them can take over quickly, without waiting for a timeout. HBase does this.</li>
+<li><b>Switch check</b>If you can query the switches’ management interface (their control panel), you can see link failures, such as a powered-off machine. This is not possible over the internet, in a shared datacenter, or when the interface is unreachable.</li>
+<li><b>Unreachable reply</b>If a router is sure an address is unreachable, it may send an ICMP Destination Unreachable message. This message says the address cannot be reached. A router has no magic detection, though. It has the same limits as every other participant.</li>
+</ul>
+<p>Rapid feedback is useful, but you cannot count on it. In general, assume you will get no response at all.</p>
+
+<h3 class="q" data-step="example">What happens when detection is wrong?</h3>
+<p>Suppose leader A pauses for a long garbage collection (a clean-up pause while the program frees unused memory). The monitor hears nothing, so it declares A dead and promotes B. When A wakes up, it does not know it was replaced.</p>
+
+<figure class="diagram seq" id="dg-false-positive" data-seq-why="a false alarm is a sequence: ping, silence, promotion, and then the old leader wakes up">
+<svg class="dg" viewBox="0 0 720 432" role="img" aria-label="Sequence diagram of a false positive: the monitor pings leader A, A pauses for a long GC, the monitor times out and declares A dead, promotes B, and then A wakes up and still acts as leader">
+  <use href="#ic-clock" class="ic i4" x="94" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="110" y="54">Monitor</text>
+  <use href="#ic-leader" class="ic i2" x="344" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="54">Leader A</text>
+  <use href="#ic-replica" class="ic i2" x="594" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="610" y="54">Standby B</text>
+  <path class="ln dash" d="M110 64 V 366"/>
+  <path class="ln dash" d="M360 64 V 366"/>
+  <path class="ln dash" d="M610 64 V 366"/>
+
+  <circle class="step" cx="40" cy="100" r="11"/><text class="step-t" x="40" y="104">1</text>
+  <path class="ln arr" d="M116 100 H 354"/>
+  <text class="mid t-sm" x="235" y="92">heartbeat ping</text>
+  <path class="ln2 arr2" d="M354 130 H 116"/>
+  <text class="mid t-sm" x="235" y="124">reply: alive</text>
+
+  <rect class="b0" x="352" y="160" width="16" height="92"/>
+  <text class="t-sm t-mute" x="380" y="212">GC pause, no replies</text>
+
+  <circle class="step" cx="40" cy="186" r="11"/><text class="step-t" x="40" y="190">2</text>
+  <path class="ln dash arr" d="M116 186 H 346"/>
+  <text class="mid t-sm" x="235" y="178">ping, no reply</text>
+
+  <circle class="step" cx="40" cy="256" r="11"/><text class="step-t" x="40" y="260">3</text>
+  <text class="t-sm" x="128" y="260">timeout: A declared dead</text>
+
+  <circle class="step" cx="40" cy="302" r="11"/><text class="step-t" x="40" y="306">4</text>
+  <path class="ln1 arr1" d="M116 302 H 604"/>
+  <text class="mid t-sm" x="487" y="294">promote B, send it the work</text>
+
+  <circle class="step" cx="40" cy="346" r="11"/><text class="step-t" x="40" y="350">5</text>
+  <path class="ln5 arr5" d="M366 346 H 604"/>
+  <text class="mid t-sm" x="485" y="338">A resumes, still thinks it leads</text>
+
+  <rect class="b5" x="20" y="376" width="680" height="34" rx="10"/>
+  <text class="mid t-b" x="360" y="398">Without fencing, A and B both act as leader</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A false positive.</b> The monitor hears nothing from leader A during a long garbage collection pause, so it declares A dead and promotes B. When A wakes up, it still acts as leader. The timeout did not detect a failure. It caused a second leader.</figcaption>
+<div class="legend"><span><i class="l4"></i>Monitor</span><span><i class="l2"></i>Leader and standby</span><span><i class="l5"></i>Two leaders</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of detecting failure with timeouts?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It needs no help from the failed node or the network.</li>
+<li>It is simple to build, and it is the only sure signal when nothing else is available.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It is never certain. A slow node looks the same as a dead one.</li>
+<li>A short timeout causes false alarms. A long timeout delays recovery.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the other ways to detect a dead node?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Fixed timeout</td><td>Wait a set time, then declare the node dead.</td><td>Delays are steady, and you re-measure after changes.</td></tr>
+<tr><td>Adaptive detector</td><td>Measures reply times and adjusts the wait. The Phi Accrual detector does this in Akka and Cassandra.</td><td>Delays change often, such as in a shared cloud.</td></tr>
+<tr><td>Explicit feedback</td><td>The OS or a script reports a crash or a refused connection directly.</td><td>The machine is still reachable, and a crash notice can be sent.</td></tr>
+<tr><td>Switch check</td><td>Reads link failures from the switches’ management interface.</td><td>You own the datacenter network and can query its switches.</td></tr>
+</tbody></table>
+
+<h2 id="timeouts-and-unbounded-delays">Timeouts and unbounded delays</h2>
+<div class="tldr"><p>A timeout is the only sure way to notice a fault, but there is no single right length. Network delays have no fixed upper limit.</p></div>
+
+<h3 class="q" data-step="what">What is a timeout?</h3>
+<div class="block definition" id="c-timeout" data-def="A timeout is a fixed period after which a sender stops waiting for a reply and assumes that the request or the reply will not arrive. A timeout cannot tell you why no reply came.">
+<p>A <dfn>timeout</dfn> is the period after which a sender stops waiting and treats the request as failed. Choosing its length is a trade-off (a choice where one good thing costs another). A short timeout finds failures fast, but it can wrongly declare healthy nodes dead.</p>
+</div>
+<p>For example, a checkout sets a 2-second timeout for a payment reply. It stops waiting after 2 seconds, even if the payment service is still working.</p>
+
+<h3 class="q" data-step="why">Why do we need a timeout at all?</h3>
+<p>A sender cannot wait forever. A missing reply gives no other clear signal, so a timeout is the usual way to stop waiting.</p>
+<p>As the fault detection section showed, a timeout is the only sure way to notice a fault.</p>
+
+<h3 class="q" data-step="problem">How long should a timeout be?</h3>
+<p>If a timeout is the only sure way to detect a fault, how long should it be? Unfortunately, there is no simple answer.</p>
+<table>
+<caption>A long timeout compared with a short timeout</caption>
+<thead><tr><th></th><th>Long timeout</th><th>Short timeout</th></tr></thead>
+<tbody>
+<tr><td>Time to notice a real failure</td><td>Slow</td><td>Fast</td></tr>
+<tr><td>Risk of wrongly declaring a node dead</td><td>Low</td><td>High, after a short slowdown</td></tr>
+<tr><td>What users see</td><td>Long waits, then an error</td><td>Quick errors, but some false alarms</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">What goes wrong if a node is declared dead too early?</h3>
+<p>If the node is actually alive and in the middle of an action, another node may take over. For example, an email could then be sent twice.</p>
+<p>This issue is covered in more depth in <a href="ch09-4-knowledge-truth-and-lies.html">Knowledge, Truth, and Lies</a>.</p>
+<p>When a node is declared dead, its work moves to other nodes. That adds load to those nodes and to the network. If the system is already overloaded, this can make things worse.</p>
+<p>A slow node may not be dead at all. It may only be overloaded. Moving its work can overload the others too.</p>
+
+<figure class="diagram html-dg" id="dg-cascade">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-warning"/></svg>Node slows down<small>overloaded</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-cross"/></svg>Declared dead<small>too early</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-sync"/></svg>Work moves<small>to other nodes</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-crash"/></svg>Others overload<small>and fail too</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A cascading failure.</b> In the extreme case, every node declares every other node dead, and everything stops.</figcaption>
+</figure>
+
+<h3 id="an-ideal-timeout" class="q" data-step="solution">What timeout would work in an ideal system?</h3>
+<p>Imagine a system whose network guarantees a maximum delay for packets. Every packet is either delivered within a time <em>d</em> (a fixed time limit), or lost. A node that has not failed always handles a request within a time <em>r</em> (another fixed limit).</p>
+<p>Then every successful request gets a reply within 2<em>d</em> + <em>r</em>. If no reply arrives in that time, the network or the remote node has failed. So a timeout of 2<em>d</em> + <em>r</em> would be reasonable.</p>
+
+<figure class="diagram seq" id="dg-ideal-timeout" data-seq-why="the timeout is a sum of three ordered delays: request, processing and reply">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Sequence diagram of an ideal timeout: the request takes at most d, processing takes at most r, and the reply takes at most d, so the total is 2d plus r">
+  <use href="#ic-laptop" class="ic i1" x="104" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="120" y="54">Client</text>
+  <use href="#ic-server" class="ic i2" x="584" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="600" y="54">Server</text>
+  <path class="ln dash" d="M120 64 V 256"/>
+  <path class="ln dash" d="M600 64 V 256"/>
+
+  <circle class="step" cx="36" cy="104" r="11"/><text class="step-t" x="36" y="108">1</text>
+  <path class="ln1 arr1" d="M126 110 H 594"/>
+  <text class="mid t-sm" x="360" y="100">request takes at most d</text>
+
+  <circle class="step" cx="36" cy="166" r="11"/><text class="step-t" x="36" y="170">2</text>
+  <rect class="b2" x="500" y="154" width="200" height="30" rx="8"/><text class="mid t-sm" x="600" y="174">handles it in at most r</text>
+
+  <circle class="step" cx="36" cy="226" r="11"/><text class="step-t" x="36" y="230">3</text>
+  <path class="ln2 arr2" d="M594 236 H 126"/>
+  <text class="mid t-sm" x="360" y="226">reply takes at most d</text>
+
+  <rect class="b1" x="150" y="262" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="360" y="290">Total: 2d + r</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The ideal timeout.</b> Request, processing and reply add up to 2<em>d</em> + <em>r</em> at most. A timeout at that length would be safe, but only in this ideal system.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Server</span></div>
+</figure>
+
+<h3 class="q">Why does the ideal case fail in real systems?</h3>
+<p>Most systems we work with have neither guarantee. Asynchronous networks have unbounded delays (no upper limit on the delay). They deliver packets as quickly as they can, but there is no upper limit on how long a packet may take.</p>
+<p>Servers also cannot promise to handle a request within a maximum time. For failure detection, being fast most of the time is not enough. A short timeout fails when there is just one spike in round-trip times.</p>
+
+<h3 class="q" data-step="example">What does a good timeout look like in practice?</h3>
+<div class="example illustrative" data-title="Choosing a timeout for the ShopNow payment client">
+<p>The ShopNow checkout calls the payments service. Suppose a week of round-trip measurements (the time from sending a request to getting its reply) across many hosts gave these illustrative results.</p>
+<p>The median (the middle value) was 4 ms, and the 99th percentile (99 out of 100 calls took this long or less) was 35 ms. The 99.9th percentile was 120 ms. A switch reconfiguration once produced a single 900 ms delay.</p>
+<div class="io">
+<div><b>Input</b>Measured round-trip percentiles, plus a requirement to detect a dead payments node within a few seconds.</div>
+<div><b>Expected output</b>A timeout of about 250 ms. Almost all healthy calls finish well inside it, so a slow request triggers a retry instead of a failover. A real failure is detected in a quarter of a second per attempt. Revisit the timeout whenever the network or the load changes.</div>
+</div>
+</div>
+
+<h3 id="network-congestion-and-queueing" class="q" data-step="how">Why do packet delays vary so much?</h3>
+<p>Packet delays vary mostly because of <dfn>queueing</dfn>. A queue is a line where packets wait for their turn. It works like a traffic jam on a road, where cars wait behind each other.</p>
+<ul class="points">
+<li><b>Switch queue</b>Several senders aim at one destination, for example three laptops uploading files to one server. The switch queues the packets and sends them one by one. This wait is called network congestion. If the queue fills up, packets are dropped and must be resent.</li>
+<li><b>Operating system queue</b>If all CPU cores (processing units) or threads (paths of work in a program) are busy, the OS queues the incoming request. It waits until the application is ready.</li>
+<li><b>Virtual machine pauses</b>A VM (a computer that runs inside another computer) can be paused for tens of milliseconds while another VM uses the CPU. During that time, the VM monitor (the software that runs VMs) stores the incoming data.</li>
+<li><b>Sender queue</b>TCP limits how fast it sends, to avoid overloading the network. Data therefore waits at the sender before it even enters the network.</li>
+</ul>
+
+<figure class="book-fig" id="fig-9-2" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-2.png" alt="A network switch with four input links on the left. Packets from ports 1, 2 and 4 all head for port 3. The output queue of port 3 is full, and a long line of mixed packets leaves that port on the right." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-2</span><b>Ports 1, 2 and 4 all send to port 3.</b> Packets from three inputs wait in port 3’s output queue. When the queue is full, the switch drops packets, and the sender must resend them.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the input links on the left. Each port sends a stream of packets, shown as coloured squares.</li>
+<li>The switch fabric in the middle sends each packet to the output queue for its destination.</li>
+<li>The black, dark grey and white packets come from ports 1, 2 and 4. All of them go to port 3.</li>
+<li>The output queue of port 3 is full, so these packets wait in line.</li>
+<li>The queues for ports 1, 2 and 4 are almost empty, so their packets pass through at once.</li>
+</ol></div></figure>
+
+<p>When TCP detects a lost packet and resends it, the application does not see the loss directly. It sees only the delay. That delay is the time spent waiting for the timeout, and then waiting for the resent packet to be acknowledged.</p>
+
+<h3 id="variability-of-network-delays" class="q">Why are delays hard to predict in a shared cloud?</h3>
+<p>Queueing delays have a wide range when a system is close to its maximum capacity. A system with spare capacity empties its queues easily. A busy system can build long queues very quickly.</p>
+<p>In public clouds, links, switches and CPUs are shared among many customers. A <dfn>noisy neighbor</dfn> is a customer who uses a lot of shared resources. Its traffic can make your delays highly variable, and you cannot see it.</p>
+<p>For example, another customer runs a large data job that fills the shared network link. Your requests then slow down, and you cannot see why.</p>
+<p>In such environments, you can choose timeouts only by experiment. Measure round-trip times over a long period and across many machines. Then choose a balance between slow failure detection and premature timeouts.</p>
+<p>Better still, measure response times and their <dfn>jitter</dfn> (how much they vary) all the time. Adjust the timeouts automatically to match. For example, if replies usually take 20 to 30 ms, the timeout can follow that range instead of a fixed number.</p>
+<p>The Phi Accrual failure detector, used in Akka (a toolkit for building software) and Cassandra (a database), does this. TCP’s retransmission timeouts work in a similar way.</p>
+
+<div class="block when">
+<p>Set timeouts from measured data, not from a round number you remember. Re-measure when you change hardware, move to a shared cloud environment, or change the load profile, because the right value moves with them.</p>
+</div>
+
+<h3 id="tcp-versus-udp" class="q">When should I use UDP instead of TCP?</h3>
+<p>Some latency-sensitive applications (apps where delay matters most), such as videoconferencing and Voice over IP (VoIP), use <dfn>UDP</dfn> instead of TCP. UDP (User Datagram Protocol) does not control the flow of data, and it does not resend lost packets.</p>
+<p>This is a trade-off between reliability and the variability of delay. UDP is a good choice when late data is worthless.</p>
+<p>For example, in a VoIP phone call there is no time to resend a lost packet before its sound must play. The app fills the gap with silence and moves on.</p>
+<p>UDP is still affected by switch queues and scheduling delays (waits for the CPU to run the program). In a phone call, the retry happens at the human layer instead: the listener asks the speaker to repeat.</p>
+
+<figure class="diagram html-dg" id="dg-voip">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-phone"/></svg>Packet lost<small>in a phone call</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-clock"/></svg>Too late to resend<small>the audio is due now</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-filter"/></svg>Fill with silence<small>brief gap in the sound</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-stream"/></svg>Keep playing<small>the stream moves on</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why UDP skips resending.</b> For live voice, a resend arrives too late, so the app accepts a small gap and moves on.</figcaption>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of UDP and TCP?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>TCP hides packet loss behind retransmission, with reliable, ordered delivery.</li>
+<li>UDP keeps latency low and predictable when stale data is worthless.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>TCP retransmission makes delays larger and more variable.</li>
+<li>UDP gives the application no delivery guarantee, so it must cope with loss itself.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a fixed timeout?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Fixed timeout</td><td>One set number, such as 250 ms, chosen from measurements.</td><td>Delays are steady, and you re-measure after changes.</td></tr>
+<tr><td>Adaptive timeout</td><td>Follows measured reply times and their jitter. Used by the Phi Accrual detector and TCP’s retransmission timeouts.</td><td>Delays change often, such as in a shared cloud.</td></tr>
+<tr><td>Bounded-delay network</td><td>Reserves capacity or sets priorities, so delay has an upper limit. Covered in the next section.</td><td>You control the network and must bound the delay.</td></tr>
+</tbody></table>
+<p>Whichever approach you choose, re-measure the delays when the load or the hardware changes.</p>
+
+<h2 id="synchronous-versus-asynchronous-networks">Synchronous versus asynchronous networks</h2>
+<div class="tldr"><p>A telephone circuit reserves capacity, so its delay has a fixed upper limit. A packet network shares capacity, so its delay has no fixed limit.</p></div>
+
+<h3 class="q" data-step="why">Why not make the network reliable in hardware?</h3>
+<p>Distributed systems would be much simpler with a network that has a fixed maximum delay and never drops packets. So why not fix this in hardware?</p>
+<p>Look at the traditional fixed-line telephone network. It is extremely reliable. Delayed audio frames (small slices of sound) and dropped calls are very rare.</p>
+
+<h3 class="q" data-step="what">What is a circuit?</h3>
+<p>A phone call needs low, steady delay and enough bandwidth (how much data can flow per second) for your voice. The telephone network sets up a <dfn>circuit</dfn>. A fixed amount of bandwidth is reserved along the whole route, and it stays until the call ends.</p>
+<p>This kind of network is <dfn>synchronous</dfn>, which means its timing is fixed. Data does not wait in queues, because the space was reserved at every hop (every step of the route).</p>
+
+<h3 class="q" data-step="how">How does a circuit reserve space?</h3>
+<p>Before any voice flows, each switch reserves room for the call on the next hop. Then each side sends at a fixed rate in its own reserved space.</p>
+<p>So the maximum end-to-end delay (the total time from sender to receiver) is fixed. This is called a <strong>bounded delay</strong>.</p>
+
+<figure class="diagram seq" id="dg-seq-circuit-setup" data-seq-why="each switch must reserve room in order, hop by hop, before any voice flows">
+<svg class="dg" viewBox="0 0 720 404" role="img" aria-label="Sequence: the caller asks for a call, and each switch reserves space for it on the next hop. Then each side sends 16 bits every 250 microseconds in its reserved space, so the data does not queue.">
+  <use href="#ic-phone" class="ic i1" x="114" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="130" y="54">Caller</text>
+  <text class="mid t-sm t-mute" x="130" y="70">sends voice</text>
+  <use href="#ic-network" class="ic i6" x="284" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="300" y="54">Switch 1</text>
+  <text class="mid t-sm t-mute" x="300" y="70">network</text>
+  <use href="#ic-network" class="ic i6" x="454" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="470" y="54">Switch 2</text>
+  <text class="mid t-sm t-mute" x="470" y="70">network</text>
+  <use href="#ic-phone" class="ic i1" x="624" y="4" width="32" height="32"/>
+  <text class="mid t-b" x="640" y="54">Callee</text>
+  <text class="mid t-sm t-mute" x="640" y="70">receives voice</text>
+  <path class="life" d="M130 80 V 336"/><path class="life" d="M300 80 V 336"/><path class="life" d="M470 80 V 336"/><path class="life" d="M640 80 V 336"/>
+
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <path class="ln1 arr1" d="M136 140 H 294"/>
+  <text class="mid t-sm" x="215" y="132">call request</text>
+
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">2</text>
+  <path class="ln4 arr4" d="M306 180 H 464"/>
+  <text class="mid t-sm" x="385" y="172">reserve space</text>
+
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">3</text>
+  <path class="ln4 arr4" d="M476 220 H 634"/>
+  <text class="mid t-sm" x="555" y="212">reserve space</text>
+
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">4</text>
+  <path class="ln1 arr1" d="M136 270 H 634"/>
+  <text class="mid t-sm" x="385" y="262">16 bits per 250 µs</text>
+
+  <circle class="step" cx="34" cy="310" r="11"/><text class="step-t" x="34" y="314">5</text>
+  <path class="ln2 dash arr2" d="M634 310 H 136"/>
+  <text class="mid t-sm" x="385" y="302">16 bits, other way</text>
+
+  <rect class="b2" x="130" y="344" width="460" height="40" rx="10"/><text class="mid t-sm" x="360" y="368">Reserved on every hop: no queueing</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A circuit reserves space on every hop.</b> Each switch reserves room for the call on the next hop. After that, each side sends 16 bits every 250 microseconds, so the data does not queue.</figcaption>
+<div class="legend"><span><i class="l1"></i>Call and voice</span><span><i class="l6"></i>Switch</span><span><i class="l4"></i>Reserve space</span><span><i class="l2"></i>Voice back</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: an ISDN phone call</h3>
+<div class="example book" data-title="An ISDN phone call">
+<p>An ISDN network (an older digital phone network) runs at a fixed rate of 4,000 frames per second. Each call gets 16 bits in every frame, in each direction. So each side can send exactly 16 bits every 250 microseconds.</p>
+<p>Because the space is reserved, each ISDN call’s audio always arrives within a known time limit.</p>
+</div>
+
+<h3 id="circuits-versus-tcp" class="q" data-step="problem">Why can’t packet networks behave like circuits?</h3>
+<p>A circuit reserves bandwidth that nobody else can use while the call lasts. A TCP connection uses whatever bandwidth is free. While idle, it uses none, apart from an occasional keepalive packet (a small message that checks the connection is still alive).</p>
+<p>If the internet were circuit-switched (built from reserved circuits), a maximum round-trip time could be guaranteed when a circuit is set up. It is not, so no such guarantee exists.</p>
+<p>Ethernet and IP (Internet Protocol) are packet-switched protocols. They have no concept of a circuit, so queueing makes the delay unbounded. Packet switching suits bursty traffic (data that comes in sudden bursts), such as web pages, email and file transfers.</p>
+<p>To send a file over a circuit, you would have to guess a bandwidth in advance. Guess too low, and the transfer is unnecessarily slow, which wastes capacity. Guess too high, and the circuit cannot be set up.</p>
+<p>TCP adapts to the capacity that is available instead.</p>
+
+<figure class="diagram arch" id="dg-circuit-vs-packet">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Top: a telephone circuit reserves one fixed slot for the call in every frame, so the delay is bounded but idle slots are wasted. Bottom: packets from many senders share one link and wait in a queue, so the delay is unbounded">
+  <text class="t-lg t-b" x="20" y="30">Telephone circuit: reserved slots</text>
+  <text class="t-sm t-mute" x="20" y="77">Frame 1</text>
+  <text class="t-sm t-mute" x="20" y="125">Frame 2</text>
+  <text class="t-sm t-mute" x="20" y="173">Frame 3</text>
+  <rect class="b0" x="120" y="56" width="56" height="40" rx="6"/><rect class="b0" x="184" y="56" width="56" height="40" rx="6"/><rect class="b2" x="248" y="56" width="56" height="40" rx="6"/><use href="#ic-phone" class="ic i2" x="263" y="63" width="26" height="26"/><rect class="b0" x="312" y="56" width="56" height="40" rx="6"/><rect class="b0" x="376" y="56" width="56" height="40" rx="6"/><rect class="b0" x="440" y="56" width="56" height="40" rx="6"/><rect class="b0" x="504" y="56" width="56" height="40" rx="6"/><rect class="b0" x="568" y="56" width="56" height="40" rx="6"/>
+  <rect class="b0" x="120" y="104" width="56" height="40" rx="6"/><rect class="b0" x="184" y="104" width="56" height="40" rx="6"/><rect class="b2" x="248" y="104" width="56" height="40" rx="6"/><use href="#ic-phone" class="ic i2" x="263" y="111" width="26" height="26"/><rect class="b0" x="312" y="104" width="56" height="40" rx="6"/><rect class="b0" x="376" y="104" width="56" height="40" rx="6"/><rect class="b0" x="440" y="104" width="56" height="40" rx="6"/><rect class="b0" x="504" y="104" width="56" height="40" rx="6"/><rect class="b0" x="568" y="104" width="56" height="40" rx="6"/>
+  <rect class="b0" x="120" y="152" width="56" height="40" rx="6"/><rect class="b0" x="184" y="152" width="56" height="40" rx="6"/><rect class="b2" x="248" y="152" width="56" height="40" rx="6"/><use href="#ic-phone" class="ic i2" x="263" y="159" width="26" height="26"/><rect class="b0" x="312" y="152" width="56" height="40" rx="6"/><rect class="b0" x="376" y="152" width="56" height="40" rx="6"/><rect class="b0" x="440" y="152" width="56" height="40" rx="6"/><rect class="b0" x="504" y="152" width="56" height="40" rx="6"/><rect class="b0" x="568" y="152" width="56" height="40" rx="6"/>
+  <text class="t-sm t-b" x="20" y="222">Reserved slot: fixed delay</text>
+  <text class="t-sm t-mute" x="20" y="242">Empty slots: wasted capacity</text>
+
+  <text class="t-lg t-b" x="20" y="290">Packet network: shared link</text>
+  <rect class="b0" x="20" y="302" width="500" height="50" rx="10"/>
+  <rect class="b1" x="34" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="56" y="332">A</text>
+  <rect class="b1" x="90" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="112" y="332">B</text>
+  <rect class="b1" x="146" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="168" y="332">C</text>
+  <rect class="b1" x="202" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="224" y="332">A</text>
+  <rect class="b1" x="258" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="280" y="332">D</text>
+  <rect class="b1" x="314" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="336" y="332">B</text>
+  <rect class="b1" x="370" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="392" y="332">C</text>
+  <rect class="b1" x="426" y="312" width="44" height="30" rx="5"/><text class="mid t-sm t-b" x="448" y="332">E</text>
+  <path class="ln arr" d="M522 327 H 576"/>
+  <text class="mid t-sm" x="549" y="318">link</text>
+  <rect class="b7" x="580" y="302" width="120" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="608" y="306" width="28" height="28"/>
+  <text class="mid t-b" x="640" y="352">Receiver</text>
+  <text class="t-sm t-mute" x="20" y="390">Packets queue: no fixed delay</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Circuit switching versus packet switching.</b> A circuit reserves a fixed slot for the whole call. The delay is bounded, but idle capacity is wasted. A packet network shares the link, which uses it well, but packets queue, so the delay has no fixed limit.</figcaption>
+<div class="legend"><span><i class="l2"></i>Reserved for one call</span><span><i class="l1"></i>Packets from many senders</span><span><i class="l7"></i>Receiver</span></div>
+</figure>
+
+<table>
+<caption>Circuit switching compared with packet switching</caption>
+<thead><tr><th></th><th>Circuit switching</th><th>Packet switching</th></tr></thead>
+<tbody>
+<tr><td>Bandwidth</td><td>Reserved for the whole call</td><td>Shared, and taken whenever it is free</td></tr>
+<tr><td>Delay</td><td>Fixed, so bounded</td><td>Variable, so unbounded</td></tr>
+<tr><td>Use of capacity</td><td>Reserved but idle space is wasted</td><td>High, because it adapts to the load</td></tr>
+<tr><td>Best for</td><td>Steady calls such as voice or video</td><td>Bursty data such as web pages and files</td></tr>
+</tbody>
+</table>
+
+<h3 id="latency-and-resource-utilization" class="q" data-step="how">How do packet networks share capacity?</h3>
+<p>Variable delays come from <strong>dynamic resource partitioning</strong>, which means sharing a resource as traffic arrives. Picture a wire between two telephone switches that carries up to 10,000 calls. Each call reserves one slot, even when the wire is mostly empty.</p>
+<p>The internet shares bandwidth dynamically instead. The switches decide which packet goes next, moment by moment.</p>
+<p>The wire is used well, so each byte costs less. The downside is queueing.</p>
+<p>CPUs work the same way. When threads (paths of work inside a program) share a core (one processing unit of a CPU), one thread may wait while another runs. That is also why cloud platforms run VMs from many customers on one physical machine.</p>
+
+<figure class="diagram" id="dg-static-vs-dynamic">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two rows of ten slots. Top row: static partitioning with one call in one slot and nine slots empty. Bottom row: dynamic sharing with packets from four senders filling every slot">
+  <text class="t-b" x="20" y="34">Static partitioning</text>
+  <rect class="f1" x="20" y="48" width="56" height="44" rx="6"/>
+  <rect class="b0" x="86" y="48" width="56" height="44" rx="6"/><rect class="b0" x="152" y="48" width="56" height="44" rx="6"/><rect class="b0" x="218" y="48" width="56" height="44" rx="6"/><rect class="b0" x="284" y="48" width="56" height="44" rx="6"/><rect class="b0" x="350" y="48" width="56" height="44" rx="6"/><rect class="b0" x="416" y="48" width="56" height="44" rx="6"/><rect class="b0" x="482" y="48" width="56" height="44" rx="6"/><rect class="b0" x="548" y="48" width="56" height="44" rx="6"/><rect class="b0" x="614" y="48" width="56" height="44" rx="6"/>
+  <text class="t-sm" x="20" y="116">1 call holds 1 slot. 9 slots stay empty.</text>
+
+  <text class="t-b" x="20" y="170">Dynamic sharing</text>
+  <rect class="f1" x="20" y="184" width="56" height="44" rx="6"/><rect class="f2" x="86" y="184" width="56" height="44" rx="6"/><rect class="f3" x="152" y="184" width="56" height="44" rx="6"/><rect class="f1" x="218" y="184" width="56" height="44" rx="6"/><rect class="f4" x="284" y="184" width="56" height="44" rx="6"/><rect class="f2" x="350" y="184" width="56" height="44" rx="6"/><rect class="f1" x="416" y="184" width="56" height="44" rx="6"/><rect class="f3" x="482" y="184" width="56" height="44" rx="6"/><rect class="f4" x="548" y="184" width="56" height="44" rx="6"/><rect class="f2" x="614" y="184" width="56" height="44" rx="6"/>
+  <text class="t-sm" x="20" y="252">All slots used. Delay varies per packet.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Static partitioning versus dynamic sharing.</b> Static sharing gives a steady delay, but wastes capacity. Dynamic sharing uses the wire well, but the delay for each packet varies.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sender 1</span><span><i class="l2"></i>Sender 2</span><span><i class="l3"></i>Sender 3</span><span><i class="l4"></i>Sender 4</span></div>
+</figure>
+
+<p>Latency guarantees are possible when resources are statically partitioned (each user gets a fixed share), such as with dedicated hardware and exclusive bandwidth. But those guarantees cost utilization (how much of the capacity is used), so they are more expensive. Variable delays are the result of a cost and benefit trade-off, not a law of nature.</p>
+
+<h3 id="combining-circuit-and-packet-switching" class="q" data-step="solution">Can a network offer both kinds of guarantee?</h3>
+<p>Some hybrid networks (networks that mix circuits and packets) have been tried. Asynchronous Transfer Mode (ATM) competed with Ethernet in the 1980s. It stayed mostly in the core switches (the main switches at the centre) of telephone networks.</p>
+<p>InfiniBand has some similarities. It implements end-to-end flow control (control of how fast data is sent) at the link layer, which reduces queueing. It can still suffer delays from link congestion (too much traffic on one link).</p>
+<p>With careful <dfn>quality of service</dfn> (QoS) settings, you can emulate circuits. If not, you can at least get a statistically bounded delay, which means a delay that stays within a limit for nearly all packets.</p>
+<p>QoS gives some packets priority over others. These settings include packet priorities, scheduling, and admission control (limits on how fast senders may send).</p>
+<p>For example, voice packets can go ahead of file-transfer packets, so calls stay clear.</p>
+
+<figure class="diagram html-dg" id="dg-qos-priority">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-stream"/></svg>Mixed packets arrive<small>voice and file data</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-phone"/></svg>Voice is high priority<small>sent first</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-file"/></svg>File is low priority<small>waits in line</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-check"/></svg>Both sent in order<small>calls stay clear</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A simple QoS priority rule.</b> The switch sends high-priority packets first. Low-priority packets wait, and may slow down.</figcaption>
+</figure>
+
+<p>Newer algorithms, such as Low Latency, Low Loss, and Scalable Throughput (L4S), and Linux traffic control (TC), also help.</p>
+<p>These QoS mechanisms are not enabled in multitenant datacenters or public clouds, or over the internet. So we must assume that congestion and unbounded delays will happen.</p>
+<p>There is no correct timeout value. It must be found by experiment.</p>
+<p>Peering agreements (deals in which internet providers connect their networks), and routes set by the Border Gateway Protocol (BGP), look more like circuits. At that level you can buy dedicated bandwidth. But internet routing works between whole networks, on a much longer timescale.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of packet networks?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Shared links are used well, so each byte costs less.</li>
+<li>Bursty data, such as web pages, email and file transfers, fits well.</li>
+<li>No capacity needs to be reserved in advance, which suits the internet and datacenters.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Packets queue, so delay varies.</li>
+<li>Delay has no fixed upper limit.</li>
+<li>Packets are dropped when a queue overflows, and must be resent.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a packet network?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Packet switching</td><td>Shares capacity and takes it whenever it is free. Delay has no fixed limit.</td><td>Data arrives in bursts, such as web pages, email and files.</td></tr>
+<tr><td>Circuit switching</td><td>Reserves capacity for the whole call. Delay is bounded, but idle space is wasted.</td><td>The traffic is steady, such as a voice or video call.</td></tr>
+<tr><td>Packet network with QoS</td><td>Sets priorities, so important packets go first. With care, it can emulate a circuit.</td><td>You control the switches and some traffic must stay fast.</td></tr>
+</tbody></table>
+<p>Most internet and datacenter traffic uses packet switching. Choose circuits or QoS only when a bounded delay matters more than sharing the link well.</p>
+
+<div class="takeaways"><ul>
+<li>Asynchronous networks give no guarantee on when a packet arrives, or whether it arrives. A missing reply could mean a lost request, a dead node, a lost reply or a slow network, and the sender cannot tell which.</li>
+<li>TCP hides loss behind retransmission, but its acknowledgments say only what the remote kernel received. Deduplication does not cross connections, so retries can duplicate work.</li>
+<li>Network faults are common, including partitions, one-way failures and arbitrary delays. Software must define and test what it does during them.</li>
+<li><a data-ref="fault-detection">Fault detection</a> is inherently uncertain. Explicit feedback helps only in special cases, so most systems rely on timeouts.</li>
+<li>A <a data-ref="timeout">timeout</a> that is too short causes false positives. A timeout that is too long delays recovery. Choose it from measured round-trip distributions, and consider adaptive timeouts.</li>
+<li>Most delay comes from queueing in switches, operating systems, virtual machines and TCP itself. It grows fastest when a link is close to full.</li>
+<li>Circuits give bounded delay by reserving capacity, while packet networks give high utilization and unbounded delay. Public clouds and the internet work the second way, so there is no correct timeout value.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="network-partition">Network partition</a> · <a data-ref="timeout">Timeouts and unbounded delays</a> · <a data-ref="fault-detection">Fault detection</a> · <a data-ref="failover">Failover</a> · <a data-ref="partial-failure">Partial failure</a> · <a data-ref="end-to-end-argument">End-to-end argument</a> · <a data-ref="idempotence">Idempotence</a> · <a data-ref="split-brain">Split brain</a> · <a data-ref="message-broker">Message broker</a></p></div>

@@ -1,0 +1,290 @@
+<h1>Designing CQRS views</h1>
+<p class="lead">A CQRS view module answers queries from a database that it keeps up to date with events. This section covers how to choose that database, how to write its data access code and how to add or rebuild a view.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What parts make up a CQRS view module?</li>
+<li>Which kind of database should store a view?</li>
+<li>How does the data access module handle concurrent and repeated updates?</li>
+<li>How does a client cope with a view that is behind?</li>
+<li>How do you add a new view, or rebuild an old one?</li>
+</ul></div>
+
+<p>A CQRS view module has an API with one or more query operations. It answers those queries from a view database. It keeps that database up to date by subscribing to events from one or more services.</p>
+<div class="block note" data-label="Note on the book text"><p>The book's first sentence of this section says "one more query operations". This guide reads it as "one or more query operations".</p></div>
+<p>A view module has a view database and three submodules:</p>
+<ul class="points">
+<li><b>Event handlers</b>Subscribe to events and update the view database.</li>
+<li><b>Data access module</b>Implements the database access logic. The event handlers and the query API use it.</li>
+<li><b>Query API</b>Implements the query operations that clients call.</li>
+</ul>
+<p>You must make four important design decisions for a view module:</p>
+<ol class="steps">
+<li>Choose a database, and design its schema, which is the layout of its data.</li>
+<li>Make updates idempotent, which means safe to repeat. Also handle concurrent updates.</li>
+<li>Build or rebuild the view efficiently when you add it or change its schema.</li>
+<li>Decide how a client copes with <a data-ref="replication-lag">replication lag</a>.</li>
+</ol>
+
+<h2 id="choosing-a-view-datastore">Choosing a view datastore</h2>
+<div class="tldr"><p>The view database should suit the view's queries first. It must also handle the updates from event handlers well.</p></div>
+
+<h3 id="c-cqrs-view" class="q" data-step="what" data-def="A CQRS view is a query-side database that event handlers keep up to date and a query API reads to answer one or more queries.">What is a CQRS view?</h3>
+<p>A <dfn>CQRS view</dfn> is a query-side database. Event handlers keep it up to date, and a query API reads it.</p>
+<p>For example, the book's Order History view stores each order as one record. It uses the orderId, the unique ID of the order, as the primary key of the record.</p>
+<p>Figure 7.10 shows the parts of a view module and how they connect.</p>
+<figure class="book-fig" id="fig-7-10"><div class="fig-frame"><img src="assets/figures/fig-7-10.png" alt="Diagram of a CQRS view module. Events arrive at the Event handlers box. The Event handlers call update() on the Data access box, which implements the data access logic. The Query API box, which receives find calls from clients, calls query() on the same Data access box. Data access writes to the View database below it." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.10</span><b>The design of a CQRS view module.</b> Event handlers update the view database. The query API reads it. Both go through the data access module.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The Events arrow points into the Event handlers box.</li>
+<li>The Event handlers box sends update() calls down to the Data access box.</li>
+<li>The Query API box, on the right, receives the find calls from clients at the top.</li>
+<li>The Query API box sends query() calls to the same Data access box. Both paths go through it.</li>
+<li>The View database at the bottom stores the data that the queries read.</li>
+</ol></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does the database choice matter?</h3>
+<p>The database should answer the view's queries efficiently. The characteristics of those queries are the main factor in the choice.</p>
+<p>The database must also handle the update operations from the event handlers well.</p>
+
+<h3 class="q" data-step="how">How do you choose between database types?</h3>
+<h4 class="q">Why are NoSQL databases often a good choice?</h4>
+<p>NoSQL means "not only SQL". A NoSQL database usually has a limited form of transactions and less general querying. For some use cases, it has a more flexible data model, better performance and better scalability.</p>
+<p>A CQRS view can ignore these limits. It uses only simple transactions, and it runs a fixed set of queries. So the NoSQL limits do not hurt it.</p>
+<h4 class="q">When is an SQL database the better choice?</h4>
+<p>An SQL database can be a good choice too. SQL stands for Structured Query Language, the language these databases use. A modern RDBMS (relational database management system) on modern hardware has excellent performance.</p>
+<p>Developers, database administrators and IT operations are usually more familiar with SQL databases. SQL databases also have extensions for other features, such as geospatial queries about locations.</p>
+<p>A CQRS view may also need an SQL database to support a reporting engine.</p>
+<h4 class="q">How do the database types blur together?</h4>
+<p>The differences between database types are starting to blur. For example, MySQL is an RDBMS, but it has excellent support for JSON. JSON is a text format for structured data, and MongoDB is built around it.</p>
+<h4 class="q">How do event handlers find the record to update?</h4>
+<p>Usually, an event handler updates or deletes a record by its primary key. For example, the Order History view keys each order record by its orderId.</p>
+<p>Sometimes a handler has only a foreign key. A foreign key is a field that links one record to another. For example, a DeliveryPickedUp event may not contain an orderId, so the handler must use the deliveryId instead.</p>
+<p>An RDBMS or MongoDB can create an index on the column, which is a lookup list that speeds up searches. Other NoSQL databases are harder. For example, <a data-ref="aws-dynamodb">DynamoDB</a> supports only primary key updates and deletes.</p>
+<p>An app that uses DynamoDB must first query a secondary index to find the primary keys. A secondary index is an extra lookup on another field.</p>
+
+<h3 class="q" data-step="example">Which view store fits which query?</h3>
+<div class="example book" data-title="Table 7.1: Query-side view stores"><div class="example-head"><span class="src-badge book">From the book</span>Table 7.1: Query-side view stores</div><div class="example-body">
+<table><thead><tr><th>If you need</th><th>Use</th><th>Example</th></tr></thead><tbody>
+<tr><td>PK-based lookup of JSON objects</td><td>A document store such as MongoDB or DynamoDB, or a key value store such as Redis</td><td>Implement order history by maintaining a MongoDB document containing the per-customer.</td></tr>
+<tr><td>Query-based lookup of JSON objects</td><td>A document store such as MongoDB or DynamoDB</td><td>Implement customer view using MongoDB or DynamoDB.</td></tr>
+<tr><td>Text queries</td><td>A text search engine such as Elasticsearch</td><td>Implement text search for orders by maintaining a per-order Elasticsearch document.</td></tr>
+<tr><td>Graph queries</td><td>A graph database such as Neo4j</td><td>Implement fraud detection by maintaining a graph of customers, orders, and other data.</td></tr>
+<tr><td>Traditional SQL reporting/BI</td><td>An RDBMS</td><td>Standard business reports and analytics.</td></tr>
+</tbody></table>
+</div></div>
+<div class="block note" data-label="Note on the book text"><p>The book's first row ends with "the per-customer." The noun is missing there. This guide keeps the text as printed.</p></div>
+<div class="example illustrative" data-title="Choosing a store for one customer's orders"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Choosing a store for one customer's orders</div><div class="example-body">
+<p>Suppose a view must return all orders for one customer. Each customer's orders are kept in one document.</p>
+<p>The view needs one lookup by key. A document store such as MongoDB fits this well.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a NoSQL view store?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It has a more flexible data model.</li>
+<li>It can offer better performance and scalability for some use cases.</li>
+<li>Its limits matter less for a view, which uses simple transactions and a fixed set of queries.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It has a limited form of transactions.</li>
+<li>It has less general querying than an SQL database.</li>
+<li>Many developers and operations staff know SQL databases better.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a NoSQL view store?</h3>
+<p>The book's Table 7.1 lists the main options. The table below compares them for a view.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>NoSQL document store, such as MongoDB or DynamoDB</td><td>Stores JSON-style documents, with lookups by key.</td><td>The view mainly uses lookups by key, or a fixed set of queries.</td></tr>
+<tr><td>SQL database (RDBMS)</td><td>Stores data in tables, and answers queries with SQL.</td><td>The team knows SQL well, or the view feeds a reporting engine.</td></tr>
+<tr><td>Text search engine, such as Elasticsearch</td><td>Indexes text, so text queries are fast.</td><td>The view mainly serves text queries.</td></tr>
+<tr><td>Graph database, such as Neo4j</td><td>Stores items as nodes, with links between them.</td><td>The view needs graph queries, such as fraud detection.</td></tr>
+</tbody></table>
+<h2 id="data-access-module-design">Data access module design</h2>
+<div class="tldr"><p>The data access module sits between the view module and its database. It must handle concurrent updates and repeated events safely.</p></div>
+
+<h3 class="q" data-step="what">What is the data access module?</h3>
+<p>The data access module holds a data access object (DAO) and its helper classes. The event handlers and the query API never access the database directly. They call the module instead.</p>
+<p>The DAO implements the update operations that event handlers call. It also implements the query operations that the query API calls. It maps data types between the application and the database API.</p>
+
+<h3 class="q" data-step="why">Why does the DAO need extra care?</h3>
+<p>Two things can cause wrong data. Two updates can change the same record at the same time. An event can also arrive more than once.</p>
+<p>The DAO must handle both cases. Otherwise, one update can overwrite another, or the view can show old data.</p>
+
+<h3 class="q" data-step="how">How does the DAO handle concurrent updates?</h3>
+<p>If a view uses events from one aggregate type, no record gets concurrent updates. The events for one aggregate instance are processed one after another. An aggregate instance is one copy of an aggregate, such as one order.</p>
+<p>A view that uses events from several aggregate types can have a problem. For example, an Order event and a Delivery event for the same order can run at the same time. Both handlers may then update the same Order record.</p>
+<p>If the DAO reads a record, changes it and writes it back, it needs locking or a different approach. The DAO must stop one update from overwriting another. The options are these:</p>
+<ul class="points">
+<li><b>Pessimistic locking</b>Locks the record while the update runs, so other updates wait.</li>
+<li><b><a data-ref="optimistic-locking">Optimistic locking</a></b>Checks that the record has not changed before the update is saved.</li>
+<li><b>Update without reading</b>Writes the change directly, with no read first. The book's DynamoDB example works this way. See <a href="ch07-4-implementing-a-cqrs-view.html">section 7.4</a>.</li>
+</ul>
+
+<h4 class="q">How do you make event handlers idempotent?</h4>
+<p>A message broker can deliver an event more than once, for example after a network error. An event handler is <a data-ref="idempotent-message-processing">idempotent</a> if handling duplicate events still gives the correct result.</p>
+<p>An idempotent handler can leave the view out of date for a while. The view is wrong only until the last event is processed. Figure 7.11 shows this case.</p>
+<figure class="book-fig" id="fig-7-11"><div class="fig-frame"><img src="assets/figures/fig-7-11.png" alt="A time arrow runs across the top, with four events marked Delivery picked up, Delivery delivered, Delivery picked up and Delivery delivered. Below them are four boxes of the Order History view for OrderId 123, with states PICKED_UP, DELIVERED, PICKED_UP and DELIVERED. An arrow marks the third box as temporarily out of date." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.11</span><b>A duplicate event causes a temporary error.</b> The broker redelivers two events, so the order state briefly goes back to PICKED_UP. The last event corrects it.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the time arrow at the top from left to right.</li>
+<li>Four events arrive in order: Delivery picked up, Delivery delivered, Delivery picked up and Delivery delivered.</li>
+<li>The first two events set the state to PICKED_UP, and then to DELIVERED.</li>
+<li>The third event is a redelivered copy. The state goes back to PICKED_UP.</li>
+<li>The arrow marks that box as temporarily out of date. The last event sets the state to DELIVERED again.</li>
+</ol></div>
+</figure>
+<p>A handler that is not idempotent gives a wrong result on a duplicate. It must record the IDs of the events it has processed. Then it can discard the repeats.</p>
+<div class="example illustrative" data-title="A deposit counted twice"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A deposit counted twice</div><div class="example-body">
+<p>A handler adds 100 to an account balance for each deposit event. The broker delivers the same deposit event twice, so the balance rises by 200 instead of 100.</p>
+<p>Adding again changes the result, so this handler is not idempotent. It must record the event ID and skip the repeat.</p>
+</div></div>
+
+<h4 class="q">How do you record processed events safely?</h4>
+<p>The handler must record the event ID and update the datastore in one atomic step. Atomic means that both happen, or neither does.</p>
+<p>The method depends on the database. An SQL view can insert the event ID into a PROCESSED_EVENTS table, in the same transaction as the view update.</p>
+<p>A NoSQL view has limited transactions, so it must save the event ID in the record it updates. For example, that record can be a MongoDB document or a DynamoDB item.</p>
+<p>The handler does not need to store every event ID. Eventuate events have an ID that always goes up. So each record needs only the <code>max(eventId)</code>, the largest event ID it has received from one aggregate instance.</p>
+<p>If a record matches one aggregate instance, it stores only the <code>max(eventId)</code>. A record that joins events from several aggregates needs more. It needs a map, which is a list of key and value pairs, from <code>[aggregate type, aggregate id]</code> to <code>max(eventId)</code>.</p>
+<p>The book shows a DynamoDB Order History view with tracking attributes like this. An attribute is one named field in an item.</p>
+<pre><code class="lang-text">{...
+    "Order3949384394-039434903" : "0000015e0c6fc18f-0242ac1100e50002",
+    "Delivery3949384394-039434903" : "0000015e0c6fc264-0242ac1100e50002",
+  }</code></pre>
+<div class="block note" data-label="Note on the snippet"><p>The book shows only part of the item. The three dots mean other attributes are left out. The snippet ends with a comma, so it is not strict JSON.</p></div>
+<p>Here is what each line means:</p>
+<ul class="points">
+<li><b>{...</b>The opening brace starts the item. The three dots mean other attributes are left out.</li>
+<li><b>"Order3949384394-039434903"</b>Tracks events from the Order aggregate. The name is the aggregate type followed by the aggregate ID.</li>
+<li><b>"0000015e0c6fc18f-0242ac1100e50002"</b>The value after the colon is the largest Order event ID that the view has handled.</li>
+<li><b>"Delivery3949384394-039434903"</b>Tracks the Delivery aggregate in the same way. Its value is the largest Delivery event ID handled.</li>
+<li><b>}</b>The closing brace ends the item.</li>
+</ul>
+<p>The view joins events from several services. So it keeps one entry for each aggregate.</p>
+
+<h4 class="q">How can a client detect an out-of-date view?</h4>
+<p>A client may update the command side and then query at once. The view can still be behind, because messages take time to arrive. So the view is <a data-ref="eventual-consistency">eventually consistent</a>.</p>
+<p>The command and query APIs can help. A command returns a token with the ID of the event it published. The client then passes that token to a query.</p>
+<p>The query returns an error if the view has not yet been updated by that event. The client can then poll the view until it is up to date. The view module can use its duplicate event-detection records for this check.</p>
+
+<h3 class="q" data-step="example">What does a duplicate event do to the Order History view?</h3>
+<div class="example book" data-title="Delivery events delivered twice"><div class="example-head"><span class="src-badge book">From the book</span>Delivery events delivered twice</div><div class="example-body">
+<p>The Order History view handles DeliveryPickedUp and DeliveryDelivered for order 123. Then the broker, after a network error, starts again from an earlier point. It redelivers both events.</p>
+<p>After the second DeliveryPickedUp, the view shows PICKED_UP again. It shows DELIVERED only after the second DeliveryDelivered is processed. The book calls this sequence admittedly improbable.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of an idempotent event handler?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A duplicate event does not change the correct result.</li>
+<li>It needs no table of processed event IDs.</li>
+<li>After a duplicate, the view is only temporarily out of date.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The view can be out of date for a while after a duplicate.</li>
+<li>It works only when the update can safely run again. Adding to a balance cannot.</li>
+<li>If a temporary error is not acceptable, the handler must detect and discard duplicates.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives for safe updates?</h3>
+<p>Each option protects the view in a different way. The table compares them.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Idempotent event handler</td><td>A repeated event runs again with no wrong result. The view may be briefly out of date.</td><td>The update can safely run twice, and a short out-of-date period is acceptable.</td></tr>
+<tr><td>Detect and discard duplicates</td><td>Records the processed event IDs and skips repeats.</td><td>The update is not idempotent, such as adding to a balance.</td></tr>
+<tr><td>Pessimistic locking</td><td>Locks the record while the update runs.</td><td>Several handlers may update one record, and the update reads it first.</td></tr>
+<tr><td>Optimistic locking</td><td>Checks that the record has not changed before it is saved.</td><td>The DAO reads records and must detect a change before it saves.</td></tr>
+<tr><td>Update without reading</td><td>Writes the change directly, with no read first.</td><td>The database supports direct updates, such as DynamoDB primary key updates.</td></tr>
+</tbody></table>
+<h2 id="adding-and-updating-cqrs-views">Adding and updating CQRS views</h2>
+<div class="tldr"><p>A new view is built by replaying events. A full rebuild from the broker alone is unlikely to work, so the book suggests archived events and snapshots.</p></div>
+
+<h3 class="q" data-step="what">What does adding or changing a view involve?</h3>
+<p>To add a view, you write its query-side module, set up its datastore and deploy the service. The event handlers then process all past events, and the view catches up.</p>
+<p>To change a view, you change its event handlers and rebuild the view from scratch. The book says this approach is unlikely to work in practice.</p>
+
+<h3 class="q" data-step="why">Why is a full rebuild hard?</h3>
+<ul class="points">
+<li><b>Brokers do not keep messages forever</b>A <a data-ref="message-broker">message broker</a> such as RabbitMQ deletes a message once a consumer has processed it. <a data-ref="apache-kafka">Apache Kafka</a> keeps messages for a set retention period, but it is not meant to store events forever.</li>
+<li><b>Rebuilds keep getting slower</b>The time and resources needed to process all events keep growing. Eventually, the rebuild becomes too slow and too expensive.</li>
+</ul>
+
+<h3 class="q" data-step="how">How can you rebuild a view from old events?</h3>
+<h4 class="q">Where do the old events come from?</h4>
+<p>The view cannot be built from the broker alone. The application must also read older events, which are archived, for example in AWS S3 (Amazon Simple Storage Service).</p>
+<p>A big data tool, such as Apache Spark, can read the archived events at scale.</p>
+<h4 class="q">How does the incremental build work?</h4>
+<p>The book uses a two-step incremental algorithm. It avoids replaying the whole history each time.</p>
+<ol class="steps">
+<li>Periodically, compute a snapshot of each aggregate instance. Start from its previous snapshot, and add the events since then.</li>
+<li>Create the view from the snapshots. Then apply any events that came after them.</li>
+</ol>
+<figure class="diagram" id="dg-incremental-build">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Two-step build of a view. Step 1, a snapshot job, combines the previous snapshot with the events since then to make a new snapshot. Step 2 builds the view from the snapshots and later events from the broker.">
+  <rect class="b6" x="20" y="30" width="200" height="70" rx="10"/>
+  <use href="#ic-files" class="ic i6" x="36" y="46" width="36" height="36"/>
+  <text class="t-b" x="84" y="66">Archived events</text>
+  <text class="t-sm t-mute" x="84" y="84">AWS S3 archive</text>
+  <rect class="b6" x="20" y="230" width="200" height="70" rx="10"/>
+  <use href="#ic-queue" class="ic i6" x="36" y="246" width="36" height="36"/>
+  <text class="t-b" x="84" y="266">Message broker</text>
+  <text class="t-sm t-mute" x="84" y="284">recent events</text>
+  <rect class="b4" x="270" y="20" width="190" height="120" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="286" y="34" width="30" height="30"/>
+  <text class="t-b" x="326" y="54">Snapshot job</text>
+  <text class="t-sm" x="286" y="88">previous snapshot</text>
+  <text class="t-sm" x="286" y="106">+ events since</text>
+  <text class="t-sm" x="286" y="124">= new snapshot</text>
+  <rect class="b2" x="270" y="200" width="190" height="60" rx="10"/>
+  <use href="#ic-version" class="ic i2" x="284" y="212" width="32" height="32"/>
+  <text class="t-b" x="326" y="226">Snapshots</text>
+  <text class="t-sm t-mute" x="326" y="246">one per aggregate</text>
+  <rect class="b4" x="500" y="150" width="200" height="150" rx="10"/>
+  <use href="#ic-table" class="ic i4" x="516" y="166" width="36" height="36"/>
+  <text class="t-b" x="562" y="190">Build the view</text>
+  <text class="t-sm" x="516" y="226">snapshots</text>
+  <text class="t-sm" x="516" y="244">+ later events</text>
+  <rect class="b2" x="500" y="330" width="200" height="60" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="516" y="342" width="36" height="36"/>
+  <text class="t-b" x="562" y="366">View database</text>
+  <path class="ln arr" d="M220 65 H 245 V 80 H 270"/>
+  <path class="ln arr" d="M365 140 V 200"/>
+  <path class="ln arr" d="M460 230 H 500"/>
+  <path class="ln arr" d="M220 285 H 500"/>
+  <text class="mid t-sm" x="360" y="304">later events</text>
+  <path class="ln arr" d="M600 300 V 330"/>
+  <circle class="step" cx="258" cy="30" r="11"/><text class="step-t" x="258" y="34">1</text>
+  <circle class="step" cx="488" cy="150" r="11"/><text class="step-t" x="488" y="154">2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Building a view in two steps.</b> Step 1 turns old events into snapshots. Step 2 builds the view from the snapshots and the events that came after them.</figcaption>
+<div class="legend"><span><i class="l6"></i>Event sources</span><span><i class="l4"></i>Processing step</span><span><i class="l2"></i>Stored data</span></div>
+</figure>
+<div class="example illustrative" data-title="Rebuilding an Order History view"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Rebuilding an Order History view</div><div class="example-body">
+<p>Suppose the Order History view has run for a long time. A full rebuild would replay the whole history of every order.</p>
+<p>With snapshots, each order needs only its latest snapshot and the events after it. The rebuild reads far fewer events. The numbers in this example are not measured.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of building views from snapshots?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The rebuild starts from snapshots, not from the first event.</li>
+<li>Old events stay available in the archive for the rebuild.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A job must compute the snapshots on a regular schedule.</li>
+<li>Old events must be archived, and read back with a big data tool.</li>
+<li>Snapshots are one more set of data to store.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to building from snapshots?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Incremental build from snapshots</td><td>Builds from snapshots, then applies the later events.</td><td>The event history is long, so a full rebuild is slow and costly.</td></tr>
+<tr><td>Rebuild from the broker only</td><td>Reads only the events that the message broker still holds.</td><td>The broker still holds every event that the view needs.</td></tr>
+<tr><td>Full replay of the archive</td><td>Reads every archived event, with a tool such as Apache Spark.</td><td>The history is short, so a full replay is still fast.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>A CQRS view module has a view database, event handlers, a data access module and a query API.</li>
+<li>Choose the view database by the view's queries. NoSQL databases are often a good fit.</li>
+<li>The DAO must handle concurrent updates, with locking or updates that do not read first.</li>
+<li>Event handlers should be idempotent, or record the IDs of the events they have processed.</li>
+<li>Record the event ID in the same atomic update as the view change.</li>
+<li>A client can use a version token to detect a view that is behind.</li>
+<li>Rebuild a new view from archived events, and use snapshots so that a rebuild does not replay all history.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="cqrs">CQRS pattern</a> · <a data-ref="cqrs-view">CQRS view</a> · <a data-ref="replication-lag">Replication lag</a> · <a data-ref="idempotent-message-processing">Idempotent message processing</a> · <a data-ref="optimistic-locking">Optimistic locking</a> · <a data-ref="snapshots">Snapshots</a> · <a data-ref="eventual-consistency">Eventual consistency</a></p></div>

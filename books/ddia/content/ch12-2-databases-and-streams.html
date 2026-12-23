@@ -1,0 +1,733 @@
+<h1>Databases and Streams</h1>
+<p class="lead">Databases and event streams look like separate tools, but they are closely related. This page shows why dual writes go wrong, and how change data capture turns a database’s own log into an event stream. It also covers snapshots and log compaction, and why state and immutable logs are two views of the same thing.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How is a database’s replication log a stream of events?</li>
+<li>Why do copies of data in several systems drift apart?</li>
+<li>What is a dual write, and why is it risky?</li>
+<li>How does change data capture (CDC) avoid the race?</li>
+<li>How does a new consumer get the full state?</li>
+<li>How are mutable state and immutable logs two sides of one coin?</li>
+</ul></div>
+
+<h2 id="streams-and-databases">Databases as streams</h2>
+<div class="tldr"><p>A database’s replication log is already a stream of write events. Ideas from streams can therefore be applied to databases too.</p></div>
+
+<h3 class="q" data-step="what">What is a replication log?</h3>
+<p>A <a data-ref="replication-log">replication log</a> is a stream of database write events. The leader, which is the main copy of the database, creates it as it processes transactions. A transaction is a group of changes that succeed or fail together.</p>
+<p>The events describe the data changes that occurred. Followers, which are copies that follow the leader, apply the stream to their own data. As a result, they end up with an accurate copy of the same data.</p>
+
+<h3 class="q" data-step="how">Why do all the replicas end up the same?</h3>
+<p>Chapter 10 introduced <em>state machine replication</em> in the discussion of shared logs. The idea is simple. If every event is a write, and every replica applies the same events in the same order, the replicas end in one state.</p>
+<p>This assumes that processing an event is <em>deterministic</em>. Deterministic means that the same input always gives the same result. So the replicas are, once again, consuming an event stream.</p>
+
+<div class="example illustrative" data-title="Two followers, the same writes">
+<p><strong>Problem.</strong> A leader receives two writes for one account. First it sets the balance to 100. Then it adds 20.</p>
+<p><strong>Applying the concept.</strong> Follower 1 and follower 2 both apply the same two writes in the same order. Each one reaches a balance of 120.</p>
+<p><strong>Expected output.</strong> Both followers show 120. If one follower applied the writes in reverse, it would end with a different balance.</p>
+</div>
+
+<figure class="diagram arch" id="dg-ch12-2-db-as-stream">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="A leader database writes changes to a replication log. The log holds write 1, write 2 and write 3 in order. Two followers read the same log and end in the same state.">
+  <rect class="b2" x="20" y="110" width="150" height="90" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="77" y="118" width="36" height="36"/>
+  <text class="mid t-b" x="95" y="176">Leader</text><text class="mid t-sm" x="95" y="193">database</text>
+  <path class="ln arr" d="M172 155 H 216"/>
+  <use href="#ic-log" class="ic i6" x="220" y="96" width="20" height="20"/>
+  <text class="t-sm t-b" x="246" y="111">Replication log</text>
+  <rect class="b6" x="220" y="130" width="92" height="40" rx="6"/><text class="mid t-sm" x="266" y="155">write 1</text>
+  <rect class="b6" x="318" y="130" width="92" height="40" rx="6"/><text class="mid t-sm" x="364" y="155">write 2</text>
+  <rect class="b6" x="416" y="130" width="92" height="40" rx="6"/><text class="mid t-sm" x="462" y="155">write 3</text>
+  <text class="t-sm t-mute" x="220" y="196">same writes, same order</text>
+  <path class="ln arr" d="M508 150 H 530 V 75 H 556"/>
+  <path class="ln arr" d="M508 150 H 530 V 235 H 556"/>
+  <rect class="b2" x="560" y="40" width="140" height="70" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="572" y="54" width="28" height="28"/>
+  <text class="t-b" x="608" y="66">Follower 1</text><text class="t-sm" x="608" y="86">same state</text>
+  <rect class="b2" x="560" y="200" width="140" height="70" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="572" y="214" width="28" height="28"/>
+  <text class="t-b" x="608" y="226">Follower 2</text><text class="t-sm" x="608" y="246">same state</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The replication log is a stream.</b> The leader appends each write to the log. Each follower reads the same writes in the same order, so all copies end in the same state.</figcaption>
+<div class="legend"><span><i class="l2"></i>Database copies</span><span><i class="l6"></i>Replication log (stream)</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Can ideas from messaging help databases?</h3>
+<p>In the previous section, log-based brokers borrowed ideas from databases. The reverse is also possible. You can take ideas from messaging and streams and apply them to databases.</p>
+<p>One approach makes an event stream the <a data-ref="system-of-record">system of record</a>. The system of record is the main, trusted copy of the data.</p>
+<p>This approach is <a data-ref="event-sourcing">event sourcing</a>, which Chapter 3 discussed. Every state change is stored as an immutable event in an append-only log.</p>
+<p><a data-ref="materialized-view">Read-optimized materialized views</a> are derived from those events. A materialized view is a saved query result, kept ready for fast reads.</p>
+<p>Log-based brokers that never delete old events suit this well. They use append-only storage and notify consumers quickly.</p>
+
+<div class="example illustrative" data-title="A shopping cart as events">
+<p><strong>Problem.</strong> A shopper adds two items and then removes one. The shop must know what is in the cart, and what the shopper did.</p>
+<p><strong>Applying the concept.</strong> Each action becomes an immutable event in the log. The events are <code>item_added(SKU-220)</code>, <code>item_added(SKU-310)</code> and <code>item_removed(SKU-310)</code>.</p>
+<p>The current cart is derived by replaying these events. It shows only SKU-220.</p>
+<p><strong>Expected output.</strong> The cart shows SKU-220 only. The log also shows that SKU-310 was considered, which can help analytics.</p>
+</div>
+
+<h3 class="q" data-step="solution">Do I need event sourcing to benefit from streams?</h3>
+<p>No. Even with a mutable data model, event streams are useful. A mutable model updates and deletes records in place.</p>
+<p>In fact, every write to a database is an event that can be captured, stored and processed. The connection goes deeper than the physical storage of logs on disk. It is fundamental to how databases work.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of treating database writes as a stream?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Copies agree:</b> followers that apply the same events in the same order end in the same state.</li>
+<li><b>One order of writes:</b> the leader decides the order, so no copy has to guess it.</li>
+<li><b>Other systems can listen:</b> any consumer can read the same stream of changes, not only the followers.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Processing must be deterministic:</b> the same event must give the same result on every copy.</li>
+<li><b>The log grows:</b> a full history takes space and time to replay. Old entries must be cut or compacted, as covered later on this page.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a stream of writes?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Event stream from the log</td><td>Every write is an ordered event. Copies apply the events in order.</td><td>Copies must follow the database closely, with one order of writes.</td></tr>
+<tr><td>Periodic full copy</td><td>A batch job copies the whole database on a schedule.</td><td>A late copy is fine, and simple code matters more.</td></tr>
+<tr><td>Event sourcing</td><td>The application stores only immutable events, as the source of truth.</td><td>You need the full history of business actions. It is a big change.</td></tr>
+</tbody></table>
+
+<p>The rest of this page looks at a problem in systems with several data stores. Then it shows how event stream ideas solve it.</p>
+
+<h2 id="keeping-systems-in-sync">Keeping Systems in Sync</h2>
+<div class="tldr"><p>Most applications use several data systems, and each one keeps a copy of the data. The copies must stay in sync, and dual writes make that hard.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to keep systems in sync?</h3>
+<p>Most applications use several data systems. Each one keeps its own copy of the data, in a form built for its own job.</p>
+<p>Keeping systems in sync means that every copy follows every change. When one value changes, all the copies must change too, so they agree.</p>
+
+<h3 class="q" data-step="why">Why do we keep several copies of the same data?</h3>
+<p>No single system meets all storage, query and processing needs. Most real applications combine several technologies. Each one keeps its own copy, in a form built for its own purpose.</p>
+<ul class="points">
+<li><b>OLTP database</b> (online transaction processing) serves user requests.</li>
+<li><b>Cache</b> keeps fast copies of common results, so requests are quicker.</li>
+<li><b>Full-text index</b> handles search queries over the words in documents.</li>
+<li><b>Data warehouse</b> serves analytics, which means large reports and analysis.</li>
+</ul>
+
+<div class="example illustrative" data-title="One product in four systems">
+<p>ShopNow keeps product SKU-220 in four places.</p>
+<p>The database keeps the price for orders. The cache keeps it for fast page loads.</p>
+<p>The search index keeps it for search results. The warehouse keeps the price history for reports.</p>
+</div>
+
+<figure class="diagram arch" id="dg-arch-ch12-2-copies">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: the application writes to the database, the cache and the search index. The database feeds a batch ETL job, which loads the data warehouse.">
+  <rect class="b1" x="250" y="20" width="220" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="268" y="36" width="28" height="28"/>
+  <text class="t-b" x="306" y="50">Application</text><text class="t-sm t-mute" x="306" y="69">writes data changes</text>
+  <path class="ln3 arr3 dash" d="M300 80 L 140 128"/>
+  <path class="ln3 arr3 dash" d="M360 80 V 128"/>
+  <path class="ln3 arr3 dash" d="M420 80 L 580 128"/>
+  <text class="t-sm" x="372" y="108">dual writes</text>
+  <rect class="b2" x="30" y="130" width="170" height="70" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="46" y="142" width="28" height="28"/>
+  <text class="t-b" x="82" y="158">OLTP database</text><text class="t-sm t-mute" x="82" y="176">serves users</text>
+  <rect class="b2" x="275" y="130" width="170" height="70" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="291" y="142" width="28" height="28"/>
+  <text class="t-b" x="327" y="158">Cache</text><text class="t-sm t-mute" x="327" y="176">speeds up reads</text>
+  <rect class="b2" x="520" y="130" width="170" height="70" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="536" y="142" width="28" height="28"/>
+  <text class="t-b" x="572" y="158">Search index</text><text class="t-sm t-mute" x="572" y="176">serves searches</text>
+  <path class="ln arr" d="M115 200 V 248"/><text class="t-sm" x="128" y="228">batch copy</text>
+  <rect class="b4" x="30" y="250" width="170" height="60" rx="10"/>
+  <use href="#ic-batch" class="ic i4" x="46" y="262" width="28" height="28"/>
+  <text class="t-b" x="82" y="276">ETL batch job</text><text class="t-sm t-mute" x="82" y="294">bulk copy</text>
+  <path class="ln4 arr4" d="M202 280 H 273"/>
+  <rect class="b2" x="275" y="250" width="190" height="60" rx="10"/>
+  <use href="#ic-datacenter" class="ic i2" x="291" y="262" width="28" height="28"/>
+  <text class="t-b" x="327" y="276">Data warehouse</text><text class="t-sm t-mute" x="327" y="294">serves analytics</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Many copies of the same data.</b> The application writes to the database, cache and search index itself. These are dual writes. A batch ETL job copies the database into the warehouse.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l2"></i>Data store</span><span><i class="l4"></i>Batch job</span><span><i class="l3"></i>Dual write</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How are the copies kept up to date?</h3>
+<p>The same or related data appears in several places, so the copies must be kept in sync. If an item changes in the database, it must also change in the cache, the search index and the warehouse.</p>
+<p>For data warehouses, this sync is usually done by ETL processes (extract, transform, load; see Data Warehousing in Chapter 1). An ETL process often takes a full copy of a database and transforms it. It then loads the result into the warehouse in one large batch.</p>
+<p>Chapter 11 showed that search indexes and recommendation systems are often built with batch processes too.</p>
+
+<h3 class="q" data-step="how">What are dual writes?</h3>
+<p>Periodic full database dumps can be too slow. So an alternative is sometimes used: <dfn>dual writes</dfn>. The application writes to each system itself when the data changes.</p>
+<p>For example, it first writes to the database. Then it updates the search index.</p>
+<p>Next, it invalidates the cache entries, which means marking them as out of date. It may also do those writes at the same time.</p>
+
+<h3 id="dual-writes-race" class="q" data-step="problem">What goes wrong with dual writes?</h3>
+<p>Dual writes have serious problems. The first is a <strong>race condition</strong>, shown in Figure 12-4.</p>
+<p>Two clients try to update the same item X at about the same time. That is a race, because the result depends on the timing.</p>
+<p>Client 1 wants to set X to A. Client 2 wants to set X to B. Both clients first write to the database, then write to the search index.</p>
+<p>Because of bad timing, the steps overlap. The database sees A first, then B, so it ends with B.</p>
+<p>The search index sees B first, then A, so it ends with A. The two systems are now permanently inconsistent, even though no error occurred.</p>
+
+<figure class="book-fig" id="fig-12-4"><div class="fig-frame"><img src="assets/figures/fig-12-4.png" alt="Timeline with four lanes: Client 1, Database, Search index and Client 2. Client 1 sets X to A in the database. Client 2 sets X to B in the database, then in the search index. Client 1 then sets X to A in the search index. The database ends with X = B and the search index ends with X = A." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-4</span><b>Same writes, opposite orders.</b> Both clients write to the database first, then to the search index. The database applies A and then B, so it ends with B. The search index applies B and then A, so it ends with A. No write fails, so no error shows the mismatch.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the Database lane. Client 1’s write X = A comes first, and Client 2’s write X = B comes after it. The final value is B.</li>
+<li>Read the Search index lane. The order is reversed. B arrives first and A second, so the final value is A.</li>
+<li>Each slanted shape is one write and its OK reply. Both stores answer OK every time.</li>
+<li>Because every write succeeds, no error shows that the two stores now disagree.</li>
+</ol></div></figure>
+
+<p>Unless you have a way to detect concurrent writes, you will not notice them. Version vectors, discussed in Chapter 6, are one such way. Without one, a value silently overwrites the other.</p>
+
+<h3 class="q" data-step="problem">What if only one of the two writes fails?</h3>
+<p>The second problem is partial failure. One write may fail while the other succeeds.</p>
+<p>This is a fault-tolerance problem, caused by a failure rather than by timing. Its effect is the same, though. The two systems become inconsistent.</p>
+
+<div class="example illustrative" data-title="A price change that only half works">
+<p><strong>Problem.</strong> ShopNow changes the price of SKU-220 from 39.98 to 34.98.</p>
+<p><strong>Applying the concept.</strong> The database write succeeds. The search index write fails because the index server is down.</p>
+<p><strong>Expected output.</strong> The database shows 34.98, but search still shows 39.98. The two systems stay different until someone repairs the index.</p>
+</div>
+
+<figure class="diagram html-dg" id="dg-ch12-2-partial-failure">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-database"/></svg>Write to database<small>succeeds</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Write to search index<small>fails</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-warning"/></svg>Systems disagree<small>no one is told</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>One write works, one fails.</b> The database holds the new price, and the search index keeps the old one. Neither system reports the gap.</figcaption>
+</figure>
+
+<p>Making sure that both writes succeed, or that both fail, is called the <strong>atomic commit problem</strong>. Atomic means all steps happen, or none do. The problem is expensive to solve (see <a data-ref="two-phase-commit">two-phase commit</a>).</p>
+
+<h3 class="q" data-step="solution">Why does a single leader solve the problem?</h3>
+<p>With only one replicated database and one leader, the leader decides the order of writes. State machine replication then works among the replicas of that database.</p>
+<p>Figure 12-4 has no single leader. The database may have a leader, and the search index may have a leader. But neither follows the other, so conflicts can occur (see <a data-ref="multi-leader">multi-leader replication</a>).</p>
+<p>It would be better if the database were the one leader, and the search index were its follower. Is that possible in practice? The next section shows how change data capture makes it possible.</p>
+
+<div class="example book" data-title="Concurrent writes to X">
+<p>Figure 12-4 shows two clients writing different values to the same item at almost the same time. Each client writes to the database and then to the search index.</p>
+<p>The two systems apply the writes in different orders. Without version vectors or a similar mechanism, the systems keep their different values.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of dual writes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Fresher than a dump:</b> each change reaches the other systems right away, not at the next full copy.</li>
+<li><b>Simple to start:</b> the application writes to each system directly, with no extra pipeline.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Races:</b> two clients can leave the copies with different values, and no error shows it.</li>
+<li><b>Partial failure:</b> one write can succeed while the other fails.</li>
+<li><b>Costly fix:</b> making both writes succeed or fail together needs an atomic commit, which is expensive.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to dual writes?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Dual writes</td><td>The application writes to each system itself.</td><td>Races are acceptable, or you can detect them, for example with version vectors.</td></tr>
+<tr><td>Periodic full copy (ETL)</td><td>A batch job copies the whole database into the other system.</td><td>A copy that is hours or a day old is acceptable.</td></tr>
+<tr><td>Atomic commit (two-phase commit)</td><td>Every system agrees before a change is final.</td><td>All systems support it, and the cost is acceptable.</td></tr>
+<tr><td>Change data capture</td><td>The database log is the ordered source. Other systems follow it.</td><td>Copies must stay close to real time, and the database should lead.</td></tr>
+</tbody></table>
+<p>The next section shows how change data capture gives one ordered log.</p>
+
+<h2 id="change-data-capture">Change Data Capture</h2>
+<div class="tldr"><p>Change data capture (CDC) reads every saved change from the database and publishes it as an ordered stream. Other systems then follow the database like followers.</p></div>
+
+<h3 id="c-change-data-capture" class="q" data-step="what" data-def="Change data capture (CDC) watches every data change written to a database. It extracts those changes so other systems can copy them, ideally as a stream that is published as soon as each change is written.">What is change data capture?</h3>
+<p>There is growing interest in <strong>change data capture</strong>, or CDC. CDC watches all data changes written to a database. It extracts them so they can be replicated to other systems.</p>
+<p>CDC is most valuable when the changes arrive as a stream, right as they are written. You can capture the changes and apply them to a search index continually.</p>
+<p>If the changes are applied in the same order, the index matches the database. The search index and any other derived data system are then consumers of the change stream.</p>
+
+<div class="example illustrative" data-title="A price change flows to the search index">
+<p><strong>Problem.</strong> A shop changes the price of SKU-220 in the database. The search index must show the new price.</p>
+<p><strong>Applying the concept.</strong> CDC reads the change from the database log. It publishes “SKU-220 price = 34.98” to a stream.</p>
+<p>The search index reads that message and updates its copy.</p>
+<p><strong>Expected output.</strong> The search index shows 34.98 for SKU-220. No shop code had to write to the index itself.</p>
+</div>
+
+<h3 class="q" data-step="why">Why was the replication log hard to use?</h3>
+<p>For a long time, most databases treated the replication log as an internal detail. It was not a public API. Clients are supposed to query through the data model and query language, not read the log.</p>
+<p>For decades, many databases had no documented way to get their log of changes. That made it hard to copy every change to another technology, such as a search index, a cache or a data warehouse.</p>
+
+<h3 class="q" data-step="how">How does CDC solve the race from Figure 12-4?</h3>
+<p>Figure 12-5 shows the answer. Both requests, to set X to A and to set X to B, reach the database at about the same time.</p>
+<p>The database decides the order in which to run them. It writes them to its replication log in that order. The search index picks them up and applies them in the same order.</p>
+
+<figure class="book-fig" id="fig-12-5" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-5.png" alt="Client 1 sets X to A and Client 2 sets X to B. Both writes go to the system of record database. Change data capture appends them to a log of data changes in the order X = A, then X = B. A search index and a data warehouse read the log and apply the changes in that order." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-5</span><b>One log, many copies.</b> Changes committed to the database are appended to a log in the database’s order. Each derived system reads that log and applies the same changes in the same order.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. Client 1 and Client 2 send their writes to the system of record database.</li>
+<li>The database sets the order. X = A goes into the log first, then X = B.</li>
+<li>Change data capture copies each new log entry out, in the same order it was written.</li>
+<li>The search index and the data warehouse each read the log and apply X = A, then X = B. Both end with the database’s final value.</li>
+</ol></div></figure>
+
+<p>If another system, such as a data warehouse, also needs the data, you add it as another consumer of the CDC event stream.</p>
+
+<h3 id="implementing-cdc" class="q" data-step="how">Implementing CDC: how is it done?</h3>
+<p>The systems that read the log are called derived data systems (see Systems of Record and Derived Data in Chapter 1). A search index or data warehouse is another view of the data in the system of record.</p>
+<p>CDC makes sure that all changes to the system of record also show up in the derived systems. Then the derived systems hold an accurate copy of the data.</p>
+<p>In effect, CDC makes one database the leader and turns the others into followers. A log-based message broker suits this well, because it keeps messages in order. That avoids the reordering problem of Figure 12-2.</p>
+
+<figure class="diagram arch" id="dg-ch12-2-cdc-pipeline">
+<svg class="dg" viewBox="0 0 720 312" role="img" aria-label="CDC pipeline. An application writes rows to the database. The database writes its replication log. A CDC connector reads the log and publishes changes to an ordered change log topic. Consumers read the topic: a search index, a cache, a data warehouse and other services.">
+  <rect class="b0" x="20" y="40" width="140" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="30" y="56" width="24" height="24"/>
+  <text class="t-b" x="60" y="64">Application</text><text class="t-sm" x="60" y="82">writes rows</text>
+  <path class="ln arr" d="M160 68 H 230"/>
+  <circle class="step" cx="195" cy="48" r="10"/><text class="step-t" x="195" y="52">1</text>
+  <rect class="b1" x="230" y="40" width="150" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="240" y="56" width="24" height="24"/>
+  <text class="t-b" x="270" y="64">Database</text><text class="t-sm" x="270" y="82">source of truth</text>
+  <path class="ln1 arr1" d="M380 68 H 490"/>
+  <text class="mid t-sm" x="435" y="58">replication log</text>
+  <circle class="step" cx="435" cy="88" r="10"/><text class="step-t" x="435" y="92">2</text>
+  <rect class="b3" x="490" y="40" width="210" height="56" rx="10"/>
+  <use href="#ic-gear" class="ic i3" x="500" y="56" width="24" height="24"/>
+  <text class="t-b" x="530" y="64">CDC connector</text><text class="t-sm" x="530" y="82">reads log, emits events</text>
+  <path class="ln3 arr3" d="M595 96 V 150"/>
+  <circle class="step" cx="612" cy="124" r="10"/><text class="step-t" x="612" y="128">3</text>
+  <rect class="b4" x="130" y="150" width="480" height="50" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="150" y="160" width="28" height="28"/>
+  <text class="t-b" x="190" y="172">Change event log (topic)</text>
+  <text class="t-sm" x="190" y="190">ordered within each partition · can be log-compacted</text>
+  <path class="ln arr" d="M200 200 L 110 238"/><path class="ln arr" d="M290 200 L 255 238"/>
+  <path class="ln arr" d="M420 200 L 425 238"/><path class="ln arr" d="M540 200 L 595 238"/>
+  <circle class="step" cx="345" cy="222" r="10"/><text class="step-t" x="345" y="226">4</text>
+  <rect class="b2" x="20" y="240" width="150" height="50" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="30" y="252" width="24" height="24"/>
+  <text class="t-b" x="60" y="262">Search index</text><text class="t-sm" x="60" y="280">rebuilt from log</text>
+  <rect class="b2" x="190" y="240" width="150" height="50" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="200" y="252" width="24" height="24"/>
+  <text class="t-b" x="230" y="262">Cache</text><text class="t-sm" x="230" y="280">stays current</text>
+  <rect class="b2" x="360" y="240" width="150" height="50" rx="10"/>
+  <use href="#ic-datacenter" class="ic i2" x="370" y="252" width="24" height="24"/>
+  <text class="t-b" x="400" y="262">Warehouse</text><text class="t-sm" x="400" y="280">analytics copy</text>
+  <rect class="b2" x="530" y="240" width="170" height="50" rx="10"/>
+  <use href="#ic-api" class="ic i2" x="540" y="252" width="24" height="24"/>
+  <text class="t-b" x="570" y="262">Other services</text><text class="t-sm" x="570" y="280">any consumer group</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The CDC pipeline.</b> (1) The application writes rows to the database. (2) The database writes each committed change to its replication log. (3) The CDC connector reads that log and publishes the changes to a topic. (4) Each consumer group reads the topic independently and keeps its own copy up to date.</figcaption>
+<div class="legend"><span><i class="l1"></i>Source of truth</span><span><i class="l3"></i>CDC connector</span><span><i class="l4"></i>Change stream</span><span><i class="l2"></i>Derived copies</span></div>
+</figure>
+
+<p>Logical replication logs can implement CDC (see logical row-based log replication in Chapter 6). This is harder than it sounds. It means handling schema changes (changes to the table structure) and modeling updates properly.</p>
+<p>The open source Debezium project tackles these challenges. It has source connectors for MySQL, PostgreSQL, Oracle, SQL Server, Db2, Cassandra and many other databases. Each connector attaches to a replication log and publishes changes in a standard event format.</p>
+<p>Messages can then be transformed and written to downstream databases. Downstream means later in the pipeline. Other tools do similar work.</p>
+<ul class="points">
+<li><b>Kafka Connect</b> offers CDC connectors for various databases.</li>
+<li><b>Maxwell</b> does something similar for MySQL by parsing the binlog (the binary log of changes).</li>
+<li><b>GoldenGate</b> provides similar features for Oracle.</li>
+<li><b>pgcapture</b> does the same for PostgreSQL.</li>
+</ul>
+
+<h3 class="q" data-step="how">Is CDC synchronous with the database?</h3>
+<p>No. CDC is usually asynchronous. The source database does not wait for consumers to apply a change before it commits the change.</p>
+<p>This has an operational advantage: adding a slow consumer does not affect the system of record much. It also has a downside, because replication lag applies. Derived copies can be behind the database for a while (see Problems with Replication Lag in Chapter 6).</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of CDC?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>CDC can be added to an existing database with minimal changes.</li>
+<li>The source database stays the system of record and the one place where writes are ordered.</li>
+<li>Consumers can be added or removed without touching the source.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Consumers see changes with replication lag, so derived data is slightly behind.</li>
+<li>Schema changes become visible to every consumer.</li>
+<li>A complete copy needs an initial snapshot, covered next.</li>
+</ul></div></div>
+
+<h3 id="initial-snapshot" class="q" data-step="problem">How does a new consumer get the full state?</h3>
+<p>If you have the complete log of every change ever made, you can rebuild the whole state by replaying it. In most cases, though, keeping every change forever takes too much disk space, and replaying it takes too long. So the log has to be truncated, which means old entries are removed.</p>
+<p>That causes a problem for new derived systems. Building a new full-text index, for example, requires a full copy of the database. A log of only recent changes would miss items that have not changed recently.</p>
+<p>So if you do not have the whole log history, you must start from a consistent snapshot. A snapshot is a copy of the data at one point in time. Setting Up New Followers in Chapter 6 describes this.</p>
+<p>The snapshot must match a known position, or offset, in the change log. That way you know where to start applying changes after the snapshot. Some CDC tools include a snapshot feature, and others leave it as a manual step.</p>
+<p>Debezium uses Netflix’s DBLog algorithm, which places watermarks (marks in the log) to take incremental snapshots.</p>
+
+<div class="example illustrative" data-title="A new search index from a snapshot">
+<p><strong>Problem.</strong> A new search index starts today. The log has been truncated, so it holds only the last 7 days of changes.</p>
+<p><strong>Applying the concept.</strong> The team takes a snapshot of all product rows at log position 5,000. The new index loads the snapshot.</p>
+<p>Then it applies every change after position 5,000, in order.</p>
+<p><strong>Expected output.</strong> The index holds every product, including products that have not changed in years. It matches the database at the latest change.</p>
+</div>
+
+<figure class="diagram html-dg" id="dg-ch12-2-snapshot">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-page"/></svg>Take snapshot<small>at log position 5,000</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Load into new index<small>all product rows</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-stream"/></svg>Apply later changes<small>every change after 5,000</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-check"/></svg>Index up to date<small>matches the database</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Snapshot, then catch up.</b> The snapshot and the log must share one known position. Changes after that position close the gap.</figcaption>
+</figure>
+
+<h3 id="c-log-compaction" class="q" data-step="solution" data-def="Log compaction keeps only the most recent record for each key in a log. Older values for overwritten keys are discarded. A null value, called a tombstone, removes a key. So the size of the log depends on the current data, not on the number of writes ever made.">What is log compaction?</h3>
+<p>If you keep only a limited amount of log history, you must take a snapshot each time you add a new derived data system. <strong>Log compaction</strong> is a good alternative. We met it in Chapter 4, with log-structured storage engines.</p>
+<p>The principle is simple. The storage engine regularly looks for log records with the same key. It throws away the duplicates and keeps only the most recent update for each key.</p>
+<p>The segments become much smaller, so segments are often merged during the process. The process runs in the background, as Figure 12-6 shows.</p>
+
+<figure class="book-fig" id="fig-12-6"><div class="fig-frame"><img src="assets/figures/fig-12-6.png" alt="Two log segments of cat video play counts, each with several entries. Segment 1 has many entries for mew and purr. Segment 2 has more entries for the same keys. A compaction and merging step combines them into one segment with yawn 511, scratch 252, mew 1087 and purr 2114." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-6</span><b>Keep only the latest value per key.</b> The keys are the IDs of cat videos (mew, purr, scratch, yawn), and the values are play counts. Compaction keeps only the latest value for each key, so the merged segment has one entry per key.</figcaption>
+<div class="fig-notes"><ol>
+<li>At the top, data file segment 1 has several entries for mew and purr.</li>
+<li>In the middle, data file segment 2 has more entries for the same keys.</li>
+<li>The compaction and merging process (the + circle) reads both segments.</li>
+<li>At the bottom, the merged segment has one entry per key: yawn 511, scratch 252, mew 1087 and purr 2114.</li>
+</ol></div></figure>
+
+<p>Segment 1 and segment 2 each hold several entries for the same keys. For example, mew appears five times in segment 1 alone.</p>
+<p>The merged segment keeps yawn 511, scratch 252, mew 1087 and purr 2114. The size of a compacted log depends on the number of distinct keys, not on the total number of writes.</p>
+
+<h4 class="q">What happens to deleted keys?</h4>
+<p>In a log-structured storage engine, an update with a special null value, called a <strong>tombstone</strong>, marks a key as deleted. Compaction then removes that key.</p>
+<p>For example, writing “mew = null” is a tombstone. After compaction, the log has no entry for mew.</p>
+<p>Otherwise, a key stays in the log forever, unless it is overwritten or deleted. The disk space for a compacted log depends only on the current contents of the database.</p>
+<p>It does not depend on how many writes have occurred. If a key is overwritten often, its older values are eventually removed, or garbage-collected.</p>
+
+<h4 class="q">How does compaction help rebuild a derived system?</h4>
+<p>The same idea works for log-based brokers and CDC. Suppose every change has a primary key, which is a unique ID for each row. Then each update replaces the old value, and the latest write per key is enough.</p>
+<p>To rebuild a derived system such as a search index, start a new consumer at offset 0 of the compacted topic. Scan the messages in order. The log is guaranteed to hold the most recent value for every key, and maybe some older values too.</p>
+<p>So you get a full copy of the database without taking another snapshot of the CDC source. Apache Kafka supports log compaction. This lets the message broker act as durable storage, not just transient messaging.</p>
+
+<div class="block key">
+<p><strong>Key idea.</strong> With log compaction, a CDC topic can replace a snapshot. A new consumer that reads the compacted topic from offset 0 rebuilds the full state.</p>
+</div>
+
+<h3 id="api-support-for-change-streams" class="q" data-step="how">Do databases offer change streams directly?</h3>
+<p>Most popular databases now offer change streams as a built-in interface. Earlier CDC was added later, and it was reverse-engineered. Relational databases such as MySQL and PostgreSQL usually send changes through the same replication log they use for their own replicas.</p>
+<p>Most cloud vendors offer CDC for their products too. For example, Google Cloud’s Datastream offers streaming data access for relational databases and data warehouses.</p>
+
+<h4 class="q">Does CDC work with quorum-based databases?</h4>
+<p>Yes. Cassandra and other eventually consistent, quorum-based databases now support CDC. Eventually consistent means that copies may briefly disagree.</p>
+<p>As <a href="ch10-1-linearizability.html#implementing-linearizable-systems">Implementing Linearizable Systems</a> in Chapter 10 explains, a write must reach a majority of nodes (a quorum) before it is visible. CDC is hard here, because there is no single source of truth to subscribe to.</p>
+<p>Whether a write is visible depends on each reader’s consistency preferences. Cassandra sidesteps this by exposing the raw log segments of each node, not one stream of changes.</p>
+<p>A consumer must read the log segments from every node and merge them into one stream. This is much like what a quorum reader does.</p>
+<p>Kafka Connect integrates CDC tools for many database systems with Kafka. Once the change events are in Kafka, they can update derived systems such as search indexes. They can also feed stream processing systems, as discussed later in this chapter.</p>
+
+<h3 id="cdc-versus-event-sourcing" class="q" data-step="alternatives">What are the alternatives to CDC, and how does it differ from event sourcing?</h3>
+<p>Both store all changes to the application state as a log of change events. The biggest difference is the level of abstraction, meaning the level of detail at which the idea is applied.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Change data capture</td><td>The application updates and deletes rows at will. The log is read at a low level, from the replication log. The order of writes is kept, which avoids the race in Figure 12-4.</td><td>You want to add change capture to an existing database with few changes. The application may not even know it is happening.</td></tr>
+<tr><td>Event sourcing</td><td>The application writes immutable events to an append-only log. Events describe things that happened, such as an order being placed, not low-level state changes.</td><td>You are ready for a big change, and you need the full history of user actions.</td></tr>
+</tbody></table>
+<p>Which one is better depends on your situation. Adopting event sourcing is a big change. CDC, in contrast, can be added to an existing database with minimal changes.</p>
+
+<div class="example illustrative" data-title="The same price change in both styles">
+<p><strong>Problem.</strong> A shop lowers the price of SKU-220 to 34.98 for a sale.</p>
+<p><strong>Applying the concept.</strong> CDC publishes the new row, for example <code>{"sku": "SKU-220", "price": 34.98}</code>. Event sourcing records an event such as <code>PriceLowered(SKU-220, 34.98, reason "sale")</code>.</p>
+<p><strong>Expected output.</strong> CDC shows what the row looks like now. The event log shows why and when the price changed.</p>
+</div>
+
+<p>As with CDC, replaying the event log rebuilds the current state. But log compaction must be handled differently.</p>
+<ul class="points">
+<li><b>CDC updates.</b> A CDC event for an update usually contains the entire new version of the record. So the latest event for a primary key decides its value, and compaction can discard the earlier events.</li>
+<li><b>Event sourcing.</b> Events express the intent of a user action, not the mechanics of the update. Later events do not override earlier ones, so you need the full history. Compaction is not possible in the same way.</li>
+</ul>
+<p>Event-sourced applications usually store snapshots of the current state. That way they do not reprocess the full log every time. Snapshots are only a speed-up for reads and for recovery after crashes.</p>
+<p>The intention is that the system can store all raw events forever. It can then reprocess the full log whenever needed. The next subsection looks at whether that assumption holds (see <a href="#limitations-of-immutability">limitations of immutability</a>).</p>
+
+<h3 id="cdc-and-database-schemas" class="q" data-step="problem">Change Data Capture and Database Schemas: can CDC break other services?</h3>
+<p>CDC looks easier to adopt than event sourcing, but it has its own challenges. In a microservices design, each service usually owns one database. Other services use that service’s public API and do not touch the database.</p>
+<p>So the database is an internal detail. Its developers can change the schema, which is the table structure, without affecting the public API.</p>
+<p>CDC systems, however, usually copy the upstream database schema. That makes the schema a public API, which must be managed like any other. Removing a column breaks downstream consumers that depend on it.</p>
+<p>Such problems have always existed in data pipelines, but they used to affect mainly data warehouse ETL.</p>
+<p>Since CDC is often a data stream, other production services might consume it too. Breaking them can cause a customer-facing outage. Data contracts, which are agreed rules about data shape, are often used to prevent these breakages.</p>
+
+<h4 class="q" data-step="solution">How does the outbox pattern help?</h4>
+<p>A common way to separate internal and external schemas is the <dfn>outbox pattern</dfn>. An outbox is a table with its own schema.</p>
+<p>The outbox is exposed to the CDC system, instead of the internal domain model. Developers can then change their internal schemas as they see fit. They leave the outbox tables untouched.</p>
+
+<figure class="diagram html-dg" id="dg-ch12-2-outbox">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-code"/></svg>Service code<small>updates the domain model</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-transaction"/></svg>One transaction<small>domain rows + outbox row</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-table"/></svg>Outbox table<small>public, stable schema</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-gear"/></svg>CDC connector<small>publishes each outbox row</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The outbox pattern.</b> The service writes its internal rows and the matching outbox row in the same transaction. The CDC connector reads only the outbox table, so the internal schema can change without breaking consumers.</figcaption>
+</figure>
+
+<p>The outbox looks like a dual write, and in one sense it is. However, it avoids the problems of <a href="#dual-writes-race">dual writes</a> by keeping both writes in the same system, the database. Both writes can appear in a single transaction.</p>
+<p>There are trade-offs. Developers must maintain the transformation between the internal and the outbox schemas, which can be tricky. The outbox also adds data that the database must write to its storage, which may cause performance problems.</p>
+
+<div class="example illustrative" data-title="ShopNow order outbox">
+<p><strong>Problem.</strong> The ShopNow order service keeps its own normalized tables: <code>orders</code>, <code>order_lines</code> and <code>payments</code>. Several other teams want an <code>OrderPlaced</code> event. They should not depend on how the order tables are laid out.</p>
+<p><strong>Applying the concept.</strong> When an order is placed, the service inserts the order rows and an <code>outbox</code> row in one transaction. The outbox row holds a stable JSON payload with the order ID, user ID, total and item list.</p>
+<pre><code class="lang-sql">BEGIN;
+INSERT INTO orders (id, user_id, status) VALUES (7731, 4411, 'PLACED');
+INSERT INTO order_lines (order_id, sku, qty) VALUES (7731, 'SKU-220', 2);
+INSERT INTO outbox (aggregate_id, event_type, payload)
+VALUES (7731, 'OrderPlaced',
+        '{"orderId":7731,"userId":4411,"total":39.98}');
+COMMIT;
+</code></pre>
+<p><strong>Expected output.</strong> Either both the order and its event are saved, or neither is. The CDC connector publishes the <code>OrderPlaced</code> event from the outbox.</p>
+<p>If the team renames <code>orders.status</code> later, only the outbox mapping changes. The event consumers keep working.</p>
+</div>
+
+<h2 id="state-streams-and-immutability">State, Streams, and Immutability</h2>
+<div class="tldr"><p>Mutable state and an immutable event log are two views of the same data. State is what you get by adding up the events. Changes are what you see when you watch the state change.</p></div>
+
+<p>Chapter 11 showed that batch processing benefits from immutable input files. You can run experimental jobs on existing input files without fear of damaging them. This principle of immutability is also what makes event sourcing and CDC so powerful.</p>
+
+<h3 id="c-immutability" class="q" data-step="what" data-def="An immutable event log is an append-only record of events that are never changed or deleted. Current state is derived from it, which makes data easier to audit, reprocess and reason about.">What is an immutable event log?</h3>
+<p>An immutable event log is an append-only record of events that are never changed or deleted. The current state is derived from it.</p>
+<p>Whenever state changes, the change is the result of the events that changed it over time. For example, the list of available seats is the result of the reservations processed so far. The current account balance is the result of the credits and debits.</p>
+<p>The response-time graph of a web server adds up the response times of all its requests. No matter how the state changes, a sequence of events caused those changes. Even when things are done and undone, those events still happened.</p>
+<p>Mutable state and an append-only log of immutable events do not contradict each other. They are two sides of the same coin. The log of all changes, called the changelog, shows how the state evolved over time.</p>
+
+<h3 class="q" data-step="problem">How can state change if the log is immutable?</h3>
+<p>We normally think of databases as storing the current state of an application. That state is optimized for reads. It is usually the most convenient form for queries.</p>
+<p>State changes, so databases support updating and deleting data as well as inserting it. How does that fit with immutability? The next part shows the link.</p>
+
+<h3 class="q" data-step="how">How do state and the event log relate?</h3>
+<p>If you are mathematically inclined, here is one way to see it. The application state is what you get when you integrate (add up over time) an event stream.</p>
+<p>A change stream is what you get when you differentiate (measure the rate of change of) the state over time. The analogy has limits. For example, the second derivative of the state does not seem meaningful.</p>
+<p>It is still a useful starting point for thinking about data.</p>
+
+<figure class="book-fig" id="fig-12-7"><div class="fig-frame"><img src="assets/figures/fig-12-7.png" alt="Two equations. First: state at time now equals the integral of stream(t) from t = 0 to now. Second: stream(t) equals the derivative of state(t) with respect to t." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-7</span><b>State and stream are inverses.</b> Adding up the stream over time gives the state. Measuring how fast the state changes gives the stream.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left equation: state(now) is the integral of stream(t) from t = 0 up to now.</li>
+<li>In plain words, the current state is the sum of all the events so far.</li>
+<li>Right equation: stream(t) is the derivative of state(t) with respect to time.</li>
+<li>In plain words, the stream is the rate at which the state changes.</li>
+</ol></div></figure>
+
+<p>If you store the changelog durably, the state can always be rebuilt. If you treat the log as the system of record and derive the mutable state from it, data flow is easier to reason about.</p>
+<p>As Jim Gray and Andreas Reuter put it in 1992:</p>
+<div class="block quote">
+<p>There is no fundamental need to keep a database at all; the log contains all the information there is. The only reason for storing the database (i.e., the current end-of-the-log) is performance of retrieval operations.</p>
+</div>
+<p>Log compaction is one way to bridge the gap between the log and the database state. It keeps only the latest version of each record, and discards the versions that were overwritten.</p>
+
+<figure class="diagram" id="dg-ch12-2-fold">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="An illustrative bank account balance is derived by folding an event stream. Four events, a deposit of 500, a withdrawal of 120, a fee of 15 and a deposit of 60, produce running balances of 500, 380, 365 and 425.">
+  <use href="#ic-money" class="ic i2" x="20" y="8" width="22" height="22"/>
+  <text class="t-b" x="50" y="26">Illustrative bank account</text>
+  <rect class="b1" x="20" y="44" width="150" height="58" rx="10"/>
+  <text class="mid t-b" x="95" y="68">Deposit +500</text>
+  <text class="mid t-sm" x="95" y="88">event 1</text>
+  <rect class="b1" x="200" y="44" width="150" height="58" rx="10"/>
+  <text class="mid t-b" x="275" y="68">Withdraw −120</text>
+  <text class="mid t-sm" x="275" y="88">event 2</text>
+  <rect class="b1" x="380" y="44" width="150" height="58" rx="10"/>
+  <text class="mid t-b" x="455" y="68">Fee −15</text>
+  <text class="mid t-sm" x="455" y="88">event 3</text>
+  <rect class="b1" x="560" y="44" width="140" height="58" rx="10"/>
+  <text class="mid t-b" x="630" y="68">Deposit +60</text>
+  <text class="mid t-sm" x="630" y="88">event 4</text>
+  <path class="ln arr" d="M172 73 H 198"/><path class="ln arr" d="M352 73 H 378"/><path class="ln arr" d="M532 73 H 558"/>
+  <path class="ln2 arr2 dash" d="M95 104 V 136"/><path class="ln2 arr2 dash" d="M275 104 V 136"/><path class="ln2 arr2 dash" d="M455 104 V 136"/><path class="ln2 arr2 dash" d="M630 104 V 136"/>
+  <rect class="b2" x="20" y="138" width="150" height="48" rx="10"/>
+  <text class="mid t-b" x="95" y="160">Balance 500</text><text class="mid t-sm" x="95" y="176">after event 1</text>
+  <rect class="b2" x="200" y="138" width="150" height="48" rx="10"/>
+  <text class="mid t-b" x="275" y="160">Balance 380</text><text class="mid t-sm" x="275" y="176">after event 2</text>
+  <rect class="b2" x="380" y="138" width="150" height="48" rx="10"/>
+  <text class="mid t-b" x="455" y="160">Balance 365</text><text class="mid t-sm" x="455" y="176">after event 3</text>
+  <rect class="b2" x="560" y="138" width="140" height="48" rx="10"/>
+  <text class="mid t-b" x="630" y="160">Balance 425</text><text class="mid t-sm" x="630" y="176">after event 4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative numbers</span><b>State as the sum of a stream.</b> The balance is what you get when you apply every event in order. Nothing is overwritten, so the history stays available for audit and for other views. A correction is another event, not an edit.</figcaption>
+<div class="legend"><span><i class="l1"></i>Event</span><span><i class="l2"></i>Derived balance</span></div>
+</figure>
+
+<h3 id="advantages-of-immutable-events" class="q" data-step="why">Why is immutability useful?</h3>
+<p>Immutability is an old idea in databases. Accountants have used it for centuries in financial bookkeeping.</p>
+<p>When a transaction occurs, it is recorded in an append-only ledger. A ledger is a log of events about money, goods or services that changed hands.</p>
+<p>The accounts, such as the profit and loss statement or the balance sheet, are derived from the ledger by adding up the transactions.</p>
+<p>If a mistake is made, accountants do not erase or change the incorrect transaction. They add another transaction that compensates for it, such as a refund for a wrong charge.</p>
+<p>The incorrect transaction stays in the ledger forever, because it may matter for audits. If wrong figures were already published, the next period includes a correction.</p>
+
+<div class="example book" data-title="Ledger corrections">
+<p>An accountant who finds a wrong charge does not change the ledger entry. The accountant appends a refund that compensates for the mistake. The wrong entry remains as part of the audit trail, and the current balance is derived from the full ledger.</p>
+</div>
+
+<h4 class="q">Why does auditability matter?</h4>
+<p>Auditability means you can check what happened, and when. It is especially important in financial systems, and useful in many others.</p>
+<p>If buggy code writes bad data and can overwrite data destructively, recovery is much harder. With an append-only log of immutable events, you can find out what happened and recover more easily. Customer service can use the same audit log to diagnose customer requests and complaints.</p>
+
+<h4 class="q">What does an event log capture that state does not?</h4>
+<p>Immutable events capture more than the current state. On a shopping website, a customer may add an item to the cart and then remove it. For order fulfillment, the second event cancels the first.</p>
+<p>For analytics, though, it may be useful to know that the customer considered the item and then decided against it. They may buy it later, or they may have found a substitute. A database that deletes the item when it leaves the cart loses that information.</p>
+
+<h3 id="several-views-from-one-log" class="q" data-step="how">Can one log feed several views?</h3>
+<p>Once mutable state is separated from the immutable event log, you can derive several read-oriented views from the same events. This works like having several consumers of a stream (Figure 12-5). For example, the analytical database Druid loads data directly from Kafka.</p>
+<p>Kafka Connect sinks (connectors that write data out) can export data from Kafka to various databases and indexes.</p>
+<p>An explicit translation step also makes an application easier to evolve. To add a feature that shows existing data in a new way, build a separate read-optimized view from the event log. Run it alongside the existing systems, without changing them.</p>
+<p>Running old and new systems side by side is often easier than a complicated schema migration. When readers have switched to the new system, you shut down the old one and reclaim its resources.</p>
+<p>This is the idea of writing data in one write-optimized form (fast to write). Then you translate it into read-optimized forms (fast to read) as needed. Chapter 3 discussed it as event sourcing and CQRS (Command Query Responsibility Segregation).</p>
+<p>The idea does not require event sourcing. You can also build several materialized views from a stream of CDC events.</p>
+
+<figure class="diagram arch" id="dg-arch-ch12-2-views">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: the application appends each change as an event to an append-only event log. Three derived views are built from the log: a read-optimized view, a search index and an analytics store.">
+  <rect class="b1" x="20" y="120" width="140" height="62" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="30" y="134" width="24" height="24"/>
+  <text class="t-b" x="60" y="150">Application</text><text class="t-sm t-mute" x="60" y="168">writes events</text>
+  <path class="ln arr" d="M162 151 H 238"/><text class="mid t-sm" x="200" y="142">append</text>
+  <rect class="b2" x="240" y="110" width="170" height="110" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="311" y="122" width="28" height="28"/>
+  <text class="mid t-b" x="325" y="166">Event log</text><text class="mid t-sm t-mute" x="325" y="186">append-only, immutable</text>
+  <path class="ln4 arr4" d="M412 130 L 480 58"/>
+  <path class="ln4 arr4" d="M412 165 H 480"/>
+  <path class="ln4 arr4" d="M412 200 L 480 258"/>
+  <rect class="b7" x="484" y="30" width="220" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i7" x="496" y="42" width="26" height="26"/>
+  <text class="t-b" x="530" y="54">Read-optimized view</text><text class="t-sm t-mute" x="530" y="72">denormalized, fast reads</text>
+  <rect class="b7" x="484" y="132" width="220" height="56" rx="10"/>
+  <use href="#ic-search" class="ic i7" x="496" y="144" width="26" height="26"/>
+  <text class="t-b" x="530" y="156">Search index</text><text class="t-sm t-mute" x="530" y="174">full-text queries</text>
+  <rect class="b7" x="484" y="230" width="220" height="56" rx="10"/>
+  <use href="#ic-chart" class="ic i7" x="496" y="242" width="26" height="26"/>
+  <text class="t-b" x="530" y="254">Analytics store</text><text class="t-sm t-mute" x="530" y="272">analytics queries</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One log, several views.</b> The application appends each change to an immutable event log. Each read-oriented view is derived from that log. A new view can be added without changing the others.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l2"></i>Event log (system of record)</span><span><i class="l7"></i>Derived view</span></div>
+</figure>
+
+<h4 class="q">Does this make normalization debates irrelevant?</h4>
+<p>The traditional approach assumes that data must be written in the same form in which it will be queried. That assumption is a mistake.</p>
+<p>If you can translate a write-optimized event log into read-optimized state, debates about normalization matter less. Normalization stores each fact once, in separate tables. Denormalization copies data so that reads are faster (see normalization, denormalization and joins in Chapter 3).</p>
+<p>It is reasonable to denormalize the read-optimized views. The translation keeps them consistent with the log.</p>
+
+<div class="example book" data-title="Social network home timelines">
+<p>A social network’s home timelines (Chapter 2) are a cache of recent posts by the people a user follows. They work like a mailbox. The timelines are highly denormalized, because each post is copied into the timelines of all the author’s followers.</p>
+<p>The fan-out service keeps this duplicated state in sync with new posts and new follow relationships. That keeps the duplication manageable.</p>
+</div>
+
+<h3 id="concurrency-control" class="q" data-step="problem">Does immutability simplify concurrency control?</h3>
+<p>The biggest downside of CQRS is that consumers of the event log are usually asynchronous.</p>
+<p>A user can write to the log and then read a view that does not show the write yet. Users expect to see their own writes at once.</p>
+<p>For example, a posted comment may not appear on the page at first. This is the read-your-writes problem from Chapter 6.</p>
+
+<figure class="diagram html-dg" id="dg-ch12-2-read-your-writes">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-user"/></svg>User writes a comment<small>appended to the event log</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-clock"/></svg>Read view not updated yet<small>built asynchronously</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-warning"/></svg>Comment missing for a moment<small>view catches up later</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Read-your-writes gap.</b> The write reaches the log first. The read view follows a little later, so a fresh read can miss the write.</figcaption>
+</figure>
+
+<p>One fix is to update the read view synchronously, which means at the same time as the event is appended to the log. That needs a distributed transaction across the log and the view. Or it needs a way to wait until the view shows the event.</p>
+<p>Both approaches are usually impractical, so views are normally updated asynchronously, which means a little later and without waiting.</p>
+<p>Deriving state from an event log does simplify some aspects of concurrency control. Much of the need for multi-object transactions comes from one user action changing data in several places. Multi-object transactions change several records at once (see single-object and multi-object operations in Chapter 8).</p>
+<p>With event sourcing, you can design an event to be a self-contained description of the user action. The action then needs a single write, appending the event to the log. That write is easy to make atomic.</p>
+<p>If the event log and the application state are sharded the same way, a single-threaded log consumer needs no concurrency control for its writes. Concurrency control means rules that stop clashing writes.</p>
+<p>A single-threaded consumer handles one event at a time for each shard (see actual serial execution in Chapter 8). The log fixes one order of events within each shard, which removes the unpredictability of concurrency.</p>
+<p>An event that touches several state shards needs more work. Chapter 13 discusses this.</p>
+<p>Many systems that do not use an event-sourced model still rely on immutability for concurrency control. Databases use immutable data structures or multiversion data inside.</p>
+<p>This gives point-in-time snapshots (see indexes and snapshot isolation in Chapter 8). Version control systems such as Git, Mercurial and Fossil also rely on immutable data to keep history.</p>
+
+<h3 id="limitations-of-immutability" class="q" data-step="problem">Can you keep every change forever?</h3>
+<p>The answer depends on the amount of churn in the dataset. Churn means how often data is updated or deleted.</p>
+<p>Some workloads mostly add data and rarely update or delete it. Those are easy to keep immutable.</p>
+<p>Other workloads have many updates and deletes on a fairly small dataset. Their immutable history can grow too large.</p>
+<p>Fragmentation, which means wasted and scattered space, can become an issue. Then the speed of compaction and garbage collection matters a lot for reliable operation.</p>
+
+<h3 class="q" data-step="problem">Why might data need to be deleted anyway?</h3>
+<p>Performance is not the only reason. Legal or administrative reasons can also require deletion.</p>
+<p>Privacy laws such as the GDPR (General Data Protection Regulation) require deletion. A user’s personal data must be deleted on request. Wrong data must be removed on demand too.</p>
+<p>An accidental leak of sensitive information may also need to be contained (see <a data-ref="privacy">privacy and surveillance</a>). In these cases, appending another event that says the data is deleted is not enough. You want the data to look as if it was never written.</p>
+<p>Datomic calls this feature excision. The Fossil version control system has a similar feature called shunning.</p>
+
+<h3 class="q">Why is true deletion so hard?</h3>
+<p>Truly deleting data is surprisingly hard, because copies can live in many places. Storage engines, filesystems and SSDs (solid-state drives) often write to a new location rather than overwrite data in place.</p>
+<p>Backups are often designed to be immutable, to prevent accidental deletion or corruption.</p>
+
+<h3 id="crypto-shredding" class="q" data-step="solution">How can immutable data be deleted?</h3>
+<p>One way is <dfn>crypto-shredding</dfn>. Data you may want to delete later is stored encrypted, which means scrambled with a key.</p>
+<p>When you want to get rid of it, you forget the encryption key. The encrypted data is still there, but nobody can read it.</p>
+<p>This only moves the problem around. The data is still immutable, but the key storage is mutable. You must decide up front which data shares a key, and when to use different keys.</p>
+<p>The choice matters. You can later shred all or none of the data under a key, but not some of it. A separate key for every item would make the key storage as big as the data itself.</p>
+<p>More advanced schemes, such as puncturable encryption, can revoke a key’s ability to decrypt just part of the data. They are not yet widely used.</p>
+<p>Overall, deletion is more about making data hard to retrieve than making it impossible to retrieve. You still sometimes have to try. The legal side is discussed in Legislation and Self-Regulation (Chapter 14).</p>
+
+<div class="example illustrative" data-title="Shredding one user’s data">
+<p><strong>Problem.</strong> A user asks the shop to delete their personal data. The shop’s event log is immutable, so the events stay in the log.</p>
+<p><strong>Applying the concept.</strong> The shop stored this user’s personal events encrypted with key K-4411. To delete the data, it deletes key K-4411.</p>
+<p><strong>Expected output.</strong> The encrypted events remain in the log, but nobody can read them. Other users’ data, encrypted under other keys, is not affected.</p>
+</div>
+
+<figure class="diagram" id="dg-ch12-2-crypto">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="Three steps. Store: personal data is encrypted with key K and written to the log. Delete: the app deletes key K. Result: the encrypted events stay in the log, but nobody can read them.">
+  <rect class="b1" x="20" y="20" width="210" height="170" rx="10"/>
+  <text class="t-b" x="40" y="50">1. Store</text>
+  <use href="#ic-user" class="ic i1" x="36" y="72" width="36" height="36"/>
+  <path class="ln arr" d="M76 90 H 92"/>
+  <use href="#ic-lock" class="ic i4" x="96" y="72" width="36" height="36"/>
+  <path class="ln arr" d="M136 90 H 152"/>
+  <use href="#ic-log" class="ic i2" x="156" y="72" width="36" height="36"/>
+  <text class="t-sm" x="40" y="136">personal data is encrypted</text>
+  <text class="t-sm" x="40" y="154">with key K, then logged</text>
+
+  <rect class="b5" x="250" y="20" width="210" height="170" rx="10"/>
+  <text class="t-b" x="270" y="50">2. Delete</text>
+  <use href="#ic-key" class="ic i5" x="266" y="72" width="36" height="36"/>
+  <use href="#ic-cross" class="ic i5" x="316" y="72" width="36" height="36"/>
+  <text class="t-sm" x="270" y="136">the app deletes key K</text>
+  <text class="t-sm" x="270" y="154">the log is not touched</text>
+
+  <rect class="b2" x="480" y="20" width="210" height="170" rx="10"/>
+  <text class="t-b" x="500" y="50">3. Result</text>
+  <use href="#ic-log" class="ic i2" x="496" y="72" width="36" height="36"/>
+  <use href="#ic-lock" class="ic i4" x="546" y="72" width="36" height="36"/>
+  <text class="t-sm" x="500" y="136">encrypted events remain</text>
+  <text class="t-sm" x="500" y="154">nobody can read them</text>
+
+  <path class="ln arr" d="M232 105 H 248"/>
+  <path class="ln arr" d="M462 105 H 478"/>
+  <text class="mid t-sm t-mute" x="360" y="208">Other users’ data, under other keys, is not affected.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Delete by forgetting the key.</b> The app stores personal data encrypted under key K. When deletion is requested, it deletes key K, so the encrypted event in the log can no longer be read.</figcaption>
+<div class="legend"><span><i class="l1"></i>Store</span><span><i class="l5"></i>Delete</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<div class="block warn">
+<p>Immutability makes auditing easy, but it can conflict with privacy law. Decide early which personal data must be deletable. Encrypt that data under keys you can destroy.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of an immutable event log?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Audit trail:</b> you can check what happened, and when.</li>
+<li><b>Easier recovery:</b> bad writes can be found and fixed with new compensating events.</li>
+<li><b>Richer information:</b> abandoned cart items stay in the log, which helps analytics.</li>
+<li><b>Several views:</b> new read-optimized views can be built from the same events.</li>
+<li><b>Simpler concurrency:</b> one event can be a self-contained write, which is easy to make atomic.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Growing history:</b> a workload with many updates and deletes makes the history very large.</li>
+<li><b>Hard deletion:</b> privacy laws can require erasing data, which conflicts with an append-only log.</li>
+<li><b>True deletion is hard:</b> copies can live in storage engines, SSDs and backups.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to keeping an immutable history?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Immutable log with views</td><td>Keep every event, and derive the current state from it.</td><td>You need audits, replay, or several views of the same data.</td></tr>
+<tr><td>Mutable state only</td><td>Update and delete rows in place. No history is kept.</td><td>History is not needed, and deletion must be simple.</td></tr>
+<tr><td>Log compaction</td><td>Keep only the latest value for each key.</td><td>You need the current state and a log that can rebuild it, but not every old value.</td></tr>
+<tr><td>Crypto-shredding</td><td>Store personal data encrypted, and delete its key later.</td><td>History is needed, but some personal data must become unreadable.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="how">What can you do with a stream once you have it?</h3>
+<p>So far we have covered where streams come from, and how they are transported. The remaining question is what to do with a stream. Broadly, you have three options:</p>
+<ol class="steps">
+<li>Write the data to a database, cache or search index, so other clients can query it. This keeps a database in sync with changes elsewhere, as Figure 12-5 showed.</li>
+<li>Push the events to people, for example as email alerts or push notifications, or in a real-time dashboard.</li>
+<li>Process one or more input streams to produce output streams. This is the third option, which the <a href="ch12-3-processing-streams.html">next section</a> discusses.</li>
+</ol>
+
+<div class="takeaways"><ul>
+<li>Every write to a database is an event. The replication log is a stream of those events, and replicas stay in sync by processing them in the same order.</li>
+<li>Dual writes to several systems can race, and a partial failure leaves them inconsistent. Neither system reports the divergence.</li>
+<li>Change data capture publishes the database’s committed changes as an ordered stream. The database acts as the leader, and derived systems act as followers.</li>
+<li>CDC is asynchronous, so consumers lag behind. A new consumer needs a consistent snapshot at a known log position, unless the topic is log-compacted.</li>
+<li>Log compaction keeps the latest value for every key, so a compacted log holds the current state.</li>
+<li>CDC exposes the upstream schema as a public API. The outbox pattern decouples internal and external schemas.</li>
+<li>Event sourcing keeps raw events forever. Snapshots are only a speed-up for reads and crash recovery.</li>
+<li>Mutable state and an immutable event log are two sides of the same coin. State is the integral of the events, and changes are their derivative.</li>
+<li>Full immutability conflicts with deletion requirements. Crypto-shredding makes data unreadable by forgetting a key, but it must be planned.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="change-data-capture">Change data capture</a> · <a data-ref="log-compaction">Log compaction</a> · <a data-ref="immutability">Immutable event logs</a> · <a data-ref="system-of-record">System of record</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="cqrs">CQRS</a> · <a data-ref="materialized-view">Materialized view</a> · <a data-ref="replication-log">Replication log</a> · <a data-ref="message-broker">Message broker</a> · <a data-ref="log-based-broker">Log-based message brokers</a></p></div>

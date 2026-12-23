@@ -1,0 +1,667 @@
+<h1>Multi-Leader Replication</h1>
+<p class="lead">Multi-leader replication lets more than one node (one database server) accept writes. A region or a device can keep working when it cannot reach the main leader. This section covers why it is used, how changes travel, how sync engines serve offline apps, and how conflicts are resolved.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why would a system need more than one leader?</li>
+<li>How do changes travel between leaders, and how are loops prevented?</li>
+<li>Why can writes arrive in the wrong order?</li>
+<li>How do sync engines support offline and local-first apps?</li>
+<li>How are conflicting writes detected and resolved?</li>
+<li>Which merge method suits which kind of data?</li>
+</ul></div>
+
+<h2 id="why-multi-leader">Why allow more than one leader?</h2>
+<div class="tldr"><p>Single-leader replication blocks all writes when the leader cannot be reached. Multi-leader replication lets several nodes accept writes, so each one keeps working during a network problem.</p></div>
+
+<h3 class="q" data-step="what">What is multi-leader replication?</h3>
+<p>Multi-leader replication lets several nodes, called leaders, accept writes for the same data.</p>
+<p>It is also known as active/active or bidirectional replication.</p>
+<div class="block definition" id="c-multi-leader" data-def="Multi-leader replication, also called active/active or bidirectional replication, lets several nodes accept writes, and each node forwards its data changes to all the other nodes.">
+<p><strong>Multi-leader replication</strong> is the model in which several leaders accept writes for the same data, and each leader forwards its changes to the others.</p>
+</div>
+
+<h3 class="q" data-step="why">What is the problem with a single leader?</h3>
+<p>With single-leader replication, every write must go through one leader. If you cannot reach that leader, for example because the network between you is broken, you cannot write at all.</p>
+
+<h3 class="q" data-step="how">How does a multi-leader setup solve this?</h3>
+<p>The simple fix is to let more than one node accept writes. Each leader that accepts a write sends that change to all the other leaders.</p>
+<p>In this setup, each leader is also a follower of the other leaders, at the same time. A <strong>follower</strong> is a copy that applies the changes sent by a leader. For example, leader A sends its changes to leader B, and leader B sends its changes to leader A.</p>
+<figure class="diagram arch" id="dg-ch06-why"><svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two rows. In the single-leader row, a client in region 2 cannot write because the link to the leader in region 1 is broken. In the multi-leader row, the client writes to a leader in its own region, and that leader sends the change to region 1 later.">
+<text class="t-b" x="20" y="28">Single leader</text>
+<use href="#ic-user" class="ic i1" x="60" y="40" width="48" height="48"/><text class="mid t-b" x="84" y="106">Client</text><text class="mid t-sm t-mute" x="84" y="122">in region 2</text>
+<path class="ln5 dash" d="M118 64 H280"/>
+<use href="#ic-crash" class="ic i5" x="290" y="40" width="48" height="48"/>
+<path class="ln5 dash" d="M344 64 H512"/>
+<text class="mid t-sm" x="314" y="106">Link broken</text><text class="mid t-sm" x="314" y="122">write fails</text>
+<use href="#ic-database" class="ic i2" x="520" y="40" width="48" height="48"/><text class="mid t-b" x="544" y="106">Only leader</text><text class="mid t-sm t-mute" x="544" y="122">in region 1</text>
+<text class="t-b" x="20" y="176">Multi-leader</text>
+<use href="#ic-user" class="ic i1" x="60" y="188" width="48" height="48"/><text class="mid t-b" x="84" y="254">Client</text><text class="mid t-sm t-mute" x="84" y="270">in region 2</text>
+<path class="ln2 arr2" d="M116 212 H262"/><text class="mid t-sm" x="190" y="204">write</text>
+<use href="#ic-database" class="ic i2" x="270" y="188" width="48" height="48"/><text class="mid t-b" x="294" y="254">Leader</text><text class="mid t-sm" x="294" y="270">accepts the write</text>
+<path class="ln3 arr3 dash" d="M326 212 H512"/><text class="mid t-sm" x="419" y="204">sent later</text>
+<use href="#ic-database" class="ic i2" x="520" y="188" width="48" height="48"/><text class="mid t-b" x="544" y="254">Leader</text><text class="mid t-sm t-mute" x="544" y="270">in region 1 gets it later</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One leader or one per region.</b> With a single leader, a broken link stops every write from a distant client. With a leader in each region, the local leader accepts the write. The change reaches the other region later.</figcaption>
+<div class="legend"><span><i class="l5"></i>Broken link</span><span><i class="l2"></i>Accepted write</span><span><i class="l3"></i>Change sent later</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a broken link look like in practice?</h3>
+<div class="example illustrative" data-title="A customer in Paris and a broken link"><p>A customer in Paris updates an address. The link to the leader in the US is broken.</p><p>With a single leader in the US, the update fails. With a leader in Europe, the update succeeds at once, and it reaches the US leader when the link returns.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of multi-leader replication?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes keep working when the link to one leader is down.</li>
+<li>Each user can write to a leader that is near them.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Writes on different leaders can conflict.</li>
+<li>Writes can reach a node in the wrong order.</li>
+<li>Consistency is weaker, so rules that span leaders are hard to keep.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to multi-leader replication?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Multi-leader replication</td><td>Several leaders accept writes, and changes travel between them in the background.</td><td>Writes must keep working during a network break, and you can handle conflicts.</td></tr>
+<tr><td>Single-leader replication</td><td>One leader accepts all writes, and followers copy them.</td><td>Rules must hold across all writes, such as unique usernames or a balance above zero.</td></tr>
+<tr><td>Synchronous multi-leader</td><td>A leader waits for the other leaders to confirm each write.</td><td>Rarely. A broken link stops writes, so it acts like single-leader replication.</td></tr>
+<tr><td>Leaderless replication</td><td>No leader. A client writes to several replicas, and a quorum (a minimum number of replicas that must confirm) decides success.</td><td>You want no single leader to become a bottleneck or point of failure. See <a href="ch06-3-leaderless-replication.html">Leaderless Replication</a>.</td></tr>
+</tbody></table>
+
+<h4 class="q">Is synchronous multi-leader replication different?</h4>
+<p>As with single-leader replication, you can choose synchronous or asynchronous replication. <em>Synchronous</em> means a leader waits for the other node to confirm a write. <em>Asynchronous</em> means it does not wait.</p>
+<p>Suppose there are two leaders, A and B. If A waits for B and the network between them fails, A cannot accept writes either.</p>
+<p>In that case, A only forwards requests to B, so B is effectively the leader. For that reason, this chapter treats synchronous multi-leader replication as equivalent to single-leader replication.</p>
+<p>The rest of this section focuses on <strong>asynchronous multi-leader replication</strong>. In this model, any leader can process writes, even when its connection to the other leaders is interrupted.</p>
+<p>That freedom makes the model useful. It is also what makes conflicts possible.</p>
+
+<h2 id="geographically-distributed-operation">Geographically Distributed Operation</h2>
+<div class="tldr"><p>Multi-leader replication is often used across regions. Each region writes locally and sends its changes to the other regions, so users wait less. The cost is weaker consistency.</p></div>
+
+<h3 class="q" data-step="what">What is a geo-distributed setup?</h3>
+<p>Imagine copies of the data in several regions. A <strong>region</strong> is a large geographic area, such as Europe or North America, with its own data centers.</p>
+<p>This is called a geographically distributed, geo-distributed, or geo-replicated setup.</p>
+
+<h3 class="q" data-step="why">When does a multi-leader setup make sense across regions?</h3>
+<p>It rarely makes sense inside a single region, because the benefits rarely outweigh the added complexity. Across regions, it can be reasonable.</p>
+<p>You may want to survive the failure of a whole region. You may also want to keep data close to your users.</p>
+<p>With single-leader replication, the leader sits in one region, and all writes must go through it. Users far from that region wait longer for every write.</p>
+
+<h3 class="q" data-step="how">How does a multi-region multi-leader setup look?</h3>
+<p>Each region has its own leader. Inside a region, normal leader and follower replication keeps copies up to date. Between regions, each leader sends its changes to the leaders in the other regions.</p>
+<figure class="book-fig" id="fig-6-6" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-6.png" alt="Two dashed boxes, Region 1 and Region 2. Each holds a leader in a cylinder with a follower beside it, and a conflict-resolution box above the leader. Users read and write to the leader in their own region. Curved links cross the middle between the two regions." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-6</span><b>Multi-leader replication across two regions.</b> Each region has its own leader, which takes reads and writes from local users. The two leaders exchange changes in both directions. Each region also has a conflict-resolution step, because the same record can change in both regions at once.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the two dashed boxes, labelled Region 1 and Region 2.</li>
+<li>In each region, the cylinder labelled Leader takes read and write queries from the user below it.</li>
+<li>The arrow labelled Changes runs from each leader to the follower beside it, in the same region.</li>
+<li>The box labelled Conflict resolution sits above each leader. The curved link across the top joins the two boxes.</li>
+<li>The two wide curves that cross the middle carry changes between the leaders in the two regions.</li>
+</ol></div></figure>
+
+<p>Within each region, a leader keeps a follower in another zone up to date. A <strong>zone</strong> is a separate data center in the same region.</p>
+<p>Between regions, the two leaders exchange changes. Each user writes to the leader in the nearest region.</p>
+
+<h3 class="q" data-step="example">What does this look like in practice?</h3>
+<div class="example illustrative" data-title="A shop with servers in two regions"><p>A shop keeps copies of its data in Europe and in the US. A customer in Paris writes to the European leader. That leader sends the change to the US leader later.</p></div>
+
+<h3 id="multi-leader-topologies" class="q" data-step="how">How are the leaders connected?</h3>
+<p>A <strong>replication topology</strong> describes the paths along which writes travel from one node to another. It is the shape of the links between nodes. With two leaders, only one topology is possible: each leader sends all its writes to the other.</p>
+<p>With more than two leaders, several topologies are possible. The book shows three examples.</p>
+
+<figure class="book-fig" id="fig-6-7"><div class="fig-frame"><img src="assets/figures/fig-6-7.png" alt="Three panels, each with four cylinder-shaped nodes. (a) Circular topology: the nodes form a ring, with arrows going one way around. (b) Star topology: a central node has arrows to and from the other three. (c) All-to-all topology: every node has arrows to every other node." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-7</span><b>Three topologies for multi-leader replication.</b> Circular: each node forwards writes to one next node. Star: one root forwards writes to all others. All-to-all: every leader sends to every other leader.</figcaption>
+<div class="fig-notes"><ol>
+<li>Panel (a) is the ring. Each arrow goes to the next node around the circle.</li>
+<li>Panel (b) has a root node in the middle. Arrows run between the root and each of the other three nodes.</li>
+<li>Panel (c) has an arrow between every pair of nodes, so it has the most links.</li>
+<li>More links give writes other routes around a failed node.</li>
+</ol></div></figure>
+
+<h4 class="q">Which topology is the most general?</h4>
+<p>The most general topology is all-to-all. Every leader sends its writes to every other leader. For example, with four leaders, each leader has three outgoing links.</p>
+<p>More restricted topologies are also used. A star network topology is unrelated to a star schema. A star schema describes the structure of a data model.</p>
+
+<h4 class="q">How do circular and star topologies work?</h4>
+<p>In a circular topology, each node receives writes from one node. It forwards them, plus its own writes, to one other node. For example, in Figure 6-7(a), a write from Node 1 goes to Node 2, then Node 3, then Node 4.</p>
+<p>In a star topology, one designated root node forwards writes to all the others. For example, in Figure 6-7(b), a write from Node 2 goes to the root. The root then forwards it to Nodes 1 and 3.</p>
+<p>The star can be generalized to a tree.</p>
+
+<h4 class="q">How are endless replication loops prevented?</h4>
+<p>In circular and star topologies, a write may pass through several nodes before it reaches all replicas. Nodes must forward the changes they receive from others.</p>
+<p>To stop infinite loops, each node has a unique identifier (an ID that no other node uses). Each write carries a <strong>tag</strong>, which is a list of the node IDs it has passed through. A node that sees its own ID in a tag ignores the change, because it has already processed it.</p>
+<p>For example, a write from Node 1 starts with the tag [1]. When it comes back to Node 1 with the tag [1, 2, 3, 4], Node 1 drops it.</p>
+<figure class="diagram" id="dg-ch06-loop-tags"><svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Circular topology of four nodes. A write starts at node 1 and collects node IDs in its tag as it moves around the ring. When it returns to node 1 with node 1 already in the tag, node 1 drops it.">
+<rect class="b1" x="40" y="40" width="220" height="70" rx="10"/><use href="#ic-node" class="ic i1" x="56" y="55" width="40" height="40"/><text class="t-b" x="110" y="68">Node 1</text><text class="t-sm t-mute" x="110" y="88">origin of the write</text>
+<rect class="b2" x="460" y="40" width="220" height="70" rx="10"/><use href="#ic-node" class="ic i2" x="476" y="55" width="40" height="40"/><text class="t-b" x="530" y="68">Node 2</text><text class="t-sm t-mute" x="530" y="88">adds 2 to the tag</text>
+<rect class="b3" x="460" y="210" width="220" height="70" rx="10"/><use href="#ic-node" class="ic i3" x="476" y="225" width="40" height="40"/><text class="t-b" x="530" y="238">Node 3</text><text class="t-sm t-mute" x="530" y="258">adds 3 to the tag</text>
+<rect class="b4" x="40" y="210" width="220" height="70" rx="10"/><use href="#ic-node" class="ic i4" x="56" y="225" width="40" height="40"/><text class="t-b" x="110" y="238">Node 4</text><text class="t-sm t-mute" x="110" y="258">adds 4 to the tag</text>
+<path class="ln1 arr1" d="M264 75 H456"/><text class="mid t-sm" x="360" y="66">tag [1]</text>
+<path class="ln2 arr2" d="M570 114 V206"/><text class="t-sm" x="584" y="166">tag [1, 2]</text>
+<path class="ln3 arr3" d="M456 245 H264"/><text class="mid t-sm" x="360" y="236">tag [1, 2, 3]</text>
+<path class="ln5 arr5" d="M150 206 V114"/><text class="mid t-sm" x="80" y="164">tag [1, 2, 3, 4]</text>
+<rect class="b5" x="230" y="290" width="260" height="32" rx="8"/><use href="#ic-cross" class="ic i5" x="246" y="294" width="24" height="24"/><text class="t-sm" x="280" y="311">Node 1 drops its own write</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Loop prevention with node tags.</b> Each hop adds the sending node’s ID to the tag. When the write returns to node 1, its ID is already in the tag, so node 1 stops it. The tags are illustrative.</figcaption>
+</figure>
+
+<h3 id="topology-problems" class="q" data-step="problem">What goes wrong with each topology?</h3>
+<p>In circular and star topologies, one failed node can break replication messages between other nodes. Those nodes cannot communicate until the failed node is fixed. For example, in the ring, if Node 2 fails, writes from Node 1 cannot reach Nodes 3 and 4.</p>
+<p>The topology could be reconfigured around the failed node. In most deployments, though, that is a manual job.</p>
+<p>A more densely connected topology, such as all-to-all, is more fault tolerant. Messages can take different paths. This avoids a <strong>single point of failure</strong>, which is one part whose failure stops the whole system.</p>
+
+<h4 class="q">Can all-to-all still cause problems?</h4>
+<p>Yes. Some network links are faster than others. For example, congestion (too much traffic) slows some links down.</p>
+<p>As a result, some replication messages overtake others.</p>
+<p>Figure 6-8 shows how this can break the order of writes.</p>
+
+<figure class="book-fig" id="fig-6-8" data-viz="seq" data-seq-why="the order of arrivals on each leader is the whole problem"><div class="fig-frame"><img src="assets/figures/fig-6-8.png" alt="Sequence diagram over time with client A, client B and leaders 1, 2 and 3. Client A inserts a row on leader 1, and the insert travels to leader 2 and leader 3 at different speeds. Client B updates the row on leader 3, and that update reaches leader 2 before the insert does." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-8</span><b>Writes can arrive in the wrong order.</b> Client A inserts a row on leader 1. Client B updates it on leader 3. Leader 2 receives the update before the slow insert from leader 1, so the update is for a row that does not exist yet.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read from the top. Client A inserts the value ('x', 1) on leader 1, and gets OK.</li>
+<li>Leader 1 sends the insert on two paths. The path to leader 3 is quicker. The path to leader 2 is slow.</li>
+<li>Client B updates the same row on leader 3, with value = value + 1. Leader 3 then sends the update on.</li>
+<li>The grey band on the leader 2 row marks where the update arrives before the insert.</li>
+</ol></div></figure>
+
+<p>Client A inserts a row on leader 1. Client B updates that row on leader 3. Leader 2 may receive the update first, when the insert has not arrived yet.</p>
+
+<h4 class="q">Why does the wrong order matter?</h4>
+<p>This is a causality problem. <strong>Causality</strong> means that one event depends on another.</p>
+<p>Here, the update depends on the insert. So every node must apply the insert first, then the update.</p>
+<p>A timestamp on each write is not enough. Clocks on different machines cannot be kept in sync well enough to order these events at leader 2 (see Chapter 9).</p>
+<p>To order these events correctly, use <a data-ref="version-vector">version vectors</a>. A version vector is a set of counters that records which writes each replica has seen. It is described in <a href="ch06-3-leaderless-replication.html#detecting-concurrent-writes">Detecting Concurrent Writes</a>.</p>
+
+<h4 class="q">How can you avoid ordering bugs?</h4>
+<p>Many multi-leader systems do not use good techniques for ordering updates. That leaves them open to problems like the one in Figure 6-8.</p>
+<p>If you use multi-leader replication, read the documentation carefully. Test the database to confirm that it gives the guarantees you expect.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages across regions?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each write goes to the nearby region, so users do not wait for a distant leader.</li>
+<li>A whole region can fail, and the other regions keep working.</li>
+<li>A short network break does not stop writes in any region.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Consistency is much weaker than with one leader.</li>
+<li>Rules that span leaders, such as unique names, are hard to enforce.</li>
+<li>Conflicts and out-of-order writes must be handled.</li>
+</ul></div></div>
+
+<h4 class="q">What is the biggest downside?</h4>
+<p>The biggest downside is weaker consistency. <strong>Consistency</strong> means that the copies of the data agree and follow the rules.</p>
+<p>A multi-leader system cannot guarantee that a bank account stays above zero. It also cannot guarantee that a username is unique.</p>
+<p>Different leaders may each accept writes that look fine alone. Together, they can break the rule.</p>
+<div class="example illustrative" data-title="Acme Bank accounts across two regions">
+<p>An Acme Bank account holds 100 units. A withdrawal of 80 is accepted by the leader in region 1. At nearly the same moment, a withdrawal of 80 is accepted by the leader in region 2.</p>
+<p>Each leader sees a valid withdrawal. When the two changes are copied to each other, the balance becomes −60.</p>
+<p>This breaks the “no overdraft” rule, which says a balance must not go below zero. No single write was wrong. The combination was.</p>
+</div>
+<p>This is a basic limit of distributed systems. These systems run on several computers that talk over a network.</p>
+<p>If you must enforce such rules, a single-leader system is the better choice. Multi-leader systems still give useful guarantees for many apps that do not need those rules.</p>
+
+<div class="block note" data-label="Real-world support">
+<p>Many databases support multi-leader replication, including MySQL, Oracle, SQL Server, and YugabyteDB. In some systems it is an add-on, for example Redis Enterprise, EDB Postgres Distributed, and pglogical.</p>
+<p>In many databases, this feature was added later, so it has subtle pitfalls. These can cause problems:</p>
+<ul>
+<li>autoincrementing keys (numbers that go up by one for each new row)</li>
+<li>triggers (code that runs on its own when data changes)</li>
+<li>integrity constraints (rules the database checks)</li>
+</ul>
+<p>Many experts therefore treat it as dangerous ground to avoid if possible.</p>
+</div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to multi-region multi-leader?</h3>
+<p>Comparing the two designs in a multi-region deployment shows the trade-offs:</p>
+<table>
+<thead><tr><th>Aspect</th><th>Single leader across regions</th><th>Multi-leader across regions</th></tr></thead>
+<tbody>
+<tr><td>Performance</td><td>Every write travels over the internet to the leader’s region. This can add significant delay, called latency.</td><td>Each write is handled in the local region, then copied asynchronously. The delay between regions is hidden from users.</td></tr>
+<tr><td>Regional outages</td><td>If the leader’s region fails, failover can promote a follower in another region.</td><td>Each region keeps operating alone. Replication catches up when the offline region returns.</td></tr>
+<tr><td>Network problems</td><td>Very sensitive to the link between regions, because a client waits for a remote leader.</td><td>Asynchronous replication tolerates short interruptions, because each leader keeps accepting writes.</td></tr>
+<tr><td>Consistency</td><td>Can give strong guarantees, such as serializable transactions (transactions that act as if run one at a time, Chapter 8).</td><td>Much weaker. Rules that span leaders cannot be enforced reliably.</td></tr>
+</tbody>
+</table>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Multi-leader across regions</td><td>Each region has a leader that takes local writes. The leaders exchange changes later.</td><td>Users are spread out, and your data has no rules that span regions.</td></tr>
+<tr><td>Single leader across regions</td><td>All writes go to the leader in one region.</td><td>Rules must hold for every write, and users can accept a longer delay.</td></tr>
+</tbody></table>
+<div class="block when">
+<p>Multi-leader replication fits best when writes must keep working in several places at once. Examples include geo-replicated services, offline-first mobile apps, and collaborative editing.</p>
+<p>It is a poor fit for data with rules that must hold across all writers. Examples are unique usernames and balances that must not go negative. For those rules, the book recommends a single-leader system.</p>
+</div>
+
+<h2 id="sync-engines-and-local-first-software">Sync Engines and Local-First Software</h2>
+<div class="tldr"><p>A sync engine keeps a copy of the data on each device. The app keeps working offline, and changes sync in the background. Local-first apps keep working even when the company’s servers shut down.</p></div>
+
+<h3 class="q" data-step="what">What are a sync engine, offline-first, and local-first software?</h3>
+<div class="block definition" id="c-local-first" data-def="Local-first software is collaborative software that keeps working offline and, by using a sync engine with an open sync protocol, keeps working even if the developer shuts down the online services.">
+<p><strong>Local-first software</strong> is collaborative software that keeps working offline. It also keeps working even if the developer shuts down all of its online services.</p>
+</div>
+<div class="example book" data-title="Git is local-first">
+<p>Git is a local-first collaboration system, although it does not support real-time collaboration. You can sync through GitHub, GitLab, or any other repository host.</p>
+</div>
+<ul class="points">
+<li><b>Sync engine</b>A software library that copies changes between replicas. The idea is old, but the term has recently gained attention.</li>
+<li><b>Offline-first</b>An app that lets the user keep editing a file while offline.</li>
+<li><b>Local-first</b>An offline-first app that is also designed to keep working without its developer’s servers.</li>
+</ul>
+<p>Local-first apps can use a sync engine with an open sync protocol. An <strong>open protocol</strong> is a public set of rules that several service providers can support.</p>
+
+<h3 class="q" data-step="why">Why do offline apps need multi-leader replication?</h3>
+<p>Some apps must keep working while disconnected from the internet. Consider the calendar app on your phone, your laptop, and other devices.</p>
+<p>You must be able to see your meetings and add new ones at any time. This is true whether or not the device has a connection. Changes made offline must sync later, with a server and with your other devices.</p>
+
+<h3 class="q" data-step="how">How does a sync engine work?</h3>
+<p>Each device has a local copy of the database, called a <strong>replica</strong>. This local replica acts as a leader. It accepts writes while offline.</p>
+<p>An asynchronous process, called <strong>sync</strong>, runs between the calendar replicas on all your devices. The <strong>replication lag</strong> (the delay before a change reaches the other copies) may be hours or even days. It depends on when each device has internet access.</p>
+<p>This is multi-leader replication taken to the extreme. Each device is like a “region,” and the connection between devices is extremely unreliable.</p>
+<figure class="diagram arch" id="dg-ch06-sync-engine"><svg class="dg" viewBox="0 0 740 370" role="img" aria-label="Architecture of a sync engine on two devices. Each device has a UI, a local replica that accepts writes while offline, and a background sync engine. The two sync engines exchange changes asynchronously, and an optional relay can carry them too.">
+<rect class="zone" x="16" y="20" width="300" height="260" rx="12"/>
+<use href="#ic-laptop" class="ic i1" x="34" y="32" width="40" height="40"/><text class="t-b" x="84" y="58">Device A (laptop)</text>
+<rect class="b0" x="36" y="84" width="260" height="50" rx="8"/><use href="#ic-browser" class="ic i1" x="46" y="93" width="32" height="32"/><text class="t-b" x="88" y="106">UI</text><text class="t-sm t-mute" x="88" y="124">reads and writes local data</text>
+<rect class="b2" x="36" y="146" width="260" height="50" rx="8"/><use href="#ic-database" class="ic i2" x="46" y="155" width="32" height="32"/><text class="t-b" x="88" y="168">Local replica (a leader)</text><text class="t-sm t-mute" x="88" y="186">accepts writes while offline</text>
+<rect class="b4" x="36" y="208" width="260" height="50" rx="8"/><use href="#ic-sync" class="ic i4" x="46" y="217" width="32" height="32"/><text class="t-b" x="88" y="230">Sync engine (background)</text><text class="t-sm t-mute" x="88" y="248">sends, receives, merges</text>
+<rect class="zone" x="424" y="20" width="300" height="260" rx="12"/>
+<use href="#ic-phone" class="ic i1" x="442" y="32" width="40" height="40"/><text class="t-b" x="492" y="58">Device B (phone)</text>
+<rect class="b0" x="444" y="84" width="260" height="50" rx="8"/><use href="#ic-browser" class="ic i1" x="454" y="93" width="32" height="32"/><text class="t-b" x="496" y="106">UI</text><text class="t-sm t-mute" x="496" y="124">reads and writes local data</text>
+<rect class="b2" x="444" y="146" width="260" height="50" rx="8"/><use href="#ic-database" class="ic i2" x="454" y="155" width="32" height="32"/><text class="t-b" x="496" y="168">Local replica (a leader)</text><text class="t-sm t-mute" x="496" y="186">accepts writes while offline</text>
+<rect class="b4" x="444" y="208" width="260" height="50" rx="8"/><use href="#ic-sync" class="ic i4" x="454" y="217" width="32" height="32"/><text class="t-b" x="496" y="230">Sync engine (background)</text><text class="t-sm t-mute" x="496" y="248">sends, receives, merges</text>
+<path class="ln2 arr2" d="M298 228 H442"/><path class="ln2 arr2 dash" d="M442 242 H298"/>
+<text class="mid t-sm" x="370" y="220">sync in background</text><text class="mid t-sm t-mute" x="370" y="268">can lag while offline</text>
+<path class="ln dash" d="M166 280 V326 H226"/><path class="ln dash" d="M574 280 V326 H514"/>
+<rect class="b7" x="226" y="306" width="288" height="40" rx="8"/><use href="#ic-cloud" class="ic i7" x="240" y="312" width="28" height="28"/><text class="t-sm" x="278" y="331">Optional relay (open protocol)</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Anatomy of a sync engine.</b> The UI never waits for the network. It reads and writes the local replica, which acts as a leader. The sync engines exchange changes in the background, and the relay is optional because devices can sync with each other.</figcaption>
+<div class="legend"><span><i class="l2"></i>Bidirectional sync</span><span><i class="l7"></i>Optional relay</span></div>
+</figure>
+
+<p>The sequence below follows one offline edit from start to finish.</p>
+<figure class="diagram seq" id="dg-seq-ch06-sync-offline" data-seq-why="the edit waits offline and is sent later, so only a timeline shows the order">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: the user edits while offline. The local replica saves the change at once, and the sync engine keeps it until the device is online. Then the sync engine sends the change, receives the other device's changes, merges them into the local copy, and the screen updates.">
+  <rect class="b1" x="50" y="12" width="140" height="94" rx="10"/><use href="#ic-user" class="ic i1" x="102" y="20" width="36" height="36"/><text class="mid t-b" x="120" y="74">User</text><text class="mid t-sm t-mute" x="120" y="92">on the laptop</text>
+  <rect class="b2" x="220" y="12" width="140" height="94" rx="10"/><use href="#ic-database" class="ic i2" x="272" y="20" width="36" height="36"/><text class="mid t-b" x="290" y="74">Local replica</text><text class="mid t-sm t-mute" x="290" y="92">a leader</text>
+  <rect class="b4" x="390" y="12" width="140" height="94" rx="10"/><use href="#ic-sync" class="ic i4" x="442" y="20" width="36" height="36"/><text class="mid t-b" x="460" y="74">Sync engine</text><text class="mid t-sm t-mute" x="460" y="92">background</text>
+  <rect class="b1" x="560" y="12" width="140" height="94" rx="10"/><use href="#ic-phone" class="ic i1" x="612" y="20" width="36" height="36"/><text class="mid t-b" x="630" y="74">Other device</text><text class="mid t-sm t-mute" x="630" y="92">another replica</text>
+  <path class="life" d="M120 106 V420"/><path class="life" d="M290 106 V420"/><path class="life" d="M460 106 V420"/><path class="life" d="M630 106 V420"/>
+  <path class="ln1 arr1" d="M120 134 H286"/><text class="mid t-sm" x="205" y="128">edit while offline</text>
+  <path class="ln2 arr2 dash" d="M286 164 H124"/><text class="mid t-sm" x="205" y="158">saved at once</text>
+  <path class="ln4 arr4" d="M296 198 H456"/><text class="mid t-sm" x="375" y="192">store the change</text>
+  <rect class="b3" x="300" y="214" width="150" height="30" rx="8"/><use href="#ic-clock" class="ic i3" x="308" y="218" width="22" height="22"/><text class="t-sm" x="338" y="234">Waits until online</text>
+  <path class="ln6 arr6 dash" d="M466 292 H624"/><text class="mid t-sm" x="545" y="286">send when online</text>
+  <path class="ln6 arr6 dash" d="M624 330 H466"/><text class="mid t-sm" x="545" y="324">their changes</text>
+  <path class="ln4 arr4" d="M456 370 H296"/><text class="mid t-sm" x="375" y="364">merge into copy</text>
+  <path class="ln2 arr2" d="M286 404 H124"/><text class="mid t-sm" x="205" y="398">screen updates</text>
+  <circle class="step" cx="34" cy="134" r="11"/><text class="step-t" x="34" y="138">1</text>
+  <circle class="step" cx="34" cy="164" r="11"/><text class="step-t" x="34" y="168">2</text>
+  <circle class="step" cx="34" cy="198" r="11"/><text class="step-t" x="34" y="202">3</text>
+  <circle class="step" cx="34" cy="292" r="11"/><text class="step-t" x="34" y="296">4</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">5</text>
+  <circle class="step" cx="34" cy="370" r="11"/><text class="step-t" x="34" y="374">6</text>
+  <circle class="step" cx="34" cy="404" r="11"/><text class="step-t" x="34" y="408">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>An offline edit, then sync.</b> The screen does not wait for the network. The change waits locally while offline (step 3). It is sent and merged when the device is back online (steps 4 to 6).</figcaption>
+<div class="legend"><span><i class="l1"></i>User or device</span><span><i class="l2"></i>Local store or reply</span><span><i class="l4"></i>Sync engine</span><span><i class="l6"></i>Network sync</span></div>
+</figure>
+
+<h3 id="real-time-collaboration-and-local-first-apps" class="q" data-step="example">Do web apps already work this way?</h3>
+<p>Many modern web apps offer real-time collaboration. Examples include Google Docs and Sheets, Figma, and Linear.</p>
+<p>Their input appears at once. The app does not wait for a round trip (a request to the server and back).</p>
+<p>Edits by one user reach collaborators with low latency. This is also a multi-leader architecture. Each browser tab that has opened the file is a replica.</p>
+<p>Even if the app does not allow offline editing, users who edit without waiting for the server already make it multi-leader. Offline editing and real-time collaboration need similar infrastructure.</p>
+
+<h4 class="q">What must the app do for each change?</h4>
+<ol class="steps"><li>Capture each change the user makes to the file.</li><li>Send it to collaborators now if online, or store it locally to send later if offline.</li><li>Receive changes from collaborators and merge them into the local copy.</li><li>Update the screen to show the latest version.</li></ol>
+<p>If several users change the file at the same time, the app may need conflict-resolution logic (code that merges their edits).</p>
+
+<h3 class="q" data-step="proscons">What are the pros and cons of sync engines?</h3>
+<p>The usual way to build web apps is different. The client (the app on the user’s device) keeps very little data. It asks a server whenever data must be shown or updated.</p>
+<p>A sync engine reverses this. The client keeps its own lasting copy of the data. Talks with the server move into a background process.</p>
+<ul class="points">
+<li><b>Responsiveness</b>Data is stored locally, so the screen responds faster than a service call (a request to a server). Some apps aim to draw each screen frame within 16 ms, on a 60 Hz display (a screen that refreshes 60 times a second).</li>
+<li><b>Offline use</b>Users keep working without a separate offline mode. Being offline is like having a very large network delay.</li>
+<li><b>A simpler programming model</b>Local reads and writes almost never fail. This leads to a declarative style, where the code states the result it wants. Service calls need error handling, as Chapter 5 explains.</li>
+<li><b>Real-time updates</b>A sync engine with a reactive programming model is a good way to show other users’ edits. A reactive model updates the screen when the data changes.</li>
+</ul>
+<div class="example illustrative" data-title="A to-do app that works offline"><p>You add “buy milk” to a to-do app on a train with no signal. The item appears on screen at once, because it is saved on your phone. Later, when the train has signal, the sync engine sends the item to the server and your laptop.</p></div>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The interface responds immediately, because reads and writes go to local data.</li>
+<li>Offline work and real-time collaboration share one replication mechanism.</li>
+<li>The frontend code is simpler, with fewer error paths around service calls.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The client must hold the data it may need, which does not suit very large datasets.</li>
+<li>Concurrent edits from several devices need conflict resolution, which the application must handle.</li>
+</ul></div></div>
+
+<h3 class="q">When is a sync engine a poor fit?</h3>
+<p>Sync engines work best when all the data a user might need is downloaded in advance. The data is then stored on the client and available offline.</p>
+<p>They are a poor fit when a user can reach a very large amount of data. Downloading all the files one user created is fine. Downloading the whole product catalog (the list of all items) of an online shop does not make sense.</p>
+<div class="example book" data-title="Multiplayer games and netcode">
+<p>Multiplayer video games have a similar need. They must respond at once to the player’s actions, and reconcile them with other players’ actions that arrive over the network. In game jargon, the equivalent of a sync engine is called netcode.</p>
+<p>Netcode is specific to games, so this book does not consider it further.</p>
+</div>
+
+<h3 class="q">Which sync engines exist?</h3>
+<p>The sync engine was pioneered by Lotus Notes in the 1980s, without using that term. Sync for specific apps, such as calendars, has existed for a long time.</p>
+<p>Today there are many general-purpose sync engines. They fall into two groups.</p>
+<div class="compare">
+<div class="c1"><h4>Proprietary backend</h4><p>Google Firestore, Realm, and Ditto. A proprietary backend is a closed service run by one company.</p></div>
+<div class="c2"><h4>Open-source backend</h4><p>PouchDB with CouchDB, Automerge, and Yjs. An open-source backend is free code that anyone can run. These suit local-first software.</p></div>
+</div>
+
+<h2 id="dealing-with-conflicting-writes">Dealing with Conflicting Writes</h2>
+<div class="tldr"><p>Writes on different leaders can conflict when they change the same data at the same time. The best options are to avoid conflicts, merge them automatically, or let the last write win when losing a write is fine. Keeping siblings for a manual merge is the fallback.</p></div>
+
+<h3 class="q" data-step="what">What is a write conflict?</h3>
+<div class="block definition" id="c-write-conflict" data-def="A write conflict occurs when concurrent writes to the same data on different leaders disagree, so the system must decide which value to keep or how to merge them.">
+<p><strong>Write conflicts</strong> are the biggest problem with multi-leader replication. This is true for a server database spread across regions, and for a sync engine on user devices.</p>
+<p>A conflict happens when two leaders accept different writes for the same data, and neither write knew about the other.</p>
+</div>
+<div class="example book" data-title="A wiki page title edited twice (Figure 6-9)">
+<p>Consider a wiki page that two users edit at the same time. User 1 changes the title from A to B. User 2 changes it from A to C.</p>
+<p>Each change succeeds on that user’s local leader. When the changes replicate, a conflict is detected.</p>
+</div>
+
+<h3 class="q" data-step="why">Why is this harder than with one leader?</h3>
+<p>This problem does not occur in a single-leader database, because one leader decides the order of all writes.</p>
+<p>With several leaders, no single node decides the order. Two writes can each succeed before either leader sees the other.</p>
+
+<h3 class="q" data-step="example">What does a write conflict look like?</h3>
+<figure class="book-fig" id="fig-6-9" data-viz="seq" data-seq-why="two writes on two leaders collide over time, and the conflict appears only when both have arrived"><div class="fig-frame"><img src="assets/figures/fig-6-9.png" alt="Sequence diagram over time with user 1, leader 1, leader 2 and user 2. Both leaders start with page 123 titled A. User 1 changes the title to B on leader 1, and user 2 changes it to C on leader 2. Each leader then reports a conflict when the other change arrives." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-9</span><b>A write conflict from two leaders.</b> Each leader accepts its own user’s write. Then each one rejects the other leader’s change, because the title has already changed.</figcaption>
+<div class="fig-notes"><ol>
+<li>The vertical label on the left says both leaders start with page 123 titled A.</li>
+<li>At the top, user 1 sets the title to B on leader 1, and gets OK.</li>
+<li>At the bottom, user 2 sets the title to C on leader 2, and gets OK.</li>
+<li>The crossing curves carry each change to the other leader. Each leader then reports a conflict on the right.</li>
+</ol></div></figure>
+
+<h4 class="q">Are these two writes concurrent?</h4>
+<p>Yes. Two writes are <strong>concurrent</strong> when neither write knew about the other.</p>
+<p>The writes do not need to happen at the same moment. If they were made offline, they might have happened some time apart. What matters is whether one write happened after the other had already taken effect.</p>
+<p>How a database detects this is covered in <a href="ch06-3-leaderless-replication.html#detecting-concurrent-writes">Detecting Concurrent Writes</a>. For now, assume that conflicts can be detected.</p>
+
+<h3 class="q" data-step="how">How are write conflicts handled?</h3>
+<p>There are four main ways to handle a conflict. You can avoid it, keep the last write, keep every value for a manual merge, or merge the values automatically.</p>
+<figure class="diagram arch" id="dg-arch-ch06-conflict-paths"><svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Architecture of a write conflict. Leader 1 and leader 2 each accept a different write for the same title and replicate to each other. The replication reveals a conflict. The conflict is handled by avoiding it, by last write wins, or by merging or keeping siblings in application code.">
+  <rect class="zone" x="20" y="20" width="680" height="112" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">LEADERS</text>
+  <rect class="b2" x="70" y="56" width="230" height="62" rx="10"/><use href="#ic-database" class="ic i2" x="84" y="67" width="40" height="40"/><text class="t-b" x="136" y="84">Leader 1</text><text class="t-sm" x="136" y="103">title = B (user 1)</text>
+  <rect class="b2" x="420" y="56" width="230" height="62" rx="10"/><use href="#ic-database" class="ic i2" x="434" y="67" width="40" height="40"/><text class="t-b" x="486" y="84">Leader 2</text><text class="t-sm" x="486" y="103">title = C (user 2)</text>
+  <path class="ln4 arr4" d="M302 74 H416"/><path class="ln4 arr4 dash" d="M416 100 H302"/><text class="mid t-sm" x="359" y="68">replicate</text>
+  <path class="ln arr" d="M185 118 V146 H280 V172"/><path class="ln arr" d="M535 118 V146 H440 V172"/>
+  <rect class="b5" x="190" y="176" width="340" height="54" rx="10"/><use href="#ic-warning" class="ic i5" x="204" y="187" width="32" height="32"/><text class="mid t-b" x="383" y="200">Conflict detected</text><text class="mid t-sm" x="383" y="219">same record, two different values</text>
+  <rect class="zone" x="20" y="252" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="274">RESOLUTION</text>
+  <rect class="b2" x="36" y="284" width="200" height="60" rx="10"/><use href="#ic-lock" class="ic i2" x="48" y="302" width="24" height="24"/><text class="t-b" x="82" y="307">Avoid conflicts</text><text class="t-sm t-mute" x="82" y="326">one leader per record</text>
+  <rect class="b3" x="260" y="284" width="200" height="60" rx="10"/><use href="#ic-clock" class="ic i3" x="272" y="302" width="24" height="24"/><text class="t-b" x="306" y="307">Last write wins</text><text class="t-sm t-mute" x="306" y="326">keeps one, drops rest</text>
+  <rect class="b1" x="484" y="284" width="200" height="60" rx="10"/><use href="#ic-gear" class="ic i1" x="496" y="302" width="24" height="24"/><text class="t-b" x="530" y="307">Merge or siblings</text><text class="t-sm t-mute" x="530" y="326">CRDT, OT, app code</text>
+  <path class="ln arr" d="M300 232 L136 282"/><path class="ln arr" d="M360 232 V282"/><path class="ln arr" d="M420 232 L584 282"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>How a write conflict is handled.</b> Two leaders accept different writes for one record. Replication reveals the conflict. The system then avoids it, keeps one value, or merges the values.</figcaption>
+<div class="legend"><span><i class="l2"></i>Leader</span><span><i class="l5"></i>Conflict</span><span><i class="l2"></i>Avoids conflict</span><span><i class="l3"></i>Drops a write</span><span><i class="l1"></i>App merges</span></div>
+</figure>
+
+<h3 id="conflict-avoidance" class="q">Can you prevent conflicts altogether?</h3>
+<p>Sometimes. If all writes for a record go to the same leader, conflicts cannot occur. This is true even if the database as a whole is multi-leader.</p>
+<p>This is not possible for a sync engine client that is updated offline. It is sometimes possible in geo-replicated server systems.</p>
+
+<h4 class="q">How can routing by user avoid conflicts?</h4>
+<p>In an application where users edit only their own data, send each user to one region. Use that region’s leader for all reads and writes.</p>
+<p>Different users may have different home regions, often chosen by distance. From one user’s point of view, the setup is essentially single-leader.</p>
+<div class="example illustrative" data-title="Home regions for two users"><p>Maria lives in Europe, so her home region is Europe. Her writes always go to the European leader.</p>
+<p>Ken lives in the US, so his writes go to the US leader. Only one leader ever changes Maria’s data, so no conflict can occur.</p></div>
+
+<h4 class="q">When does avoidance break down?</h4>
+<p>Sometimes you must change a record’s designated leader. One region may fail, so traffic must move. A user may also move closer to another region.</p>
+<p>If the user writes while the leader is changing, a conflict can occur. So avoidance breaks down once you allow the leader to change.</p>
+
+<h4 class="q">How can unique IDs avoid conflicts?</h4>
+<p>Suppose you generate new IDs with an autoincrementing counter. An <strong>autoincrementing counter</strong> gives each new record the next number. With two leaders, one can generate only odd numbers and the other only even numbers.</p>
+<p>The two leaders then cannot assign the same ID to two records.</p>
+<figure class="diagram" id="dg-ch06-odd-even-ids"><svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Two rows of record IDs. Leader 1 gives out odd numbers 1, 3, 5, 7 and so on. Leader 2 gives out even numbers 2, 4, 6, 8 and so on. No number appears in both rows.">
+<rect class="b1" x="20" y="30" width="190" height="60" rx="10"/><use href="#ic-database" class="ic i1" x="32" y="40" width="40" height="40"/><text class="t-b" x="82" y="58">Leader 1</text><text class="t-sm t-mute" x="82" y="76">odd IDs only</text>
+<rect class="b1" x="240" y="40" width="60" height="40" rx="8"/><text class="mid t-b" x="270" y="65">1</text>
+<rect class="b1" x="320" y="40" width="60" height="40" rx="8"/><text class="mid t-b" x="350" y="65">3</text>
+<rect class="b1" x="400" y="40" width="60" height="40" rx="8"/><text class="mid t-b" x="430" y="65">5</text>
+<rect class="b1" x="480" y="40" width="60" height="40" rx="8"/><text class="mid t-b" x="510" y="65">7</text>
+<text class="mid t-b" x="572" y="65">...</text>
+<rect class="b2" x="20" y="130" width="190" height="60" rx="10"/><use href="#ic-database" class="ic i2" x="32" y="140" width="40" height="40"/><text class="t-b" x="82" y="158">Leader 2</text><text class="t-sm t-mute" x="82" y="176">even IDs only</text>
+<rect class="b2" x="240" y="140" width="60" height="40" rx="8"/><text class="mid t-b" x="270" y="165">2</text>
+<rect class="b2" x="320" y="140" width="60" height="40" rx="8"/><text class="mid t-b" x="350" y="165">4</text>
+<rect class="b2" x="400" y="140" width="60" height="40" rx="8"/><text class="mid t-b" x="430" y="165">6</text>
+<rect class="b2" x="480" y="140" width="60" height="40" rx="8"/><text class="mid t-b" x="510" y="165">8</text>
+<text class="mid t-b" x="572" y="165">...</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Odd and even IDs.</b> Each leader uses only its own set of numbers. The two leaders can then never create the same ID.</figcaption>
+<div class="legend"><span><i class="l1"></i>Leader 1 IDs</span><span><i class="l2"></i>Leader 2 IDs</span></div>
+</figure>
+<p>For example, leader 1 gives a new record ID 5, while leader 2 gives another new record ID 6. Other ID schemes are covered under <a data-ref="logical-clock">logical clocks</a> in Chapter 10.</p>
+
+<h3 id="last-write-wins" class="q">What is last write wins (LWW)?</h3>
+<div class="block definition" id="c-last-write-wins" data-def="Last write wins (LWW) resolves a conflict by attaching a timestamp to each write and keeping only the value with the greatest timestamp, silently discarding the others.">
+<p><strong>Last write wins (LWW)</strong> keeps the write with the greatest timestamp and discards the others.</p>
+</div>
+<p>Attach a timestamp to each write. A <strong>timestamp</strong> is a number that records the time of a write. Always use the value with the most recent, or greatest, timestamp.</p>
+<p>For example, a write stamped 10:00:05 beats a write stamped 10:00:03.</p>
+<p>In Figure 6-9, suppose user 1’s write has the greater timestamp. Then both leaders keep B and discard the write that sets C. If two timestamps are equal, the values are compared instead, for example alphabetically.</p>
+
+<h4 class="q">Why is the name misleading?</h4>
+<p>When two writes are concurrent, neither is truly the most recent. Their timestamp order is essentially random.</p>
+<p>In practice, one concurrent write is picked at random. The others are silently discarded, with no error message.</p>
+<p>Each leader accepted its write, but the lost write is gone. All replicas end in the same state, at the cost of data loss.</p>
+
+<h4 class="q">When is LWW safe to use?</h4>
+<p>If you avoid conflicts, LWW causes no problem. For example, you only insert records with a unique key and never update them.</p>
+<p>If you update existing records, or different leaders may insert the same key, decide whether lost updates matter. A <strong>lost update</strong> is a change that gets overwritten and disappears. If lost updates matter, use a method from the sections below.</p>
+
+<h4 class="q">What goes wrong with clock skew?</h4>
+<p>A real-time clock, such as a Unix timestamp (the number of seconds since 1970), makes LWW very sensitive to clock synchronization. Clock synchronization means that all machines agree on the time. If one node’s clock runs ahead of the others, your later write may be ignored.</p>
+<p>Your write’s timestamp can be lower than the stored one, even though your write happened later. This problem is called <strong>clock skew</strong>. A logical clock, covered in Chapter 10, can solve it.</p>
+<figure class="diagram" id="dg-ch06-lww-skew"><svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Last write wins with a skewed clock. Leader 1 has a clock five seconds fast, so user 1’s earlier write gets a later timestamp and wins over user 2’s later write.">
+<path class="ln arr" d="M20 46 H700"/>
+<text class="t-sm t-mute" x="20" y="30">Real time</text>
+<text class="mid t-sm t-mute" x="240" y="30">10:00:02, user 1 writes</text>
+<text class="mid t-sm t-mute" x="520" y="30">10:00:04, user 2 writes</text>
+<path class="ln dash" d="M240 46 V90"/>
+<path class="ln dash" d="M520 46 V190"/>
+<rect class="b1" x="20" y="90" width="150" height="60" rx="10"/><use href="#ic-clock" class="ic i3" x="30" y="104" width="30" height="30"/><text class="t-b" x="68" y="114">Leader 1</text><text class="t-sm t-mute" x="68" y="132">clock 5 s fast</text>
+<rect class="b1" x="200" y="90" width="240" height="60" rx="10"/><use href="#ic-user" class="ic i1" x="212" y="102" width="36" height="36"/><text class="t-b" x="258" y="116">write B (user 1)</text><text class="t-sm" x="258" y="134">timestamp 10:00:07</text>
+<rect class="b2" x="20" y="190" width="150" height="60" rx="10"/><use href="#ic-clock" class="ic i2" x="30" y="204" width="30" height="30"/><text class="t-b" x="68" y="214">Leader 2</text><text class="t-sm t-mute" x="68" y="232">clock correct</text>
+<rect class="b2" x="460" y="190" width="240" height="60" rx="10"/><use href="#ic-user" class="ic i1" x="472" y="202" width="36" height="36"/><text class="t-b" x="518" y="216">write C (user 2)</text><text class="t-sm" x="518" y="234">timestamp 10:00:04</text>
+<rect class="b5" x="90" y="282" width="540" height="40" rx="10"/><use href="#ic-cross" class="ic i5" x="262" y="288" width="28" height="28"/><text class="t-sm" x="300" y="307">B wins, so C is silently lost</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Clock skew breaks last write wins.</b> User 2’s write happened later in real time. Leader 1’s fast clock gave user 1’s earlier write the larger timestamp. The times and offset are illustrative.</figcaption>
+</figure>
+<div class="procon">
+<div class="pro"><ul>
+<li>Simple to implement, and every replica ends up choosing the same winner.</li>
+<li>Works well when conflicts are rare, or when records are only inserted under unique keys.</li>
+</ul></div>
+<div class="con"><ul>
+<li>Concurrent writes are silently discarded, so updates can be lost.</li>
+<li>The outcome depends on clock synchronization, and a fast clock can hide later writes.</li>
+</ul></div>
+</div>
+
+<h3 id="manual-conflict-resolution" class="q">What is manual conflict resolution?</h3>
+<p>If randomly discarding writes is not acceptable, resolve the conflict manually. You may know this from Git. Two branches (copies of the code) that edit the same lines cause a merge conflict that you must fix.</p>
+<p>A database cannot pause replication until a person fixes each conflict. Instead, it stores all the concurrent values for the record. These stored values are called <strong>siblings</strong>, meaning competing values kept side by side.</p>
+<p>The next read returns all the siblings, so a read of the wiki title returns both B and C. The app can merge them automatically, for example into B/C. Or it can ask the user.</p>
+<p>It then writes one new value back. CouchDB uses this approach.</p>
+<figure class="diagram" id="dg-ch06-siblings"><svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Three boxes in a row. First, the store holds two sibling values, B and C. Second, the app merges them into B/C. Third, the app writes one value back, which replaces both siblings.">
+<rect class="b5" x="40" y="30" width="180" height="120" rx="10"/><text class="mid t-b" x="130" y="54">Stored siblings</text>
+<use href="#ic-page" class="ic i5" x="88" y="64" width="34" height="34"/><use href="#ic-page" class="ic i5" x="138" y="64" width="34" height="34"/>
+<text class="mid t-b" x="105" y="116">B</text><text class="mid t-b" x="155" y="116">C</text>
+<text class="mid t-sm t-mute" x="130" y="136">two values, one key</text>
+<rect class="b1" x="270" y="30" width="180" height="120" rx="10"/><text class="mid t-b" x="360" y="54">App merges</text>
+<use href="#ic-gear" class="ic i1" x="342" y="64" width="36" height="36"/>
+<text class="mid t-b" x="360" y="122">B and C become B/C</text><text class="mid t-sm t-mute" x="360" y="140">in code or with the user</text>
+<rect class="b2" x="500" y="30" width="180" height="120" rx="10"/><text class="mid t-b" x="590" y="54">Write one value</text>
+<use href="#ic-database" class="ic i2" x="572" y="64" width="36" height="36"/>
+<text class="mid t-b" x="590" y="122">B/C replaces both</text><text class="mid t-sm t-mute" x="590" y="140">one new version</text>
+<path class="ln arr" d="M222 90 H266"/><path class="ln arr" d="M452 90 H496"/>
+<circle class="step" cx="244" cy="74" r="11"/><text class="step-t" x="244" y="78">1</text>
+<circle class="step" cx="474" cy="74" r="11"/><text class="step-t" x="474" y="78">2</text>
+<text class="mid t-sm t-mute" x="130" y="182">Read returns both values</text>
+<text class="mid t-sm t-mute" x="360" y="182">Merge in the app</text>
+<text class="mid t-sm t-mute" x="590" y="182">Resolved with one write</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Resolving siblings by hand.</b> The database keeps both values. The application or user merges them, and the merged value replaces both siblings.</figcaption>
+</figure>
+
+<h4 class="q">What problems come with siblings?</h4>
+<ul class="points">
+<li><b>The API changes</b>A wiki title used to be one string. Now it is a set of strings that usually has one item, but may have several.</li>
+<li><b>Asking the user is costly</b>The app needs a conflict screen, and the user may not understand why they are asked. Merging automatically is often better.</li>
+<li><b>Automatic merges can surprise</b>Merging siblings without care can produce unexpected results.</li>
+<li><b>Resolution can conflict</b>Several nodes may resolve the same conflict at once. One may merge B and C into B/C, and another into C/B. Merging those can give B/C/C/B.</li>
+</ul>
+
+<div class="example book" data-title="Amazon’s shopping cart: removed items come back">
+<p>Amazon’s shopping cart once allowed concurrent updates. The siblings were merged by keeping every item that appeared in any sibling. That is the set union of the carts (a set union keeps every item from either cart).</p>
+<p>If a customer removed an item in one sibling, but another sibling still had it, the item reappeared. In Figure 6-10, device 1 removes Book and device 2 removes DVD. After merging, both items come back.</p>
+</div>
+<figure class="book-fig" id="fig-6-10" data-viz="seq" data-seq-why="the merge depends on what each device wrote first, so the timing explains the lost items"><div class="fig-frame"><img src="assets/figures/fig-6-10.png" alt="Sequence diagram over time with device 1 (a laptop), leader 1, leader 2 and device 2 (a phone). The cart starts as DVD and Book. Device 1 removes Book and adds Soap, and device 2 removes DVD. After merging by set union, the cart contains DVD, Book and Soap, so both removed items reappear." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-10</span><b>Amazon’s cart anomaly.</b> Each leader keeps one version of the cart. Merging by set union keeps every item from either version, so the removed Book and DVD come back.</figcaption>
+<div class="fig-notes"><ol>
+<li>Both devices start with the cart holding DVD and Book.</li>
+<li>Device 1, the laptop at the top, removes Book and adds Soap. Leader 1 stores the cart as DVD and Soap.</li>
+<li>Device 2, the phone at the bottom, removes DVD. Leader 2 stores the cart as Book.</li>
+<li>Both leaders merge their versions into DVD, Book and Soap. The removed items return.</li>
+</ol></div></figure>
+
+<h3 id="automatic-conflict-resolution" class="q">How can conflicts be merged automatically?</h3>
+<p>For many apps, the best approach is an algorithm that merges concurrent writes automatically. The goal is that all replicas <strong>converge</strong>, or end up with the same value.</p>
+<p>Replicas that have processed the same writes end in the same state, whatever order the writes arrived. Eventual consistency means that copies agree once all changes have arrived. With this convergence guarantee, it is called <strong>strong eventual consistency</strong>.</p>
+<figure class="diagram" id="dg-ch06-convergence"><svg class="dg" viewBox="0 0 720 215" role="img" aria-label="Two replicas receive the same two writes in opposite orders. Replica X gets A first, then B. Replica Y gets B first, then A. Both end with the result A and B.">
+<rect class="b1" x="20" y="40" width="180" height="56" rx="10"/><use href="#ic-replica" class="ic i1" x="32" y="48" width="40" height="40"/><text class="t-b" x="82" y="74">Replica X</text>
+<rect class="b0" x="230" y="40" width="150" height="56" rx="8"/><text class="mid" x="305" y="74">Gets A first</text>
+<rect class="b0" x="410" y="40" width="150" height="56" rx="8"/><text class="mid" x="485" y="74">Then gets B</text>
+<rect class="b2" x="590" y="40" width="110" height="56" rx="10"/><use href="#ic-check" class="ic i2" x="596" y="56" width="24" height="24"/><text class="mid t-b" x="652" y="74">{A, B}</text>
+<rect class="b1" x="20" y="140" width="180" height="56" rx="10"/><use href="#ic-replica" class="ic i1" x="32" y="148" width="40" height="40"/><text class="t-b" x="82" y="174">Replica Y</text>
+<rect class="b0" x="230" y="140" width="150" height="56" rx="8"/><text class="mid" x="305" y="174">Gets B first</text>
+<rect class="b0" x="410" y="140" width="150" height="56" rx="8"/><text class="mid" x="485" y="174">Then gets A</text>
+<rect class="b2" x="590" y="140" width="110" height="56" rx="10"/><use href="#ic-check" class="ic i2" x="596" y="156" width="24" height="24"/><text class="mid t-b" x="652" y="174">{A, B}</text>
+<path class="ln arr" d="M172 68 H226"/><path class="ln arr" d="M382 68 H406"/><path class="ln arr" d="M562 68 H586"/>
+<path class="ln arr" d="M172 168 H226"/><path class="ln arr" d="M382 168 H406"/><path class="ln arr" d="M562 168 H586"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same writes, different order, same result.</b> Replica X and replica Y receive the writes in opposite orders. Both end with the same set of values, {A, B}. The sets are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Replica</span><span><i class="l2"></i>Same final value</span></div>
+</figure>
+<p>Last write wins is a simple example of such an algorithm. More careful merge rules exist for each data type. They aim to keep the intended effect of every update.</p>
+
+<h4 class="q">What merge rules exist for each data type?</h4>
+<ul class="points">
+<li><b>Text</b>Detect which characters were inserted or deleted, and keep all of them. If users insert at the same position, the merge orders the insertions in a fixed way. Every replica then gets the same result.</li>
+<li><b>Collections</b>An ordered to-do list or an unordered cart is merged like text. For the cart in Figure 6-10, the merge records that Book and DVD were deleted, so the result is {Soap}.</li>
+<li><b>Counters</b>Count the increments and decrements on each sibling, then add them up. Likes on a post are then neither double-counted nor lost. For example, a post with 10 likes gets +2 on one copy and +3 on another. The merged count is 15.</li>
+<li><b>Key-value maps</b>Updates to the same key are merged with one of the other methods. Updates to different keys are handled independently.</li>
+</ul>
+
+<h4 class="q">What are the limits of automatic merging?</h4>
+<p>There are limits. Some rules cannot be merged without dropping data.</p>
+<p>For example, a list may hold at most five items. Two users each add three items at the same time, giving six. One item must be dropped.</p>
+<p>Still, automatic conflict resolution is enough for many useful apps. For local-first apps, conflict resolution is unavoidable, so automating it is often the best choice.</p>
+
+<h3 id="crdts" class="q">What are conflict-free replicated datatypes (CRDTs)?</h3>
+<div class="block definition" id="c-crdt" data-def="A conflict-free replicated datatype (CRDT) is a data structure whose merge rules let replicas apply concurrent updates in any order and still converge to the same result.">
+<p><strong>Conflict-free replicated datatypes (CRDTs)</strong> are one of two families of algorithms for automatic conflict resolution. The other family is operational transformation.</p>
+</div>
+<h4 class="q">How does a CRDT avoid conflicts?</h4>
+<p>Most CRDTs give each character or element a unique ID that never changes. They use those IDs, not positions, to decide where insertions and deletions go.</p>
+<p>For example, in Figure 6-11 the letter i has the ID 1A. Concurrent insertions at the same position are ordered by their IDs, so every replica converges. To insert at the beginning of a string, the preceding ID is nil.</p>
+
+<h3 id="operational-transformation" class="q">What is operational transformation (OT)?</h3>
+<div class="block definition" id="c-operational-transformation" data-def="Operational transformation (OT) merges concurrent edits by recording the position of each operation and transforming that position to account for the operations already applied on other replicas.">
+<p><strong>Operational transformation (OT)</strong> is the other family. It records the <strong>index</strong> where each character is inserted or deleted. An index is a position number, counted from 0.</p>
+</div>
+<p>When two operations cross, an index can become wrong. OT transforms each index to account for the concurrent operations that were already applied.</p>
+
+<figure class="book-fig" id="fig-6-11"><div class="fig-frame"><img src="assets/figures/fig-6-11.png" alt="Two panels that both start from the word ice. Left, operational transformation: user 1 inserts n at index 0, and user 2 inserts an exclamation mark at index 3, which is transformed to index 4 to reach nice!. Right, a CRDT for text: each character has an ID such as 1A or 3A, and inserts name the character they follow, so both replicas reach nice! without transforming any index." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-11</span><b>Two ways to merge the same text.</b> Both start from ice. OT moves an index, so the ! lands at index 4. A CRDT names characters by ID, so no index needs moving.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left panel, operational transformation: both replicas start from ice.</li>
+<li>User 1 inserts n at index 0, giving nice. User 2 inserts ! at index 3, giving ice!.</li>
+<li>The transformed operation T(op2, op1) moves the ! to index 4, giving nice!.</li>
+<li>Right panel, CRDT: each character has an ID, such as 1A for i. Each insert names the ID it follows, so no index changes.</li>
+</ol></div></figure>
+<div class="example book" data-title="Merging ice with two inserts (Figure 6-11)"><ol class="steps"><li>Both replicas start with <code>ice</code>. One prepends <code>n</code> to make <code>nice</code>. The other appends <code>!</code> to make <code>ice!</code>.</li><li>OT: inserting <code>n</code> at index 0 is applied as it is. Inserting <code>!</code> at index 3 on <code>nice</code> would give <code>nic!e</code>, so its index becomes 4.</li><li>CRDT: each character has an ID, such as 1A for <code>i</code>. The <code>!</code> gets a new ID (4B) and the ID of the character before it (3A).</li><li>Every replica ends at <code>nice!</code>. Only the CRDT needs no transformation step.</li></ol></div>
+
+<div class="compare">
+<div class="c1"><h4>Operational transformation</h4><p>Operations carry indexes. Each replica transforms incoming indexes against the operations it has already applied. It is most often used for real-time collaborative editing of text, as in Google Docs.</p></div>
+<div class="c2"><h4>CRDTs</h4><p>Each character or element has an immutable ID, and insertions refer to IDs, so no transformation is needed. CRDTs are found in distributed databases such as Redis Enterprise, Riak, and Azure Cosmos DB.</p></div>
+</div>
+<p>Lists and arrays can use the same ideas, with list elements in place of characters. Other types, such as key-value maps, can be added easily.</p>
+<p>OT and CRDTs have different performance and features. It is possible to combine the advantages of both in one algorithm. Sync engines for JSON data can be built with CRDTs, such as Automerge or Yjs, or with OT, such as ShareDB.</p>
+
+<h3 id="types-of-conflict" class="q">What kinds of conflict are there?</h3>
+<p>Some conflicts are obvious. In Figure 6-9, two writes set the same field in the same record to two different values.</p>
+
+<h4 class="q">Which conflicts are harder to spot?</h4>
+<p>Consider a meeting room booking system. It records which group has a room at what time. Each booking inserts a new record, rather than updating a field.</p>
+<p>The rule is that each room has one group at a time, so bookings must not overlap. A conflict can still happen if two bookings are created at about the same time.</p>
+<p>Even a careful availability check can fail. Two requests can both see the room as free before either record is saved.</p>
+<figure class="diagram" id="dg-ch06-room-booking"><svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A timeline for one meeting room. Group A books 10:00 to 11:00. Group B books 10:30 to 11:30. The part where the two bookings overlap, 10:30 to 11:00, is marked as a double booking conflict.">
+<use href="#ic-clock" class="ic i7" x="34" y="196" width="32" height="32"/>
+<rect class="b1" x="100" y="50" width="267" height="40" rx="8"/><use href="#ic-users" class="ic i1" x="110" y="54" width="32" height="32"/><text class="mid t-b" x="254" y="75">Group A: 10:00 to 11:00</text>
+<rect class="b3" x="233" y="110" width="267" height="40" rx="8"/><use href="#ic-users" class="ic i3" x="243" y="114" width="32" height="32"/><text class="mid t-b" x="388" y="135">Group B: 10:30 to 11:30</text>
+<rect class="b5" x="233" y="166" width="134" height="34" rx="8"/><text class="mid t-sm" x="300" y="188">Double booking</text>
+<path class="ln arr" d="M100 222 H520"/>
+<text class="mid t-sm" x="100" y="242">10:00</text><text class="mid t-sm" x="233" y="242">10:30</text><text class="mid t-sm" x="367" y="242">11:00</text><text class="mid t-sm" x="500" y="242">11:30</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two bookings for one room.</b> Both groups hold the room from 10:30 to 11:00. The times are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Booking A</span><span><i class="l3"></i>Booking B</span><span><i class="l5"></i>Conflict</span></div>
+</figure>
+<p>There is no quick, ready-made answer. Chapter 8 has more examples of conflicts. Chapter 13 covers scalable ways to detect and resolve conflicts in a replicated system.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of handling conflicts?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes keep working on every leader, so users are not blocked.</li>
+<li>Each kind of data can use the method that fits it best.</li>
+<li>Automatic merges need no action from the user.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Some methods silently drop writes, such as last write wins.</li>
+<li>Siblings change the data API, and the app or user must merge them.</li>
+<li>Automatic merges need a rule for each data type, and some rules must drop data.</li>
+</ul></div></div>
+
+<h3 id="choosing-a-conflict-strategy" class="q" data-step="alternatives">Which conflict strategy should you choose?</h3>
+<p>The methods above combine into a simple decision order. Start with avoidance. Then accept the simplest method that is safe for your data, and only then move to merging.</p>
+<figure class="diagram" id="dg-ch06-conflict-strategy"><svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Decision flow for choosing a conflict strategy. Route writes to one leader if possible. Otherwise, use last write wins if losing writes is acceptable. Otherwise, use an automatic merge if the data type allows it. Otherwise, keep siblings for manual resolution.">
+<rect class="b1" x="20" y="14" width="320" height="52" rx="10"/><use href="#ic-leader" class="ic i1" x="30" y="24" width="32" height="32"/><text class="mid t-sm" x="198" y="36">Can all writes for each record go to</text><text class="mid t-sm" x="198" y="54">one leader?</text>
+<rect class="b2" x="390" y="14" width="310" height="52" rx="10"/><use href="#ic-lock" class="ic i2" x="400" y="24" width="32" height="32"/><text class="mid t-sm" x="566" y="36">Avoid the conflict: one leader per</text><text class="mid t-sm" x="566" y="54">record, with a home region for users</text>
+<path class="ln1 arr1" d="M340 40 H386"/><text class="t-sm" x="352" y="34">yes</text>
+<path class="ln arr" d="M180 66 V92"/><text class="t-sm" x="190" y="84">no</text>
+<rect class="b1" x="20" y="92" width="320" height="52" rx="10"/><use href="#ic-warning" class="ic i3" x="30" y="102" width="32" height="32"/><text class="mid t-sm" x="198" y="114">Is losing an occasional write</text><text class="mid t-sm" x="198" y="132">acceptable?</text>
+<rect class="b2" x="390" y="92" width="310" height="52" rx="10"/><use href="#ic-clock" class="ic i3" x="400" y="102" width="32" height="32"/><text class="mid t-sm" x="566" y="114">Last write wins, with clocks that</text><text class="mid t-sm" x="566" y="132">are carefully synchronized</text>
+<path class="ln1 arr1" d="M340 118 H386"/><text class="t-sm" x="352" y="112">yes</text>
+<path class="ln arr" d="M180 144 V170"/><text class="t-sm" x="190" y="162">no</text>
+<rect class="b1" x="20" y="170" width="320" height="52" rx="10"/><use href="#ic-code" class="ic i1" x="30" y="180" width="32" height="32"/><text class="mid t-sm" x="198" y="192">Can the merge be defined from the</text><text class="mid t-sm" x="198" y="210">data type (text, list, counter, map)?</text>
+<rect class="b2" x="390" y="170" width="310" height="52" rx="10"/><use href="#ic-gear" class="ic i4" x="400" y="180" width="32" height="32"/><text class="mid t-sm" x="566" y="192">Automatic merge with a CRDT</text><text class="mid t-sm" x="566" y="210">or operational transformation</text>
+<path class="ln1 arr1" d="M340 196 H386"/><text class="t-sm" x="352" y="190">yes</text>
+<path class="ln arr" d="M180 222 V248"/><text class="t-sm" x="190" y="240">no</text>
+<rect class="b4" x="20" y="262" width="680" height="54" rx="10"/><use href="#ic-user" class="ic i4" x="40" y="271" width="36" height="36"/><text class="mid t-b" x="378" y="284">Keep all siblings and resolve them</text><text class="mid t-sm" x="378" y="304">in application code or with the user (manual resolution)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A decision order for conflict strategies.</b> This summarizes the text. Prefer avoidance, then the simplest safe method, and keep manual resolution as the fallback for data that cannot be merged automatically.</figcaption>
+<div class="legend"><span><i class="l1"></i>Question</span><span><i class="l2"></i>Strategy</span><span><i class="l4"></i>Fallback</span></div>
+</figure>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Avoid conflicts</td><td>All writes for a record go to one leader.</td><td>Each record has one clear owner, such as a user’s own data.</td></tr>
+<tr><td>Last write wins</td><td>Keeps the value with the newest timestamp and drops the rest.</td><td>Losing an occasional write is acceptable, and clocks are well synchronized.</td></tr>
+<tr><td>Keep siblings</td><td>Stores every competing value and lets the app or user merge them.</td><td>Lost writes are not acceptable, and the data has no simple merge rule.</td></tr>
+<tr><td>Automatic merge (CRDT or OT)</td><td>Merge rules combine concurrent edits, so all replicas converge.</td><td>Edits are collaborative, and the data type has a clear merge rule, such as text or a counter.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Multi-leader replication lets several nodes accept writes, so each region or device keeps working when the leader is unreachable. The cost is weaker consistency and the need for conflict handling.</li>
+<li>Topologies (circular, star, all-to-all) decide how changes travel. Node IDs in tags prevent loops. All-to-all is the most fault tolerant, but it can deliver writes out of causal order.</li>
+<li>Sync engines keep a replica on each device, so the UI responds at once and offline work only sees a long network delay.</li>
+<li>Local-first apps keep working even if the vendor’s servers disappear.</li>
+<li>Avoid conflicts where possible by routing each record’s writes to one leader.</li>
+<li>Last write wins is simple, but it silently discards writes and depends on clocks.</li>
+<li>Siblings let the app or user merge conflicts, but they change the data API and can give surprising results, such as deleted items coming back.</li>
+<li>CRDTs and operational transformation merge concurrent edits automatically, with different trade-offs.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="multi-leader">Multi-leader replication</a> · <a data-ref="write-conflict">Write conflicts</a> · <a data-ref="local-first">Local-first software and sync engines</a> · <a data-ref="last-write-wins">Last write wins</a> · <a data-ref="crdt">CRDTs</a> · <a data-ref="operational-transformation">Operational transformation</a> · <a data-ref="version-vector">Version vectors</a> · <a data-ref="happens-before">Happens-before and concurrency</a> · <a data-ref="clock-skew">Clock skew</a> · <a data-ref="eventual-consistency">Eventual consistency</a></p></div>

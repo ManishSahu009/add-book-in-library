@@ -1,0 +1,548 @@
+<h1>Gossip Dissemination</h1>
+<p class="lead">Gossip protocols spread information the way rumors and diseases spread among people. Each node tells a few random peers, and the news reaches the whole cluster (the group of all nodes). This section explains how gossip works, how overlay networks and hybrid gossip reduce its cost, and how partial views keep the list of members small.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do gossip protocols spread information through random peers?</li>
+<li>What do fanout, latency, redundancy, and interest loss mean?</li>
+<li>Why do overlay networks and spanning trees make broadcasts cheaper?</li>
+<li>How does Plumtree combine tree broadcast with lazy gossip?</li>
+<li>How does a partial view let nodes gossip without knowing every member?</li>
+</ul></div>
+
+<h2 id="what-is-gossip">What is gossip dissemination?</h2>
+<div class="tldr"><p>Gossip protocols spread information through random exchanges between nodes. They accept some repeated (redundant) messages in return for high reliability, even when parts of the network fail.</p></div>
+
+<h3 class="q" data-step="what">What is a gossip protocol?</h3>
+<p id="c-gossip" data-def="A gossip protocol is a probabilistic communication procedure that spreads information through a cluster, the way rumors or diseases spread through a population. Each node passes updates to randomly chosen peers.">Gossip protocols are probabilistic communication procedures. Probabilistic means they work on chance, not on a fixed plan. They are based on how rumors spread in society, or how diseases spread in a population.</p>
+<p>Rumors spread while people still want to hear them. A disease spreads until no susceptible members are left (members who can still catch it). Gossip works in a similar way.</p>
+<p>The main goal is cooperative spreading. Every node helps pass the news on. Like a virus, the information moves from one node to the next, and more nodes take part at each step.</p>
+<div class="example illustrative" data-title="Spreading a config change (illustrative)"><p>Node A learns about a new setting. In round 1 (one period of gossip), A tells two random peers, B and D.</p>
+<p>In round 2, B and D each tell two more random peers. The news spreads fast, and no central server has to send it to every node.</p></div>
+
+<h3 class="q" data-step="why">Why do we need gossip?</h3>
+<p>We want an update to travel with the reach of a <a data-ref="broadcast">broadcast</a> and the reliability of <a data-ref="anti-entropy">anti-entropy</a>.</p>
+<p>A broadcast sends one message to all nodes. Anti-entropy compares nodes and repairs what is missing. Gossip gives us both.</p>
+<blockquote><p>Masses are always breeding grounds of psychic epidemics.</p><footer>Carl Jung</footer></blockquote>
+
+<h3 class="q" data-step="problem">What problem does gossip solve?</h3>
+<p>A simple way to share an update is to use one coordinator. The coordinator sends the update to every other node. This needs a global list of all recipients, and it puts all the work on one process.</p>
+<p>If the coordinator fails, the update may never reach everyone. Gossip avoids depending on one process.</p>
+
+<h3 class="q" data-step="solution">How does gossip solve it?</h3>
+<p>Gossip needs no explicit coordination, so no boss directs the work. It also needs no global list of recipients. Each node tells a few random peers, and those peers tell a few more.</p>
+<p>Instead of a list, gossip uses a rule called loss of interest. This rule tells a node when to stop passing the update on.</p>
+<p>The protocol works well when it reaches as many nodes as possible. It must also keep the extra (redundant) messages low.</p>
+
+<figure class="diagram" id="dg-arch-gossip-cluster">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Left: one coordinator sends the update to four nodes. Right: each node tells a few random peers, and no boss is needed.">
+  <rect class="b0" x="20" y="20" width="330" height="290" rx="12"/>
+  <text class="mid t-b" x="185" y="50">One coordinator sends to all</text>
+  <use href="#ic-server" class="ic i5" x="161" y="66" width="48" height="48"/>
+  <text class="t-sm" x="222" y="92">Coordinator</text>
+  <path class="ln5 arr5" d="M185 118 L77 186"/>
+  <path class="ln5 arr5" d="M185 118 L149 186"/>
+  <path class="ln5 arr5" d="M185 118 L221 186"/>
+  <path class="ln5 arr5" d="M185 118 L293 186"/>
+  <use href="#ic-server" class="ic i7" x="57" y="190" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="129" y="190" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="201" y="190" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="273" y="190" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="185" y="274">Needs a list of every node</text>
+  <text class="mid t-sm t-mute" x="185" y="294">If it fails, the spread stops</text>
+  <rect class="b0" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="mid t-b" x="535" y="50">Gossip: each node tells peers</text>
+  <text class="mid t-sm" x="450" y="88">holds the update</text>
+  <use href="#ic-server" class="ic i3" x="430" y="100" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="600" y="100" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="430" y="200" width="40" height="40"/>
+  <use href="#ic-server" class="ic i7" x="600" y="200" width="40" height="40"/>
+  <path class="ln arr" d="M472 120 H596"/>
+  <path class="ln arr" d="M450 142 V196"/>
+  <path class="ln arr" d="M472 220 H596"/>
+  <path class="ln arr" d="M620 142 V196"/>
+  <text class="mid t-sm t-mute" x="535" y="274">No coordinator, no global list</text>
+  <text class="mid t-sm t-mute" x="535" y="294">Each node picks random peers</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Coordinator versus gossip.</b> On the left, one coordinator must know every node. On the right, each node tells a few random peers, so no boss or global list is needed.</figcaption>
+<div class="legend"><span><i class="l5"></i>Coordinator sends to every node</span><span><i class="l3"></i>Node holding the update</span><span><i class="l7"></i>Other node</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a node change state?</h3>
+<p>Every node moves through three states. A node that has not received the update is <b>susceptible</b>. A node that holds the update and passes it on is <b>infective</b>.</p>
+<p>A node that has stopped passing the update on is <b>removed</b>. All nodes start as susceptible. The figure and steps below show how one update moves through the cluster.</p>
+
+<figure class="diagram" id="dg-gossip-states">
+<svg class="dg" viewBox="0 0 720 170" role="img" aria-label="Three server icons show the three states. Susceptible: has not got the update. Infective: passes the update on. Removed: no longer passes it on.">
+  <rect class="b7" x="30" y="30" width="170" height="120" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="91" y="40" width="48" height="48"/>
+  <text class="mid t-b" x="115" y="112">Susceptible</text>
+  <text class="mid t-sm t-mute" x="115" y="132">has not got the update</text>
+  <rect class="b3" x="275" y="30" width="170" height="120" rx="12"/>
+  <use href="#ic-server" class="ic i3" x="336" y="40" width="48" height="48"/>
+  <use href="#ic-message" class="ic i3" x="413" y="38" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="112">Infective</text>
+  <text class="mid t-sm t-mute" x="360" y="132">passes the update on</text>
+  <rect class="b2" x="520" y="30" width="170" height="120" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="581" y="40" width="48" height="48"/>
+  <use href="#ic-check" class="ic i2" x="658" y="38" width="26" height="26"/>
+  <text class="mid t-b" x="605" y="112">Removed</text>
+  <text class="mid t-sm t-mute" x="605" y="132">no longer passes it on</text>
+  <path class="ln arr" d="M204 102 H271"/>
+  <text class="mid t-sm" x="237" y="80">update</text><text class="mid t-sm" x="237" y="95">arrives</text>
+  <path class="ln arr" d="M449 102 H516"/>
+  <text class="mid t-sm" x="482" y="80">certain</text><text class="mid t-sm" x="482" y="95">it spread</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three states of a node.</b> Every node starts as susceptible. It becomes infective when the update arrives, and removed once it is certain the update has spread.</figcaption>
+<div class="legend"><span><i class="l7"></i>Susceptible</span><span><i class="l3"></i>Infective</span><span><i class="l2"></i>Removed</span></div>
+</figure>
+
+<ol class="steps">
+<li>A node that receives the update becomes infective.</li>
+<li>The infective node picks random peers and passes the update on to them.</li>
+<li>Each new peer that receives the update becomes infective too.</li>
+<li>When the node is certain the update has spread, it becomes removed and stops.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does this look like in practice?</h3>
+<div class="example illustrative" data-title="Three nodes move through the states (illustrative)"><p>Node A gets the update and becomes infective. It sends the update to node B, which becomes infective too. Node D is still susceptible.</p>
+<p>When A is sure that the update has spread, A becomes removed and stops passing it on.</p></div>
+
+<h3 class="q">Why is gossip robust?</h3>
+<p>Gossip protocols are very robust. They reach high reliability even though failures are normal in distributed systems.</p>
+<p>Messages are relayed in a random way. If one link fails, a message can still arrive by another path. So the system adapts to failures.</p>
+<div class="example illustrative" data-title="A broken link does not stop the update (illustrative)"><p>The link from node A to node B is down. A cannot send the update to B directly.</p>
+<p>A sends the update to C instead. C passes it on to B, so B still gets the update.</p></div>
+
+<h3 class="q">When is gossip a good fit?</h3>
+<p>Gossip works well in homogeneous systems, where all nodes are alike. It also works in decentralized systems, which have no central controller. Nodes may have no fixed membership list or fixed network layout.</p>
+<p>Gossip does not need nodes to wait for each other. So it suits systems where nodes often join and leave. It also suits mesh networks, where each node links to many neighbors.</p>
+<p>Many modern systems use gossip for failure detection (spotting failed nodes) and for membership information (the list of nodes in the cluster).</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of gossip?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Robust: updates still arrive when some links fail.</li>
+<li>No coordinator and no global list of recipients are needed.</li>
+<li>Scales well: a message can reach all nodes in log N rounds, where N is the number of nodes.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Repeated messages add extra work, which is called redundancy.</li>
+<li>Delivery is not certain, because it works on chance.</li>
+<li>The cluster settles (converges) only after some time, not at once.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to gossip?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Broadcast</td><td>One process sends the message to all others. The sender must know every node.</td><td>The cluster is small, and the sender knows every node.</td></tr>
+<tr><td>Anti-entropy</td><td>Nodes compare their data and repair what differs. Comparing large datasets is costly.</td><td>You need to repair missed updates, and some delay is acceptable.</td></tr>
+<tr class="this"><td>Gossip</td><td>Each node tells a few random peers. No coordinator is needed.</td><td>The cluster is large, changes often, and must work through failures.</td></tr>
+</tbody></table>
+<p>The book describes a relaxed form of broadcast. The coordinator delivers first, and then anti-entropy brings back any nodes that missed the update.</p>
+
+<div class="takeaways"><ul>
+<li>Gossip spreads an update through random exchanges, trading some redundancy for reliability.</li>
+<li>Nodes are susceptible, infective, or removed. Removed nodes stop passing the update on.</li>
+<li>Fanout is the number of random peers a process contacts per round.</li>
+<li>Latency depends on system size, so larger clusters need a larger fanout or accept higher latency.</li>
+<li>Nodes stop relaying using interest loss, either probabilistically or by counting duplicates.</li>
+<li>Gossip offers convergent consistency.</li>
+<li>An overlay network is a fixed topology. A spanning tree delivers messages in a fixed number of steps.</li>
+<li>Breaking one tree link can cut off a whole subtree of nodes.</li>
+<li>A Plumtree sends full messages along a tree and only message IDs on lazy links, repairing the tree after failures.</li>
+<li>A partial view holds a small subset of peers, refreshed by a peer sampling service.</li>
+<li>HyParView keeps a small active view for dissemination and a larger passive view for replacements.</li>
+</ul></div>
+
+<h2 id="gossip-mechanics">Gossip mechanics: fanout, latency, and stopping</h2>
+<div class="tldr"><p>Each round, a process picks a few random peers and shares its hot updates (news that is still spreading). Repeated deliveries cost extra messages. Nodes stop relaying once they lose interest.</p></div>
+
+<h3 class="q" data-step="what">What is fanout?</h3>
+<p>Processes periodically pick f peers at random. The value f is configurable, and it is called the <b>fanout</b>. Fanout is how many peers a node contacts in each round, where a round is one period of gossip.</p>
+<p>With fanout 2, each node contacts two random peers per round. It shares its hot updates, which are news that is still spreading.</p>
+
+<h3 class="q" data-step="why">Why do latency and redundancy matter?</h3>
+<p>Two measures show how well gossip performs. Latency is the time the system needs to reach convergence, which is when the gossip has stopped. Redundancy is the extra work caused by repeated deliveries.</p>
+<table>
+<tr><th>Term</th><th>What it measures</th></tr>
+<tr><td>Fanout (f)</td><td>How many random peers a process contacts in each round</td></tr>
+<tr><td>Redundancy</td><td>The overhead caused by repeated delivery of the same message</td></tr>
+<tr><td>Latency</td><td>The time until the system converges</td></tr>
+<tr><td>Interest loss</td><td>The rule that tells a node when to stop relaying</td></tr>
+</table>
+<p>Convergence is not the same as delivery. All peers can be notified for a short time, while the gossip keeps running.</p>
+
+<h3 class="q" data-step="problem">What happens as the cluster grows?</h3>
+<p>Fanout and latency depend on the size of the system. In a larger cluster, you must raise the fanout to keep latency stable. Otherwise, you must accept higher latency.</p>
+<p>Peers are picked at random, so some overlap is normal. The same update may arrive many times, and it may keep circulating for a while.</p>
+
+<h3 class="q" data-step="how">How does one gossip round work?</h3>
+<ol class="steps">
+<li>The process picks f random peers.</li>
+<li>It exchanges its hot updates with those peers.</li>
+<li>If it learns something new, it passes the news on.</li>
+<li>It counts the duplicates it receives. If the count is too high, it may stop relaying.</li>
+</ol>
+
+<figure class="diagram" id="dg-gossip-round">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Fanout 2. In round 1, node A tells B and C. In round 2, B and C both tell D, so D receives a duplicate copy.">
+  <text class="t-sm t-mute" x="20" y="24">fanout 2 (illustrative)</text>
+  <text class="mid t-sm t-b" x="230" y="50">round 1</text>
+  <text class="mid t-sm t-b" x="470" y="50">round 2</text>
+  <path class="ln arr" d="M168 130 L288 96"/>
+  <path class="ln arr" d="M168 174 L288 208"/>
+  <path class="ln arr" d="M388 96 L548 130"/>
+  <path class="ln5 dash arr5" d="M388 208 L548 174"/>
+  <text class="mid t-sm t-c5" x="470" y="214">duplicate copy</text>
+  <rect class="b3" x="72" y="110" width="96" height="84" rx="14"/>
+  <use href="#ic-server" class="ic i3" x="100" y="118" width="40" height="40"/>
+  <text class="mid t-b" x="120" y="180">A</text>
+  <rect class="b3" x="292" y="60" width="96" height="84" rx="14"/>
+  <use href="#ic-server" class="ic i3" x="320" y="68" width="40" height="40"/>
+  <text class="mid t-b" x="340" y="130">B</text>
+  <rect class="b3" x="292" y="170" width="96" height="84" rx="14"/>
+  <use href="#ic-server" class="ic i3" x="320" y="178" width="40" height="40"/>
+  <text class="mid t-b" x="340" y="240">C</text>
+  <rect class="b2" x="552" y="110" width="96" height="84" rx="14"/>
+  <use href="#ic-server" class="ic i2" x="580" y="118" width="40" height="40"/>
+  <text class="mid t-b" x="600" y="180">D</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Gossip with fanout 2.</b> A sends the update to two random peers. Because B and C pick random peers, D can receive the same update twice. The picture is illustrative.</figcaption>
+<div class="legend"><span><i class="l3"></i>Holds the update</span><span><i class="l2"></i>Received the update</span><span><i class="l5"></i>Duplicate delivery</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does fanout 2 look like?</h3>
+<div class="example illustrative" data-title="Fanout 2 and a duplicate (illustrative)"><p>Node A holds an update and has fanout 2. In round 1, A picks B and C, and tells both.</p>
+<p>In round 2, B picks D, and C also picks D. D receives the same update twice. That repeat is the redundancy.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of gossip rounds?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each round spreads the update quickly, with no coordinator.</li>
+<li>Random peers keep the spread robust when links fail.</li>
+<li>Counting duplicates can lower latency and reduce redundancy.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Repeated deliveries add extra messages.</li>
+<li>A larger cluster needs a higher fanout, or accepts slower spread.</li>
+<li>The stopping rule must match the cluster size and the fanout.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives for stopping a gossip?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Threshold on duplicates</td><td>The node counts the duplicates it receives. It stops when the count is too high.</td><td>You want to cut redundancy and latency together.</td></tr>
+<tr><td>Probabilistic stop</td><td>On every step, the node computes a chance of stopping.</td><td>You know the cluster size and the fanout well enough to set the chance.</td></tr>
+</tbody></table>
+<p>Both rules must take the cluster size and the fanout into account. Counting duplicates can improve latency and reduce redundancy.</p>
+
+<h2 id="overlay-networks">Overlay networks and spanning trees</h2>
+<div class="tldr"><p>Random gossip is robust but wasteful. An overlay network is a fixed topology built on top of the cluster, such as a spanning tree. It delivers messages in a fixed number of steps.</p></div>
+
+<h3 class="q" data-step="what">What is an overlay network?</h3>
+<p id="c-overlay-network" data-def="An overlay network is a temporary fixed topology built on top of a gossip system. Nodes choose their contact points by proximity, usually measured by latency.">An overlay network is a temporary fixed topology (a fixed shape of links) built on top of a gossip system. It is a middle ground between random gossip and a rigid structure.</p>
+<p>Nodes can look at some of their peers and pick the best contact points. The best contacts are usually the closest ones, measured by latency (the delay in messages).</p>
+<div class="example illustrative" data-title="Choosing close contacts (illustrative)"><p>A node in one data center can pick its contacts from nodes in the same data center. Those links have low latency.</p>
+<p>It avoids distant nodes, because they would add delay to every message.</p></div>
+
+<h3 class="q" data-step="why">Why not use gossip for everything?</h3>
+<p>Gossip is usually applied to a narrow set of problems. Non-epidemic approaches (methods that do not spread like a disease) can send a message with certainty. They also need less redundancy, and they can be more optimal.</p>
+<p>Gossip is still praised for scaling well. Its reliability costs some duplicate deliveries, though.</p>
+
+<h3 class="q" data-step="problem">What is the cost of random peer choice?</h3>
+<p>Random choice greatly improves robustness. If there is a <a data-ref="network-partition">network partition</a> (a break that splits the network), messages still arrive when links connect the two sides indirectly.</p>
+<p>The downside is that random choice is not message-optimal. To stay robust, the system must keep redundant connections and send repeated messages.</p>
+
+<h3 class="q" data-step="solution">How do we get efficiency and recovery together?</h3>
+<p>We can mix both approaches. When the system is stable, use the fixed topology and tree-based broadcast. When it is not, fall back to gossip for failover (switching to a backup path) and recovery.</p>
+
+<figure class="diagram" id="dg-mix-approaches">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Left, stable: a tree of servers carries messages. Right, failure: one server has crashed, and gossip sends messages around it.">
+  <rect class="b2" x="20" y="20" width="280" height="296" rx="12"/>
+  <text class="mid t-b" x="160" y="50">Stable: tree</text>
+  <path class="ln2 thick" d="M146 127 L114 169"/>
+  <path class="ln2 thick" d="M174 127 L206 169"/>
+  <path class="ln2 thick" d="M90 205 L73 237"/>
+  <path class="ln2 thick" d="M110 206 L124 236"/>
+  <path class="ln2 thick" d="M220 208 V234"/>
+  <use href="#ic-server" class="ic i2" x="142" y="92" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="82" y="168" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="202" y="168" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="44" y="238" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="116" y="238" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="202" y="238" width="36" height="36"/>
+  <text class="mid t-sm" x="160" y="298">few messages, fixed steps</text>
+  <path class="ln5 arr5 thick" d="M306 170 H414"/>
+  <text class="mid t-sm t-c5" x="360" y="146">failure or</text>
+  <text class="mid t-sm t-c5" x="360" y="162">partition</text>
+  <rect class="b3" x="420" y="20" width="280" height="296" rx="12"/>
+  <text class="mid t-b" x="560" y="50">Failure: gossip</text>
+  <use href="#ic-crash" class="ic i5" x="542" y="102" width="36" height="36"/>
+  <text class="mid t-sm t-c5" x="560" y="96">crashed</text>
+  <use href="#ic-server" class="ic i3" x="452" y="212" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="542" y="212" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="632" y="212" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="452" y="102" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="632" y="102" width="36" height="36"/>
+  <path class="ln3 arr3" d="M470 142 V208"/>
+  <path class="ln3 arr3" d="M488 230 H538"/>
+  <path class="ln3 arr3" d="M578 230 H628"/>
+  <path class="ln3 arr3" d="M650 208 V142"/>
+  <text class="mid t-sm" x="560" y="298">gossip finds a path around it</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two modes.</b> The tree carries messages while the system is stable. Gossip takes over when a failure breaks the tree.</figcaption>
+<div class="legend"><span><i class="l2"></i>Tree link</span><span><i class="l3"></i>Gossip link</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a spanning tree deliver a message?</h3>
+<p>A spanning tree is a set of links that connects every node without loops. Its links have no direction, and each link appears only once.</p>
+<p>Once the tree exists, a message reaches every node in a fixed number of steps. Each node passes the message on along its tree links. Cutting one link can cut off a subtree, which is a branch and every node below it.</p>
+
+<figure class="book-fig" id="fig-12-4" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-4.png" alt="Two grids of dots, each 5 by 5. Left: dark lines join all the dots into a tree with no loops, and light grey lines show other possible links. Right: one dark link is crossed out, and the six dots in the upper right are grey." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-4</span><b>A spanning tree, and one broken link.</b> The left grid shows dark lines that connect every dot with no loops. In the right grid, one link is crossed out, and the upper-right dots lose their tree connection.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left grid (a): the dark lines form the tree. Every dot is reachable through the tree.</li>
+<li>The light grey lines are other links that exist, but the tree does not use them.</li>
+<li>Right grid (b): a cross marks one dark link that has broken.</li>
+<li>The six grey dots in the upper right can no longer reach the rest of the tree.</li>
+<li>One broken link can cut off a whole group of nodes, not just one node.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Note"><p>This example is only used for illustration. Nodes in a network are generally not arranged in a grid.</p></div>
+
+<h3 class="q" data-step="example">What does a broken tree link look like?</h3>
+<div class="example illustrative" data-title="A tree with one broken link (illustrative)"><p>Suppose node A links to node B, and B links to nodes C and D. Messages from A reach B, then C and D, along the tree.</p>
+<p>If the link from B to C breaks, C gets nothing through the tree. C is still running, but the tree no longer reaches it.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a spanning tree?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Messages reach every node in a fixed number of steps.</li>
+<li>Fewer duplicate messages than random gossip.</li>
+<li>Delivery is certain, not left to chance.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>One broken link can cut off a whole subtree (see book figure 12-4).</li>
+<li>The tree can form islands, which are groups of peers that prefer each other.</li>
+<li>A tree alone does not recover quickly, so the book adds gossip as a fallback.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a spanning tree?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Random gossip</td><td>Random peers spread every message. Very robust, but many repeated messages.</td><td>Failures are frequent, and extra messages are acceptable.</td></tr>
+<tr><td>Spanning tree only</td><td>Fixed steps and few messages. A broken link cuts off part of the network.</td><td>The network is stable, and failures are rare.</td></tr>
+<tr class="this"><td>Tree with gossip fallback</td><td>Uses the tree when stable. Switches to gossip when failures occur.</td><td>You want few messages and fast recovery together.</td></tr>
+</tbody></table>
+<p>The book suggests mixing both. Use the tree for normal traffic, and gossip when links break.</p>
+
+<h2 id="hybrid-gossip">Hybrid gossip: Plumtree</h2>
+<div class="tldr"><p>A Plumtree combines epidemic gossip with tree-based broadcast. Full messages travel along a tree. Only message IDs travel on lazy links (links that carry just IDs), and these links also repair the tree after failures.</p></div>
+
+<h3 class="q" data-step="what">What is a Plumtree?</h3>
+<p id="c-hybrid-gossip" data-def="Hybrid gossip combines eager tree-based push with lazy gossip. Full messages travel along a spanning tree, while only message IDs travel on lazy links that help repair the tree.">A Plumtree is a push and lazy-push multicast tree. Multicast means sending one message to a group of nodes. It mixes two methods, epidemic gossip (spreading like a disease) and tree-based broadcast.</p>
+<p>A Plumtree builds a spanning tree overlay (a tree of links on top of the network). It sends messages along that tree with the smallest overhead (extra work).</p>
+<div class="example illustrative" data-title="One message, two kinds of push (illustrative)"><p>Node B has a new message with the ID "msg-42". It sends the full message to node A (eager push), and only the ID "msg-42" to node C (lazy push).</p>
+<p>Node C has never seen "msg-42", so it asks B for the message. B sends the full message, and C now has it.</p></div>
+
+<h3 class="q" data-step="why">Why combine gossip with a tree?</h3>
+<p>Gossip is robust, but it sends many repeated messages. A tree sends few messages, but a broken link can cut it off. A Plumtree tries to keep the benefits of both.</p>
+
+<h3 class="q" data-step="problem">What happens when a link fails?</h3>
+<p>Any node or link can fail at any time. When part of the tree becomes unreachable, messages cannot travel through it.</p>
+<p>The nodes behind the break would then miss the message.</p>
+
+<h3 class="q" data-step="solution">How do lazy links repair the tree?</h3>
+<p>The lazy gossip network tells peers which messages a node has seen. Peers use this information to build and repair the tree.</p>
+<p>When there is a failure, the protocol falls back to gossip through lazy-push steps. It broadcasts the message and repairs the overlay. This keeps reliability high and heals the tree quickly.</p>
+
+<h3 class="q" data-step="how">How does a node send a message?</h3>
+<p>Under normal conditions, a node sends the full message to a small subset of peers. This is called <b>eager push</b>. The peers come from a peer sampling service, which gives each node a short list of peers.</p>
+<p>The node sends only the message ID to the other nodes. This is called <b>lazy push</b>. An ID is a short name for a message.</p>
+<ol class="steps">
+<li>Send the full message to a few peers (eager push).</li>
+<li>Send only the message ID to the other peers (lazy push).</li>
+<li>If a node gets an ID it has never seen, it asks a peer for the full message.</li>
+</ol>
+
+<figure class="book-fig" id="fig-12-5" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-5.png" alt="Six round nodes. Five solid dark lines join them into a tree with no loops. Grey dotted lines link other pairs of nodes." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-5</span><b>Eager and lazy links.</b> Solid lines form the broadcast tree, and full messages travel on them. Grey dotted lines are lazy links that carry only message IDs.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the six round nodes. The five solid lines join them into a tree with no loops.</li>
+<li>Follow the solid lines. Full messages travel along them (eager push).</li>
+<li>The grey dotted lines are extra links, such as the long arc from the top-left node to the right-hand node.</li>
+<li>Dotted links carry only message IDs. A node that sees an unknown ID can ask for the message.</li>
+<li>If a solid line breaks, the dotted links help repair the tree.</li>
+</ol></div></figure>
+
+<figure class="diagram seq" id="dg-seq-eager-lazy" data-seq-why="The order matters: the ID comes first, and the full message is sent only when a node asks for it.">
+<svg class="dg" viewBox="0 0 720 306" role="img" aria-label="Sequence: node B has a new message. It sends the full message to node A, and only the message ID to node C. When C sees an ID it has never seen, it queries B, which returns the full message.">
+  <rect class="b2" x="60" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="70" y="29" width="26" height="26"/><text class="t-b" x="104" y="47">Node A</text>
+  <rect class="b2" x="290" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="300" y="29" width="26" height="26"/><text class="t-b" x="334" y="47">Node B</text>
+  <rect class="b2" x="520" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="530" y="29" width="26" height="26"/><text class="t-b" x="564" y="47">Node C</text>
+  <path class="life" d="M130 64 V 292"/><path class="life" d="M360 64 V 292"/><path class="life" d="M590 64 V 292"/>
+  <rect class="b4" x="280" y="88" width="160" height="32" rx="8"/><text class="mid t-sm" x="360" y="108">B has a new message</text>
+  <path class="ln1 arr1" d="M358 150 H 132"/><text class="mid t-sm" x="245" y="142">full message (eager)</text>
+  <path class="ln3 dash arr3" d="M362 186 H 588"/><text class="mid t-sm" x="475" y="178">message ID only (lazy)</text>
+  <path class="ln4 arr4" d="M588 232 H 362"/><text class="mid t-sm" x="475" y="224">query for the message</text>
+  <path class="ln1 arr1" d="M362 268 H 588"/><text class="mid t-sm" x="475" y="260">full message</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">3</text>
+  <circle class="step" cx="34" cy="232" r="11"/><text class="step-t" x="34" y="236">4</text>
+  <circle class="step" cx="34" cy="268" r="11"/><text class="step-t" x="34" y="272">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Eager and lazy push.</b> Time flows down. B sends the full message to A, and only the message ID to C. When C sees an ID it has never seen, it asks B, which returns the full message.</figcaption>
+<div class="legend"><span><i class="l1"></i>Full message</span><span><i class="l3"></i>Message ID only</span><span><i class="l4"></i>Query</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What happens when a tree link breaks?</h3>
+<div class="example illustrative" data-title="A lazy ID repairs the tree (illustrative)"><p>The tree link from B to C breaks. Later, C receives the ID "msg-43" from node A over a lazy link.</p>
+<p>C has never seen "msg-43", so it asks A for the full message. A answers first, so the link from A to C can become a tree link.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a Plumtree?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Full messages travel only on the tree, so fewer messages are sent.</li>
+<li>Lazy links repair the tree after failures, so delivery stays reliable.</li>
+<li>Under constant load, lazy push tends to build a tree that also minimizes delay (latency).</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A node that receives only an ID must ask for the message. This adds a round trip (a request and a reply).</li>
+<li>The protocol has two kinds of links, so it has more parts to build and run.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a Plumtree?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Plain gossip</td><td>Random peers spread every message. Robust, but many repeated messages.</td><td>Failures are common, and extra copies are acceptable.</td></tr>
+<tr><td>Plain tree broadcast</td><td>Full messages travel along a fixed tree. Few messages, but a broken link stops delivery below it.</td><td>The network is stable and rarely fails.</td></tr>
+<tr class="this"><td>Plumtree</td><td>Full messages go on the tree. IDs on lazy links repair it after failures.</td><td>You want few messages and reliable repair.</td></tr>
+</tbody></table>
+<p>Use a Plumtree when you want the low overhead of a tree and the repair power of gossip.</p>
+
+<h2 id="partial-views">Partial views and peer sampling</h2>
+<div class="tldr"><p>Keeping every peer in a list is costly when nodes join and leave often. A peer sampling service keeps a small partial view (a short list of known peers). Gossip refreshes that view and uses it to pick peers.</p></div>
+
+<h3 class="q" data-step="what">What is a partial view?</h3>
+<p id="c-partial-view" data-def="A partial view is a small subset of the cluster that a node knows about. A peer sampling service keeps it up to date using gossip.">A partial view is a short list of peers that a node knows about. It covers only a small part of the cluster.</p>
+<p>A peer sampling service keeps this list up to date. It refreshes the list with gossip from time to time.</p>
+<div class="example illustrative" data-title="A partial view of a large cluster (illustrative)"><p>Imagine a cluster of 10,000 nodes. Node P1 does not store all 10,000 addresses.</p>
+<p>It keeps a partial view of a few peers, and gossip keeps that view fresh.</p></div>
+
+<h3 class="q" data-step="why">Why not keep a full view of the cluster?</h3>
+<p>A full view is a list of every node in the cluster. Broadcasting to all known peers, and keeping that list, can become expensive and impractical.</p>
+<p>This is especially true when churn is high. Churn is how often nodes join and leave the cluster. Keeping a full list correct takes constant work.</p>
+
+<h3 class="q" data-step="solution">How does HyParView keep its views?</h3>
+<p>The Hybrid Partial View (HyParView) protocol keeps two lists. It keeps a small active view and a larger passive view.</p>
+<ul class="points">
+<li><b>Active view.</b> Its nodes form an overlay that is used to spread messages.</li>
+<li><b>Passive view.</b> A reserve list of nodes that can replace failed nodes in the active view.</li>
+</ul>
+<p>Nodes periodically shuffle (swap parts of their lists) with their peers. They add the members they receive to their passive views, and drop the oldest entries to keep the list size capped.</p>
+
+<h3 class="q" data-step="how">What happens when an active peer fails?</h3>
+<p>Suppose P1 suspects (thinks) that P2, one of its active peers, has failed. P1 then does the following.</p>
+<ol class="steps">
+<li>P1 removes P2 from its active view.</li>
+<li>P1 tries to connect to a replacement, P3, from its passive view.</li>
+<li>If that connection fails, P3 is removed from P1's passive view.</li>
+<li>P3 may decline if its own active view is full. If P1's active view is empty, P3 swaps one of its peers for P1.</li>
+</ol>
+<p>This helps new or recovering nodes join quickly, at the cost of dropping some connections.</p>
+
+<figure class="diagram" id="dg-partial-view">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Two rows. Before: P1 has active peers P2 and P4, and passive peers P3, P5 and P6. After: P2 is dropped, P3 moves into the active view, and the passive view holds P5 and P6.">
+  <rect class="b0" x="20" y="20" width="680" height="170" rx="12"/>
+  <text class="t-b" x="40" y="48">Before</text>
+  <use href="#ic-server" class="ic i4" x="54" y="92" width="48" height="48"/>
+  <text class="mid t-b" x="78" y="164">P1</text>
+  <rect class="b4" x="150" y="62" width="270" height="110" rx="10"/>
+  <text class="mid t-sm t-b" x="285" y="82">Active view</text>
+  <use href="#ic-crash" class="ic i5" x="200" y="94" width="40" height="40"/>
+  <text class="mid t-sm t-c5" x="220" y="152">P2 (failed)</text>
+  <use href="#ic-server" class="ic i2" x="310" y="94" width="40" height="40"/>
+  <text class="mid t-sm" x="330" y="152">P4</text>
+  <rect class="b7" x="450" y="62" width="250" height="110" rx="10"/>
+  <text class="mid t-sm t-b" x="575" y="82">Passive view</text>
+  <use href="#ic-server" class="ic i7" x="482" y="94" width="36" height="36"/>
+  <text class="mid t-sm" x="500" y="152">P3</text>
+  <use href="#ic-server" class="ic i7" x="557" y="94" width="36" height="36"/>
+  <text class="mid t-sm" x="575" y="152">P5</text>
+  <use href="#ic-server" class="ic i7" x="632" y="94" width="36" height="36"/>
+  <text class="mid t-sm" x="650" y="152">P6</text>
+  <path class="ln arr" d="M360 196 V232"/>
+  <text class="t-sm" x="376" y="218">P2 fails, so P3 moves in</text>
+  <rect class="b0" x="20" y="240" width="680" height="170" rx="12"/>
+  <text class="t-b" x="40" y="268">After</text>
+  <use href="#ic-server" class="ic i4" x="54" y="312" width="48" height="48"/>
+  <text class="mid t-b" x="78" y="384">P1</text>
+  <rect class="b4" x="150" y="282" width="270" height="110" rx="10"/>
+  <text class="mid t-sm t-b" x="285" y="302">Active view</text>
+  <use href="#ic-server" class="ic i2" x="200" y="314" width="40" height="40"/>
+  <use href="#ic-check" class="ic i2" x="230" y="308" width="20" height="20"/>
+  <text class="mid t-sm" x="220" y="372">P3 (new)</text>
+  <use href="#ic-server" class="ic i2" x="310" y="314" width="40" height="40"/>
+  <text class="mid t-sm" x="330" y="372">P4</text>
+  <rect class="b7" x="450" y="282" width="250" height="110" rx="10"/>
+  <text class="mid t-sm t-b" x="575" y="302">Passive view</text>
+  <use href="#ic-server" class="ic i7" x="512" y="314" width="36" height="36"/>
+  <text class="mid t-sm" x="530" y="372">P5</text>
+  <use href="#ic-server" class="ic i7" x="602" y="314" width="36" height="36"/>
+  <text class="mid t-sm" x="620" y="372">P6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replacing a failed active peer.</b> Before: P1 suspects P2 has failed. After: P2 is dropped from the active view, and P3 moves in from the passive view.</figcaption>
+<div class="legend"><span><i class="l4"></i>Active view</span><span><i class="l7"></i>Passive view (reserve)</span><span><i class="l5"></i>Suspected failed</span><span><i class="l2"></i>New active peer</span></div>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-view-replace" data-seq-why="The order matters: P3 may accept or decline, and only an accepted peer joins the active view.">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Sequence: node P1 suspects that P2 has failed and drops it from its active view. It tries P3 from its passive view. P3 accepts, or declines if its active view is full. If accepted, P3 joins the active view.">
+  <rect class="b2" x="130" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="140" y="29" width="26" height="26"/><text class="t-b" x="174" y="47">Node P1</text>
+  <rect class="b2" x="450" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="460" y="29" width="26" height="26"/><text class="t-b" x="494" y="47">Node P3</text>
+  <path class="life" d="M200 64 V 284"/><path class="life" d="M520 64 V 284"/>
+  <rect class="b5" x="60" y="86" width="170" height="32" rx="8"/><text class="mid t-sm" x="145" y="106">P2 is suspected failed</text>
+  <rect class="b4" x="60" y="126" width="170" height="32" rx="8"/><text class="mid t-sm" x="145" y="146">drop P2 from active view</text>
+  <path class="ln1 arr1" d="M202 190 H 518"/><text class="mid t-sm" x="360" y="182">try P3 from the passive view</text>
+  <path class="ln2 arr2" d="M518 226 H 202"/><text class="mid t-sm" x="360" y="218">accept, or decline if full</text>
+  <rect class="b2" x="210" y="244" width="300" height="32" rx="8"/><text class="mid t-sm" x="360" y="264">if accepted, P3 joins the active view</text>
+  <circle class="step" cx="34" cy="102" r="11"/><text class="step-t" x="34" y="106">1</text>
+  <circle class="step" cx="34" cy="142" r="11"/><text class="step-t" x="34" y="146">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="226" r="11"/><text class="step-t" x="34" y="230">4</text>
+  <circle class="step" cx="34" cy="260" r="11"/><text class="step-t" x="34" y="264">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Replacing a failed active peer.</b> Time flows down. P1 suspects that P2 has failed and drops it from its active view. It then tries P3 from its passive view. P3 may decline if its active view is full.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of partial views?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each node stores only a few addresses, not the whole cluster.</li>
+<li>Only the active view is used to spread messages, so fewer messages are sent.</li>
+<li>The passive view acts as a backup, so reliability stays high.</li>
+<li>HyParView settles quickly after the topology changes, which is the book's measure of quality.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A passive view can hold out-of-date addresses until a connection attempt fails.</li>
+<li>Partial views overlap, which adds some redundancy (extra work).</li>
+<li>A new or recovering node can cause some existing connections to be dropped.</li>
+</ul></div></div>
+
+<h3 class="q">How do HyParView and Plumtree work together?</h3>
+<p>HyParView and Plumtree both use a hybrid gossip approach. They send messages to a small subset of peers. They fall back to a wider network of peers when there are failures or network partitions.</p>
+<p>Neither system relies on a global view that includes all the peers. Keeping an up-to-date member list on every node has a cost. Partial views let nodes communicate with only a small subset of their neighbors.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a partial view?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Full member list</td><td>Every node keeps a list of all nodes. Complete, but costly to keep current.</td><td>The cluster is small, and keeping the full list is cheap.</td></tr>
+<tr class="this"><td>Partial view (HyParView)</td><td>Each node keeps a small active view and a passive reserve.</td><td>The cluster is large, and nodes join and leave often.</td></tr>
+</tbody></table>
+<p>Partial views cost less to maintain. A full member list is simpler, but it costs more when membership changes often.</p>
+
+<div class="takeaways"><ul>
+<li>Gossip spreads an update through random exchanges, trading some redundancy for reliability.</li>
+<li>Nodes are susceptible, infective, or removed. Removed nodes stop passing the update on.</li>
+<li>Fanout is the number of random peers a process contacts per round.</li>
+<li>Latency depends on system size, so larger clusters need a larger fanout or accept higher latency.</li>
+<li>Nodes stop relaying using interest loss, either probabilistically or by counting duplicates.</li>
+<li>Gossip offers convergent consistency.</li>
+<li>An overlay network is a fixed topology. A spanning tree delivers messages in a fixed number of steps.</li>
+<li>Breaking one tree link can cut off a whole subtree of nodes.</li>
+<li>A Plumtree sends full messages along a tree and only message IDs on lazy links, repairing the tree after failures.</li>
+<li>A partial view holds a small subset of peers, refreshed by a peer sampling service.</li>
+<li>HyParView keeps a small active view for dissemination and a larger passive view for replacements.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="gossip">Gossip dissemination</a> · <a data-ref="overlay-network">Overlay network</a> · <a data-ref="hybrid-gossip">Hybrid gossip</a> · <a data-ref="partial-view">Partial view</a> · <a data-ref="anti-entropy">Anti-entropy</a></p></div>

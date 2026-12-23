@@ -1,0 +1,1008 @@
+<h1>Memory Bottlenecks</h1>
+<p class="lead"><a data-ref="finetuning">Finetuning</a> needs much more memory than inference, which means running a model to answer requests. A model’s parameters, also called weights, are the numbers it learns during training. This page explains why, and it gives simple formulas to estimate memory.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does training need more memory than inference?</li>
+<li>What are trainable parameters, gradients, and optimizer states?</li>
+<li>How do you estimate the memory for inference and for training?</li>
+<li>How do FP32, FP16, BF16, and INT8 differ?</li>
+<li>What is quantization, and when should you use it?</li>
+</ul></div>
+
+<h2 id="memory-bottleneck-intro">Why memory is the first challenge</h2>
+<div class="tldr"><p>Finetuning means training an existing model more, so it learns a specific task. Memory is the number one challenge of finetuning. So many methods try to shrink their memory footprint, which is the amount of memory they need.</p></div>
+<p>Try the simpler options first. If you still decide to finetune after you weigh the pros and cons, memory is your first challenge.</p>
+
+<h3 class="q" data-step="what">What is finetuning, and what does it change?</h3>
+<p>Finetuning means training an existing model more, so it learns one specific task. It changes the model’s weights, which are the numbers the model learns during training.</p>
+<figure class="diagram arch" id="dg-arch-where-fixes">
+<svg class="dg" viewBox="0 0 720 460" role="img" aria-label="Architecture: finetuning happens during model development and creates new model weights. Retrieval is an optional part of every request. Finetuning leaves the inference pipeline unchanged.">
+  <rect class="zone" x="20" y="20" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">MODEL DEVELOPMENT</text>
+  <rect class="b0" x="40" y="60" width="136" height="90" rx="10"/>
+  <use href="#ic-dataset" class="ic i1" x="91" y="68" width="34" height="34"/>
+  <text class="mid t-b" x="108" y="122">Training data</text>
+  <text class="mid t-sm t-mute" x="108" y="140">curated examples</text>
+  <rect class="b4" x="208" y="60" width="136" height="90" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="259" y="68" width="34" height="34"/>
+  <text class="mid t-b" x="276" y="122">Finetuning</text>
+  <text class="mid t-sm t-mute" x="276" y="140">updates weights</text>
+  <rect class="b2" x="376" y="60" width="136" height="90" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="427" y="68" width="34" height="34"/>
+  <text class="mid t-b" x="444" y="122">Finetuned</text>
+  <text class="mid t-sm t-mute" x="444" y="140">new model weights</text>
+  <path class="ln arr" d="M176 105 H208"/>
+  <path class="ln arr" d="M344 105 H376"/>
+  <path class="ln4 dash arr4" d="M444 150 V236"/>
+  <text class="t-sm" x="456" y="190">load into model</text>
+
+  <rect class="zone" x="20" y="200" width="680" height="240" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="222">INFERENCE (EVERY REQUEST)</text>
+  <rect class="b1" x="40" y="240" width="136" height="90" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="91" y="248" width="34" height="34"/>
+  <text class="mid t-b" x="108" y="302">User query</text>
+  <text class="mid t-sm t-mute" x="108" y="320">one request</text>
+  <rect class="b2 dash" x="208" y="240" width="136" height="90" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="259" y="248" width="34" height="34"/>
+  <text class="mid t-b" x="276" y="302">Retriever</text>
+  <text class="mid t-sm t-mute" x="276" y="320">optional step</text>
+  <rect class="b1" x="376" y="240" width="136" height="90" rx="10"/>
+  <use href="#ic-llm" class="ic i1" x="427" y="248" width="34" height="34"/>
+  <text class="mid t-b" x="444" y="302">Model</text>
+  <text class="mid t-sm t-mute" x="444" y="320">base or finetuned</text>
+  <rect class="b0" x="544" y="240" width="136" height="90" rx="10"/>
+  <use href="#ic-chat" class="ic i7" x="595" y="248" width="34" height="34"/>
+  <text class="mid t-b" x="612" y="302">Answer</text>
+  <text class="mid t-sm t-mute" x="612" y="320">sent to the user</text>
+  <path class="ln arr" d="M176 285 H208"/>
+  <path class="ln arr" d="M344 285 H376"/>
+  <path class="ln arr" d="M512 285 H544"/>
+  <rect class="b2" x="208" y="356" width="136" height="80" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="259" y="362" width="34" height="34"/>
+  <text class="mid t-b" x="276" y="414">Documents</text>
+  <text class="mid t-sm t-mute" x="276" y="430">knowledge base</text>
+  <path class="ln arr" d="M276 356 V332"/>
+  <text class="t-sm" x="288" y="346">search</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where each fix lives.</b> Finetuning changes the model during development. Retrieval adds an optional step to each request. Finetuning leaves the inference steps unchanged.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request path</span><span><i class="l2"></i>Stored data or weights</span><span><i class="l4"></i>Finetuning step</span><span>Dashed box = optional step</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is memory the main obstacle?</h3>
+<p>Finetuning uses a lot of memory, so many techniques try to reduce it. A bottleneck is the one limit that slows the whole system down. Here, memory is that limit.</p>
+<p>Knowing what causes this memory bottleneck explains how those techniques work. It also helps you choose the finetuning method that fits you best.</p>
+<p>This page gives formulas for back-of-the-napkin estimates. These are rough calculations you can do by hand. The estimates show what hardware you need to serve a model (run it for users) or finetune it.</p>
+
+<h3 class="q" data-step="how">How do you choose between the options?</h3>
+<p>Evaluation means checking how good the model’s answers are. It should happen at every step, not only at the beginning. Try these steps in order.</p>
+<ol class="steps">
+<li><b>Try prompting alone.</b> A prompt is the instruction you give the model. Follow the prompt engineering best practices from <a href="chapter-05.html">Chapter 5</a>. Give each prompt change its own version number.</li>
+<li><b>Add more examples to the prompt.</b> Examples show the model the answer style you want. Depending on the use case, you may need between 1 and 50 examples.</li>
+<li><b>If the model often lacks information, connect it to data sources.</b> This is <a data-ref="rag">RAG</a> (retrieval-augmented generation). The system first finds useful documents, then gives them to the model. Start with term-based search, which matches the words in a question to documents. Even simple retrieval should lead to some improvement when it adds relevant, accurate knowledge.</li>
+<li><b>Check the model’s failure modes, then choose a next step.</b> A failure mode is a kind of mistake the model often makes. Use the two options below.</li>
+<li><b>Combine RAG and finetuning</b> for an even bigger performance boost.</li>
+</ol>
+
+<figure class="diagram" id="dg-ch07-3-escalation">
+<svg class="dg" viewBox="0 0 720 580" role="img" aria-label="A possible path. Try prompting, add examples, and add term-based retrieval. Then check the failure type. Information failures lead to embedding-based retrieval. Behavioral issues lead to finetuning. Finally, combine RAG and finetuning.">
+  <rect class="b1" x="20" y="52" width="200" height="96" rx="10"/>
+  <use href="#ic-prompt" class="ic i1" x="105" y="62" width="30" height="30"/>
+  <text class="mid t-b" x="120" y="110">Try prompting</text>
+  <text class="mid t-sm" x="120" y="130">versioned best practices</text>
+  <rect class="b1" x="260" y="52" width="200" height="96" rx="10"/>
+  <use href="#ic-dataset" class="ic i1" x="345" y="62" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="110">Add examples</text>
+  <text class="mid t-sm" x="360" y="130">1 to 50 examples</text>
+  <rect class="b1" x="500" y="52" width="200" height="96" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="585" y="62" width="30" height="30"/>
+  <text class="mid t-b" x="600" y="110">Add data sources</text>
+  <text class="mid t-sm" x="600" y="130">term-based search first</text>
+  <circle class="step" cx="34" cy="40" r="11"/><text class="step-t" x="34" y="44">1</text>
+  <circle class="step" cx="274" cy="40" r="11"/><text class="step-t" x="274" y="44">2</text>
+  <circle class="step" cx="514" cy="40" r="11"/><text class="step-t" x="514" y="44">3</text>
+  <path class="ln arr" d="M220 100 H260"/>
+  <path class="ln arr" d="M460 100 H500"/>
+
+  <path class="ln arr" d="M600 148 V188"/>
+  <rect class="b0" x="500" y="188" width="200" height="88" rx="10"/>
+  <use href="#ic-judge" class="ic i7" x="585" y="196" width="30" height="30"/>
+  <text class="mid t-b" x="600" y="244">Check failures</text>
+  <text class="mid t-sm" x="600" y="262">after basic RAG</text>
+  <circle class="step" cx="514" cy="176" r="11"/><text class="step-t" x="514" y="180">4</text>
+
+  <path class="ln arr" d="M600 276 V302 H170 V330"/>
+  <path class="ln arr" d="M540 302 V330"/>
+  <rect class="b2" x="20" y="330" width="300" height="112" rx="10"/>
+  <use href="#ic-embedding" class="ic i2" x="155" y="338" width="30" height="30"/>
+  <text class="mid t-b" x="170" y="388">Information failures</text>
+  <text class="mid t-sm" x="170" y="406">Try embedding-based retrieval</text>
+  <text class="mid t-sm" x="170" y="424">a more advanced RAG method</text>
+  <rect class="b4" x="380" y="330" width="320" height="112" rx="10"/>
+  <use href="#ic-warning" class="ic i4" x="525" y="338" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="388">Behavioral issues</text>
+  <text class="mid t-sm" x="540" y="406">Irrelevant, malformatted, unsafe</text>
+  <text class="mid t-sm" x="540" y="424">answers: consider finetuning</text>
+
+  <path class="ln arr" d="M240 442 V486"/>
+  <path class="ln arr" d="M480 442 V486"/>
+  <rect class="b0" x="200" y="486" width="320" height="76" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="306" y="492" width="28" height="28"/>
+  <text class="mid t-lg t-b" x="360" y="512">+</text>
+  <use href="#ic-gear" class="ic i4" x="386" y="492" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="546">Combine RAG and finetuning</text>
+  <circle class="step" cx="214" cy="474" r="11"/><text class="step-t" x="214" y="478">5</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One possible path, not a fixed workflow.</b> The book says no single workflow fits every application. Information failures lead to more advanced retrieval. Behavioral issues lead to finetuning.</figcaption>
+<div class="legend"><span><i class="l1"></i>Simple first steps</span><span><i class="l2"></i>Advanced retrieval (RAG)</span><span><i class="l4"></i>Finetuning</span></div>
+</figure>
+
+<p>Depending on the failure, take one of these next steps.</p>
+<div class="compare">
+<div class="c1"><h4>Information failures</h4><p>The model keeps failing because it lacks information. Try more advanced RAG methods, such as embedding-based retrieval.</p></div>
+<div class="c4"><h4>Behavioral issues</h4><p>The model keeps giving irrelevant, badly formatted, or unsafe answers. You can opt for finetuning.</p></div>
+</div>
+<p><b>Embedding-based retrieval</b> turns text into lists of numbers, called embeddings. Texts with a similar meaning get similar numbers.</p>
+<p>So the system can find them even when the words differ. For example, the question “Can I get my money back?” can match a policy titled “Refunds.”</p>
+
+<h3 class="q" data-step="example">Example: which fix fits which failure?</h3>
+<div class="example illustrative" data-title="Illustrative: two kinds of failure"><p>A support bot does not know the return policy, which is in the company manual. This is an information failure, so add RAG to search the manual first.</p><p>Another bot always replies in the wrong format, such as messy lists instead of short answers. This is a behavioral issue, so consider finetuning.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of finetuning?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It can help with behavior problems, such as irrelevant, malformatted, or unsafe answers.</li><li>It leaves the inference pipeline unchanged, so each request runs the same steps.</li><li>It can combine with RAG for an even bigger performance boost.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>It makes model development more complex.</li><li>It needs a lot of memory, which is the bottleneck this page explains.</li><li>It needs training examples, which take time to prepare.</li></ul></div></div>
+<div class="block note"><b>The trade-off.</b> Embedding-based retrieval adds parts to the <a data-ref="inference">inference</a> pipeline, which is the set of steps that run for each request. This makes inference more complex. Finetuning makes model development more complex, but it leaves inference unchanged.</div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to finetuning?</h3>
+<p>Pick the simplest option that fixes your failure type. Finetuning comes after the simpler steps have failed.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it helps</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Prompting alone</td><td>Clear instructions, with versioned prompts</td><td>Any new task, as the first step</td></tr>
+<tr><td>More examples in the prompt</td><td>Shows the answer style you want</td><td>The answers still miss the style you want</td></tr>
+<tr><td>RAG with term-based search</td><td>Adds relevant documents found by matching words</td><td>The model often lacks information</td></tr>
+<tr><td>RAG with embedding-based search</td><td>Finds documents with a similar meaning, even with other words</td><td>Information failures remain after basic RAG</td></tr>
+<tr class="this"><td>Finetuning</td><td>Changes how the model answers</td><td>Behavioral issues remain: irrelevant, malformatted, or unsafe answers</td></tr>
+<tr><td>RAG and finetuning together</td><td>Covers missing information and bad behavior</td><td>Both kinds of failure remain, for an even bigger boost</td></tr>
+</tbody></table>
+
+<h2 id="key-takeaways">Key takeaways for understanding memory bottlenecks</h2>
+<div class="tldr"><p>Memory limits both inference and finetuning. Finetuning needs much more, mainly because training stores extra values for each trainable parameter.</p></div>
+<p>The math on this page is technically dense. If you already know these ideas, you can skip ahead. The six takeaways below preview the main ideas.</p>
+
+<h3 class="q" data-step="what">What drives memory use during finetuning?</h3>
+<p>Three factors set the memory footprint during finetuning. They are the parameter count, the number of trainable parameters, and the number format.</p>
+<figure class="diagram arch" id="dg-ch07-3-factors">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Three factors set the memory footprint during finetuning: parameter count, numerical format, and trainable parameters. All three point to the finetuning memory footprint.">
+  <rect class="b1" x="20" y="110" width="200" height="110" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="100" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="120" y="170">Parameter count</text>
+  <text class="mid t-sm" x="120" y="190">every weight in the model</text>
+  <rect class="b1" x="500" y="110" width="200" height="110" rx="10"/>
+  <use href="#ic-hash" class="ic i1" x="580" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="600" y="170">Numerical format</text>
+  <text class="mid t-sm" x="600" y="190">bits per stored value</text>
+  <rect class="b0" x="260" y="110" width="200" height="110" rx="10"/>
+  <use href="#ic-memory" class="ic i2" x="340" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="170">Finetuning</text>
+  <text class="mid t-b" x="360" y="190">memory footprint</text>
+  <rect class="b1" x="260" y="250" width="200" height="88" rx="10"/>
+  <use href="#ic-sync" class="ic i1" x="345" y="256" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="304">Trainable parameters</text>
+  <text class="mid t-sm" x="360" y="322">weights that get updated</text>
+  <path class="ln arr thick" d="M220 165 H260"/>
+  <path class="ln arr thick" d="M500 165 H460"/>
+  <path class="ln arr thick" d="M360 250 V220"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three factors set the memory footprint.</b> They are the parameter count, the trainable parameters, and the number format. Reducing the trainable parameters or the bits per value lowers memory.</figcaption>
+</figure>
+
+<p>Here are the six key takeaways:</p>
+<ol>
+<li>Memory is a bottleneck for <a data-ref="foundation-model">foundation models</a>, both for inference and for finetuning. Foundation models are very large models that can be adapted to many tasks. Training usually needs much more memory than inference, because of how neural networks are trained.</li>
+<li>The main contributors to memory during finetuning are three things. They are the number of parameters, the number of trainable parameters, and the number format. The number format sets how each value is stored.</li>
+<li>More trainable parameters means a higher memory footprint. Reducing the number of trainable parameters lowers it. This is the motivation for <a data-ref="peft">PEFT</a>. PEFT, or parameter-efficient finetuning, updates a small number of parameters.</li>
+<li>Quantization converts a model from a format with more bits to a format with fewer bits. A bit is a single 0 or 1, and a byte is 8 bits. Quantization is a straightforward and efficient way to reduce memory. A 13-billion-parameter model needs 52 GB (gigabytes) for its weights in FP32, which uses 4 bytes per value. With 2 bytes per value, it needs 26 GB.</li>
+<li>Inference typically uses as few bits as possible, such as 16, 8, or even 4 bits.</li>
+<li>Training is more sensitive to precision, which means how exact stored numbers are. So it is harder to train in low precision. Training is usually done in mixed precision. Some operations use higher precision (for example, 32-bit), and others use lower precision (for example, 16-bit or 8-bit).</li>
+</ol>
+
+<h3 class="q" data-step="how">How do the three factors add up?</h3>
+<p>Each stored value takes memory, so more values mean more memory. The number format sets how many bytes each value takes.</p>
+<ol class="steps">
+<li><b>Count the parameters.</b> This sets the memory for the weights.</li>
+<li><b>Count the trainable parameters.</b> Each one also needs a gradient and up to two optimizer values.</li>
+<li><b>Multiply by the bytes per value.</b> A value in FP32 takes 4 bytes. A value in FP16 or BF16 takes 2 bytes.</li>
+</ol>
+
+<h3 class="q" data-step="example">Example: the same 13B model in two formats</h3>
+<div class="example book" data-title="Book example: a 13B model in FP32 and in 2-byte formats"><div class="io"><div><b>Input</b>A 13-billion-parameter model (13B means 13 billion values).</div><div><b>Output</b>In FP32, which uses 4 bytes per value, the weights need 52 GB. With 2 bytes per value, they need 26 GB.</div></div></div>
+
+<h2 id="backpropagation-and-trainable-parameters">Backpropagation and Trainable Parameters</h2>
+<div class="tldr"><p>Training stores extra values for each trainable parameter. Those extra values are why training needs far more memory than inference.</p></div>
+
+<h3 class="q" data-step="what">What is a trainable parameter?</h3>
+<p id="c-trainable-parameters" data-def="A trainable parameter is a model parameter that can be updated during finetuning."><b>A trainable parameter</b> is a parameter that can be updated during finetuning. A parameter that stays unchanged is called a <b>frozen parameter</b>.</p>
+<p>During <a data-ref="pretraining">pre-training</a>, all model parameters are updated. Pre-training is the first, large training stage that builds the model.</p>
+<p>During inference, no parameters are updated. During finetuning, some or all parameters may be updated.</p>
+<p>The number of trainable parameters decides much of the memory finetuning needs.</p>
+
+<h3 class="q" data-step="example">Example: trainable and frozen parameters</h3>
+<div class="example illustrative" data-title="Illustrative: trainable and frozen parameters"><p>A model has 10 billion parameters. Only 1 billion are trainable, and 9 billion are frozen. Frozen parameters need no gradients and no optimizer states.</p><p>With Adam, each trainable parameter needs 3 values: 1 gradient and 2 optimizer values. At 2 bytes each, the extra memory is 1 billion × 3 × 2 bytes = 6 GB. If all 10 billion were trainable, it would be 60 GB.</p></div>
+
+<h3 class="q" data-step="how">How does backpropagation train a model?</h3>
+<p id="c-backpropagation" data-def="Backpropagation is the method neural networks are typically trained with. A forward pass computes the output, and a backward pass updates the weights using signals from the forward pass."><b>Backpropagation</b> is the method that neural networks are usually trained with. A neural network is a model made of layers of simple math units. As of the book’s writing, it is the standard method.</p>
+<p>Each training step has two phases.</p>
+<ul class="points">
+<li><b>Forward pass</b>The model computes the output from the input.</li>
+<li><b>Backward pass</b>The model updates its weights, using the signals from the forward pass.</li>
+</ul>
+<p>During inference, only the forward pass runs. During training, both passes run.</p>
+
+<h3 class="q" data-step="how">What happens in the backward pass, step by step?</h3>
+<p>The backward pass has three steps. Each step works on the trainable parameters.</p>
+<ol class="steps">
+<li><b>Compare the output with the expected output.</b> The expected output is the ground truth, which means the correct answer. If they differ, the model made a mistake, and its parameters need to change. The difference is called the <b>loss</b>, which measures the mistake.</li>
+<li><b>Compute how much each trainable parameter contributed to the mistake.</b> This value is the <b>gradient</b>. A parameter with a high gradient contributed a lot, so it should be adjusted more.</li>
+<li><b>Adjust each trainable parameter using its gradient.</b> The <b>optimizer</b> decides how much each parameter changes. An optimizer is the rule that sets these changes. Common optimizers are SGD (stochastic gradient descent) and Adam. For <a data-ref="transformer">transformer</a>-based models (the design behind most large language models), Adam is by far the most widely used.</li>
+</ol>
+<div class="example illustrative" data-title="Illustrative: one training step"><p>A model predicts 0.7, but the correct answer is 1.0. The difference is 0.3, so the loss is 0.3.</p><p>The backward pass then finds each trainable parameter’s gradient. Parameters with bigger gradients should be adjusted more.</p></div>
+
+<p>The sequence below shows one full training step, in order. Then the loop starts again with the updated weights.</p>
+<figure class="diagram seq" id="dg-seq-training-step" data-seq-why="The order matters: the loss sits between the two passes, and each new step starts from the updated weights.">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Sequence: the forward pass computes an output. The loss measures the mistake. The backward pass computes gradients. The optimizer updates the trainable parameters. The next training step starts from the updated weights.">
+  <rect class="b1" x="45" y="20" width="130" height="70" rx="10"/><use href="#ic-model" class="ic i1" x="99" y="26" width="22" height="22"/><text class="mid t-b" x="110" y="62">Forward pass</text><text class="mid t-sm t-mute" x="110" y="80">computes output</text>
+  <rect class="b5" x="215" y="20" width="130" height="70" rx="10"/><use href="#ic-warning" class="ic i5" x="269" y="26" width="22" height="22"/><text class="mid t-b" x="280" y="62">Loss</text><text class="mid t-sm t-mute" x="280" y="80">the mistake</text>
+  <rect class="b4" x="385" y="20" width="130" height="70" rx="10"/><use href="#ic-sync" class="ic i4" x="439" y="26" width="22" height="22"/><text class="mid t-b" x="450" y="62">Backward pass</text><text class="mid t-sm t-mute" x="450" y="80">finds gradients</text>
+  <rect class="b7" x="555" y="20" width="130" height="70" rx="10"/><use href="#ic-gear" class="ic i7" x="609" y="26" width="22" height="22"/><text class="mid t-b" x="620" y="62">Optimizer</text><text class="mid t-sm t-mute" x="620" y="80">updates weights</text>
+  <path class="life" d="M110 90 V370"/><path class="life" d="M280 90 V370"/><path class="life" d="M450 90 V370"/><path class="life" d="M620 90 V370"/>
+
+  <path class="ln1 arr1" d="M110 120 H276"/><text class="mid t-sm" x="195" y="112">output</text>
+  <circle class="step" cx="34" cy="120" r="11"/><text class="step-t" x="34" y="124">1</text>
+  <path class="ln5 arr5" d="M280 160 H446"/><text class="mid t-sm" x="365" y="152">loss (the mistake)</text>
+  <circle class="step" cx="34" cy="160" r="11"/><text class="step-t" x="34" y="164">2</text>
+  <path class="ln4 arr4" d="M450 200 H616"/><text class="mid t-sm" x="535" y="192">gradients</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+
+  <rect class="b3" x="370" y="226" width="160" height="40" rx="8"/>
+  <text class="mid t-sm t-b" x="450" y="243">one gradient each</text>
+  <text class="mid t-sm" x="450" y="259">trainable only</text>
+  <rect class="b2" x="555" y="280" width="130" height="40" rx="8"/>
+  <text class="mid t-sm t-b" x="620" y="297">update trainable</text>
+  <text class="mid t-sm" x="620" y="313">weights only</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">4</text>
+
+  <path class="ln2 dash arr2" d="M620 350 H116"/><text class="mid t-sm" x="365" y="342">next training step</text>
+  <circle class="step" cx="34" cy="350" r="11"/><text class="step-t" x="34" y="354">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One training step, in order.</b> The forward pass gives an output. The loss measures the mistake, and the backward pass computes gradients. The optimizer then updates only the trainable parameters.</figcaption>
+<div class="legend"><span><i class="l1"></i>Forward pass</span><span><i class="l5"></i>Loss</span><span><i class="l4"></i>Backward pass</span><span><i class="l7"></i>Optimizer</span><span>Dashed = next step</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a gradient?</h3>
+<p id="c-gradient" data-def="A gradient is the derivative of the loss with respect to one trainable parameter, showing how much that parameter contributed to the mistake."><b>A gradient</b> is computed by taking the derivative of the loss for each trainable parameter. A derivative shows how fast the loss changes when one parameter changes a little. Each trainable parameter gets one gradient value.</p>
+<div class="example illustrative" data-title="Illustrative: reading a gradient"><p>Suppose raising one weight by 0.1 makes the loss rise by 0.02. The gradient is about 0.02 ÷ 0.1 = 0.2. A positive gradient means that raising the weight makes the loss worse.</p></div>
+<p>A large gradient means the parameter should be adjusted more.</p>
+<div class="block note"><b>Frozen parameters need no gradient.</b> If a parameter is not trainable, it does not need an update. So its gradient does not need to be computed.</div>
+
+<h3 class="q" data-step="diagram">What does the forward and backward pass look like?</h3>
+<p>The book uses a dummy neural network, which is a simple, made-up example. It has three parameters and one nonlinear activation function.</p>
+<p>A nonlinear activation function bends values, so the output is not a straight line. The simple version makes the figure easy to read.</p>
+<figure class="book-fig" id="fig-7-4"><div class="fig-frame"><img src="assets/figures/fig-7-4.png" alt="Three parallel paths from a box labelled Input. Each path has a circle for a weight (w1, w2, or w3), a box labelled f, and a circle for an activation (a1, a2, or a3). The paths meet at Output, then Loss. Solid arrows point forward. Dotted arrows point back, labelled Δw and Δa." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-4</span>Solid arrows carry the forward pass. Dotted arrows carry the backward pass, which sends gradients back to each weight and activation.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the box labelled Input. Three paths leave it, one for each weight: w1, w2, and w3.</li>
+<li>On each path, a solid arrow runs through the box labelled f, the activation function, to an activation (a1, a2, or a3).</li>
+<li>The three paths meet at Output. Output feeds the box labelled Loss, which is the difference between predicted and actual output.</li>
+<li>Dotted arrows run back from Loss. They reach each activation (Δa1 to Δa3), then each weight (Δw1 to Δw3).</li>
+<li>Δw is the gradient for a weight, and Δa is the gradient for an activation. The legend writes both as Δx.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why do more trainable parameters need more memory?</h3>
+<p>During the backward pass, each trainable parameter needs extra values. These are its gradient and its optimizer states. Optimizer states are numbers the optimizer stores to remember past updates.</p>
+<p>The more trainable parameters there are, the more memory is needed to store these extra values.</p>
+<p>The picture below shows what each parameter stores. Only trainable parameters carry the extra values.</p>
+<figure class="diagram arch" id="dg-arch-parameter-memory">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Architecture: a frozen parameter stores only its weight. A trainable parameter stores its weight, one gradient, and 0 to 2 optimizer values. The backward pass computes gradients, the optimizer uses them, and the optimizer updates the trainable weights.">
+  <rect class="zone" x="20" y="20" width="680" height="236" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">WHAT ONE PARAMETER STORES</text>
+  <rect class="b0" x="50" y="60" width="280" height="176" rx="10"/>
+  <use href="#ic-lock" class="ic i7" x="176" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="190" y="112">Frozen parameter</text>
+  <text class="mid t-sm t-mute" x="190" y="130">not updated during finetuning</text>
+  <rect class="b1" x="80" y="144" width="220" height="30" rx="8"/>
+  <use href="#ic-hash" class="ic i1" x="92" y="149" width="20" height="20"/>
+  <text class="mid t-sm" x="200" y="164">Weight value</text>
+  <text class="mid t-sm t-mute" x="190" y="210">no gradient, no optimizer states</text>
+
+  <rect class="b2" x="390" y="60" width="290" height="176" rx="10"/>
+  <use href="#ic-sync" class="ic i2" x="521" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="535" y="112">Trainable parameter</text>
+  <rect class="b1" x="410" y="122" width="250" height="28" rx="8"/>
+  <use href="#ic-hash" class="ic i1" x="420" y="126" width="20" height="20"/>
+  <text class="mid t-sm" x="550" y="141">Weight value</text>
+  <rect class="b3" x="410" y="158" width="250" height="28" rx="8"/>
+  <use href="#ic-chart" class="ic i3" x="420" y="162" width="20" height="20"/>
+  <text class="mid t-sm" x="550" y="177">Gradient: 1 value</text>
+  <rect class="b4" x="410" y="194" width="250" height="28" rx="8"/>
+  <use href="#ic-clock" class="ic i4" x="420" y="198" width="20" height="20"/>
+  <text class="mid t-sm" x="550" y="213">Optimizer states: 0 to 2 values</text>
+
+  <rect class="zone" x="20" y="280" width="680" height="130" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="302">TRAINING UPDATE (TRAINABLE ONLY)</text>
+  <rect class="b0" x="40" y="318" width="170" height="80" rx="10"/>
+  <use href="#ic-sync" class="ic i7" x="113" y="322" width="24" height="24"/>
+  <text class="mid t-b" x="125" y="364">Backward pass</text>
+  <text class="mid t-sm t-mute" x="125" y="382">finds each gradient</text>
+  <rect class="b3" x="250" y="318" width="170" height="80" rx="10"/>
+  <use href="#ic-chart" class="ic i3" x="323" y="322" width="24" height="24"/>
+  <text class="mid t-b" x="335" y="364">Gradients</text>
+  <text class="mid t-sm t-mute" x="335" y="382">one per trainable</text>
+  <rect class="b4" x="460" y="318" width="220" height="80" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="558" y="322" width="24" height="24"/>
+  <text class="mid t-b" x="570" y="364">Optimizer</text>
+  <text class="mid t-sm t-mute" x="570" y="382">SGD 0 · momentum 1 · Adam 2</text>
+  <path class="ln arr" d="M210 358 H250"/>
+  <path class="ln arr" d="M420 358 H460"/>
+  <path class="ln4 arr4" d="M570 318 V240"/>
+  <text class="t-sm" x="582" y="290">updates weights</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>What each parameter stores.</b> A frozen parameter keeps only its weight. A trainable parameter also stores one gradient and 0 to 2 optimizer values. The optimizer uses them to update the weight.</figcaption>
+<div class="legend"><span><i class="l1"></i>Weight</span><span><i class="l3"></i>Gradient</span><span><i class="l4"></i>Optimizer states</span><span><i class="l2"></i>Trainable (updated)</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How can you reduce this memory?</h3>
+<p>Fewer trainable parameters means fewer gradients and optimizer states to store. This is why PEFT (parameter-efficient finetuning) is useful. It updates only a small number of parameters.</p>
+<p>When every weight is trainable, the method is called <a data-ref="full-finetuning">full finetuning</a>. It needs the most memory for gradients and optimizer states.</p>
+<figure class="diagram" id="dg-ch07-3-extra-memory">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="Horizontal bars for extra memory with Adam. Full finetuning of 13B trainable parameters needs 78 GB. Only 1B trainable parameters need 6 GB.">
+  <text class="t-b" x="20" y="30">Gradients and optimizer states with Adam</text>
+  <use href="#ic-model" class="ic i4" x="20" y="50" width="30" height="30"/>
+  <text class="t-b" x="60" y="66">Full finetuning</text>
+  <text class="t-sm" x="60" y="84">13B trainable</text>
+  <rect class="b4" x="240" y="56" width="390" height="40" rx="6"/>
+  <text class="t-b" x="640" y="81">78 GB</text>
+  <use href="#ic-model" class="ic i2" x="20" y="124" width="30" height="30"/>
+  <text class="t-b" x="60" y="140">Fewer trainable</text>
+  <text class="t-sm" x="60" y="158">1B trainable</text>
+  <rect class="b2" x="240" y="126" width="30" height="40" rx="6"/>
+  <text class="t-b" x="280" y="151">6 GB</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fewer trainable parameters, less memory.</b> Both numbers come from the book’s examples. Each trainable parameter adds 3 values (1 gradient and 2 Adam values) at 2 bytes each.</figcaption>
+</figure>
+<p>The <a href="ch07-4-finetuning-techniques.html">Finetuning Techniques</a> section covers these methods.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of backpropagation?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It is the standard way to train neural networks, as of the book’s writing.</li><li>It tells each trainable parameter how much it added to the mistake, so each one is adjusted by its own amount.</li><li>It works with common optimizers, such as SGD and Adam.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Each trainable parameter needs extra values: one gradient and up to two optimizer states.</li><li>Activations stored for gradient computation can need far more memory than the weights.</li><li>Training is more sensitive to low precision, so it is harder to shrink.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to backpropagation?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Backpropagation</td><td>A forward pass, then a backward pass that sends gradients back through the network</td><td>You train a neural network. It is the standard method today.</td></tr>
+<tr><td>Evolutionary strategy (Maheswaranathan et al.)</td><td>Random search combined with surrogate gradients, which are stand-in estimates, instead of real gradients</td><td>You study new training methods. The book calls it promising, not standard.</td></tr>
+<tr><td>Direct feedback alignment (Arild Nøkland, 2016)</td><td>Sends the output error straight to each layer through fixed random weights</td><td>You study training without passing gradients layer by layer. It is a research approach.</td></tr>
+</tbody></table>
+
+<h2 id="memory-math">Memory Math</h2>
+<div class="tldr"><p>You can estimate memory with simple formulas. Inference needs memory for weights and activations. Training also needs memory for gradients and optimizer states.</p></div>
+
+<h3 class="q" data-step="what">What is a back-of-the-napkin estimate?</h3>
+<p>It is a rough calculation you do by hand. It estimates how much memory a model needs to run (inference) or to train (finetuning).</p>
+<p>A model’s memory footprint depends on the model, the workload (the job it does), and the optimizations used. These vary too much to cover fully. So this section gives approximate formulas only.</p>
+
+<h3 class="q" data-step="why">Why calculate memory before you start?</h3>
+<p>Memory decides which hardware you can use. You may already own the hardware. Then you need to check whether it can run the model.</p>
+<p>A model that needs 30 GB (gigabytes) of memory will not fit on a 24 GB chip.</p>
+<p>Some people say you are not doing AI until you see a “RuntimeError: CUDA out of memory” error. That error means the chip ran out of memory.</p>
+<p>Inference and training need memory in different patterns. This is one reason why chips for training and chips for inference differ. <a href="chapter-09.html">Chapter 9</a> discusses this.</p>
+
+<h3 class="q" data-step="how">How much memory does inference need?</h3>
+<p>Inference runs only the forward pass, which needs memory for the model’s weights.</p>
+<p>Let <b>N</b> be the number of parameters. Let <b>M</b> be the memory needed for each parameter. The memory needed to load the parameters is:</p>
+<figure class="diagram html-dg"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-model"/></svg>N<small>number of parameters</small></div><div class="arrow">×</div><div class="node n2"><svg class="ni"><use href="#ic-hash"/></svg>M<small>bytes per parameter</small></div><div class="arrow">=</div><div class="node n3"><svg class="ni"><use href="#ic-memory"/></svg>Weights<small>memory to load the model</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Memory for the weights.</b> The memory to load the parameters is N × M.</figcaption></figure>
+<p>The forward pass also needs memory for activation values. These are the intermediate results the model keeps while it runs.</p>
+<p>Transformer models also need memory for key-value vectors. The attention mechanism, which looks back at earlier tokens, uses them. Both grow with sequence length (the number of tokens) and batch size (the number of inputs run together).</p>
+<p>For many applications, activations and key-value vectors need about 20% of the weight memory. A longer context (a longer input) or a larger batch size needs more. With this 20% assumption, the footprint becomes:</p>
+<div class="block note"><b>Inference memory = N × M × 1.2</b> (the 1.2 assumes activations and key-value vectors add 20% of the weight memory).</div>
+<p>Memory grows fast as models get bigger. A 70B-parameter model with 2 bytes per parameter needs 140 GB just for its weights.</p>
+
+<h3 class="q" data-step="example">Example: will a 13B model fit on a 24 GB chip?</h3>
+<div class="example book" data-title="Book example: a 13B-parameter model"><div class="io"><div><b>Input</b>A 13-billion-parameter model (13B means 13 billion), with 2 bytes per parameter.</div><div><b>Output</b>Weights: 13B × 2 bytes = 26 GB. Total for inference: 26 GB × 1.2 = 31.2 GB.</div></div></div>
+<figure class="diagram" id="dg-ch07-3-fit">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Bars compare inference memory with a 24 GB chip. A 13B model with 2 bytes per value needs 31.2 GB, which is more than 24 GB. The same model with 1 byte per value needs 15.6 GB, which fits.">
+  <text class="t-b" x="20" y="30">Fits on a 24 GB chip?</text>
+  <use href="#ic-gpu" class="ic i7" x="474" y="46" width="28" height="28"/>
+  <text class="t-sm t-mute" x="508" y="66">24 GB chip</text>
+  <path class="ln5 dash" d="M488 84 V262"/>
+
+  <use href="#ic-llm" class="ic i1" x="20" y="104" width="28" height="28"/>
+  <text class="t-b" x="56" y="120">13B model</text>
+  <text class="t-sm t-mute" x="56" y="138">2 bytes per value</text>
+  <rect class="b1" x="200" y="108" width="312" height="40" rx="6"/>
+  <text class="mid t-b" x="356" y="133">26 GB</text>
+  <rect class="b3" x="512" y="108" width="62.4" height="40" rx="6"/>
+  <text class="mid t-sm t-b" x="543" y="133">5.2 GB</text>
+  <text class="t-b" x="586" y="126">31.2 GB</text>
+  <text class="t-sm t-c5" x="586" y="144">does not fit</text>
+  <text class="t-sm t-c5" x="500" y="166">over by 7.2 GB</text>
+
+  <use href="#ic-llm" class="ic i1" x="20" y="186" width="28" height="28"/>
+  <text class="t-b" x="56" y="202">13B model</text>
+  <text class="t-sm t-mute" x="56" y="220">1 byte per value</text>
+  <text class="t-sm t-mute" x="56" y="236">(calculated)</text>
+  <rect class="b1" x="200" y="190" width="156" height="40" rx="6"/>
+  <text class="mid t-b" x="278" y="215">13 GB</text>
+  <rect class="b3" x="356" y="190" width="31.2" height="40" rx="6"/>
+  <text class="t-b" x="400" y="214">15.6 GB</text>
+  <text class="t-sm t-c2" x="400" y="232">fits</text>
+
+  <text class="t-sm t-mute" x="20" y="270">Formula: N × M × 1.2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>An illustrative chip check.</b> The bars use the book’s numbers. The 31.2 GB total is more than a 24 GB chip can hold. The 1-byte row is calculated with the same formula.</figcaption>
+<div class="legend"><span><i class="l1"></i>Weights</span><span><i class="l3"></i>Activations and key-value vectors</span><span>Dashed red line = 24 GB chip limit</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How much memory does training need?</h3>
+<p>Training needs memory for the weights and activations, just like inference. It also needs memory for gradients and optimizer states. These grow with the number of trainable parameters.</p>
+<div class="block note"><b>Training memory</b> = model weights + activations + gradients + optimizer states</div>
+<p>An <b>optimizer</b> keeps extra values, called <b>optimizer states</b>, for each trainable parameter. The number depends on the optimizer.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Optimizer</th><th>Optimizer values per trainable parameter</th></tr></thead>
+<tbody>
+<tr><td>Vanilla SGD</td><td>0 (no state)</td></tr>
+<tr><td>Momentum</td><td>1</td></tr>
+<tr><td>Adam</td><td>2</td></tr>
+</tbody></table></div>
+<p>Vanilla SGD is plain SGD, with no extra values. Momentum keeps one extra value to remember past updates. Adam keeps two.</p>
+<p>Each trainable parameter also needs one gradient value. So the total is one gradient plus zero to two optimizer values.</p>
+<div class="example book" data-title="Book example: updating a 13B-parameter model with Adam">
+<div class="io"><div><b>Input</b>All 13 billion parameters are trainable. The optimizer is Adam. Each value takes 2 bytes.</div><div><b>Output</b>Gradients and optimizer states: 13 billion × 3 × 2 bytes = 78 GB. The 3 is 1 gradient plus 2 Adam values.</div></div>
+<p>With only 1 billion trainable parameters, the same calculation gives 1 billion × 3 × 2 bytes = 6 GB.</p>
+</div>
+<div class="block note"><b>An assumption to remember.</b> The calculation above assumes activations need less memory than the weights. In practice, activations can need much more.</div>
+<figure class="diagram arch" id="dg-ch07-3-memory-parts">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Rows show four memory types: weights, activations, gradients, and optimizer states. Inference stores weights and activations, with a formula N times M times 1.2. Training stores all four.">
+  <text class="t-b" x="250" y="60">Inference</text>
+  <text class="t-b" x="440" y="60">Training</text>
+
+  <use href="#ic-clock" class="ic i4" x="24" y="100" width="28" height="28"/>
+  <text class="t-b" x="62" y="116">Optimizer states</text>
+  <text class="t-sm t-mute" x="62" y="134">0 to 2 per trainable</text>
+  <use href="#ic-chart" class="ic i3" x="24" y="168" width="28" height="28"/>
+  <text class="t-b" x="62" y="184">Gradients</text>
+  <text class="t-sm t-mute" x="62" y="202">one per trainable</text>
+  <use href="#ic-stream" class="ic i2" x="24" y="236" width="28" height="28"/>
+  <text class="t-b" x="62" y="252">Activations</text>
+  <text class="t-sm t-mute" x="62" y="270">intermediate values</text>
+  <use href="#ic-memory" class="ic i1" x="24" y="304" width="28" height="28"/>
+  <text class="t-b" x="62" y="320">Weights</text>
+  <text class="t-sm t-mute" x="62" y="338">model numbers</text>
+
+  <text class="mid t-sm t-mute" x="325" y="124">not needed</text>
+  <text class="mid t-sm t-mute" x="325" y="188">not needed</text>
+  <rect class="b2" x="250" y="228" width="150" height="56" rx="10"/>
+  <text class="mid t-b" x="325" y="250">Activations</text>
+  <text class="mid t-sm" x="325" y="268">about 20% of weights</text>
+  <rect class="b1" x="250" y="296" width="150" height="56" rx="10"/>
+  <text class="mid t-b" x="325" y="318">Weights</text>
+  <text class="mid t-mono" x="325" y="336">N × M</text>
+
+  <rect class="b4" x="440" y="92" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="570" y="114">Optimizer states</text>
+  <text class="mid t-sm" x="570" y="132">0 to 2 per trainable parameter</text>
+  <rect class="b3" x="440" y="160" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="570" y="182">Gradients</text>
+  <text class="mid t-sm" x="570" y="200">one per trainable parameter</text>
+  <rect class="b2" x="440" y="228" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="570" y="250">Activations</text>
+  <text class="mid t-sm" x="570" y="268">stored for gradient computation</text>
+  <rect class="b1" x="440" y="296" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="570" y="318">Weights</text>
+  <text class="mid t-mono" x="570" y="336">N × M</text>
+
+  <text class="mid t-mono t-b" x="325" y="390">N × M × 1.2</text>
+  <text class="mid t-sm" x="570" y="386">weights + activations</text>
+  <text class="mid t-sm" x="570" y="404">+ gradients + optimizer states</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Weights</span><span><i class="l2"></i>Activations</span><span><i class="l3"></i>Gradients</span><span><i class="l4"></i>Optimizer states</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>What each memory part holds.</b> Each row is one kind of memory. Training stores all four rows. Inference stores only weights and activations. The blocks are not drawn to scale.</figcaption>
+</figure>
+
+<h3 class="q" data-step="problem">Why can activations use more memory than the weights?</h3>
+<p>If activations are stored for the gradient computation, they can use much more memory than the weights. In that case, activation memory can be far larger than weight memory.</p>
+<p>Figure 7-5 compares activation memory with the memory for parameters and optimizer states. It uses Megatron models (large transformer models) at four sizes, from the paper by Korthikanti et al. (2022).</p>
+<figure class="book-fig" id="fig-7-5"><div class="fig-frame"><img src="assets/figures/fig-7-5.png" alt="Stacked bar chart of memory in GB for Megatron models of 22B, 175B, 530B, and 1T parameters. Each size has a baseline bar and a present work bar. Each bar has a blue section for parameters and optimizer state memory and a green section for activation memory. A red dashed line marks 80 GB." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-5</span>The memory needed for activations can dwarf the memory needed for the model’s weights. Image from Korthikanti et al., 2022.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each pair of bars is one model size: 22B, 175B, 530B, or 1T. The left bar is the baseline. The right bar, “present work,” is the paper’s own method.</li>
+<li>Blue is memory for parameters and optimizer states. Green is memory for activations.</li>
+<li>For the 530B and 1T models, the green activation part makes up most of the baseline bar.</li>
+<li>The red dashed line marks 80 GB. Every baseline bar rises above it. Every present-work bar stays below it.</li>
+<li>The blue parts look almost the same in each pair. Most of the saving comes from the green activation part.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="solution">How can you reduce activation memory?</h3>
+<p>One option is to not store activations. Instead, recompute them when they are needed.</p>
+<p>To recompute means to calculate them again. This technique is called <b>gradient checkpointing</b> or <b>activation recomputation</b>.</p>
+<p>Recomputation reduces memory. It also increases training time, because the model does the work again.</p>
+<div class="example illustrative" data-title="Illustrative: storing versus recomputing"><p>Imagine a model with four layers, A to D. When storing, the model keeps the output of every layer.</p><p>When recomputing, it keeps none of them. When it needs C’s output again, it runs A, B, and C again.</p><p>This is simplified. Real systems keep some values as checkpoints and recompute the rest.</p></div>
+<div class="compare">
+<div class="c1"><h4>Store activations</h4><p>Keeps the values for reuse. Uses more memory. Training is faster.</p></div>
+<div class="c2"><h4>Recompute activations</h4><p>Calculates them again when needed. Uses less memory. Training takes longer.</p></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of formula estimates?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>They are quick, and you can do them by hand.</li><li>They show whether your hardware can run a model before you buy or rent it.</li><li>They show the main parts of memory: weights, activations, gradients, and optimizer states.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>They are approximate. The real memory depends on the model, the workload, and the optimizations.</li><li>The 20% assumption for activations can be too low for long inputs or large batches.</li><li>The training estimate assumes activations need less memory than the weights, which may not hold.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a quick formula?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it works</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Quick formula</td><td>N × M × 1.2 for inference. Training adds gradients and optimizer states.</td><td>You need a fast, rough estimate before you choose hardware.</td></tr>
+<tr><td>Detailed calculations</td><td>Longer step-by-step math. The book points to kipply’s blog (March 2022) for inference and EleutherAI’s “Transformer Math 101” (April 2023) for training.</td><td>You need a more exact plan for serving or training.</td></tr>
+<tr><td>Test run on the hardware</td><td>Run the model and measure the memory it uses.</td><td>You already have the hardware and need the real number.</td></tr>
+</tbody></table>
+
+<h2 id="numerical-representations">Numerical Representations</h2>
+<div class="tldr"><p>A bit is a single 0 or 1. Each value in a model takes a fixed number of bits. The number format you choose sets the memory for each value, and so the memory for the whole model.</p></div>
+
+<h3 class="q" data-step="what">What are the common number formats?</h3>
+<p id="c-floating-point" data-def="A floating-point format stores a number with a sign bit, range bits, and precision bits. Examples are FP32, FP16, and BF16."><b>Numerical values</b> in neural networks are usually stored as <b>floating-point</b> numbers. The most common family is FP, which follows the IEEE 754 standard for floating-point math. IEEE stands for the Institute of Electrical and Electronics Engineers.</p>
+<p>The table lists each format’s size. Eight bits make one byte.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Format</th><th>Size</th><th>What to know</th></tr></thead>
+<tbody>
+<tr><td><b>FP32</b></td><td>32 bits (4 bytes)</td><td>Single precision. It was the standard in the early days of deep learning.</td></tr>
+<tr><td><b>FP64</b></td><td>64 bits (8 bytes)</td><td>Double precision. It is the default for NumPy and pandas (Python data tools), but rarely used in neural networks because of its memory footprint.</td></tr>
+<tr><td><b>FP16</b></td><td>16 bits (2 bytes)</td><td>Half precision.</td></tr>
+<tr><td><b>BF16</b> (BFloat16)</td><td>16 bits (2 bytes)</td><td>Designed by Google to optimize AI performance on <a data-ref="ai-accelerator">TPUs</a> (Google’s AI chips).</td></tr>
+<tr><td><b>TF32</b> (TensorFloat-32)</td><td>19 bits</td><td>Designed by NVIDIA for GPUs (graphics chips that also run AI). The author believes the name was chosen to suggest compatibility with FP32.</td></tr>
+<tr><td><b>INT8</b></td><td>8 bits (1 byte)</td><td>8-bit integer (a whole number). Integer formats are also called fixed-point formats.</td></tr>
+<tr><td><b>INT4</b></td><td>4 bits (half a byte)</td><td>4-bit integer.</td></tr>
+</tbody></table></div>
+<details class="deep"><summary>Deep dive: why is it called TF32 and not TF19?</summary><div>
+<p>TF32 has 19 bits, not 32. The author believes the name was chosen to suggest compatibility with FP32.</p>
+<p>An ex-coworker at NVIDIA offered a guess. People may be skeptical of unusual formats like a 19-bit one, so the name TF32 looks friendlier.</p>
+</div></details>
+<div class="block quote"><p>Google introduced BFloat16 as “the secret to high performance on Cloud TPUs.”</p></div>
+<p>FP32 and FP16 are more common in neural networks than FP64. Other popular floating-point formats in AI include BF16 and TF32.</p>
+<p>Integer formats, such as INT8 and INT4, are not yet as common as floating-point formats. They are becoming increasingly popular.</p>
+<p>The diagram below groups the formats into two families.</p>
+<figure class="diagram arch" id="dg-arch-number-formats">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: the floating-point family includes FP64, FP32, FP16, BF16, TF32, and the minifloats FP8 and FP4. The integer family includes INT8 and INT4.">
+  <rect class="zone" x="20" y="20" width="480" height="264" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">FLOATING POINT (FP FAMILY, IEEE 754)</text>
+  <rect class="b7" x="40" y="60" width="130" height="96" rx="10"/>
+  <use href="#ic-memory" class="ic i7" x="92" y="68" width="26" height="26"/>
+  <text class="mid t-b" x="105" y="114">FP64</text><text class="mid t-sm" x="105" y="132">8 bytes</text><text class="mid t-sm t-mute" x="105" y="148">rarely used</text>
+  <rect class="b1" x="195" y="60" width="130" height="96" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="247" y="68" width="26" height="26"/>
+  <text class="mid t-b" x="260" y="114">FP32</text><text class="mid t-sm" x="260" y="132">4 bytes</text><text class="mid t-sm t-mute" x="260" y="148">single precision</text>
+  <rect class="b1" x="350" y="60" width="130" height="96" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="402" y="68" width="26" height="26"/>
+  <text class="mid t-b" x="415" y="114">FP16</text><text class="mid t-sm" x="415" y="132">2 bytes</text><text class="mid t-sm t-mute" x="415" y="148">half precision</text>
+  <rect class="b1" x="40" y="172" width="130" height="96" rx="10"/>
+  <use href="#ic-cpu" class="ic i1" x="92" y="180" width="26" height="26"/>
+  <text class="mid t-b" x="105" y="226">BF16</text><text class="mid t-sm" x="105" y="244">2 bytes</text><text class="mid t-sm t-mute" x="105" y="260">built for TPUs</text>
+  <rect class="b1" x="195" y="172" width="130" height="96" rx="10"/>
+  <use href="#ic-gpu" class="ic i1" x="247" y="180" width="26" height="26"/>
+  <text class="mid t-b" x="260" y="226">TF32</text><text class="mid t-sm" x="260" y="244">19 bits</text><text class="mid t-sm t-mute" x="260" y="260">built for GPUs</text>
+  <rect class="b1" x="350" y="172" width="130" height="96" rx="10"/>
+  <use href="#ic-token" class="ic i1" x="402" y="180" width="26" height="26"/>
+  <text class="mid t-b" x="415" y="226">FP8 and FP4</text><text class="mid t-sm" x="415" y="244">8 and 4 bits</text><text class="mid t-sm t-mute" x="415" y="260">minifloats</text>
+  <rect class="zone" x="520" y="20" width="180" height="264" rx="12"/>
+  <text class="t-sm t-mute t-b" x="536" y="42">INTEGER</text>
+  <rect class="b6" x="535" y="60" width="150" height="96" rx="10"/>
+  <use href="#ic-hash" class="ic i6" x="597" y="68" width="26" height="26"/>
+  <text class="mid t-b" x="610" y="114">INT8</text><text class="mid t-sm" x="610" y="132">1 byte</text><text class="mid t-sm t-mute" x="610" y="148">fixed point</text>
+  <rect class="b6" x="535" y="172" width="150" height="96" rx="10"/>
+  <use href="#ic-hash" class="ic i6" x="597" y="180" width="26" height="26"/>
+  <text class="mid t-b" x="610" y="226">INT4</text><text class="mid t-sm" x="610" y="244">half a byte</text><text class="mid t-sm t-mute" x="610" y="260">fixed point</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two families of number formats.</b> Floating-point formats split their bits into sign, range, and precision. Integer formats are becoming more popular for inference at low bit counts.</figcaption>
+<div class="legend"><span><i class="l1"></i>Floating point</span><span><i class="l6"></i>Integer</span><span><i class="l7"></i>Rarely used in neural networks</span></div>
+</figure>
+
+<h3 class="q" data-step="why">How does the memory per value change the total?</h3>
+<p>So far, we assumed each value takes 2 bytes. The memory per value sets the model’s footprint directly.</p>
+<p>If you cut the memory per value in half, the weights need half the memory. The number format you pick sets that memory per value.</p>
+
+<h3 class="q" data-step="how">How are the bits in a float split?</h3>
+<p>Each float format uses 1 bit for the sign. The sign shows whether the number is negative or positive.</p>
+<p>The other bits are split between range and precision. Range bits are also called exponents. Precision bits are also called significands, because they store the digits of the number.</p>
+<ul class="points">
+<li><b>Range bits</b>Set the range of values the format can store, from the smallest to the largest. More range bits means a wider range, like having more digits to write bigger numbers.</li>
+<li><b>Precision bits</b>Set how exact a stored number is. Fewer precision bits make a number less exact. For example, 10.1234 becomes 10.12 in a format that keeps only two decimal digits.</li>
+</ul>
+<figure class="book-fig" id="fig-7-6"><div class="fig-frame"><img src="assets/figures/fig-7-6.png" alt="Four bars for number formats. Each bar has a red sign bit, a blue range section, and an orange precision section. FP32 has 8 range bits and 23 precision bits. FP16 has 5 range bits and 10 precision bits. BF16 has 8 range bits and 7 precision bits. TF32 has 8 range bits and 10 precision bits." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-6</span>Each row is one format. It has a red sign bit, blue range bits, and orange precision bits.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read each row as one format. The red block is the sign bit. Every format has one sign bit.</li>
+<li>Blue is the range bits. FP32 and BF16 both have 8 range bits. FP16 has 5.</li>
+<li>Orange is the precision bits. FP32 has 23, the most of these four formats.</li>
+<li>The labels under FP32 and FP16 give their value ranges: 1e-38 to 3e+38, and 6e-8 to 65504.</li>
+<li>TF32’s blocks add up to 19 bits (1 sign, 8 range, and 10 precision), not 32.</li>
+</ol></div></figure>
+
+<h3 class="q">Why are BF16 and FP16 different if both use 16 bits?</h3>
+<p>BF16 and FP16 both use 16 bits. But they split those bits differently.</p>
+<p>BF16 has 8 range bits and 7 precision bits. FP16 has 5 range bits and 10 precision bits.</p>
+<p>BF16 can store large values that are too big for FP16. However, BF16 is less exact than FP16.</p>
+
+<h3 class="q" data-step="example">Example: how much weight memory does each format need?</h3>
+<p>Using the 13-billion-parameter model from earlier, the weight memory falls as the bytes per value fall. The FP32 and 16-bit values come from the book. INT8 and INT4 are calculated with the same formula, so they are illustrative.</p>
+<figure class="diagram" id="dg-ch07-3-weight-bytes">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Horizontal bars for the weight memory of a 13B-parameter model. FP32 uses 52 GB, FP16 and BF16 use 26 GB, INT8 uses 13 GB, and INT4 uses 6.5 GB.">
+  <use href="#ic-model" class="ic i1" x="20" y="14" width="24" height="24"/>
+  <text class="t-b" x="52" y="30">Weight memory of a 13B-parameter model</text>
+  <text class="t-b" x="20" y="72">FP32</text>
+  <text class="t-sm" x="20" y="90">4 bytes per value</text>
+  <rect class="b1" x="240" y="56" width="390" height="40" rx="6"/>
+  <text class="t-b" x="640" y="81">52 GB</text>
+  <text class="t-b" x="20" y="132">FP16 / BF16</text>
+  <text class="t-sm" x="20" y="150">2 bytes per value</text>
+  <rect class="b1" x="240" y="116" width="195" height="40" rx="6"/>
+  <text class="t-b" x="445" y="141">26 GB</text>
+  <text class="t-b" x="20" y="192">INT8</text>
+  <text class="t-sm" x="20" y="210">1 byte, calculated</text>
+  <rect class="b6" x="240" y="176" width="97.5" height="40" rx="6"/>
+  <text class="t-b" x="347.5" y="201">13 GB</text>
+  <text class="t-b" x="20" y="252">INT4</text>
+  <text class="t-sm" x="20" y="270">0.5 byte, calculated</text>
+  <rect class="b6" x="240" y="236" width="48.75" height="40" rx="6"/>
+  <text class="t-b" x="298.75" y="261">6.5 GB</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>From the book</span><span><i class="l6"></i>Calculated with the same formula</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Halving the bytes halves the weights.</b> Each step down in bytes per value cuts the weight memory of the same model.</figcaption>
+</figure>
+
+<h3 class="q" data-step="problem">What goes wrong when a value moves to a lower precision?</h3>
+<p>Converting a value to a lower-precision format can change the value. It can also cause errors.</p>
+<p><b>Table 7-3.</b> FP32 values converted to lower-precision formats. Each row starts with one FP32 value.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>FP32</th><th>FP16</th><th>BF16</th><th>TF32</th></tr></thead>
+<tbody>
+<tr><td>0.0123456789</td><td>0.0123443603515625</td><td>0.0123291</td><td>0.0123443603515625</td></tr>
+<tr><td>0.123456789</td><td>0.12347412109375</td><td>0.123535</td><td>0.1234130859375</td></tr>
+<tr><td>1.23456789</td><td>1.234375</td><td>1.23438</td><td>1.234375</td></tr>
+<tr><td>12.3456789</td><td>12.34375</td><td>12.375</td><td>12.34375</td></tr>
+<tr><td>123.456789</td><td>123.4375</td><td>123.5</td><td>123.4375</td></tr>
+<tr><td>1234.56789</td><td>1235.0</td><td>1232.0</td><td>1234.0</td></tr>
+<tr><td>12345.6789</td><td>12344.0</td><td>12352.0</td><td>12344.0</td></tr>
+<tr><td>123456.789</td><td>INF</td><td>123392.0</td><td>123456.0</td></tr>
+<tr><td>1234567.89</td><td>INF</td><td>1236990.0</td><td>1233920.0</td></tr>
+</tbody></table></div>
+<p>Each converted value changes a little. INF means infinity. It appears when a value is too big for FP16.</p>
+<div class="example book" data-title="Book example: 1234.56789 in two 16-bit formats">
+<div class="io"><div><b>Input</b>1234.56789 stored in FP32.</div><div><b>Output</b>FP16 gives 1235.0, a 0.035% change. BF16 gives 1232.0, a 0.208% change.</div></div>
+</div>
+<div class="block warn"><b>Load the model in the format it was made for.</b> Loading a model in the wrong numerical format can change it a lot.</div>
+<p>Llama 2 (a family of large language models) came with BF16 weights, but many teams loaded it in FP16. They found its quality much worse than advertised. The mistake wasted time, but it taught many people about number formats.</p>
+<p>The sequence below shows how this mistake happens. The same FP16 and BF16 confusion continued with Llama 3.1.</p>
+<figure class="diagram seq" id="dg-seq-wrong-format" data-seq-why="A real failure over time: the wrong format is chosen at load time, after the weights were already released.">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Sequence: the publisher releases weights in BF16. A team downloads them. The team loads the model as FP16, which is the wrong format. The model then shows quality much worse than advertised.">
+  <rect class="b4" x="50" y="20" width="140" height="70" rx="10"/><use href="#ic-cloud" class="ic i4" x="109" y="26" width="22" height="22"/><text class="mid t-b" x="120" y="62">Publisher</text><text class="mid t-sm t-mute" x="120" y="80">sets BF16</text>
+  <rect class="b2" x="220" y="20" width="140" height="70" rx="10"/><use href="#ic-file" class="ic i2" x="279" y="26" width="22" height="22"/><text class="mid t-b" x="290" y="62">Checkpoint</text><text class="mid t-sm t-mute" x="290" y="80">stored in BF16</text>
+  <rect class="b1" x="390" y="20" width="140" height="70" rx="10"/><use href="#ic-users" class="ic i1" x="449" y="26" width="22" height="22"/><text class="mid t-b" x="460" y="62">Team</text><text class="mid t-sm t-mute" x="460" y="80">loads the model</text>
+  <rect class="b0" x="560" y="20" width="140" height="70" rx="10"/><use href="#ic-llm" class="ic i7" x="619" y="26" width="22" height="22"/><text class="mid t-b" x="630" y="62">Running model</text><text class="mid t-sm t-mute" x="630" y="80">uses FP16 values</text>
+  <path class="life" d="M120 90 V300"/><path class="life" d="M290 90 V300"/><path class="life" d="M460 90 V300"/><path class="life" d="M630 90 V300"/>
+
+  <path class="ln4 arr4" d="M120 118 H286"/><text class="mid t-sm" x="205" y="110">publish in BF16</text>
+  <circle class="step" cx="34" cy="118" r="11"/><text class="step-t" x="34" y="122">1</text>
+  <path class="ln1 arr1" d="M460 158 H294"/><text class="mid t-sm" x="375" y="150">download weights</text>
+  <circle class="step" cx="34" cy="158" r="11"/><text class="step-t" x="34" y="162">2</text>
+  <path class="ln2 dash arr2" d="M290 198 H454"/><text class="mid t-sm" x="372" y="190">BF16 weights</text>
+  <circle class="step" cx="34" cy="198" r="11"/><text class="step-t" x="34" y="202">3</text>
+  <path class="ln3 arr3" d="M460 238 H624"/><text class="mid t-sm" x="542" y="230">load as FP16 (wrong)</text>
+  <circle class="step" cx="34" cy="238" r="11"/><text class="step-t" x="34" y="242">4</text>
+  <path class="ln5 dash arr5" d="M630 278 H464"/><text class="mid t-sm" x="547" y="270">quality much worse</text>
+  <circle class="step" cx="34" cy="278" r="11"/><text class="step-t" x="34" y="282">5</text>
+
+  <rect class="b3" x="110" y="306" width="500" height="36" rx="8"/>
+  <text class="mid t-sm t-b" x="360" y="329">Load the model in its intended format.</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Wrong format, worse quality.</b> The weights were released in BF16. Loading them as FP16 changes the values, and many teams saw lower quality than advertised.</figcaption>
+<div class="legend"><span><i class="l4"></i>Publisher</span><span><i class="l2"></i>Checkpoint</span><span><i class="l1"></i>Team</span><span><i class="l3"></i>Wrong format</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">Which numerical format should you choose?</h3>
+<p>The right format depends on three things. Answer each question for your own workload, which is the job your system does.</p>
+<ul class="points">
+<li><b>Value range</b>What range of values does your workload need?</li>
+<li><b>Sensitivity</b>How much do small number changes affect your results?</li>
+<li><b>Hardware</b>Which number formats does your chip support?</li>
+</ul>
+<p>A lower-precision format that keeps quality can make a system much cheaper and faster. It can also enable new use cases.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of 16-bit formats?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Each value takes 2 bytes instead of 4, so the weights need half the memory of FP32.</li><li>BF16 keeps the wide range of FP32, so it can store very large values.</li><li>A format that keeps quality can make a system much cheaper and faster.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>FP16 has a narrow range, so very large values become INF.</li><li>BF16 is less exact than FP16.</li><li>Each conversion can change a value, and many small changes can hurt quality.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternative number families?</h3>
+<table class="alts"><thead><tr><th>Family</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Floating point (FP32, FP16, BF16, TF32)</td><td>Stores a sign, range bits, and precision bits. Covers a wide range of values.</td><td>You train a model, or your values span a wide range.</td></tr>
+<tr><td>Minifloat (FP8, FP4)</td><td>A floating-point format with very few bits.</td><td>You want a float at 8 bits or fewer. Integers are more common.</td></tr>
+<tr><td>Integer (INT8, INT4)</td><td>Whole numbers, also called fixed-point formats. Uses the fewest bits.</td><td>You serve a model and want the smallest memory. This is becoming more popular.</td></tr>
+</tbody></table>
+
+<h2 id="quantization">Quantization</h2>
+<div class="tldr"><p>Quantization uses fewer bits for each value, so the model takes less memory. It is cheap and extremely effective. It works across many tasks and model designs.</p></div>
+
+<h3 class="q" data-step="what">What is quantization?</h3>
+<p id="c-quantization" data-def="Quantization means lowering the precision of a model’s values, which uses fewer bits per value and so less memory."><b>Quantization</b> means reducing the precision of a model’s values. It uses fewer bits per value, so the memory footprint shrinks.</p>
+<p>In machine learning, low precision means any format with fewer bits than the standard FP32.</p>
+<p>The flow below shows why fewer bits lose detail.</p>
+<figure class="diagram html-dg" id="dg-ch07-3-bits-values"><div class="flow"><div class="node n1">4 bits<small>16 possible values</small></div><div class="arrow">+4 bits</div><div class="node n2">8 bits<small>256 possible values</small></div><div class="arrow">+8 bits</div><div class="node n3">16 bits<small>65,536 possible values</small></div><div class="arrow">+16 bits</div><div class="node n4">32 bits<small>about 4.3 billion values</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Each extra bit doubles the number of values.</b> A format with fewer bits can store fewer values, so each stored value is less exact.</figcaption></figure>
+<div class="example book" data-title="Book example: a 10B-parameter model">
+<div class="io"><div><b>Input</b>A 10-billion-parameter model stored in a 32-bit format.</div><div><b>Output</b>Its weights need 40 GB. The same model in a 16-bit format needs only 20 GB.</div></div>
+</div>
+<div class="block note"><b>Quantization versus reduced precision.</b> Strictly, quantization means converting to an integer format. In practice, people use the word for any method that lowers precision. This book does the same, to match the research literature.</div>
+
+<h3 class="q" data-step="why">Why quantize a model?</h3>
+<p>Quantization is cheap and extremely effective at reducing memory. It is also simple to do.</p>
+<p>It works across tasks and model designs, so one method can serve many kinds of models.</p>
+
+<h3 class="q" data-step="how">What should you quantize?</h3>
+<p>Ideally, quantize whatever uses the most memory. Also check what you can quantize without hurting performance too much.</p>
+<p>For inference, the main memory users are the weights and the activations. For transformer models, another big user is the <a data-ref="kv-cache">KV cache</a>, which stores key and value vectors. Chapter 9 discusses it.</p>
+<p>Weight quantization is more common than activation quantization. Its effect on performance is more stable, with less accuracy loss.</p>
+
+<h3 class="q" data-step="how">When should you quantize?</h3>
+<p>Quantization can happen during training or after training. Post-training quantization is the most common choice.</p>
+<p id="c-post-training-quantization" data-def="Post-training quantization (PTQ) reduces the precision of a model after it has been fully trained."><b>Post-training quantization (PTQ)</b> means quantizing a model after it has been fully trained. It is by far the most common approach.</p>
+<p>PTQ matters most to AI application developers, who usually do not train models. Training quantization is less common. It has its own goals, covered below.</p>
+<div class="example illustrative" data-title="Illustrative: applying PTQ"><p>A team trains a 10-billion-parameter model in 32-bit format. Its weights need 40 GB.</p><p>After training, the team runs PTQ to store the weights in 8-bit format. The weights now need about 10 GB. The team checks quality before it deploys the model.</p></div>
+<p>The diagram below shows where quantization fits in a model’s life.</p>
+<figure class="diagram arch" id="dg-arch-quant-lifecycle">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Architecture: training produces a high precision trained model. Optional quantization-aware training simulates low precision during training. Post-training quantization converts the trained model into a quantized model with INT8 or INT4 weights. At inference, weights, activations, and the KV cache use memory.">
+  <rect class="zone" x="20" y="20" width="680" height="210" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">BUILD: TRAIN, THEN SHRINK</text>
+  <rect class="b4" x="40" y="62" width="170" height="84" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="112" y="70" width="26" height="26"/>
+  <text class="mid t-b" x="125" y="118">Train model</text>
+  <text class="mid t-sm t-mute" x="125" y="136">higher precision</text>
+  <rect class="b2" x="275" y="62" width="170" height="84" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="347" y="70" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="118">Trained model</text>
+  <text class="mid t-sm t-mute" x="360" y="136">high precision</text>
+  <rect class="b2" x="510" y="62" width="170" height="84" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="582" y="70" width="26" height="26"/>
+  <text class="mid t-b" x="595" y="118">Quantized model</text>
+  <text class="mid t-sm t-mute" x="595" y="136">INT8 or INT4 weights</text>
+  <path class="ln arr" d="M210 104 H275"/>
+  <path class="ln arr" d="M445 104 H510"/>
+  <rect class="b3 dash" x="120" y="168" width="200" height="50" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="128" y="181" width="24" height="24"/>
+  <text class="mid t-b" x="232" y="190">QAT (optional)</text>
+  <text class="mid t-sm t-mute" x="232" y="208">simulates low precision</text>
+  <path class="ln3 dash arr3" d="M240 168 V106"/>
+  <rect class="b4" x="395" y="168" width="150" height="50" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="406" y="181" width="24" height="24"/>
+  <text class="mid t-b" x="495" y="190">PTQ</text>
+  <text class="mid t-sm t-mute" x="495" y="208">after training</text>
+  <path class="ln4 dash arr4" d="M470 168 V106"/>
+  <path class="ln arr" d="M595 146 V250"/>
+  <text class="t-sm" x="607" y="200">serve</text>
+
+  <rect class="zone" x="20" y="250" width="680" height="130" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="272">INFERENCE: WHAT TAKES MEMORY</text>
+  <rect class="b7" x="60" y="290" width="170" height="80" rx="10"/>
+  <use href="#ic-memory" class="ic i7" x="132" y="298" width="26" height="26"/>
+  <text class="mid t-b" x="145" y="340">Weights</text>
+  <text class="mid t-sm t-mute" x="145" y="358">quantized most often</text>
+  <rect class="b7" x="275" y="290" width="170" height="80" rx="10"/>
+  <use href="#ic-stream" class="ic i7" x="347" y="298" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="340">Activations</text>
+  <text class="mid t-sm t-mute" x="360" y="358">quantized less often</text>
+  <rect class="b7" x="490" y="290" width="170" height="80" rx="10"/>
+  <use href="#ic-cache" class="ic i7" x="562" y="298" width="26" height="26"/>
+  <text class="mid t-b" x="575" y="340">KV cache</text>
+  <text class="mid t-sm t-mute" x="575" y="358">a major memory user</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where quantization fits.</b> Training uses high precision. Post-training quantization (PTQ) shrinks the trained model. Quantization-aware training (QAT) is an optional step during training.</figcaption>
+<div class="legend"><span><i class="l4"></i>Training or quantization step</span><span><i class="l2"></i>Stored model</span><span><i class="l3"></i>Optional step (dashed)</span><span><i class="l7"></i>Memory part</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is lower precision now common for inference?</h3>
+<p>In the early days of deep learning, models were trained and served in FP32. Since the late 2010s, serving models in 16 bits or even lower has become more common.</p>
+<ul class="points">
+<li><b>2022: 8 bits</b>Dettmers et al. (2022) quantized LLMs (large language models) to 8 bits with LLM.int8().</li>
+<li><b>2023: 4 bits</b>Dettmers et al. (2023) quantized them to 4 bits with QLoRA, a finetuning method that keeps the base model in 4 bits.</li>
+</ul>
+<figure class="diagram" id="dg-ch07-3-quant-timeline">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Timeline of inference precision. Early days used 32 bits with FP32. In the late 2010s, 16 bits and lower became common. In 2022, LLM.int8 used 8 bits. In 2023, QLoRA used 4 bits. In 2024, Apple used a mix of 2-bit and 4-bit formats, and NVIDIA Blackwell supported 4-bit float inference.">
+  <path class="ln thick" d="M165 40 V 395"/>
+
+  <text class="end t-b" x="150" y="50">Early days</text>
+  <circle class="f1" cx="165" cy="45" r="7"/>
+  <path class="ln" d="M172 45 H190"/>
+  <rect class="b1" x="190" y="20" width="510" height="50" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="204" y="30" width="30" height="30"/>
+  <text class="t-b" x="248" y="41">32 bits: FP32</text>
+  <text class="t-sm" x="248" y="59">Standard for training and serving models</text>
+
+  <text class="end t-b" x="150" y="118">Late 2010s</text>
+  <circle class="f1" cx="165" cy="113" r="7"/>
+  <path class="ln" d="M172 113 H190"/>
+  <rect class="b1" x="190" y="88" width="510" height="50" rx="10"/>
+  <use href="#ic-gpu" class="ic i1" x="204" y="98" width="30" height="30"/>
+  <text class="t-b" x="248" y="109">16 bits and lower</text>
+  <text class="t-sm" x="248" y="127">Serving in 16 bits or lower became increasingly common</text>
+
+  <text class="end t-b" x="150" y="186">2022</text>
+  <circle class="f1" cx="165" cy="181" r="7"/>
+  <path class="ln" d="M172 181 H190"/>
+  <rect class="b1" x="190" y="156" width="510" height="50" rx="10"/>
+  <use href="#ic-llm" class="ic i1" x="204" y="166" width="30" height="30"/>
+  <text class="t-b" x="248" y="177">8 bits</text>
+  <text class="t-sm" x="248" y="195">LLM.int8(): Dettmers et al. quantized LLMs to 8 bits</text>
+
+  <text class="end t-b" x="150" y="254">2023</text>
+  <circle class="f1" cx="165" cy="249" r="7"/>
+  <path class="ln" d="M172 249 H190"/>
+  <rect class="b1" x="190" y="224" width="510" height="50" rx="10"/>
+  <use href="#ic-llm" class="ic i1" x="204" y="234" width="30" height="30"/>
+  <text class="t-b" x="248" y="245">4 bits</text>
+  <text class="t-sm" x="248" y="263">QLoRA: Dettmers et al. quantized LLMs to 4 bits</text>
+
+  <text class="end t-b" x="150" y="322">2024</text>
+  <circle class="f1" cx="165" cy="317" r="7"/>
+  <path class="ln" d="M172 317 H190"/>
+  <rect class="b1" x="190" y="292" width="510" height="50" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="204" y="302" width="30" height="30"/>
+  <text class="t-b" x="248" y="313">2-bit and 4-bit mix</text>
+  <text class="t-sm" x="248" y="331">Apple: on-device models average 3.5 bits per weight</text>
+
+  <text class="end t-b" x="150" y="390">2024</text>
+  <circle class="f1" cx="165" cy="385" r="7"/>
+  <path class="ln" d="M172 385 H190"/>
+  <rect class="b1" x="190" y="360" width="510" height="50" rx="10"/>
+  <use href="#ic-gpu" class="ic i1" x="204" y="370" width="30" height="30"/>
+  <text class="t-b" x="248" y="381">4-bit float</text>
+  <text class="t-sm" x="248" y="399">NVIDIA’s Blackwell GPU architecture supports 4-bit float inference</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Precision milestones named in the book.</b> Serving moved from 32 bits down to 4 bits. Apple’s on-device mix averaged 3.5 bits per weight.</figcaption>
+</figure>
+
+<p>A model can also be served in mixed precision. Values use fewer bits when possible, and more bits when needed.</p>
+<p>Apple (2024) served models on devices with a mix of 2-bit and 4-bit formats. On average, it used 3.5 bits per weight.</p>
+<p>In 2024, NVIDIA also announced its Blackwell GPU architecture (its chip design). It supports inference in 4-bit float, in anticipation of 4-bit neural networks.</p>
+<p>At 8 bits or fewer, number formats get trickier. You can keep parameter values as floats, using a minifloat format such as FP8 (8 bits) or FP4 (4 bits). A minifloat is a floating-point format with very few bits.</p>
+<p>More commonly, however, values are converted to integers, such as INT8 or INT4.</p>
+<details class="deep"><summary>Deep dive: how small can a float be?</summary><div>
+<p>The smallest possible float size that follows all IEEE principles is 4 bits.</p>
+</div></details>
+
+<h3 class="q" data-step="problem">How far can quantization go?</h3>
+<p>You cannot use fewer than 1 bit per value. Some researchers have tried 1-bit values anyway. A 1-bit value can hold only two states.</p>
+<p>Examples include BinaryConnect (Courbariaux et al., 2015), Xnor-Net (Rastegari et al., 2016), and BitNet (Wang et al., 2023).</p>
+<p>In 2024, Microsoft researchers (Ma et al.) introduced BitNet b1.58. It is a transformer-based language model that needs only 1.58 bits per parameter.</p>
+<p>Its weights take one of three values (-1, 0, or 1), which is where 1.58 bits comes from. The authors said we are entering the era of 1-bit LLMs.</p>
+<p>BitNet b1.58 performs similarly to 16-bit Llama 2 (Touvron et al., 2023), for models up to 3.9B parameters. Table 7-4 shows the benchmark results.</p>
+<p><b>Table 7-4.</b> BitNet b1.58 compared with 16-bit Llama 2 on benchmarks (tests of model skill). Sizes go up to 3.9B parameters.</p>
+<p>Results are from Ma et al. (2024).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Model</th><th>Size</th><th>ARCe</th><th>ARCc</th><th>HS</th><th>BQ</th><th>OQ</th><th>PQ</th><th>WGe</th><th>Avg.</th></tr></thead>
+<tbody>
+<tr><td>Llama LLM</td><td>700M</td><td>54.7</td><td>23.0</td><td>37.0</td><td>60.0</td><td>20.2</td><td>68.9</td><td>54.8</td><td>45.5</td></tr>
+<tr><td>BitNet b1.58</td><td>700M</td><td>51.8</td><td>21.4</td><td>35.1</td><td>58.2</td><td>20.0</td><td>68.1</td><td>55.2</td><td>44.3</td></tr>
+<tr><td>Llama LLM</td><td>1.3B</td><td>56.9</td><td>23.5</td><td>38.5</td><td>59.1</td><td>21.6</td><td>70.0</td><td>53.9</td><td>46.2</td></tr>
+<tr><td>BitNet b1.58</td><td>1.3B</td><td>54.9</td><td>24.2</td><td>37.7</td><td>56.7</td><td>19.6</td><td>68.8</td><td>55.8</td><td>45.4</td></tr>
+<tr><td>Llama LLM</td><td>3B</td><td>62.1</td><td>25.6</td><td>43.3</td><td>61.8</td><td>24.6</td><td>72.1</td><td>58.2</td><td>49.7</td></tr>
+<tr><td>BitNet b1.58</td><td>3B</td><td>61.4</td><td>28.3</td><td>42.9</td><td>61.5</td><td>26.6</td><td>71.5</td><td>59.3</td><td>50.2</td></tr>
+<tr><td>BitNet b1.58</td><td>3.9B</td><td>64.2</td><td>28.7</td><td>44.2</td><td>63.5</td><td>24.2</td><td>73.2</td><td>60.5</td><td>51.2</td></tr>
+</tbody></table></div>
+<p>The table uses these short names for its benchmarks:</p>
+<ul>
+<li>ARCe = ARC-Easy</li>
+<li>ARCc = ARC-Challenge</li>
+<li>HS = HellaSwag</li>
+<li>BQ = BoolQ</li>
+<li>OQ = OpenBookQA</li>
+<li>PQ = PIQA</li>
+<li>WGe = WinoGrande</li>
+</ul>
+<p>Avg. is the average of the seven benchmark scores.</p>
+<details class="deep"><summary>Deep dive: the story behind Xnor-Net</summary><div>
+<p>The authors of the Xnor-Net paper started a company, Xnor.ai. It focused on model compression, which means making models smaller. In early 2020, Apple acquired it for a reported $200M.</p>
+</div></details>
+
+<h3 class="q" data-step="proscons">What does reduced precision gain, and what does it cost?</h3>
+<p>Reduced precision lowers the memory footprint. It often improves computation speed too.</p>
+<p>First, it allows a larger batch size. A batch is a group of inputs that the model processes together. Second, faster computation reduces inference latency, which is the wait for an answer, and training time.</p>
+<p>For example, consider adding two numbers bit by bit. If each bit takes t nanoseconds (a billionth of a second), 32 bits take 32t nanoseconds. 16 bits take only 16t nanoseconds.</p>
+<p>Reduced precision does not always cut latency. Converting between formats adds computation.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Smaller memory footprint.</li><li>Larger batch sizes.</li><li>Faster computation, which can cut latency and training time.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Each conversion often causes a small value change. Many small changes can cause a big performance change.</li><li>A value outside the format’s range may become infinity or an arbitrary value. This can make quality drop further.</li><li>Format conversion adds computation, which can cancel out the speed gain.</li></ul></div></div>
+<p>Researchers are still working out how to reduce precision with little harm to performance. Model developers, hardware makers, and application developers all work on this.</p>
+
+<h3 class="q" data-step="solution">Why is PTQ the usual solution for inference?</h3>
+<p>Models are usually trained in a higher-precision format, to get the best performance. Their precision is then reduced for inference. This is now standard practice.</p>
+<p>PyTorch, TensorFlow, and Hugging Face’s transformers library offer PTQ with a few lines of code. Some edge devices (small devices such as phones) support only quantized inference.</p>
+<p>So on-device frameworks, such as TensorFlow Lite and PyTorch Mobile, also offer PTQ.</p>
+
+<h3 class="q" data-step="why">Why would you train a model in lower precision?</h3>
+<p>Training quantization is less common than PTQ, but it is gaining popularity. It has two distinct goals.</p>
+<ol>
+<li>Produce a model that works well in low precision during inference. This handles the risk that quality drops during PTQ.</li>
+<li>Reduce training time and cost. Lower precision cuts memory. So a model can train on cheaper hardware, or a larger model can fit on the same hardware. It also speeds up computation.</li>
+</ol>
+<p>A quantization technique may achieve one or both goals.</p>
+<p><b>Quantization-aware training (QAT)</b> aims for a model with high quality in low precision. During training, the model simulates low-precision behavior, such as 8-bit. It learns to produce high-quality outputs in low precision.</p>
+<p>For example, a model trained with QAT sees 8-bit-style rounding during training. So it stays accurate after the real conversion to 8 bits.</p>
+<p>QAT does not reduce training time. Its computations still run in high precision. It can even increase training time, because simulating low precision is extra work.</p>
+<p>Training directly in lower precision can help with both goals. People tried this as early as 2016. Examples include Hubara et al. (2016) and Jacob et al. (2017).</p>
+<p>Character.AI (2024) said it trained its models entirely in INT8. This removed the gap between training precision and serving precision. It also improved training efficiency.</p>
+<p>Training in lower precision is harder, because backpropagation is more sensitive to low precision. Small rounding changes can add up over many update steps.</p>
+<p>The loss also needs very exact math. Even a small error in the loss can push parameter updates in the wrong direction.</p>
+
+<h3 class="q" data-step="what">What is mixed precision?</h3>
+<p>Lower-precision training is often done in <b>mixed precision</b>. Mixed precision uses high precision for some values and low precision for others.</p>
+<p>A copy of the weights is kept in higher precision. Values such as gradients and activations use lower precision.</p>
+<figure class="diagram arch" id="dg-arch-mixed-precision">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: mixed precision keeps a copy of the weights, more sensitive weights, and the loss calculation in higher precision. Gradients, activations, and less sensitive weights use lower precision.">
+  <rect class="zone" x="20" y="20" width="330" height="258" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">HIGHER PRECISION (MORE BITS)</text>
+  <rect class="b1" x="40" y="60" width="290" height="60" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="52" y="78" width="24" height="24"/>
+  <text class="mid t-b" x="195" y="86">Copy of the weights</text>
+  <text class="mid t-sm t-mute" x="195" y="106">kept in higher precision</text>
+  <rect class="b1" x="40" y="132" width="290" height="60" rx="10"/>
+  <use href="#ic-embedding" class="ic i1" x="52" y="150" width="24" height="24"/>
+  <text class="mid t-b" x="195" y="158">More sensitive weights</text>
+  <text class="mid t-sm t-mute" x="195" y="178">for example, embeddings</text>
+  <rect class="b1" x="40" y="204" width="290" height="60" rx="10"/>
+  <use href="#ic-chart" class="ic i1" x="52" y="222" width="24" height="24"/>
+  <text class="mid t-b" x="195" y="230">Loss calculation</text>
+  <text class="mid t-sm t-mute" x="195" y="250">needs precise math</text>
+
+  <rect class="zone" x="370" y="20" width="330" height="258" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="42">LOWER PRECISION (FEWER BITS)</text>
+  <rect class="b3" x="390" y="60" width="290" height="60" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="402" y="78" width="24" height="24"/>
+  <text class="mid t-b" x="535" y="86">Gradients</text>
+  <text class="mid t-sm t-mute" x="535" y="106">for example, 16-bit or 8-bit</text>
+  <rect class="b3" x="390" y="132" width="290" height="60" rx="10"/>
+  <use href="#ic-stream" class="ic i3" x="402" y="150" width="24" height="24"/>
+  <text class="mid t-b" x="535" y="158">Activations</text>
+  <text class="mid t-sm t-mute" x="535" y="178">for example, 16-bit or 8-bit</text>
+  <rect class="b3" x="390" y="204" width="290" height="60" rx="10"/>
+  <use href="#ic-llm" class="ic i3" x="402" y="222" width="24" height="24"/>
+  <text class="mid t-b" x="535" y="230">Less sensitive weights</text>
+  <text class="mid t-sm t-mute" x="535" y="250">for example, 4-bit (LLM-QAT)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Mixed precision uses both.</b> Sensitive values keep more bits. Other values use fewer bits to save memory.</figcaption>
+<div class="legend"><span><i class="l1"></i>Higher precision</span><span><i class="l3"></i>Lower precision</span></div>
+</figure>
+<p>Less sensitive weights can use lower precision. More sensitive weights use higher precision.</p>
+<p>For example, LLM-QAT (Liu et al., 2023) quantizes weights and activations to 4 bits. It keeps embeddings (the layer that turns tokens into vectors) in 16 bits.</p>
+<p>Many ML frameworks (software libraries for machine learning) offer automatic mixed precision (AMP). AMP sets automatically which parts of the model use lower precision.</p>
+<p>Different phases of training can use different precisions. A model can be trained in high precision, then finetuned in low precision.</p>
+<p>This is common with foundation models. A team with enough compute trains the model from scratch. Developers with less compute then finetune the published model in lower precision.</p>
+<details class="deep"><summary>Deep dive: the author’s experience</summary><div>
+<p>The author notes that much of their team’s work at NVIDIA was on mixed precision training. The source is “Mixed Precision Training for NLP and Speech Recognition with OpenSeq2Seq” (Huyen et al., NVIDIA Developer Technical Blog, October 2018).</p>
+</div></details>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to PTQ?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Post-training quantization (PTQ)</td><td>Quantizes a finished model. It is simple to do and needs no extra training.</td><td>You use models you did not train, or you want the simplest path.</td></tr>
+<tr><td>Quantization-aware training (QAT)</td><td>Simulates low precision during training, so the model learns to work in low precision.</td><td>Quality drops too much after PTQ. QAT does not cut training time.</td></tr>
+<tr><td>Training in lower precision</td><td>Trains the model directly in low precision, which can also cut training time and cost.</td><td>You need cheaper training. It is harder, because training is sensitive to precision.</td></tr>
+<tr><td>Mixed precision</td><td>Keeps some values in high precision and others in low precision.</td><td>Some values need more bits, such as the copy of the weights. Others can use fewer.</td></tr>
+</tbody></table>
+
+<h3 class="q">Why does memory matter for who can finetune?</h3>
+<p>The more memory finetuning requires, the fewer people can afford it. Techniques that reduce memory make finetuning more accessible. They let more people adapt models to their own applications.</p>
+<p>The next section, <a href="ch07-4-finetuning-techniques.html">Finetuning Techniques</a>, covers memory-efficient methods. These focus on parameter-efficient finetuning (PEFT). It also covers model merging, a more experimental way to create custom models.</p>
+<p>Model merging is usually not called finetuning. But it works well alongside finetuning.</p>
+<p>Finetuning tailors one model to a specific need. Model merging combines several models, often finetuned ones, for the same purpose.</p>
+
+<div class="takeaways"><ul>
+<li>Finetuning needs much more memory than inference, because training stores gradients and optimizer states.</li>
+<li>Memory depends on three things: the parameter count, the number of trainable parameters, and the numerical format.</li>
+<li>Fewer trainable parameters means less memory. This is the motivation for PEFT.</li>
+<li>Estimate inference memory as N × M × 1.2. Estimate training memory as weights + activations + gradients + optimizer states.</li>
+<li>Adam keeps two optimizer values per trainable parameter, momentum keeps one, and vanilla SGD keeps none.</li>
+<li>Activations can need more memory than the weights. Gradient checkpointing saves memory by recomputing them, at the cost of training time.</li>
+<li>FP32 uses 4 bytes per value. FP16 and BF16 use 2 bytes. BF16 has more range bits, and FP16 has more precision bits.</li>
+<li>Quantization lowers the bits per value. Post-training quantization, done after training, is the most common approach.</li>
+<li>Inference often uses 16, 8, or 4 bits. Training is more sensitive to precision, so it is usually done in mixed precision.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="finetuning">Finetuning</a> · <a data-ref="trainable-parameters">Trainable parameters</a> · <a data-ref="backpropagation">Backpropagation</a> · <a data-ref="gradient">Gradient</a> · <a data-ref="floating-point">Floating-point formats</a> · <a data-ref="quantization">Quantization</a> · <a data-ref="post-training-quantization">Post-training quantization</a> · <a data-ref="peft">PEFT</a> · <a data-ref="qlora">QLoRA</a></p></div>

@@ -1,0 +1,509 @@
+<h1>Atomic Broadcast</h1>
+<p class="lead">Atomic broadcast delivers every message to every process, in the same order. This keeps replicas (copies of the data) in the same state. This section covers the two properties, virtual synchrony, and ZAB, the protocol that Apache ZooKeeper uses.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What two properties make a broadcast atomic?</li>
+<li>How does virtual synchrony order messages in a changing group?</li>
+<li>Why do group views act as barriers?</li>
+<li>How does ZAB use one leader and epochs to order writes?</li>
+<li>What do the discovery, synchronization, and broadcast phases do?</li>
+<li>Why are atomic broadcast and consensus equivalent?</li>
+</ul></div>
+
+<h2 id="atomic-broadcast-basics">What does atomic broadcast guarantee?</h2>
+<div class="tldr"><p id="c-atomic-broadcast" data-label="Atomic broadcast" data-def="Atomic broadcast, also called total order multicast, delivers messages reliably and in the same order to every process.">Atomic broadcast, also called total order multicast, delivers messages reliably and in the same order to every process. It has two essential properties: atomicity and order.</p></div>
+
+<h3 class="q" data-step="what">What is atomic broadcast?</h3>
+<p>Atomic broadcast sends each message to every process. Every process gets the messages in the same order.</p>
+<p>For example, two replicas (copies of the data) must apply "set price = 5" and then "set price = 7". If they apply them in a different order, they can end with different prices.</p>
+
+<h3 class="q" data-step="why">Why is flooding not enough for ordered delivery?</h3>
+<p>Flooding can ensure that messages are delivered. It does not guarantee delivery in any particular order.</p>
+<p>Messages reach their destinations eventually, at an unknown time. If messages must arrive in order, we need atomic broadcast.</p>
+<div class="example illustrative" data-title="Two messages, two orders (illustrative)">
+<p>Message m1 reaches P2 first, but it reaches P3 after m2. Flooding still delivers both messages, so nothing is lost.</p>
+<p>However, P2 and P3 now see the messages in different orders. Atomic broadcast prevents this.</p>
+</div>
+
+<h3 class="q" data-step="solution">What are the two essential properties?</h3>
+<p>A reliable broadcast makes the processes agree on the set of messages delivered. An atomic broadcast also makes them agree on the same sequence of messages.</p>
+<ul class="points">
+<li><b>Atomicity.</b> Processes agree on the set of received messages. Either all non-failed processes (ones that have not crashed) deliver a message, or none do.</li>
+<li><b>Order.</b> All non-failed processes deliver the messages in the same order.</li>
+</ul>
+<p>So every message is delivered to all processes or to none. If a message is delivered, every other message is ordered before it or after it.</p>
+
+<figure class="diagram" id="dg-atomic-order">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two panels. Left, green: three processes deliver messages m1, m2, m3 in the same order. Right, red: process 3 delivers m2 before m1, which breaks the order property.">
+  <rect class="b2" x="20" y="20" width="330" height="250" rx="10"/>
+  <text class="mid t-b" x="185" y="52">Same order everywhere</text>
+  <use href="#ic-node" class="ic i2" x="36" y="80" width="26" height="26"/><text class="t-sm" x="70" y="98">P1</text>
+  <rect class="b0" x="120" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="150" y="98">m1</text>
+  <rect class="b0" x="190" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="220" y="98">m2</text>
+  <rect class="b0" x="260" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="290" y="98">m3</text>
+  <use href="#ic-node" class="ic i2" x="36" y="150" width="26" height="26"/><text class="t-sm" x="70" y="168">P2</text>
+  <rect class="b0" x="120" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="150" y="168">m1</text>
+  <rect class="b0" x="190" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="220" y="168">m2</text>
+  <rect class="b0" x="260" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="290" y="168">m3</text>
+  <use href="#ic-node" class="ic i2" x="36" y="220" width="26" height="26"/><text class="t-sm" x="70" y="238">P3</text>
+  <rect class="b0" x="120" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="150" y="238">m1</text>
+  <rect class="b0" x="190" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="220" y="238">m2</text>
+  <rect class="b0" x="260" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="290" y="238">m3</text>
+  <rect class="b5" x="370" y="20" width="330" height="250" rx="10"/>
+  <text class="mid t-b" x="535" y="52">Different order on P3</text>
+  <use href="#ic-node" class="ic i2" x="386" y="80" width="26" height="26"/><text class="t-sm" x="420" y="98">P1</text>
+  <rect class="b0" x="470" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="500" y="98">m1</text>
+  <rect class="b0" x="540" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="570" y="98">m2</text>
+  <rect class="b0" x="610" y="78" width="60" height="30" rx="6"/><text class="mid t-mono" x="640" y="98">m3</text>
+  <use href="#ic-node" class="ic i2" x="386" y="150" width="26" height="26"/><text class="t-sm" x="420" y="168">P2</text>
+  <rect class="b0" x="470" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="500" y="168">m1</text>
+  <rect class="b0" x="540" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="570" y="168">m2</text>
+  <rect class="b0" x="610" y="148" width="60" height="30" rx="6"/><text class="mid t-mono" x="640" y="168">m3</text>
+  <use href="#ic-node" class="ic i5" x="386" y="220" width="26" height="26"/><text class="t-sm" x="420" y="238">P3</text>
+  <rect class="b5" x="470" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="500" y="238">m2</text>
+  <rect class="b5" x="540" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="570" y="238">m1</text>
+  <rect class="b0" x="610" y="218" width="60" height="30" rx="6"/><text class="mid t-mono" x="640" y="238">m3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Order is the same everywhere.</b> Illustrative example: the left panel meets the order property. The right panel breaks it, because P3 delivers m2 before m1.</figcaption>
+<div class="legend"><span><i class="l2"></i>Order kept</span><span><i class="l5"></i>Order broken</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does atomic broadcast keep one order?</h3>
+<ol class="steps">
+<li>Senders hand their messages to the atomic broadcast.</li>
+<li>The broadcast chooses one total order for all of them.</li>
+<li>Every process delivers the messages in that same order.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-atomic-broadcast">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: two senders hand their messages to the atomic broadcast. It produces one total order, and each process delivers the messages in that same order.">
+  <rect class="b1" x="30" y="40" width="170" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="95" y="48" width="40" height="40"/>
+  <text class="mid t-b" x="115" y="110">Sender A</text><text class="mid t-sm t-mute" x="115" y="128">sends messages</text>
+  <rect class="b1" x="30" y="170" width="170" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="95" y="178" width="40" height="40"/>
+  <text class="mid t-b" x="115" y="240">Sender B</text><text class="mid t-sm t-mute" x="115" y="258">sends messages</text>
+  <path class="ln1 arr1" d="M200 90 L270 120"/>
+  <path class="ln1 arr1" d="M200 220 L270 190"/>
+  <rect class="b4" x="270" y="60" width="190" height="180" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="345" y="80" width="40" height="40"/>
+  <text class="mid t-b" x="365" y="150">Atomic broadcast</text><text class="mid t-sm t-mute" x="365" y="170">one total order</text><text class="mid t-sm t-mute" x="365" y="188">for every process</text>
+  <path class="ln2 arr2" d="M460 110 H490 V70 H520"/>
+  <path class="ln2 arr2" d="M460 150 H520"/>
+  <path class="ln2 arr2" d="M460 190 H490 V230 H520"/>
+  <rect class="b2" x="520" y="40" width="170" height="60" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="534" y="52" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="66">Process P1</text><text class="mid t-sm t-mute" x="623" y="86">same order</text>
+  <rect class="b2" x="520" y="120" width="170" height="60" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="534" y="132" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="146">Process P2</text><text class="mid t-sm t-mute" x="623" y="166">same order</text>
+  <rect class="b2" x="520" y="200" width="170" height="60" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="534" y="212" width="36" height="36"/>
+  <text class="mid t-b" x="623" y="226">Process P3</text><text class="mid t-sm t-mute" x="623" y="246">same order</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One order for everyone.</b> Senders hand their messages to the atomic broadcast. It sets one order, and every process delivers the messages in that order.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sender</span><span><i class="l4"></i>Atomic broadcast</span><span><i class="l2"></i>Process (delivers)</span></div>
+</figure>
+
+<h3 class="q">Can one process set the order?</h3>
+<p id="c-broadcast-sequencer" data-label="Sequencer (broadcast)" data-def="A sequencer is a single process that decides the order of messages in a total order broadcast.">Some total broadcast algorithms use one process, called a <b>sequencer</b>, to decide the order of messages. Such algorithms are easier to implement.</p>
+<p>But they depend on detecting leader failures to keep making progress. This progress is called liveness.</p>
+<div class="example illustrative" data-title="A sequencer at work (illustrative)">
+<p>A sequencer receives m1 and then m2. It gives m1 the number 1 and m2 the number 2.</p>
+<p>Every process then delivers m1 before m2.</p>
+</div>
+<figure class="diagram html-dg" id="dg-sequencer">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-message"/></svg>m1 and m2<small>messages from senders</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-gear"/></svg>Sequencer<small>gives m1 = 1, m2 = 2</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-node"/></svg>Every process<small>delivers in number order</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A sequencer sets the order.</b> One process numbers the messages. Every process then delivers them in that number order.</figcaption>
+</figure>
+<p>A sequencer can improve performance. Processes do not need to reach consensus on every message, and can use the sequencer's local view instead. This approach can still scale by dividing the requests into partitions (separate parts).</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of atomic broadcast?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Every process delivers the same messages in the same order.</li>
+<li>Replicas that apply the messages in order end in the same state.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The processes must agree on the order, which needs extra messages and waiting.</li>
+<li>It is as hard as consensus, so it has the same limits.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to atomic broadcast?</h3>
+<p>Choose the weakest broadcast that still meets your needs. Each step up adds guarantees, and also adds cost.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Best-effort broadcast</td><td>No delivery guarantee.</td><td>Losing messages is acceptable.</td></tr>
+<tr><td>Reliable broadcast</td><td>Same messages everywhere, with no order.</td><td>Order does not matter.</td></tr>
+<tr class="this"><td>Atomic broadcast</td><td>Same messages in the same order everywhere.</td><td>Order matters, for example for replicas.</td></tr>
+<tr><td><a data-ref="virtual-synchrony">Virtual synchrony</a></td><td>Ordered messages for a group whose members change.</td><td>Group membership changes often.</td></tr>
+<tr><td>Sequencer</td><td>One process numbers the messages.</td><td>A single process can order messages, and leader failures can be detected.</td></tr>
+</tbody></table>
+
+<h2 id="virtual-synchrony">Virtual synchrony: ordered messages in a changing group</h2>
+<div class="tldr"><p id="c-virtual-synchrony" data-label="Virtual synchrony" data-def="Virtual synchrony is a group communication framework that delivers totally ordered messages to a dynamic group of peers, with membership changes acting as barriers.">Virtual synchrony is a framework for group communication. It delivers totally ordered messages to a dynamic group of peers, and membership changes act as barriers.</p></div>
+
+<h3 class="q" data-step="what">What is virtual synchrony?</h3>
+<p>Virtual synchrony is one framework for group communication that uses broadcast. It delivers totally ordered messages to a dynamic group of peers.</p>
+<p>A peer is an equal member of the group. A dynamic group is one whose members can change over time.</p>
+<div class="example illustrative" data-title="A chat group (illustrative)">
+<p>A group has three members: A, B, and C. A sends "hi", and B and C deliver it in the same order as the other messages.</p>
+<p>Then C leaves. The membership changes, and the group continues with A and B only.</p>
+</div>
+
+<h3 class="q" data-step="why">Why do we need a dynamic group?</h3>
+<p>An atomic broadcast delivers totally ordered messages to a static group of processes. A static group keeps the same members all the time.</p>
+<p>Real groups change when members join, leave, or fail. Virtual synchrony keeps messages ordered through these changes.</p>
+
+<h3 class="q" data-step="how">How does a group keep messages in order?</h3>
+<p>Virtual synchrony organizes processes into groups. While a group exists, its messages are delivered to all members in the same order.</p>
+<p>The model does not specify that order. Some implementations use this freedom for performance, as long as every member sees the same order.</p>
+<ol class="steps">
+<li>The group has a view, which is its current membership.</li>
+<li>Each message belongs to the view it was sent in.</li>
+<li>A view change happens when a member joins, leaves, or fails.</li>
+<li>A message is delivered only inside its own view.</li>
+</ol>
+
+<h3 class="q">What is a group view?</h3>
+<p id="c-group-view" data-label="Group view" data-def="A group view is the current membership of a virtual synchrony group, which all of its members agree on.">Processes in a group have the same view of the group. Messages are associated with the group, so processes see identical messages only while they belong to the same group.</p>
+<p>When a participant joins, leaves, or fails and is forced out, the group view changes. The change is announced to all members.</p>
+<div class="example illustrative" data-title="A group view change (illustrative)">
+<p>The group view is P1, P2, and P3. When P3 fails and is forced out, the new view is P1 and P2.</p>
+</div>
+
+<figure class="diagram arch" id="dg-view-barrier">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two group views separated by a barrier. View 1 has members P1, P2 and P3, and P3 fails. Message m1 was received but never delivered. View 2 has members P1 and P2, and message m2 is delivered in it. No message crosses the barrier.">
+  <rect class="b1" x="30" y="52" width="330" height="200" rx="14"/>
+  <text class="mid t-b" x="195" y="78">View 1</text><text class="mid t-sm t-mute" x="195" y="96">members P1, P2, P3</text>
+  <use href="#ic-node" class="ic i1" x="72" y="110" width="40" height="40"/>
+  <use href="#ic-node" class="ic i1" x="152" y="110" width="40" height="40"/>
+  <use href="#ic-node" class="ic i5" x="232" y="110" width="40" height="40"/>
+  <use href="#ic-crash" class="ic i5" x="262" y="102" width="22" height="22"/>
+  <text class="mid t-sm" x="92" y="168">P1</text><text class="mid t-sm" x="172" y="168">P2</text><text class="mid t-sm t-c5" x="252" y="168">P3 fails</text>
+  <rect class="b3" x="70" y="186" width="120" height="34" rx="8"/><text class="mid t-mono" x="130" y="208">m1</text>
+  <text class="mid t-sm t-mute" x="130" y="238">received, not delivered</text>
+  <path class="ln dash thick" d="M375 40 V262"/>
+  <text class="mid t-sm" x="375" y="34">view change</text>
+  <rect class="b2" x="390" y="52" width="300" height="200" rx="14"/>
+  <text class="mid t-b" x="540" y="78">View 2</text><text class="mid t-sm t-mute" x="540" y="96">members P1, P2</text>
+  <use href="#ic-node" class="ic i2" x="480" y="110" width="40" height="40"/>
+  <use href="#ic-node" class="ic i2" x="560" y="110" width="40" height="40"/>
+  <text class="mid t-sm" x="500" y="168">P1</text><text class="mid t-sm" x="580" y="168">P2</text>
+  <rect class="b2" x="520" y="186" width="120" height="34" rx="8"/><text class="mid t-mono" x="580" y="208">m2</text>
+  <text class="mid t-sm t-mute" x="580" y="238">delivered in view 2</text>
+  <text class="mid t-sm t-mute" x="360" y="292">no message crosses the barrier</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Views as barriers.</b> m1 was received in view 1, but P3 never got it, so it is never delivered. m2 is sent in view 2 and delivered there. The failure of P3 is an illustrative view change.</figcaption>
+<div class="legend"><span><i class="l1"></i>View 1</span><span><i class="l2"></i>View 2</span><span><i class="l3"></i>Received, not delivered</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q">How are messages delivered across view changes?</h3>
+<p>Virtual synchrony separates message receipt from delivery. Receipt happens when a member gets the message. Delivery happens when all group members have received it.</p>
+<p>A message sent in one view can be delivered only in that same view. Received messages wait in a queue until the process is told that delivery succeeded.</p>
+<p>Unless every process received a message before a view change, no member can consider it delivered. So group views act as a barrier that broadcasts cannot pass.</p>
+
+<figure class="diagram seq" id="dg-seq-view-change" data-seq-why="The order over time shows the barrier: m1 is received, but a view change comes before everyone gets it.">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: member P1 sends m1 in view 1 and P2 receives it. P3 fails, and the view change is a barrier. In view 2, P1 sends m2, and P2 delivers it. m1 is not delivered, because P3 never received it.">
+  <rect class="b1" x="40" y="16" width="140" height="104" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="92" y="24" width="36" height="36"/>
+  <text class="mid t-b" x="110" y="80">Member P1</text><text class="mid t-sm t-mute" x="110" y="98">sends messages</text>
+  <rect class="b1" x="290" y="16" width="140" height="104" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="342" y="24" width="36" height="36"/>
+  <text class="mid t-b" x="360" y="80">Member P2</text><text class="mid t-sm t-mute" x="360" y="98">in the group</text>
+  <rect class="b5" x="540" y="16" width="140" height="104" rx="10"/>
+  <use href="#ic-node" class="ic i5" x="592" y="24" width="36" height="36"/>
+  <text class="mid t-b" x="610" y="80">Member P3</text><text class="mid t-sm t-mute" x="610" y="98">fails</text>
+  <path class="life" d="M110 120 V362"/><path class="life" d="M360 120 V362"/><path class="life" d="M610 120 V212"/>
+  <path class="ln1 arr1" d="M104 160 H354"/><text class="mid t-sm" x="235" y="152">m1 (view 1)</text>
+  <path class="ln2 dash arr2" d="M354 190 H104"/><text class="mid t-sm" x="235" y="182">receipt only</text>
+  <path class="ln5" d="M600 212 L620 232 M620 212 L600 232"/><text class="t-sm" x="630" y="228">P3 fails</text>
+  <path class="ln dash thick" d="M40 262 H680"/>
+  <text class="mid t-sm" x="235" y="254">view change barrier</text>
+  <text class="mid t-sm" x="485" y="254">view 2 = P1, P2</text>
+  <path class="ln1 arr1" d="M104 300 H354"/><text class="mid t-sm" x="235" y="292">m2 (view 2)</text>
+  <path class="ln2 dash arr2" d="M354 330 H104"/><text class="mid t-sm" x="235" y="322">m2 delivered</text>
+  <circle class="step" cx="34" cy="160" r="11"/><text class="step-t" x="34" y="164">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="222" r="11"/><text class="step-t" x="34" y="226">3</text>
+  <circle class="step" cx="34" cy="262" r="11"/><text class="step-t" x="34" y="266">4</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">6</text>
+  <rect class="b5" x="40" y="362" width="640" height="32" rx="8"/><text class="mid t-sm" x="360" y="383">m1 is not delivered, because P3 never received it</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A view change is a barrier.</b> P1 and P2 exchange m1 in view 1. P3 fails, so m1 never reaches every member and is not delivered. Messages sent in view 2 are delivered only in view 2. This is an illustrative example.</figcaption>
+<div class="legend"><span><i class="l1"></i>Send</span><span><i class="l2"></i>Receipt or delivery</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of virtual synchrony?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It delivers ordered messages to a group whose members join and leave.</li>
+<li>Group views give a clear barrier between one membership and the next.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A message that some members never received may never be delivered.</li>
+<li>It is technically sound, but it has not gained broad adoption.</li>
+<li>It is not commonly used in end-user commercial systems.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to virtual synchrony?</h3>
+<p>Virtual synchrony suits groups whose members change. A fixed group can use a simpler tool.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Virtual synchrony</td><td>Ordered messages to a changing group, with view barriers.</td><td>Group membership changes often.</td></tr>
+<tr><td><a data-ref="atomic-broadcast">Atomic broadcast</a></td><td>Ordered messages to a static group.</td><td>The group does not change.</td></tr>
+<tr><td><a data-ref="zab">ZAB</a></td><td>One leader orders the writes, and epochs keep one leader at a time.</td><td>You need a leader-based service, such as ZooKeeper.</td></tr>
+</tbody></table>
+
+<h2 id="zookeeper-atomic-broadcast-zab">Zookeeper Atomic Broadcast (ZAB)</h2>
+<div class="tldr"><p id="c-zab" data-label="ZAB (ZooKeeper Atomic Broadcast)" data-def="ZAB is the atomic broadcast protocol used by Apache ZooKeeper, in which one leader orders all writes and followers acknowledge them.">ZAB is the atomic broadcast protocol used by Apache ZooKeeper. One leader orders the writes, and the protocol runs in three phases: discovery, synchronization, and broadcast.</p></div>
+
+<h3 class="q" data-step="what">What is ZAB, and where is it used?</h3>
+<p>ZAB is one of the most popular and widely known implementations of atomic broadcast. Apache ZooKeeper uses it.</p>
+<p>ZooKeeper is a hierarchical distributed key-value store. A key-value store keeps values under keys, like a dictionary.</p>
+<p>ZooKeeper uses ZAB to keep events in one total order and to deliver them atomically. This keeps the replica states consistent.</p>
+<div class="example illustrative" data-title="A write through ZAB (illustrative)">
+<p>A client writes a value through a follower. The follower forwards the write to the leader.</p>
+<p>The leader orders the write and sends it to the followers. It commits the write after a quorum (a majority) of followers acknowledges it.</p>
+</div>
+
+<h3 class="q" data-step="why">Why does ZooKeeper need a total order?</h3>
+<p>ZooKeeper keeps several replicas of its data. The replicas must apply the same events in the same order to stay consistent.</p>
+<p>ZAB provides this total order and atomic delivery, so the replica states match.</p>
+
+<h3 class="q" data-step="problem">What problem do epochs solve?</h3>
+<p id="c-zab-epoch" data-label="Epoch (ZAB)" data-def="An epoch is a period in the ZAB protocol timeline, identified by a unique, increasing number, during which only one leader can exist.">The protocol timeline is split into <a data-ref="zab-epoch">epochs</a>. Each epoch has a unique number, and the numbers always go up.</p>
+<p>During any epoch, there can be only one leader. Two leaders at once could order the writes differently.</p>
+<p>A prospective leader is a process that may become the leader. It can be found with any election algorithm, if the chosen process is very likely running.</p>
+<p>Safety means nothing bad happens, such as two leaders in one epoch. The later steps guarantee safety. Choosing the prospective leader is mainly a performance optimization.</p>
+<p>A new prospective leader can also appear after the previous leader fails.</p>
+<div class="example illustrative" data-title="A new epoch after a leader fails (illustrative)">
+<p>Epoch 1 has leader A. A fails, and a new election starts. Leader B then starts epoch 2, which has a higher number than epoch 1.</p>
+</div>
+
+<figure class="diagram arch" id="dg-zab-epochs">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="Architecture: epoch 1 has one leader. The leader fails, which triggers a new election. Epoch 2 has a single new leader with a higher epoch number.">
+  <rect class="b1" x="30" y="50" width="200" height="110" rx="10"/>
+  <use href="#ic-leader" class="ic i1" x="112" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="130" y="116">Epoch 1</text><text class="mid t-sm" x="130" y="138">one leader (A)</text>
+  <path class="ln arr" d="M236 105 H266"/>
+  <rect class="b5" x="270" y="50" width="180" height="110" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="342" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="360" y="116">Leader A fails</text><text class="mid t-sm" x="360" y="138">new election starts</text>
+  <path class="ln arr" d="M456 105 H486"/>
+  <rect class="b2" x="490" y="50" width="200" height="110" rx="10"/>
+  <use href="#ic-leader" class="ic i2" x="572" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="590" y="116">Epoch 2</text><text class="mid t-sm" x="590" y="138">leader B, higher number</text>
+  <text class="mid t-sm t-mute" x="360" y="190">one leader per epoch, higher numbers</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Epochs.</b> Each epoch has at most one leader. A failed leader leads to a new election and a new, higher epoch. Leader names A and B are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Epoch</span><span><i class="l5"></i>Failure</span><span><i class="l2"></i>New epoch</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How are the roles split in ZAB?</h3>
+<p>Processes in ZAB take one of two roles: leader or follower. The leader role is temporary, because another process can take over after a failure.</p>
+<ul class="points">
+<li><b>Leader.</b> Drives the protocol, broadcasts messages to the followers, and establishes the event order.</li>
+<li><b>Follower.</b> Receives the leader's proposals and acknowledges them.</li>
+</ul>
+<p>A cluster is a group of nodes that work together. Clients connect to one of the nodes to write records or to read the latest values.</p>
+<p>If that node is the leader, it handles the request. Otherwise, it forwards the request to the leader.</p>
+
+<figure class="diagram html-dg" id="dg-zab-roles">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-user"/></svg>Client<small>writes or reads</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-server"/></svg>Any node<small>leader or follower</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-leader"/></svg>Leader handles it<small>forwarded if needed</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where a request goes.</b> The client can contact any node. A follower passes the request on to the leader.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How does ZAB run its three phases?</h3>
+<p>Once a prospective leader is established, it runs a protocol in three phases. The figure below shows the messages in each phase.</p>
+<ol class="steps">
+<li><b>Discovery.</b> The prospective leader learns the latest epoch known to every other process. It proposes a new epoch greater than the current epoch of any follower. Followers reply with the ID of the latest transaction they saw in the previous epoch. After this step, no process accepts broadcast proposals for earlier epochs.</li>
+<li><b>Synchronization.</b> This phase recovers from the previous leader's failure and brings lagging followers up to speed. The leader proposes itself for the new epoch and collects acknowledgments. When they arrive, the leader is established, and followers stop accepting other leaders for that epoch. The new leader makes the followers' history identical and delivers committed proposals from earlier epochs first.</li>
+<li><b>Broadcast.</b> Active messaging starts. The leader receives client messages, orders them, and sends each one as a proposal. It waits for a quorum (a majority) of followers to acknowledge the proposal. Then it commits the proposal.</li>
+</ol>
+
+<figure class="book-fig" id="fig-14-2" data-viz="seq" data-seq-why="Each phase is a short exchange of messages between the leader and the followers, in a fixed order."><div class="fig-frame"><img src="assets/figures/fig-14-2.png" alt="Book figure with three phases side by side, Discovery, Synchronization and Broadcast. Each phase has a leader line at the top and three follower lines below. Arrows run between them with labels such as Current Epoch, New Epoch, ACK, New Leader, Commit Leader, Propose and Commit." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 14-2</span><b>ZAB protocol summary.</b> Each phase is a short exchange between the leader and the followers. Discovery picks the epoch, synchronization establishes the leader, and broadcast commits proposals.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read from left to right. The three blocks are the three phases.</li>
+<li>The top line is the leader. The three lower lines are the followers.</li>
+<li>Discovery: the followers send their current epoch, the leader sends a new epoch, and the followers reply with ACK.</li>
+<li>Synchronization: the leader sends New Leader, the followers reply with ACK, and the leader sends Commit Leader.</li>
+<li>Broadcast: the leader sends Propose, the followers reply with ACK, and the leader sends Commit.</li>
+</ol></div></figure>
+
+<h3 class="q">How does the broadcast phase compare with two-phase commit?</h3>
+<p>The broadcast phase is similar to a <a data-ref="two-phase-commit">two-phase commit</a> without aborts. An abort cancels the commit.</p>
+<p>The votes are just acknowledgments. A client cannot vote against a valid leader's proposal.</p>
+<p>Proposals from leaders of incorrect epochs should not be acknowledged. The phase continues until the leader crashes. It also stops if the leader is cut off from the followers, or is suspected to have crashed because messages are slow.</p>
+
+<h3 class="q">What keeps the protocol safe?</h3>
+<p>The protocol is safe if followers accept proposals only from the leader of the established epoch. Two processes may try to get elected, but only one of them can win.</p>
+<p>It is assumed that processes perform the prescribed steps in good faith and follow the protocol.</p>
+<p>Both the leader and the followers use <a data-ref="heartbeat">heartbeats</a> to check that other processes are alive. A heartbeat is a short message that says the sender is still running.</p>
+<p>If the leader does not receive heartbeats from a quorum of followers, it steps down and restarts the election. If a follower decides the leader crashed, it starts a new election.</p>
+
+<h3 class="q">How are messages ordered and repeated?</h3>
+<p>Messages are totally ordered. The leader does not send the next message until the previous one is acknowledged.</p>
+<p>A follower may receive a message more than once. Applying it again makes no extra change, as long as the delivery order is kept.</p>
+<p>A unique leader receives the write requests, sets their order, and broadcasts the changes. So ZAB can handle several pending state changes from clients at once.</p>
+
+<h3 class="q">How does ZAB recover efficiently?</h3>
+<p>Total order also helps recovery. During synchronization, followers respond with their highest committed proposal.</p>
+<p>The leader can choose the node with the highest proposal. Messages can then be copied from that one node only.</p>
+<p>The broadcast phase needs only two rounds of messages. A leader failure is recovered by streaming the missing messages from one up-to-date process.</p>
+<p>A long-lived leader helps performance. The leader orders events from its local view. So no extra consensus rounds are needed to record their history.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of ZAB?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The broadcast phase needs only two rounds of messages.</li>
+<li>A failed leader is recovered by streaming missing messages from one up-to-date process.</li>
+<li>A long-lived leader orders events without extra consensus rounds.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>All writes go through one leader, so its failure pauses progress until a new election finishes.</li>
+<li>If the leader cannot hear from a quorum of followers, it steps down and an election starts.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to ZAB?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>ZAB</td><td>One leader orders writes, in two message rounds per broadcast.</td><td>You need a leader-based ordered log, as in ZooKeeper.</td></tr>
+<tr><td><a data-ref="paxos">Paxos</a></td><td>A classic consensus algorithm with proposers, acceptors, and learners.</td><td>You want the widely studied consensus algorithm.</td></tr>
+<tr><td>Sequencer</td><td>One process numbers the messages, with no consensus per message.</td><td>A simple ordering service is enough, with leader failure detection.</td></tr>
+<tr><td><a data-ref="two-phase-commit">Two-phase commit</a></td><td>A coordinator collects votes, and it can abort.</td><td>A transaction may need to be cancelled. ZAB has no aborts.</td></tr>
+</tbody></table>
+
+<h2 id="atomic-broadcast-and-consensus">Atomic broadcast and consensus</h2>
+<div class="tldr"><p>Atomic broadcast is equivalent to consensus in an asynchronous system with crash failures. The next section introduces Paxos, the most widely known consensus algorithm.</p></div>
+
+<h3 class="q" data-step="what">What does "equivalent" mean here?</h3>
+<p>Equivalent means that a solution to one problem also solves the other. Here, the two problems are atomic broadcast and consensus.</p>
+<p>Both problems arise in an asynchronous system, which has no upper limit on message delay. The failures considered are <a data-ref="crash-fault">crash failures</a>, where a process stops working.</p>
+
+<figure class="diagram arch" id="dg-arch-ab-consensus">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: atomic broadcast and consensus are two problems in the same asynchronous system with crash failures. Each one needs the participants to agree and to learn the result, so the two are equivalent.">
+  <rect class="zone" x="30" y="20" width="660" height="220" rx="14"/>
+  <text class="t-sm t-mute" x="50" y="44">Asynchronous system with crash failures</text>
+  <rect class="b4" x="70" y="80" width="220" height="110" rx="10"/>
+  <use href="#ic-message" class="ic i4" x="100" y="90" width="30" height="30"/>
+  <text class="mid t-b" x="180" y="134">Atomic broadcast</text><text class="mid t-sm t-mute" x="180" y="154">agree on the message order</text><text class="mid t-sm t-mute" x="180" y="172">and learn it</text>
+  <rect class="b4" x="430" y="80" width="220" height="110" rx="10"/>
+  <use href="#ic-judge" class="ic i4" x="460" y="90" width="30" height="30"/>
+  <text class="mid t-b" x="540" y="134">Consensus</text><text class="mid t-sm t-mute" x="540" y="154">agree on a value</text><text class="mid t-sm t-mute" x="540" y="172">and learn it</text>
+  <path class="ln1 arr1" d="M290 110 H430"/><text class="mid t-sm" x="360" y="102">equivalent</text>
+  <path class="ln2 arr2" d="M430 150 H290"/><text class="mid t-sm" x="360" y="170">same problem</text>
+  <rect class="b2" x="210" y="206" width="300" height="28" rx="8"/><text class="mid t-sm" x="360" y="225">Next section: Paxos, a consensus algorithm</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two problems, one difficulty.</b> Atomic broadcast and consensus sit in the same system model. Each one needs the participants to agree and to learn the result.</figcaption>
+<div class="legend"><span><i class="l4"></i>Agreement problem</span><span><i class="l2"></i>Next section</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why are they equivalent?</h3>
+<p>Participants in an atomic broadcast have to agree on the message order. They also have to be able to learn about it.</p>
+<p>Consensus makes the same demands. Its participants agree on one value, and they must learn the result.</p>
+<p>Their motivations and implementations have many similarities.</p>
+
+<h3 class="q" data-step="how">How does consensus pick each message slot?</h3>
+<p>One common way to build atomic broadcast is to run consensus once for each slot. A slot is a numbered place in the order, and each slot holds one message.</p>
+<ol class="steps">
+<li>A sender proposes a message for the next free slot.</li>
+<li>The processes run consensus, and all agree on what the slot holds.</li>
+<li>Each process delivers the message in that slot.</li>
+<li>The next slot repeats the same steps.</li>
+</ol>
+
+<figure class="diagram" id="dg-ab-slots">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Slots filled in order. Senders propose m1 and m2. Consensus decides one value per slot. Slot 1 holds m1 and slot 2 holds m2, both decided. Slot 3 is still being decided. Every process delivers the slots in order.">
+  <rect class="b1" x="30" y="30" width="200" height="70" rx="10"/>
+  <use href="#ic-users" class="ic i1" x="46" y="46" width="36" height="36"/>
+  <text class="mid t-b" x="150" y="62">Senders</text><text class="mid t-sm t-mute" x="150" y="82">propose m1, m2</text>
+  <path class="ln1 arr1" d="M230 65 H270"/>
+  <rect class="b4" x="270" y="30" width="420" height="70" rx="10"/>
+  <use href="#ic-judge" class="ic i4" x="288" y="47" width="36" height="36"/>
+  <text class="mid t-b" x="510" y="62">Consensus</text><text class="mid t-sm t-mute" x="510" y="82">one decision per slot</text>
+  <path class="ln arr" d="M360 100 V148"/>
+  <text class="t-sm t-mute" x="372" y="128">fills the slots</text>
+  <rect class="b2" x="30" y="150" width="200" height="86" rx="10"/>
+  <text class="mid t-b" x="130" y="172">Slot 1</text>
+  <use href="#ic-message" class="ic i2" x="116" y="180" width="28" height="28"/>
+  <text class="mid t-mono" x="130" y="228">m1</text>
+  <rect class="b2" x="260" y="150" width="200" height="86" rx="10"/>
+  <text class="mid t-b" x="360" y="172">Slot 2</text>
+  <use href="#ic-message" class="ic i2" x="346" y="180" width="28" height="28"/>
+  <text class="mid t-mono" x="360" y="228">m2</text>
+  <rect class="b3" x="490" y="150" width="200" height="86" rx="10"/>
+  <text class="mid t-b" x="590" y="172">Slot 3</text>
+  <use href="#ic-clock" class="ic i3" x="576" y="180" width="28" height="28"/>
+  <text class="mid t-sm t-mute" x="590" y="228">being decided</text>
+  <text class="mid t-sm t-mute" x="360" y="258">every process delivers in slot order</text>
+  <rect class="b2" x="30" y="268" width="200" height="50" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="44" y="275" width="36" height="36"/>
+  <text class="mid t-b" x="158" y="291">Process P1</text><text class="mid t-sm t-mute" x="158" y="308">same order</text>
+  <rect class="b2" x="260" y="268" width="200" height="50" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="274" y="275" width="36" height="36"/>
+  <text class="mid t-b" x="388" y="291">Process P2</text><text class="mid t-sm t-mute" x="388" y="308">same order</text>
+  <rect class="b2" x="490" y="268" width="200" height="50" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="504" y="275" width="36" height="36"/>
+  <text class="mid t-b" x="618" y="291">Process P3</text><text class="mid t-sm t-mute" x="618" y="308">same order</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Slots filled in order.</b> Consensus decides one value for each slot. Every process then delivers the slots in the same order.</figcaption>
+<div class="legend"><span><i class="l4"></i>Consensus</span><span><i class="l2"></i>Decided</span><span><i class="l3"></i>Being decided</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: slot 1 holds m1, then slot 2 holds m2</h3>
+<div class="example illustrative" data-title="Slots filled one by one (illustrative)">
+<p>Senders propose m1 and m2. Consensus decides that slot 1 holds m1.</p>
+<p>Consensus then decides that slot 2 holds m2. Every process delivers m1 first, and then m2.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of building atomic broadcast on consensus?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A well-studied consensus algorithm can supply the order.</li>
+<li>The same ideas and proofs apply to both problems.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each slot needs a consensus round, which costs messages and waiting.</li>
+<li>It is as hard as consensus, so it has the same limits.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to consensus for each slot?</h3>
+<p>A sequencer avoids a consensus round for every message. Each option trades some guarantee for speed or simplicity.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Consensus per slot</td><td>Each slot is decided by a consensus round.</td><td>Every order must be agreed, even when processes crash.</td></tr>
+<tr><td>Sequencer</td><td>One process numbers the messages, with no consensus per message.</td><td>Speed matters, and leader failures can be detected.</td></tr>
+<tr><td>Reliable broadcast</td><td>The same messages everywhere, with no order.</td><td>Order does not matter.</td></tr>
+</tbody></table>
+
+<h3 class="q">What comes next?</h3>
+<p>The next section covers <a data-ref="paxos">Paxos</a>, which is probably the most widely known consensus algorithm. Leslie Lamport first introduced it in "The Part-Time Parliament".</p>
+<p>The first paper describes consensus with words from a voting process on the Aegean island of Paxos. In 2001, Lamport wrote a follow-up, "Paxos Made Simple". It introduced simpler terms that are now commonly used.</p>
+<p>Paxos has three roles.</p>
+<ul class="points">
+<li><b>Proposers.</b> They receive values from clients and try to get them accepted.</li>
+<li><b>Acceptors.</b> They vote to accept or reject each proposed value. A majority (quorum) of their votes is enough to accept it.</li>
+<li><b>Learners.</b> They store the outcomes of accepted proposals, so they act as replicas.</li>
+</ul>
+<p>Every proposal has a value and a unique number that always increases. The number puts operations in one total order (one agreed sequence), so the system can tell which came first.</p>
+
+<div class="takeaways"><ul>
+<li>Atomic broadcast delivers messages reliably and in the same order to every process.</li>
+<li>Atomicity means all or none of the processes deliver a message. Order means everyone delivers in the same order.</li>
+<li>Virtual synchrony delivers ordered messages to a dynamic group, and group views act as barriers.</li>
+<li>A sequencer orders the messages, which can improve performance but relies on leader failure detection.</li>
+<li>ZAB is the atomic broadcast protocol used by ZooKeeper, with one leader per epoch.</li>
+<li>ZAB runs discovery, synchronization, and broadcast in that order.</li>
+<li>In the broadcast phase, the leader commits a proposal after a quorum of followers acknowledges it.</li>
+<li>Followers accept proposals only from the leader of the established epoch.</li>
+<li>ZAB recovers from a leader failure by streaming missing messages from one up-to-date process.</li>
+<li>Atomic broadcast is equivalent to consensus in an asynchronous system with crash failures.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="atomic-broadcast">Atomic broadcast</a> · <a data-ref="virtual-synchrony">Virtual synchrony</a> · <a data-ref="group-view">Group view</a> · <a data-ref="zab">ZAB</a> · <a data-ref="zab-epoch">Epoch (ZAB)</a> · <a data-ref="broadcast-sequencer">Sequencer</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="paxos">Paxos</a> · <a data-ref="quorum">Quorum</a></p></div>

@@ -1,0 +1,1344 @@
+<h1>Finetuning Techniques</h1>
+<p class="lead">Full <a data-ref="finetuning">finetuning</a> needs more memory than most people can afford. This section covers the memory-efficient methods that made finetuning practical, led by parameter-efficient finetuning (PEFT) and LoRA. It also covers model merging, which combines models instead of changing one.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does full finetuning need so much memory?</li>
+<li>What is PEFT, and how do adapters and soft prompts differ?</li>
+<li>How does LoRA work, and why does it need so few trainable parameters?</li>
+<li>How does QLoRA shrink the memory need even further?</li>
+<li>How does model merging combine several models into one?</li>
+<li>Which practical choices matter: base model, method, framework, and hyperparameters?</li>
+</ul></div>
+
+<p>The previous section explained why finetuning large models is so memory-intensive. The more memory finetuning needs, the fewer people can afford it. Techniques that reduce memory make finetuning available to more people.</p>
+<p>This section focuses on memory-efficient <a data-ref="finetuning">finetuning</a>, mainly parameter-efficient finetuning. It also covers model merging. Model merging is not usually called finetuning, but the two work well together.</p>
+<p>Finetuning changes one model to fit a specific need. Model merging combines several models, often finetuned ones, for the same purpose.</p>
+
+<h2 id="parameter-efficient-finetuning">Parameter-Efficient Finetuning</h2>
+<div class="tldr"><p>Full finetuning updates every weight, which takes a lot of memory. Parameter-efficient finetuning (PEFT) updates only a small set of parameters and still performs close to full finetuning.</p></div>
+
+<h3 class="q" data-step="what">What is full finetuning?</h3>
+<p id="c-full-finetuning" data-def="Full finetuning updates every parameter in the model, so the number of trainable parameters equals the total number of parameters.">In the early days of finetuning, models were small enough that people could finetune the entire model. This approach is called <b>full finetuning</b>.</p>
+<p>A model’s <b>weights</b> (also called <b>parameters</b>) are the numbers it learns. A <a data-ref="trainable-parameters">trainable parameter</a> is a weight that training is allowed to change. In full finetuning, every parameter is trainable.</p>
+<p>Full finetuning looks similar to training. The main difference is the starting point. Training starts with random weights, while finetuning starts with weights that were already trained.</p>
+
+<h3 class="q" data-step="why">Why does full finetuning need so much memory?</h3>
+<p>The more trainable parameters there are, the more memory finetuning needs. The book works through a 7B-parameter model (7 billion parameters) to show the numbers. Adam is a popular optimizer, which is the method that updates the weights.</p>
+<div class="example book" data-title="Memory for a 7B-parameter model (from the book)">
+<ol class="steps">
+<li>Loading the weights in a <a data-ref="floating-point">16-bit format such as FP16</a> needs 14 GB of memory.</li>
+<li>Full finetuning with the Adam optimizer, also in a 16-bit format, needs 7B × 3 × 2 bytes = 42 GB more.</li>
+<li>The memory for the weights, <a data-ref="gradient">gradients</a>, and optimizer states is 14 GB + 42 GB = 56 GB.</li>
+</ol>
+</div>
+
+<figure class="diagram" id="dg-peft-memory">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Two columns in gigabytes. Loading the weights takes 14 GB. Full finetuning takes 56 GB, which is 14 GB of weights plus 42 GB of gradients and optimizer states. Dashed lines mark the 24 GB limit of a consumer GPU and the 48 GB limit of a high-end GPU.">
+  <use href="#ic-model" class="ic i1" x="40" y="236" width="36" height="36"/>
+  <rect class="b1" x="110" y="244" width="140" height="56" rx="6"/>
+  <text class="mid t-b" x="180" y="278">14 GB</text>
+  <text class="mid" x="180" y="322">Load the weights</text>
+  <text class="mid t-sm t-mute" x="180" y="340">in FP16</text>
+
+  <rect class="b1" x="300" y="244" width="140" height="56" rx="6"/>
+  <text class="mid t-b" x="370" y="278">14 GB</text>
+  <rect class="b3" x="300" y="76" width="140" height="168" rx="6"/>
+  <text class="mid t-b" x="370" y="140">42 GB</text>
+  <text class="mid t-sm" x="370" y="158">gradients and</text>
+  <text class="mid t-sm" x="370" y="174">optimizer states</text>
+  <text class="mid t-b" x="370" y="62">56 GB</text>
+  <text class="mid" x="370" y="322">Full finetuning</text>
+  <text class="mid t-sm t-mute" x="370" y="340">with Adam, 16-bit</text>
+
+  <path class="ln dash" d="M40 204 H690"/>
+  <path class="ln dash" d="M40 108 H690"/>
+  <use href="#ic-gpu" class="ic i5" x="40" y="164" width="36" height="36"/>
+  <text class="t-sm" x="84" y="196">Consumer GPU limit: 12–24 GB</text>
+  <use href="#ic-gpu" class="ic i5" x="40" y="68" width="36" height="36"/>
+  <text class="t-sm" x="84" y="100">High-end GPU limit: up to 48 GB</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Full finetuning exceeds most GPUs.</b> Loading the weights needs 14 GB. Adding gradients and optimizer states pushes the total to 56 GB, which is more than most consumer GPUs hold. This estimate leaves out activation memory.</figcaption>
+<div class="legend"><span><i class="l1"></i>Model weights</span><span><i class="l3"></i>Gradients and optimizer states</span></div>
+</figure>
+
+<p>The estimate also leaves out the memory for activations. Activations are the temporary values a model computes while it runs. So the real need is even higher.</p>
+<p>A GPU is the chip that does the math for AI models. Most consumer GPUs have 12–24 GB of memory, and higher-end GPUs offer up to 48 GB. A 56 GB need does not fit on most of them.</p>
+
+<h3 class="q" data-step="problem">Why is data also a problem for full finetuning?</h3>
+<p>Full finetuning, especially <a data-ref="supervised-finetuning">supervised finetuning</a> and <a data-ref="preference-finetuning">preference finetuning</a>, usually needs a lot of high-quality annotated data. Annotated data has labels, such as the correct answer for each example.</p>
+<p>Most people cannot afford that much data. Together, the memory and data needs put full finetuning out of reach for most practitioners (people who build AI systems).</p>
+
+<h3 class="q" data-step="solution">How can you fit a model into the hardware you have?</h3>
+<p>You can reduce the model’s memory footprint (the amount of memory it needs). You can also use the hardware’s memory more efficiently. Both approaches help.</p>
+<ul class="points">
+<li><b>Reduce the footprint.</b> <a data-ref="quantization">Quantization</a> stores each value with fewer bits. A bit is a single 0 or 1. PEFT, the main topic of this section, trains fewer parameters. Both ideas shrink the total memory needed.</li>
+<li><b>Use the hardware better.</b> CPU offloading moves the extra memory onto the CPU (the main processor) instead of fitting the whole model on GPUs. DeepSpeed (Rasley et al., 2020) shows this approach.</li>
+</ul>
+
+<h3 class="q">What is partial finetuning?</h3>
+<p>In partial finetuning, only some of the model’s parameters are updated. The rest are <b>frozen</b>, which means training cannot change them. A layer is one stage of the model’s computation.</p>
+<p>For example, a model might have ten layers. You could freeze the first nine layers and finetune only the last one. That cuts the trainable parameters to 10% of full finetuning.</p>
+<figure class="diagram" id="dg-partial-finetune">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="A model with 10 layers in a row. Layers 1 to 9 are frozen. Only layer 10 is trainable, which is about 10% of the trainable parameters of full finetuning.">
+  <use href="#ic-model" class="ic i7" x="40" y="10" width="30" height="30"/>
+  <text class="t-b" x="80" y="31">A model with 10 layers</text>
+  <rect class="b7" x="40" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="68" y="101">1</text>
+  <rect class="b7" x="106" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="134" y="101">2</text>
+  <rect class="b7" x="172" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="200" y="101">3</text>
+  <rect class="b7" x="238" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="266" y="101">4</text>
+  <rect class="b7" x="304" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="332" y="101">5</text>
+  <rect class="b7" x="370" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="398" y="101">6</text>
+  <rect class="b7" x="436" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="464" y="101">7</text>
+  <rect class="b7" x="502" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="530" y="101">8</text>
+  <rect class="b7" x="568" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="596" y="101">9</text>
+  <rect class="b3" x="634" y="60" width="56" height="70" rx="8"/><text class="mid t-b" x="662" y="101">10</text>
+  <path class="ln" d="M40 144 V152 H624 V144"/>
+  <use href="#ic-lock" class="ic i7" x="222" y="154" width="28" height="28"/>
+  <text class="mid t-sm" x="332" y="176">Frozen: layers 1 to 9</text>
+  <path class="ln" d="M634 144 V152 H690 V144"/>
+  <text class="mid t-sm t-b" x="662" y="176">Trainable</text>
+  <rect class="b2" x="130" y="212" width="460" height="36" rx="8"/>
+  <text class="mid t-sm" x="360" y="235">Only layer 10 trains: about 10%</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Partial finetuning.</b> Nine layers are frozen, so their weights do not change. Only the last layer is updated, which cuts the trainable parameters to about 10% of full finetuning.</figcaption>
+<div class="legend"><span><i class="l7"></i>Frozen (weights do not change)</span><span><i class="l3"></i>Trainable (updated)</span></div>
+</figure>
+<details class="deep"><summary>Deep dive: which layers do you finetune?</summary><div><p>Partial finetuning often targets the layers closest to the output layer, which gives the answer. Those layers are usually more specific to the task. Earlier layers tend to capture more general features.</p></div></details>
+<p>Partial finetuning reduces memory, but it is <b>parameter-inefficient</b>. That means it needs many trainable parameters to get close to full finetuning.</p>
+<p>Houlsby et al. (2019) tested BERT large (Devlin et al., 2018), a large transformer language model. They found that about 25% of its parameters must be updated.</p>
+<p>Only at that level does it match full finetuning on the GLUE <a data-ref="benchmark">benchmark</a> (Wang et al., 2018). GLUE is a set of language tests used to score models.</p>
+
+<figure class="book-fig" id="fig-7-7"><div class="fig-frame"><img src="assets/figures/fig-7-7.png" alt="Line chart. The horizontal axis shows trainable parameters per task on a log scale from 10 to the fifth to 10 to the ninth. The vertical axis shows accuracy change in percent from 5 down to minus 25. The orange adapter line stays near zero. The blue line for finetuning the top layers starts near minus 10 percent and approaches zero only around 10 to the eighth parameters." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-7</span>Partial finetuning needs many trainable parameters to match full finetuning. Adapters get close with far fewer.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the horizontal axis first. It shows the trainable parameters per task, on a log scale.</li>
+<li>The vertical axis shows the accuracy change compared with full finetuning. Zero means no loss.</li>
+<li>The blue line (finetuning the top layers) starts far below zero. It needs about 10⁸ parameters to approach zero.</li>
+<li>The orange line (adapters) stays near zero across a much smaller parameter range.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what">What is parameter-efficient finetuning (PEFT)?</h3>
+<p id="c-peft" data-def="Parameter-efficient finetuning (PEFT) adapts a model by training a very small share of its parameters while keeping performance close to full finetuning.">Partial finetuning still needs many parameters. The techniques that do better are called <b>parameter-efficient finetuning</b> (PEFT). PEFT trains a very small share of the model’s parameters, while the results stay close to full finetuning.</p>
+<p>There is no clear threshold for the term. In general, a technique qualifies if it gets close to full finetuning results. It must also use several orders of magnitude (each order means 10 times) fewer trainable parameters.</p>
+<div class="example illustrative" data-title="Illustrative: PEFT in numbers"><p>Imagine a model with 1 billion trainable parameters. Full finetuning updates all 1 billion.</p><p>A PEFT method might update only 1 million of them, which is 0.1%. The goal is to keep the results close to full finetuning.</p></div>
+
+<h3 class="q" data-step="how">How did Houlsby et al. introduce PEFT?</h3>
+<p>Houlsby et al. (2019) introduced the idea of PEFT. They showed that adding extra parameters in the right places gives strong results with few trainable parameters.</p>
+<p>They inserted two adapter modules into each <a data-ref="transformer">transformer</a> block of a BERT model. A transformer block is one repeating unit of the model.</p>
+
+<figure class="book-fig" id="fig-7-8" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-8.png" alt="Diagram of a BERT transformer layer on the left, with multi-headed attention, a feedforward layer, and an adapter after each sub-layer. A dashed link points to a zoomed adapter layer on the right. The adapter has a down-project feedforward layer, a nonlinearity, an up-project feedforward layer, and a skip connection." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-8</span>Two adapter modules are inserted into each transformer layer. Only the adapters are updated during finetuning.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left side is one transformer layer. Its <a data-ref="attention">attention</a> and feedforward parts are unchanged.</li>
+<li>The blue boxes labeled “Adapter” are the added modules. There is one after each of the two feedforward parts of the layer.</li>
+<li>The dashed lines zoom into one adapter. It goes down, applies a nonlinearity, and goes back up.</li>
+<li>The curved line on the right is a skip connection. The adapter’s output is added back to its input.</li>
+</ol></div></figure>
+
+<p>During finetuning, Houlsby et al. kept the model’s original parameters unchanged. They updated only the adapters, so the trainable parameters were the adapter parameters.</p>
+<p>On the GLUE benchmark, their results were within 0.4% of full finetuning. They used only 3% as many trainable parameters as full finetuning.</p>
+<p>The orange line in Figure 7-7 shows the performance gap between full finetuning and adapter finetuning at different adapter sizes.</p>
+
+<h3 class="q">What is an adapter?</h3>
+<p id="c-adapter" data-def="An adapter is a small extra module inserted into a model. During finetuning only the adapter’s weights are updated, while the original weights stay fixed.">An <b>adapter</b> is a small module added to the model’s structure. Adapter-based methods add these modules to the model weights. Because they add parameters, they are also called additive methods.</p>
+<p>Figure 7-8 shows one common design. It has four parts:</p>
+<ul class="points"><li><b>Down-projection.</b> Makes the data smaller.</li><li><b>Nonlinearity.</b> A simple function that lets the model learn complex patterns.</li><li><b>Up-projection.</b> Makes the data full size again.</li><li><b>Skip connection.</b> A shortcut that adds the input back to the output.</li></ul>
+<div class="example illustrative" data-title="Illustrative: adapters in a small model"><p>Imagine a model with 12 transformer blocks. You add two small adapters to each block, which makes 24 adapters in total.</p><p>During finetuning, you train only those 24 adapters. The model’s original weights stay fixed.</p></div>
+
+<h3 class="q">What is the catch with adapters?</h3>
+<p>Adapters add extra layers to the model. Each extra layer adds steps to the <b>forward pass</b>, which is the path data takes through the model to produce an answer.</p>
+<p>These extra steps slow down <a data-ref="inference">inference</a> (running the model to get answers). The result is higher <a data-ref="latency">latency</a>, which is the wait time for each answer. This is the main downside of the original adapter design.</p>
+
+<p>PEFT methods are generally <b>parameter-efficient</b> and <b>sample-efficient</b>. Sample-efficient means the method needs fewer training examples. New PEFT techniques appear quickly, so the next question is how they are organized.</p>
+
+<h3 class="q" data-step="how">What are the main families of PEFT techniques?</h3>
+<p>PEFT methods fall into two groups: adapter-based methods and soft prompt-based methods. More groups may be added later.</p>
+
+<figure class="diagram" id="dg-peft-buckets">
+<svg class="dg" viewBox="0 0 720 450" role="img" aria-label="PEFT splits into two families. Adapter-based methods add modules to the weights and include LoRA, BitFit, IA3, and LongLoRA. Soft prompt-based methods add trainable tokens to the input and include prefix-tuning, P-Tuning, and prompt tuning.">
+  <rect class="b7" x="230" y="16" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="40">PEFT</text>
+  <text class="mid t-sm t-mute" x="360" y="60">parameter-efficient finetuning</text>
+  <path class="ln" d="M360 72 V96 M180 96 H540 M180 96 V116 M540 96 V116"/>
+
+  <rect class="b1" x="40" y="116" width="280" height="60" rx="10"/>
+  <text class="mid t-b" x="180" y="141">Adapter-based methods</text>
+  <text class="mid t-sm" x="180" y="162">add modules to the weights</text>
+
+  <rect class="b6" x="400" y="116" width="280" height="60" rx="10"/>
+  <text class="mid t-b" x="540" y="141">Soft prompt-based methods</text>
+  <text class="mid t-sm" x="540" y="162">add trainable tokens to the input</text>
+
+  <path class="ln" d="M60 176 V 405 M60 225 H84 M60 285 H84 M60 345 H84 M60 405 H84"/>
+  <rect class="b1" x="84" y="200" width="232" height="50" rx="8"/>
+  <text class="t-b" x="100" y="221">LoRA</text>
+  <text class="t-sm t-mute" x="100" y="240">the most popular adapter method</text>
+  <rect class="b1" x="84" y="260" width="232" height="50" rx="8"/>
+  <text class="t-b" x="100" y="281">BitFit</text>
+  <text class="t-sm t-mute" x="100" y="300">released alongside LoRA</text>
+  <rect class="b1" x="84" y="320" width="232" height="50" rx="8"/>
+  <text class="t-b" x="100" y="341">IA3</text>
+  <text class="t-sm t-mute" x="100" y="360">efficient mixed-task batching</text>
+  <rect class="b1" x="84" y="380" width="232" height="50" rx="8"/>
+  <text class="t-b" x="100" y="401">LongLoRA</text>
+  <text class="t-sm t-mute" x="100" y="420">a LoRA variant for longer context</text>
+
+  <path class="ln" d="M420 176 V 345 M420 225 H444 M420 285 H444 M420 345 H444"/>
+  <rect class="b6" x="444" y="200" width="232" height="50" rx="8"/>
+  <text class="t-b" x="460" y="221">Prefix-tuning</text>
+  <text class="t-sm t-mute" x="460" y="240">every transformer layer</text>
+  <rect class="b6" x="444" y="260" width="232" height="50" rx="8"/>
+  <text class="t-b" x="460" y="281">P-Tuning</text>
+  <text class="t-sm t-mute" x="460" y="300">a soft prompt method (2021)</text>
+  <rect class="b6" x="444" y="320" width="232" height="50" rx="8"/>
+  <text class="t-b" x="460" y="341">Prompt tuning</text>
+  <text class="t-sm t-mute" x="460" y="360">embedded input only</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two families of PEFT.</b> Adapter-based methods change the model’s architecture. Soft prompt methods add trainable tokens to the input.</figcaption>
+<div class="legend"><span><i class="l1"></i>Adapter-based (additive)</span><span><i class="l6"></i>Soft prompt-based</span></div>
+</figure>
+
+<p>As of the book’s writing, LoRA is by far the most popular adapter-based method. The book discusses it in depth in the next part of this section. The other adapter methods in the diagram are newer or less common.</p>
+<ul class="points">
+<li><b>BitFit</b> (Zaken et al., 2021) came out around the same time as LoRA.</li>
+<li><b>IA3</b> (Liu et al., 2022) uses an efficient strategy for mixed-task batching. This means it can handle requests for different tasks in one batch. That makes it attractive for multi-task finetuning. In some cases, it beat LoRA and even full finetuning.</li>
+<li><b>LongLoRA</b> (Chen et al., 2023) is a LoRA variant. It adds attention-modification techniques to expand the <a data-ref="context-length">context length</a> (how much text the model can read at once).</li>
+</ul>
+
+<h3 class="q">What are soft prompts?</h3>
+<p id="c-soft-prompt" data-def="A soft prompt is a set of trainable, continuous vectors fed into the model alongside the input tokens to guide its behavior. Unlike hard prompts, soft prompts are not human-readable.">Soft prompt-based methods change how the model reads its input. A <b>token</b> is a small piece of input, such as a word or part of a word. These methods add special trainable tokens, which the model reads next to the normal input tokens.</p>
+<p>They are called <b>soft prompts</b> because, like <a data-ref="prompt">hard prompts</a> (normal written instructions), they guide the model’s behavior.</p>
+<table>
+<thead><tr><th>Feature</th><th>Hard prompt</th><th>Soft prompt</th></tr></thead>
+<tbody>
+<tr><td>Readable by people?</td><td>Yes. It uses separate words such as “I”, “write”, “a”, and “lot”.</td><td>No. It uses continuous vectors (lists of numbers) that resemble <a data-ref="embedding">embedding vectors</a>.</td></tr>
+<tr><td>Trainable?</td><td>No. It is static.</td><td>Yes. It can be adjusted during tuning, using <a data-ref="backpropagation">backpropagation</a> (the method that changes weights to reduce errors).</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">How do hard and soft prompts work together?</h3>
+<p>Some people describe soft prompting as a crossover between <a data-ref="prompt-engineering">prompt engineering</a> (writing good instructions for a model) and finetuning. Figure 7-9 shows how soft prompts and hard prompts can work together to guide the model.</p>
+
+<figure class="book-fig" id="fig-7-9"><div class="fig-frame"><img src="assets/figures/fig-7-9.png" alt="Diagram of hard and soft prompts. The hard prompt Summarize the book XYZ enters on the left and becomes a column of embedding weights. In the middle, a block labelled Soft prompt holds numbers above a block of embedded input numbers. A large grid of circles, the rest of the model’s weights, produces the output on the right." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-9</span><b>Hard and soft prompts together.</b> The words of the hard prompt become embedding vectors. The soft prompt vectors sit in front of them. The model’s weights then produce the output.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The hard prompt, “Summarize the book XYZ”, is plain written text.</li>
+<li>The column of three circles, labelled Embedding weights, turns those words into vectors.</li>
+<li>In the middle column, the top block labelled Soft prompt holds trainable numbers, such as 0.03 and 0.89.</li>
+<li>The lower block in that column holds the embedded input. The soft prompt sits before it.</li>
+<li>The large grid of circles on the right is the rest of the model. It produces the output.</li>
+</ol></div></figure>
+
+<h3 class="q">Which soft prompt methods exist?</h3>
+<p>Soft prompt tuning has many similar-sounding techniques. Examples are prefix-tuning (Li and Liang, 2021), P-Tuning (Liu et al., 2021), and prompt tuning (Lester et al., 2021).</p>
+<p>They differ mainly in where the soft prompts are inserted. Few people can explain the differences right away.</p>
+<p><b>Prefix-tuning</b> adds soft prompt tokens in front of the input at every transformer layer. <b>Prompt tuning</b> adds soft prompt tokens only to the embedded input, which is the input after its words are turned into vectors.</p>
+<p>If you want to use one of these methods, many PEFT frameworks already include them. You do not have to build them yourself.</p>
+<figure class="diagram" id="dg-soft-prompt-where">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Two columns of stacked boxes from bottom to top. Prompt tuning has one soft prompt block at the input, below three transformer layers. Prefix-tuning has a soft prompt block before every one of the three transformer layers.">
+  <text class="t-b" x="40" y="26">Prompt tuning</text>
+  <text class="t-sm t-mute" x="40" y="46">soft prompts only at the input</text>
+  <text class="t-b" x="380" y="26">Prefix-tuning</text>
+  <text class="t-sm t-mute" x="380" y="46">soft prompts before every layer</text>
+
+  <rect class="b1" x="40" y="390" width="300" height="30" rx="8"/><text class="mid" x="190" y="410">Embedded input</text>
+  <rect class="b3" x="40" y="340" width="300" height="30" rx="8"/><text class="mid" x="190" y="360">Soft prompt tokens</text>
+  <rect class="b7" x="40" y="290" width="300" height="30" rx="8"/><text class="mid" x="190" y="310">Transformer layer 1</text>
+  <rect class="b7" x="40" y="240" width="300" height="30" rx="8"/><text class="mid" x="190" y="260">Transformer layer 2</text>
+  <rect class="b7" x="40" y="190" width="300" height="30" rx="8"/><text class="mid" x="190" y="210">Transformer layer 3</text>
+  <text class="mid t-sm t-mute" x="190" y="176">Output</text>
+  <path class="ln arr" d="M190 390 V370"/>
+  <path class="ln arr" d="M190 340 V320"/>
+  <path class="ln arr" d="M190 290 V270"/>
+  <path class="ln arr" d="M190 240 V220"/>
+
+  <rect class="b1" x="380" y="390" width="300" height="30" rx="8"/><text class="mid" x="530" y="410">Embedded input</text>
+  <rect class="b3" x="380" y="340" width="300" height="30" rx="8"/><text class="mid" x="530" y="360">Soft prompt tokens</text>
+  <rect class="b7" x="380" y="290" width="300" height="30" rx="8"/><text class="mid" x="530" y="310">Transformer layer 1</text>
+  <rect class="b3" x="380" y="240" width="300" height="30" rx="8"/><text class="mid" x="530" y="260">Soft prompt tokens</text>
+  <rect class="b7" x="380" y="190" width="300" height="30" rx="8"/><text class="mid" x="530" y="210">Transformer layer 2</text>
+  <rect class="b3" x="380" y="140" width="300" height="30" rx="8"/><text class="mid" x="530" y="160">Soft prompt tokens</text>
+  <rect class="b7" x="380" y="90" width="300" height="30" rx="8"/><text class="mid" x="530" y="110">Transformer layer 3</text>
+  <text class="mid t-sm t-mute" x="530" y="76">Output</text>
+  <path class="ln arr" d="M530 390 V370"/>
+  <path class="ln arr" d="M530 340 V320"/>
+  <path class="ln arr" d="M530 290 V270"/>
+  <path class="ln arr" d="M530 240 V220"/>
+  <path class="ln arr" d="M530 190 V170"/>
+  <path class="ln arr" d="M530 140 V120"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where soft prompts go.</b> Prompt tuning adds them once, at the input. Prefix-tuning adds them before every transformer layer.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input</span><span><i class="l3"></i>Soft prompt tokens (trainable)</span><span><i class="l7"></i>Transformer layers</span></div>
+</figure>
+
+<h3 class="q">Which PEFT methods are popular in practice?</h3>
+<p>To see which methods people actually use, the book studied over 1,000 open issues in the huggingface/peft GitHub repository. The study was done in October 2024. An issue is a bug report or a question that a user posts.</p>
+<p>The assumption is that people who use a technique are more likely to report issues or ask questions about it. So the issue count is a rough proxy (a stand-in measure) for popularity. For P-Tuning, the search covered both “p_tuning” and “p tuning”, because people spell it both ways.</p>
+
+<figure class="book-fig" id="fig-7-10"><div class="fig-frame"><img src="assets/figures/fig-7-10.png" alt="Bar chart titled huggingface/peft issues mentioning specific PEFT methods. LoRA has roughly 700 issues, far more than the others. QLoRA has about 70. Prompt tuning, P-Tuning, and prefix-tuning each have about 20 to 30." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-10</span>The number of GitHub issues for each PEFT method. It is a rough proxy for how popular each method is.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each bar is one PEFT method. Its height is the number of issues that mention it.</li>
+<li>LoRA is far taller than every other bar, at roughly 700 issues.</li>
+<li>QLoRA is next, at about 70.</li>
+<li>Prompt tuning, P-Tuning, and prefix-tuning each fall in the 20 to 30 range.</li>
+</ol></div></figure>
+
+<p>LoRA dominates. Soft prompts are less common, but interest is growing among people who want more customization than prompt engineering offers, without the cost of finetuning.</p>
+<p>Because LoRA is so popular, the rest of this part explains how it works. It also explains how LoRA fixes the main problem of early adapter methods, which is extra delay during inference. Even if you do not use LoRA, this deep dive gives a framework for exploring other finetuning methods.</p>
+
+<h3 class="q" data-step="what">What is LoRA, and why is it so popular?</h3>
+<p id="c-lora" data-def="LoRA (low-rank adaptation) trains two small low-rank matrices instead of the full weight matrix. Its extra parameters can be merged back into the original weights, so it adds no extra inference latency.">LoRA (Low-Rank Adaptation) is the most popular PEFT method. Unlike the original adapter method, LoRA does not add extra layers to the model.</p>
+<p>Its modules can be merged back into the original layers. After merging, inference latency does not increase.</p>
+<p>LoRA comes from Hu et al. (2021). The rest of this part explains how it works, why it works, and how to use it well.</p>
+
+<h3 class="q" data-step="how">How does LoRA work, step by step?</h3>
+<p>You can apply LoRA to any single weight matrix. A weight matrix is a grid of numbers inside the model.</p>
+<p>LoRA represents that matrix as the product of two smaller matrices. A product is what you get when you multiply two matrices. LoRA updates those two small matrices, then merges them back into the original.</p>
+<p>Take a weight matrix W with n rows and m columns (its dimensions are n × m). LoRA then works in three steps.</p>
+<ol class="steps">
+<li><b>Choose the rank.</b> Pick a small number r. This value is the LoRA rank. Build matrix A with dimensions n × r and matrix B with dimensions r × m. Their product AB has the same dimensions as W.</li>
+<li><b>Add the product to W.</b> Compute W′ = W + (α/r)AB and use W′ in place of W. Here α (alpha) is a <b>hyperparameter</b>, which is a setting you choose before training. It controls how much the product AB contributes.</li>
+<li><b>Train only A and B.</b> During finetuning, change only the numbers in A and B. W stays the same.</li>
+</ol>
+
+<figure class="book-fig" id="fig-7-11"><div class="fig-frame"><img src="assets/figures/fig-7-11.png" alt="Diagram of LoRA on one weight matrix. The output box W′ at the top sits between the previous layer and the next layer. It is the sum of W, on the right, and a dashed box W_AB. W_AB is the product of A, bottom left, and B, bottom middle. A has n by r values and B has r by m. A brace marks the rank r." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-11</span><b>LoRA on one weight matrix.</b> Only the two small boxes, A and B, are trained. Their product W<sub>AB</sub> (dashed) is added to the frozen W. The sum is W′, which replaces W in the layer.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the bottom left. Matrix A has n rows and r columns. The brace marks the rank r.</li>
+<li>Matrix B, in the bottom middle, has r rows and m columns. The × sign multiplies A and B.</li>
+<li>The dashed box W<sub>AB</sub> is that product. It has the same size as W, which is n by m.</li>
+<li>The + sign adds W<sub>AB</sub> to the frozen W on the right. Only A and B change during training.</li>
+<li>The sum, W′ at the top, replaces W in the layer. Data flows from the previous layer to the next layer.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="Illustrative: LoRA on one large matrix"><p>Imagine W is a 1,000 × 1,000 matrix with 1 million weights. With rank r = 8, matrix A is 1,000 × 8, and matrix B is 8 × 1,000.</p><p>Together they hold 16,000 numbers. That is 1.6% of the original 1 million, and only these 16,000 numbers are trained.</p></div>
+<div class="block definition"><p><b>The LoRA update.</b> W′ = W + (α/r)AB. W is the original weight matrix, A and B are the small trainable matrices, r is the rank, and α is a scaling hyperparameter.</p></div>
+
+<h3 class="q" data-step="why">Why does LoRA need so few trainable parameters?</h3>
+<p>LoRA is built on <b>low-rank factorization</b>, an old way to reduce a matrix’s size. It splits a large matrix into the product of two smaller matrices. Fewer parameters mean less computation and less memory.</p>
+<p>For example, a 9 × 9 matrix can be factorized (split) into a 9 × 1 matrix and a 1 × 9 matrix. The original matrix has 81 parameters (9 × 9). The two smaller matrices have only 18 parameters combined (9 + 9).</p>
+
+<figure class="diagram" id="dg-lora-factor">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A 9 by 9 matrix with 81 cells equals a 9 by 1 column times a 1 by 9 row, which together have 18 cells.">
+  <rect class="b1" x="60" y="40" width="144" height="144" rx="4"/>
+  <path class="ln" d="M76 40 V184 M92 40 V184 M108 40 V184 M124 40 V184 M140 40 V184 M156 40 V184 M172 40 V184 M188 40 V184 M60 56 H204 M60 72 H204 M60 88 H204 M60 104 H204 M60 120 H204 M60 136 H204 M60 152 H204 M60 168 H204"/>
+  <text class="mid t-b" x="132" y="216">9 × 9 matrix</text>
+  <text class="mid t-sm" x="132" y="236">81 parameters</text>
+
+  <text class="mid t-lg" x="258" y="118">=</text>
+
+  <rect class="b3" x="290" y="40" width="20" height="144" rx="3"/>
+  <path class="ln" d="M290 56 H310 M290 72 H310 M290 88 H310 M290 104 H310 M290 120 H310 M290 136 H310 M290 152 H310 M290 168 H310"/>
+  <text class="mid t-lg" x="324" y="118">×</text>
+  <rect class="b3" x="346" y="40" width="144" height="20" rx="3"/>
+  <path class="ln" d="M362 40 V60 M378 40 V60 M394 40 V60 M410 40 V60 M426 40 V60 M442 40 V60 M458 40 V60 M474 40 V60"/>
+  <text class="mid t-sm t-mute" x="418" y="28">9 × 1 and 1 × 9</text>
+
+  <text class="mid t-b" x="418" y="216">18 parameters</text>
+  <text class="mid t-sm" x="418" y="236">in total</text>
+  <text class="mid t-sm t-mute" x="418" y="262">The shared size, 1, is the rank.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Factorizing a matrix.</b> A 9 × 9 matrix has 81 parameters. Two smaller matrices that multiply back to 9 × 9 need only 18. Here the rank is 1.</figcaption>
+<div class="legend"><span><i class="l1"></i>Original matrix</span><span><i class="l3"></i>Two smaller matrices</span></div>
+</figure>
+
+<p>The number of columns in the first small matrix is the rank of the factorization. It is also the shared inner size of the two matrices.</p>
+<p>The original matrix is full-rank, which means its rank is as high as it can be. The two small matrices form a low-rank approximation, a close copy that uses fewer numbers. A higher rank keeps more of the original matrix’s information.</p>
+<p>Factorization is <b>lossy</b>, which means some information is lost, because it only approximates the original matrix. Like the original adapter method, LoRA is parameter-efficient and sample-efficient. The factorization lets it use even fewer trainable parameters.</p>
+<p>In the LoRA paper, LoRA on GPT-3 matched or beat full finetuning on several tasks. It used only about 4.7M trainable parameters, which is 0.0027% of full finetuning’s parameters.</p>
+
+<h4 class="q">Why does LoRA work at all?</h4>
+<p>Many people take parameter-efficient methods for granted. Yet it is not obvious why they should work.</p>
+<p><a data-ref="pretraining">Pre-training</a> is the large first training run on a huge dataset. If pre-training needs many parameters to learn a behavior, changing that behavior should also need many parameters.</p>
+<p>The same question applies to data. Pre-training may need millions or billions of examples, yet finetuning can work with only hundreds or thousands.</p>
+<p>Several papers argue that large language models (LLMs) have very low intrinsic dimensions (Li et al., 2018; Aghajanyan et al., 2020; Hu et al., 2021). In plain terms, intrinsic dimension is how many directions a model really needs to change a behavior.</p>
+<p>Pre-training quietly reduces this dimension. Larger models tend to have lower intrinsic dimensions after pre-training.</p>
+<p>In other words, pre-training acts like a compression step for downstream tasks (the specific jobs you finetune for). The better trained an LLM is, the easier it is to finetune with few trainable parameters and little data.</p>
+
+<h4 class="q">Why not use low-rank factorization for pre-training too?</h4>
+<p>If low-rank factorization works so well, why not use it during pre-training? Low-rank pre-training could significantly cut the number of parameters. That would reduce pre-training time and cost.</p>
+<p>Low-rank factorization already works at smaller scales. SqueezeNet (Iandola et al., 2016) is an image model. It is as accurate as AlexNet (an earlier image model) on ImageNet, a large image dataset, but it uses 50 times fewer parameters.</p>
+<p>It combines several factorization strategies. One of them replaces some 3 × 3 convolutions with 1 × 1 convolutions. A convolution is a small filter that scans an image.</p>
+<details class="deep"><summary>Deep dive: earlier low-rank training work</summary><div><p>Throughout the 2010s, many people tried training low-rank neural networks. Examples include these papers:</p><ul><li>“Low-Rank Matrix Factorization for Deep Neural Network Training with High-Dimensional Output Targets” (Sainath et al., 2013)</li><li>“Semi-Orthogonal Low-Rank Matrix Factorization for Deep Neural Networks” (Povey et al., 2018)</li><li>“Speeding up Convolutional Neural Networks with Low Rank Expansions” (Jaderberg et al., 2014)</li></ul></div></details>
+<p>More recent attempts target LLMs. ReLoRA (Lialin et al., 2023) works for transformer models with up to 1.3 billion parameters.</p>
+<p>GaLore (Zhao et al., 2024) reaches performance comparable to a full-rank model (a normal, unfactorized model) at 1 billion parameters. At 7 billion parameters, it looks promising.</p>
+<p>Low-rank pre-training at hundreds of billions of parameters may come one day. But if pre-training compresses the intrinsic dimension, full-rank pre-training is still needed first. How much full-rank training is necessary before switching to low-rank training is still an open question (nobody knows the answer yet).</p>
+
+<h3 class="q">How do you configure LoRA?</h3>
+<p>To apply LoRA, you must decide which weight matrices to adapt and what rank to use for each factorization. LoRA can be applied to each individual weight matrix. Its efficiency depends on which matrices it targets and on the model’s architecture.</p>
+<p>LoRA has been used mostly with transformer models. Examples also exist for convolutional neural networks (Dutt et al., 2023; Zhong et al., 2024; Aleem et al., 2024).</p>
+<p>The most common targets are the four <b>attention</b> matrices. Attention is the part of a transformer that decides which parts of the input to focus on. The four matrices are query (Wq), key (Wk), value (Wv), and output projection (Wo).</p>
+<p>Usually, LoRA is applied the same way to all matrices of the same type. For example, applying LoRA to the query matrix means applying it to every query matrix in the model.</p>
+<details class="deep"><summary>Deep dive: architecture matters</summary><div><p>To use LoRA well, you need to know the model’s architecture. Chapter 2 covered the weight composition of some transformer models. For the exact weight composition of a given model, check its paper.</p></div></details>
+
+<h4 class="q">Which matrices should LoRA target?</h4>
+<p>Hardware memory often limits how many trainable parameters you can afford. Given a fixed budget (a set limit on trainable parameters), which matrices should you adapt to get the best performance?</p>
+<div class="example book" data-title="GPT-3 175B with an 18M parameter budget (from the book)">
+<p>Hu et al. (2021) set the trainable parameter budget at 18M.</p>
+<p>That is 0.01% of GPT-3 175B’s parameters. The budget allowed three options:</p>
+<ol class="steps">
+<li>One matrix with rank 8.</li>
+<li>Two matrices with rank 4.</li>
+<li>All four attention matrices with rank 2.</li>
+</ol>
+<p>GPT-3 175B has 96 transformer layers and a model dimension of 12,288. LoRA with rank 2 on all four matrices gives (12,288 × 2 × 2) × 4 = 196,608 trainable parameters per layer. Across 96 layers, that is 18,874,368 parameters.</p>
+</div>
+<p>The authors found that all four matrices at rank 2 performed best. They tested this on WikiSQL (Zhong et al., 2017), a set of questions turned into database queries.</p>
+<p>They also tested MultiNLI (Williams et al., 2017). It is a set of sentence pairs labeled by how they relate.</p>
+<p>Table 7-5 shows their results. They also suggested that if you can choose only two attention matrices, the query and value matrices usually give the best results.</p>
+
+<table>
+<caption><b>Table 7-5.</b> LoRA performance with an 18M trainable-parameter budget (results from Hu et al., 2021).</caption>
+<thead><tr><th>Weight type</th><th>Wq</th><th>Wk</th><th>Wv</th><th>Wo</th><th>Wq, Wk</th><th>Wq, Wv</th><th>Wq, Wk, Wv, Wo</th></tr></thead>
+<tbody>
+<tr><td>Rank r</td><td>8</td><td>8</td><td>8</td><td>8</td><td>4</td><td>4</td><td>2</td></tr>
+<tr><td>WikiSQL (±0.5%)</td><td>70.4</td><td>70.0</td><td>73.0</td><td>73.2</td><td>71.4</td><td>73.7</td><td>73.7</td></tr>
+<tr><td>MultiNLI (±0.1%)</td><td>91.0</td><td>90.8</td><td>91.0</td><td>91.3</td><td>91.3</td><td>91.3</td><td>91.7</td></tr>
+</tbody>
+</table>
+
+<p>In practice, applying LoRA to more weight matrices can give better results. This includes the feedforward matrices, which are the model’s other main layers, after attention.</p>
+<p>Databricks found that its biggest performance gain came from applying LoRA to all feedforward layers (Sooriyarachchi, 2023).</p>
+<p>Fomenko et al. (2024) found that feedforward-based LoRA can work together with attention-based LoRA. Still, attention-based LoRA usually works better when memory is tight.</p>
+
+<h4 class="q">What rank and alpha should you choose?</h4>
+<p>A small rank is often enough. Studies show that r between 4 and 64 is usually sufficient for many use cases. A smaller r means fewer LoRA parameters and a lower memory footprint.</p>
+<p>The LoRA authors were surprised that increasing r did not improve finetuning performance. Databricks reported that increasing r beyond a certain value may not give a noticeable gain in quality (Sooriyarachchi, 2023).</p>
+<p>Some argue that a higher r can even hurt. It can cause <b>overfitting</b>, where the model memorizes its training examples and does worse on new ones.</p>
+<p>In some cases, though, a higher rank is necessary. Raschka (2023) found that r = 256 achieved the best performance on his tasks.</p>
+<details class="deep"><summary>Deep dive: rank caps in finetuning frameworks</summary><div><p>Some finetuning frameworks, such as Fireworks, allow a maximum LoRA rank of only 32. The book suggests this limit is more likely due to hardware memory constraints than to performance.</p></div></details>
+<p>The hyperparameter α controls how much the product AB contributes to the merged matrix W′. In practice, the ratio α:r is often between 1:8 and 8:1. The best ratio varies, though.</p>
+<p>If r is small, you may want a larger α. If r is large, you may want a smaller α. Experiment to find the best (r, α) pair for your use case.</p>
+
+<h3 class="q" data-step="how">How do you serve a LoRA-finetuned model?</h3>
+<p>LoRA also makes serving easier. <b>Serving</b> means running a model so that users can send it requests.</p>
+<p>LoRA’s parts are modular, which means they are separate pieces that can be used on their own. There are two ways to serve a LoRA-finetuned model.</p>
+<ol class="steps">
+<li><b>Merge first.</b> Merge the LoRA weights A and B into the original model to create W′ before serving. No extra computation happens during inference, so no extra latency is added.</li>
+<li><b>Keep the parts separate.</b> Keep W, A, and B separate while serving. The merge happens during inference, which adds latency.</li>
+</ol>
+<p>Merging is generally better when you serve only one LoRA model. Keeping the parts separate is generally better for multi-LoRA serving, where several LoRA models share the same base model.</p>
+
+<figure class="book-fig" id="fig-7-12" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-12.png" alt="Diagram of one base matrix W on the left. Two arrows branch to the right. The upper dashed box holds A1 above B1. The lower dashed box holds A2 above B2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-12</span><b>One base model, many adapters.</b> The same full-size W serves every task. Each task has its own small pair, A and B. Only these small pairs differ.</figcaption>
+<div class="fig-notes"><ol>
+<li>The box labelled W, on the left, is the full base matrix. All tasks share it.</li>
+<li>Two arrows branch out from W. Each arrow leads to one set of adapters.</li>
+<li>The upper dashed box holds A<sub>1</sub> and B<sub>1</sub>, the adapter for the first task.</li>
+<li>The lower dashed box holds A<sub>2</sub> and B<sub>2</sub>, the adapter for the second task.</li>
+</ol></div></figure>
+
+<p>Option 2 (keeping the parts separate) adds latency, but it greatly reduces the storage needed. Imagine you finetune a model with LoRA for each of 100 customers. All 100 models share one base model.</p>
+<div class="example book" data-title="Storing 100 customer models (from the book)">
+<ol class="steps">
+<li>Assume the original matrix W is 4096 × 4096, which is 16.8M parameters.</li>
+<li>With rank 8, the matrices A and B have 4096 × 8 × 2 = 65,536 parameters.</li>
+<li>Option 1 stores 100 full-rank matrices W′: 16.8M × 100 = 1.68B parameters.</li>
+<li>Option 2 stores one W and 100 small (A, B) sets: 16.8M + 65,536 × 100 = 23.3M parameters.</li>
+</ol>
+</div>
+
+<figure class="diagram" id="dg-lora-storage">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Bar comparison for 100 customer models. Option 1, 100 full-rank matrices, needs 1.68 billion parameters. Option 2, one shared matrix plus 100 small adapter pairs, needs 23.3 million parameters, which is a tiny sliver of the first bar.">
+  <text class="t-b" x="40" y="56">Option 1: 100 full-rank W′ matrices</text>
+  <rect class="b3" x="40" y="66" width="600" height="46" rx="8"/>
+  <text class="mid t-b" x="340" y="95">1.68B parameters</text>
+
+  <text class="t-b" x="40" y="160">Option 2: shared W and 100 adapter pairs</text>
+  <rect class="b2" x="40" y="170" width="9" height="46" rx="3"/>
+  <text class="t-b" x="62" y="199">23.3M parameters</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Storage for 100 customer models.</b> Option 2 is far smaller because only one full matrix is stored. Its cost is extra latency during inference.</figcaption>
+<div class="legend"><span><i class="l3"></i>Option 1: merged, larger storage</span><span><i class="l2"></i>Option 2: separate, smaller storage</span></div>
+</figure>
+
+<p>Option 2 also makes switching tasks faster. To switch from customer X to customer Y, you load only Y’s small LoRA adapter, not Y’s full weight matrix. That can significantly reduce loading time.</p>
+
+<figure class="diagram" id="dg-lora-swap">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Left: the server holds the base model W, with adapter X plugged in for customer X. Right: the server still holds W, and adapter Y is plugged in for customer Y. Only the small adapter changes.">
+  <rect class="zone" x="20" y="20" width="310" height="230" rx="12"/>
+  <text class="t-b" x="40" y="46">Now: customer X</text>
+  <rect class="b2" x="50" y="64" width="270" height="72" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="66" y="82" width="36" height="36"/>
+  <text class="mid t-b" x="211" y="100">Base model W</text>
+  <text class="mid t-sm t-mute" x="211" y="120">always loaded</text>
+  <path class="ln arr" d="M205 188 V138"/>
+  <text class="t-sm" x="218" y="166">plug in</text>
+  <rect class="b3" x="110" y="190" width="190" height="56" rx="10"/>
+  <use href="#ic-file" class="ic i3" x="124" y="200" width="32" height="32"/>
+  <text class="t-b" x="166" y="218">Adapter X</text>
+  <text class="t-sm t-mute" x="166" y="236">A and B pair</text>
+
+  <use href="#ic-transaction" class="ic i4" x="340" y="128" width="40" height="40"/>
+  <text class="mid t-sm" x="360" y="186">swap</text>
+
+  <rect class="zone" x="390" y="20" width="310" height="230" rx="12"/>
+  <text class="t-b" x="410" y="46">Next: customer Y</text>
+  <rect class="b2" x="420" y="64" width="270" height="72" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="436" y="82" width="36" height="36"/>
+  <text class="mid t-b" x="581" y="100">Base model W</text>
+  <text class="mid t-sm t-mute" x="581" y="120">not reloaded</text>
+  <path class="ln arr" d="M575 188 V138"/>
+  <text class="t-sm" x="588" y="166">plug in</text>
+  <rect class="b3" x="480" y="190" width="190" height="56" rx="10"/>
+  <use href="#ic-file" class="ic i3" x="494" y="200" width="32" height="32"/>
+  <text class="t-b" x="536" y="218">Adapter Y</text>
+  <text class="t-sm t-mute" x="536" y="236">A and B pair</text>
+
+  <rect class="b2" x="150" y="268" width="420" height="40" rx="10"/>
+  <text class="mid" x="360" y="293">W is loaded once. Only the small adapter changes.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Switching customers with one base model.</b> The server keeps the base model W loaded. For each customer it plugs in only that customer’s small A and B pair. This can significantly reduce loading time.</figcaption>
+<div class="legend"><span><i class="l2"></i>Base model: stays loaded</span><span><i class="l3"></i>Adapter: small, swapped</span></div>
+</figure>
+<p>Multi-LoRA serving makes it easy to combine specialized models. Instead of one big model for many tasks, you can have one LoRA adapter for each task.</p>
+<p>Apple used multiple LoRA adapters to adapt the same 3B-parameter base model (3 billion weights) to different iPhone features (2024). It also used quantization, which stores numbers with fewer bits, to shrink the base model and adapters. That let all of them run on the device.</p>
+<p>Adapters can also be shared and reused. Many finetuned LoRA adapters are public.</p>
+<p>You can find them on Hugging Face, a website that shares AI models. Search for the tags “adapter”, “peft”, or “LoRA”.</p>
+<p>The AdapterHub project offers them too. You can use them like pre-trained models.</p>
+
+<h3 class="q">What is the catch with LoRA?</h3>
+<p>The main drawback is that LoRA does not perform as well as full finetuning. It is also harder to set up. LoRA requires changing the model’s code, which takes knowledge of how the model is built and coding skills.</p>
+<p>This difficulty is usually only a problem for less popular base models. PEFT frameworks such as Hugging Face’s PEFT, Axolotl, unsloth, and LitGPT likely support LoRA, ready to use, for popular base models.</p>
+
+<h3 class="q" data-step="problem">Why is shrinking the LoRA adapter not enough?</h3>
+<p>LoRA has inspired many variations. Some aim to reduce the number of trainable parameters even further.</p>
+<p>However, the memory used by a LoRA adapter is tiny compared with the model’s weights, as Table 7-6 shows. So cutting LoRA parameters lowers the overall memory footprint by only a small percentage.</p>
+
+<table>
+<caption><b>Table 7-6.</b> The memory needed by LoRA weights compared with the model’s weights.</caption>
+<thead><tr><th>Model</th><th>Model’s weights memory (16 bits)</th><th>LoRA trainable parameters (r = 2, query and key matrices)</th><th>LoRA adapter memory (16 bits)</th></tr></thead>
+<tbody>
+<tr><td>Llama 2 (13B)</td><td>26 GB</td><td>3.28M</td><td>6.55 MB</td></tr>
+<tr><td>GPT-3 (175B)</td><td>350 GB</td><td>18.87M</td><td>37.7 MB</td></tr>
+</tbody>
+</table>
+
+<p>A better option is to reduce the memory used by the model itself. You can quantize (store with fewer bits) the model’s weights, activations, and/or gradients during finetuning.</p>
+<p>Many research labs have worked on quantized LoRA. Not all of them publish their work.</p>
+<h3 class="q">What is QLoRA?</h3>
+<p id="c-qlora" data-def="QLoRA is a quantized form of LoRA. It stores the base model’s weights in 4 bits and converts them to BF16 for each forward and backward pass, which greatly reduces memory use.">An early, promising quantized version of LoRA is <b>QLoRA</b> (Dettmers et al., 2023). Quantized means the numbers are stored with fewer bits.</p>
+<p>In the original LoRA paper, the model’s weights are stored in 16 bits during finetuning. QLoRA stores them in 4 bits instead.</p>
+<p>QLoRA dequantizes (converts) the 4-bit weights back into BF16 (a 16-bit number format) when it computes the forward and backward passes. The forward pass computes the answer. The backward pass computes how to change the weights.</p>
+<p>Three details make this practical on modest hardware.</p>
+<ul class="points">
+<li><b>NF4 (NormalFloat-4).</b> This 4-bit format is built on one key insight. Pre-trained weights usually follow a normal distribution (a bell-shaped spread of values) with a median of zero.</li>
+<li><b>Paged optimizers.</b> They automatically move data between the CPU and GPU when the GPU runs out of memory. This is especially helpful with long inputs.</li>
+<li><b>A 65B-parameter model on one GPU.</b> Together, these techniques let a 65B-parameter model be finetuned on a single 48 GB GPU.</li>
+</ul>
+
+<figure class="diagram" id="dg-qlora">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Comparison of memory per weight. LoRA stores each weight in 16 bits, a long bar. QLoRA stores each weight in 4 bits, a short bar, then dequantizes it to BF16 for the forward and backward pass. Paged optimizers move data between CPU and GPU when GPU memory runs out.">
+  <text class="t-b" x="30" y="66">LoRA</text>
+  <rect class="b1" x="150" y="40" width="320" height="50" rx="8"/>
+  <use href="#ic-memory" class="ic i1" x="160" y="50" width="30" height="30"/>
+  <text class="mid t-b" x="310" y="70">16 bits per weight</text>
+
+  <text class="t-b" x="30" y="196">QLoRA</text>
+  <rect class="b2" x="150" y="170" width="80" height="50" rx="8"/>
+  <text class="mid t-b" x="190" y="200">4 bits</text>
+  <path class="ln arr" d="M230 195 H258"/>
+  <rect class="b3" x="260" y="160" width="260" height="70" rx="10"/>
+  <use href="#ic-gpu" class="ic i3" x="272" y="166" width="26" height="26"/>
+  <text class="mid t-b" x="390" y="190">Dequantize to BF16</text>
+  <text class="mid t-sm" x="390" y="212">for the forward and backward pass</text>
+
+  <rect class="b4" x="150" y="262" width="370" height="54" rx="10"/>
+  <use href="#ic-cpu" class="ic i4" x="166" y="272" width="34" height="34"/>
+  <use href="#ic-gpu" class="ic i4" x="470" y="272" width="34" height="34"/>
+  <text class="mid t-b" x="335" y="286">Paged optimizers</text>
+  <text class="mid t-sm" x="335" y="305">move data between CPU and GPU</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>QLoRA uses a quarter of the bits.</b> Each base weight takes 4 bits instead of 16. The weights are converted back to BF16 only when they are used.</figcaption>
+<div class="legend"><span><i class="l1"></i>16-bit storage</span><span><i class="l2"></i>4-bit storage</span><span><i class="l3"></i>Converted for computation</span><span><i class="l4"></i>Memory management</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: a 7B model in 16 bits and in 4 bits"><p>Take a model with 7 billion weights. In 16 bits, each weight takes 2 bytes, so the weights need about 14 GB.</p><p>In 4 bits, each weight takes half a byte, so the weights need about 3.5 GB. That is one quarter of the memory, before the small extra data that quantization needs.</p></div>
+<details class="deep"><summary>Deep dive: a 4-bit model can still be strong</summary><div><p>The QLoRA authors finetuned several models, including Llama 7B to 65B, in 4-bit mode. The resulting family is called Guanaco. It performed well on public benchmarks and in side-by-side comparisons.</p></div></details>
+<p>Table 7-7 shows Elo ratings from May 2023. An <b>Elo rating</b> is a score that goes up when a model wins head-to-head comparisons. GPT-4 was the judge.</p>
+<p>Guanaco 65B did not outperform GPT-4. However, it was often preferred to ChatGPT.</p>
+
+<table>
+<caption><b>Table 7-7.</b> Elo ratings of Guanaco models compared with popular models in May 2023, using GPT-4 as the judge (from the QLoRA experiment).</caption>
+<thead><tr><th>Model</th><th>Size</th><th>Elo</th></tr></thead>
+<tbody>
+<tr><td>GPT-4</td><td>-</td><td>1348 ± 1</td></tr>
+<tr><td>Guanaco 65B</td><td>41 GB</td><td>1022 ± 1</td></tr>
+<tr><td>Guanaco 33B</td><td>21 GB</td><td>992 ± 1</td></tr>
+<tr><td>Vicuna 13B</td><td>26 GB</td><td>974 ± 1</td></tr>
+<tr><td>ChatGPT</td><td>-</td><td>966 ± 1</td></tr>
+<tr><td>Guanaco 13B</td><td>10 GB</td><td>916 ± 1</td></tr>
+<tr><td>Bard</td><td>-</td><td>902 ± 1</td></tr>
+<tr><td>Guanaco 7B</td><td>6 GB</td><td>879 ± 1</td></tr>
+</tbody>
+</table>
+
+<p>The main limitation of QLoRA is that NF4 quantization costs extra work. QLoRA reduces memory use. However, the extra quantization and dequantization steps can make training take longer.</p>
+<p>Quantized LoRA is an active research area. Other quantized LoRA works include QA-LoRA (Xu et al., 2023), ModuLoRA (Yin et al., 2023), and IR-QLoRA (Qin et al., 2024).</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of PEFT?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It runs on affordable hardware, so many more developers can finetune.</li><li>It needs fewer examples. Full finetuning may need tens of thousands or more. Some PEFT methods work well with a few thousand.</li><li>It gets results close to full finetuning with far fewer trainable parameters.</li><li>Many adapters can share one base model, which makes serving easier.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Results are often below full finetuning. LoRA is one example.</li><li>Adapters add extra layers, which slows down the model when it answers.</li><li>Some methods, such as LoRA, require changes to the model’s code.</li><li>Partial finetuning needs many trainable parameters to match full finetuning.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to PEFT?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>PEFT (adapters, LoRA, soft prompts)</td><td>Trains a small share of the parameters</td><td>Memory or data is limited, and results close to full finetuning are enough</td></tr>
+<tr><td>Full finetuning</td><td>Updates every parameter</td><td>You have enough memory and high-quality data, and want the strongest results</td></tr>
+<tr><td>Partial finetuning</td><td>Freezes most layers and trains only a few</td><td>You want a simple method and can accept many trainable parameters</td></tr>
+<tr><td>Prompt engineering</td><td>Changes the instructions, not the weights</td><td>Good instructions already give the results you need</td></tr>
+</tbody></table>
+<p>Finetuning usually comes after prompt experiments. Use PEFT when prompts alone are not enough.</p>
+
+<h2 id="model-merging-and-multi-task-finetuning">Model Merging and Multi-Task Finetuning</h2>
+<div class="tldr"><p>Finetuning changes one model. Model merging combines several models into one, which can do more than each model alone. It is also a practical way to handle several tasks and tight device memory.</p></div>
+
+<h3 class="q" data-step="what">What is model merging?</h3>
+<p id="c-model-merging" data-def="Model merging creates one model by combining the parameters of several existing models, often finetuned ones. The goal is a single model that is more useful than the models used separately.">If finetuning creates a custom model by changing one model, <b>model merging</b> creates one by combining several models. It gives you more flexibility than finetuning alone. You can take two available models and merge them into a new model that may be more useful.</p>
+<p>You can also finetune any or all of the models before merging them. The merged model does not have to be finetuned again, but its performance can often improve if it is. Merging alone needs no GPUs, which makes it attractive to independent developers with limited computing power.</p>
+
+<h3 class="q" data-step="why">Why is a merged model more valuable?</h3>
+<p>The goal of merging is one model that is worth more than the starting models used on their own. The extra value can come from better performance, a smaller memory footprint (less memory needed), or both.</p>
+<div class="example book" data-title="A simple thought experiment (from the book)">
+<p>Imagine one model that can answer the first 60% of questions. Another model can answer the last 60%. Combined, perhaps they can answer 80% of the questions.</p>
+</div>
+<ul class="points">
+<li><b>Better performance.</b> If two models are good at different things on the same task, a merged model can beat both.</li>
+<li><b>Smaller footprint.</b> Two models that do different tasks can merge into one model with fewer parameters. This is especially attractive for adapter-based models. Adapters finetuned on the same base model can be combined into a single adapter.</li>
+</ul>
+
+<h3 class="q" data-step="problem">How do you train one model for several tasks?</h3>
+<p>Without merging, multi-task finetuning (training one model for several tasks) usually follows one of two approaches. Both have drawbacks. Merging offers a third option.</p>
+<ul class="points">
+<li><b>Simultaneous finetuning.</b> You create one dataset with examples for all tasks and finetune on it. Learning several skills at the same time is generally harder, so this approach usually needs more data and more training.</li>
+<li><b>Sequential finetuning.</b> You finetune on task A, then on task B, and so on. The assumption is that models learn one task at a time more easily. However, neural networks are prone to catastrophic forgetting (Kirkpatrick et al., 2016). A model can forget an old task after training on a new one.</li>
+</ul>
+
+<figure class="diagram" id="dg-multitask">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Three ways to train one model for several tasks. Simultaneous training uses one run on combined data. Sequential training learns task A, then task B, and forgets A. Parallel training learns each task separately and then merges the models.">
+  <text class="t-b" x="20" y="34">Simultaneous finetuning</text>
+  <rect class="b1" x="20" y="48" width="200" height="56" rx="8"/>
+  <use href="#ic-dataset" class="ic i1" x="34" y="60" width="32" height="32"/>
+  <text class="mid t-sm" x="144" y="76">Examples for</text>
+  <text class="mid t-sm" x="144" y="94">tasks A and B</text>
+  <path class="ln arr" d="M222 76 H244"/>
+  <rect class="b4" x="246" y="48" width="180" height="56" rx="8"/>
+  <use href="#ic-gear" class="ic i4" x="260" y="60" width="32" height="32"/>
+  <text class="mid t-b" x="358" y="82">Train once</text>
+  <path class="ln arr" d="M428 76 H450"/>
+  <rect class="b7" x="452" y="48" width="248" height="56" rx="8"/>
+  <use href="#ic-model" class="ic i7" x="466" y="60" width="32" height="32"/>
+  <text class="mid t-b" x="606" y="76">One model</text>
+  <text class="mid t-sm" x="606" y="94">learns both tasks</text>
+
+  <text class="t-b" x="28" y="142">Sequential finetuning</text>
+  <rect class="b1" x="28" y="154" width="112" height="80" rx="8"/>
+  <use href="#ic-dataset" class="ic i1" x="70" y="162" width="28" height="28"/>
+  <text class="mid t-sm" x="84" y="214">Task A data</text>
+  <path class="ln arr" d="M142 194 H158"/>
+  <rect class="b4" x="160" y="154" width="112" height="80" rx="8"/>
+  <use href="#ic-gear" class="ic i4" x="202" y="162" width="28" height="28"/>
+  <text class="mid t-sm" x="216" y="214">Train on A</text>
+  <path class="ln arr" d="M274 194 H290"/>
+  <rect class="b7" x="292" y="154" width="112" height="80" rx="8"/>
+  <use href="#ic-model" class="ic i7" x="334" y="162" width="28" height="28"/>
+  <text class="mid t-sm" x="348" y="214">Model after A</text>
+  <path class="ln arr" d="M406 194 H422"/>
+  <rect class="b4" x="424" y="154" width="112" height="80" rx="8"/>
+  <use href="#ic-gear" class="ic i4" x="466" y="162" width="28" height="28"/>
+  <text class="mid t-sm" x="480" y="214">Train on B</text>
+  <path class="ln arr" d="M538 194 H554"/>
+  <rect class="b5" x="556" y="154" width="112" height="80" rx="8"/>
+  <use href="#ic-model" class="ic i5" x="598" y="162" width="28" height="28"/>
+  <text class="mid t-sm" x="612" y="210">Model after B</text>
+  <text class="mid t-sm t-c5" x="612" y="226">forgets A</text>
+
+  <text class="t-b" x="28" y="272">Parallel finetuning, then merging</text>
+  <rect class="b1" x="28" y="286" width="112" height="56" rx="8"/>
+  <use href="#ic-dataset" class="ic i1" x="70" y="290" width="28" height="28"/>
+  <text class="mid t-sm" x="84" y="334">Task A data</text>
+  <path class="ln arr" d="M142 314 H158"/>
+  <rect class="b4" x="160" y="286" width="112" height="56" rx="8"/>
+  <use href="#ic-gear" class="ic i4" x="202" y="290" width="28" height="28"/>
+  <text class="mid t-sm" x="216" y="334">Train on A</text>
+  <path class="ln arr" d="M274 314 H290"/>
+  <rect class="b7" x="292" y="286" width="112" height="56" rx="8"/>
+  <use href="#ic-model" class="ic i7" x="334" y="290" width="28" height="28"/>
+  <text class="mid t-sm" x="348" y="334">Model A</text>
+
+  <rect class="b1" x="28" y="356" width="112" height="56" rx="8"/>
+  <use href="#ic-dataset" class="ic i1" x="70" y="360" width="28" height="28"/>
+  <text class="mid t-sm" x="84" y="404">Task B data</text>
+  <path class="ln arr" d="M142 384 H158"/>
+  <rect class="b4" x="160" y="356" width="112" height="56" rx="8"/>
+  <use href="#ic-gear" class="ic i4" x="202" y="360" width="28" height="28"/>
+  <text class="mid t-sm" x="216" y="404">Train on B</text>
+  <path class="ln arr" d="M274 384 H290"/>
+  <rect class="b7" x="292" y="356" width="112" height="56" rx="8"/>
+  <use href="#ic-model" class="ic i7" x="334" y="360" width="28" height="28"/>
+  <text class="mid t-sm" x="348" y="404">Model B</text>
+
+  <path class="ln arr" d="M406 314 H422"/>
+  <path class="ln arr" d="M406 384 H422"/>
+  <rect class="b4" x="424" y="300" width="112" height="112" rx="8"/>
+  <use href="#ic-version" class="ic i4" x="466" y="312" width="28" height="28"/>
+  <text class="mid t-b" x="480" y="364">Merge</text>
+  <text class="mid t-sm" x="480" y="382">mix the weights</text>
+  <path class="ln arr" d="M538 356 H554"/>
+  <rect class="b2" x="556" y="316" width="112" height="72" rx="8"/>
+  <use href="#ic-model" class="ic i2" x="598" y="322" width="28" height="28"/>
+  <text class="mid t-sm" x="612" y="368">Merged model</text>
+  <text class="mid t-sm" x="612" y="384">learns both</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three ways to handle several tasks.</b> Simultaneous training needs one big run. Sequential training can forget earlier tasks. Parallel training avoids forgetting, then merges the models.</figcaption>
+<div class="legend"><span><i class="l1"></i>Data</span><span><i class="l4"></i>Training step or merge</span><span><i class="l7"></i>Model</span><span><i class="l5"></i>Forgetting (risk)</span><span><i class="l2"></i>Merged result</span></div>
+</figure>
+
+<p>Model merging offers another way to do multi-task finetuning. You finetune the model on each task separately, and in parallel (at the same time).</p>
+<p>Then you merge the resulting models. Each model can learn its own task well.</p>
+<p>No model learns tasks one after another, so there is less risk of catastrophic forgetting. The sequence below shows how forgetting happens when you train one model on task A and then task B.</p>
+
+<figure class="diagram seq" id="dg-seq-forgetting" data-seq-why="The lesson is the order: forgetting appears only after the second training run.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: an engineer trains one model on task A, then trains the same model on task B. When tested on task A again, performance drops. Merging separately trained models avoids this.">
+  <rect class="b1" x="100" y="20" width="200" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="108" y="28" width="28" height="28"/><text class="mid t-b" x="200" y="39">Engineer</text><text class="mid t-sm t-mute" x="200" y="56">trains and tests</text>
+  <rect class="b7" x="420" y="20" width="200" height="44" rx="10"/><use href="#ic-model" class="ic i7" x="428" y="28" width="28" height="28"/><text class="mid t-b" x="520" y="39">One model</text><text class="mid t-sm t-mute" x="520" y="56">one set of weights</text>
+
+  <path class="life" d="M200 64 V370"/><path class="life" d="M520 64 V370"/>
+  <rect class="act" x="514" y="90" width="12" height="270" rx="3"/>
+
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <path class="ln1 arr1" d="M206 100 H508"/><text class="mid t-sm" x="360" y="92">train on task A</text>
+
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <path class="ln2 dash arr2" d="M514 150 H208"/><text class="mid t-sm" x="360" y="142">now good at task A</text>
+
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <path class="ln1 arr1" d="M206 200 H508"/><text class="mid t-sm" x="360" y="192">train on task B</text>
+
+  <circle class="step" cx="34" cy="250" r="11"/><text class="step-t" x="34" y="254">4</text>
+  <path class="ln2 dash arr2" d="M514 250 H208"/><text class="mid t-sm" x="360" y="242">now good at task B</text>
+
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+  <path class="ln1 arr1" d="M206 300 H508"/><text class="mid t-sm" x="360" y="292">test on task A</text>
+
+  <circle class="step" cx="34" cy="350" r="11"/><text class="step-t" x="34" y="354">6</text>
+  <path class="ln5 dash arr5" d="M514 350 H208"/><text class="mid t-sm t-c5" x="360" y="342">task A performance drops</text>
+
+  <rect class="b5" x="200" y="392" width="320" height="36" rx="8"/><text class="mid t-sm" x="360" y="415">Catastrophic forgetting of task A</text>
+  <rect class="b2" x="150" y="440" width="420" height="36" rx="8"/><text class="mid t-sm" x="360" y="463">Merging avoids this: train each task apart, then merge.</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Sequential training can make a model forget.</b> The model learns task A, then task B. When it is tested on task A again, the old skill has dropped. Training each task separately and then merging avoids this.</figcaption>
+<div class="legend"><span><i class="l1"></i>Training step or test</span><span><i class="l2"></i>Model reply</span><span><i class="l5"></i>Forgetting (risk)</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does merging matter for devices?</h3>
+<p>Model merging is useful when you run models on devices such as phones, laptops, cars, smartwatches, and warehouse robots. These devices often have limited memory.</p>
+<p>Instead of squeezing several task models onto one device, you can merge them into one model. That model does multiple tasks and needs much less memory.</p>
+<p>Running a model on the device matters when data cannot leave the device, often for privacy reasons. It also matters when internet access is limited or unreliable. It can greatly reduce inference costs, because the work moves from data centers to user devices.</p>
+<details class="deep"><summary>Deep dive: where the author covers edge deployment</summary><div><p>The author’s book Designing Machine Learning Systems has a section on “ML on the Cloud and on the Edge”.</p></div></details>
+<p>Merging is also one way to do <b>federated learning</b> (McMahan et al., 2016). In federated learning, multiple devices train the same model, each with its own separate data.</p>
+<p>Suppose you deploy model X to several devices. Each copy keeps learning from its own on-device data.</p>
+<p>Later, you can merge the copies into one base model. That model holds the learning of all the copies.</p>
+<figure class="diagram" id="dg-federated">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Federated learning with merging. One starting model, model X, is copied to three devices. Each device learns from its own data. The three copies are merged into one base model.">
+  <rect class="b7" x="240" y="16" width="240" height="60" rx="10"/>
+  <use href="#ic-model" class="ic i7" x="256" y="24" width="28" height="28"/>
+  <text class="mid t-b" x="372" y="40">Model X</text>
+  <text class="mid t-sm t-mute" x="372" y="62">the same starting model</text>
+  <path class="ln arr" d="M300 76 V110 H130 V150"/>
+  <path class="ln arr" d="M360 76 V150"/>
+  <path class="ln arr" d="M420 76 V110 H590 V150"/>
+  <text class="t-sm t-mute" x="368" y="122">copy</text>
+
+  <rect class="b1" x="40" y="150" width="180" height="106" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="114" y="160" width="32" height="32"/>
+  <text class="mid t-b" x="130" y="212">Device 1</text>
+  <text class="mid t-sm" x="130" y="232">learns from own data</text>
+  <rect class="b1" x="270" y="150" width="180" height="106" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="344" y="160" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="212">Device 2</text>
+  <text class="mid t-sm" x="360" y="232">learns from own data</text>
+  <rect class="b1" x="500" y="150" width="180" height="106" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="574" y="160" width="32" height="32"/>
+  <text class="mid t-b" x="590" y="212">Device 3</text>
+  <text class="mid t-sm" x="590" y="232">learns from own data</text>
+
+  <path class="ln arr" d="M130 256 V276 H300 V300"/>
+  <path class="ln arr" d="M360 256 V300"/>
+  <path class="ln arr" d="M590 256 V276 H420 V300"/>
+
+  <rect class="b4" x="240" y="300" width="240" height="56" rx="10"/>
+  <use href="#ic-version" class="ic i4" x="256" y="314" width="28" height="28"/>
+  <text class="mid t-b" x="382" y="334">Merge the copies</text>
+  <path class="ln arr" d="M482 328 H498"/>
+  <rect class="b2" x="500" y="300" width="200" height="56" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="514" y="314" width="24" height="24"/>
+  <text class="mid t-b" x="620" y="326">One base model</text>
+  <text class="mid t-sm" x="620" y="344">holds all the learning</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Federated learning with merging.</b> Each device starts from the same model and learns from its own data. Merging the copies gives one base model with all of their learning.</figcaption>
+<div class="legend"><span><i class="l7"></i>Starting model</span><span><i class="l1"></i>Device copy with local data</span><span><i class="l4"></i>Merge step</span><span><i class="l2"></i>Merged result</span></div>
+</figure>
+
+<h3 class="q" data-step="alternatives">How is merging different from ensembling?</h3>
+<p>The idea of combining models started with model ensemble methods.</p>
+<p>According to Wikipedia, ensembling combines “multiple learning algorithms to obtain better predictive performance than could be obtained from any of the constituent learning algorithms alone.” Put simply, ensembling runs several models and combines their answers.</p><!-- plain-ok: quoted definition -->
+<p>The two methods differ in what they combine. <b>Merging</b> mixes the parameters (weights) of the models. <b>Ensembling</b> combines only their outputs and keeps each model intact.</p>
+<p>For example, in ensembling, a query might go to three models, which produce three answers. A final answer is then chosen by a simple majority vote (the answer most models agree on). Another trained model can also pick the final answer.</p>
+<p>Ensembling can improve performance. But it costs more at inference time, because each request needs several model calls.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Model merging</td><td>Mixes the weights of the models into one model</td><td>You want one model to serve</td></tr>
+<tr><td>Ensembling</td><td>Keeps each model and combines their outputs</td><td>You can afford several model calls for each request</td></tr>
+</tbody></table>
+
+<figure class="book-fig" id="fig-7-13" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-13.png" alt="Two diagrams side by side. Left, ensembling: one input goes to three colored models, each produces an output, and a combine step gives the final output. Right, model merging: the three models are combined into one merged model, which takes the input and gives the output, and can be further finetuned." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-13</span>Ensembling combines model outputs. Model merging combines the models themselves into one.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left, ensembling: the input goes to three models, and each produces its own output.</li>
+<li>A combine step reads the three outputs and produces one final output. All three models keep running.</li>
+<li>Right, model merging: the three models are combined first, into one merged model.</li>
+<li>The merged model takes the input and produces the output. The dashed arrow shows it can be further finetuned.</li>
+</ol></div></figure>
+
+<p>Model ensembles once dominated <a data-ref="leaderboard">leaderboards</a> (ranking tables of model scores). More recently, many models at the top of Hugging Face’s <a data-ref="leaderboard">Open LLM Leaderboard</a> are merged models.</p>
+
+<h3 class="q" data-step="how">What are the three main merging approaches?</h3>
+<p>Merging approaches differ in how they combine the parameters. This section covers three: summing, layer stacking, and concatenation. You can also mix them, for example by summing some layers and stacking others.</p>
+<p>Many merging techniques are experimental and may become outdated. So this section focuses on the high-level approaches, not on individual techniques.</p>
+
+<figure class="book-fig" id="fig-7-14"><div class="fig-frame"><img src="assets/figures/fig-7-14.png" alt="Three rows of colored blocks. Summing adds blue and yellow blocks into purple blocks of the same shape. Layer stacking places blue and yellow layers one above another. Concatenation places blue and yellow blocks side by side into a wider block." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-14</span>Three main ways to merge models: summing, layer stacking, and concatenation.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top row, summing: the blue and yellow models are added block by block. The result keeps the same shape.</li>
+<li>Middle row, layer stacking: the layers from both models are stacked on top of each other. The result has more layers.</li>
+<li>Bottom row, concatenation: the blocks are joined side by side. The result is wider, not deeper.</li>
+</ol></div></figure>
+
+<h3 class="q">How does summing work?</h3>
+<p>Summing adds the weight values of the models together. This section covers two summing methods: linear combination and spherical linear interpolation (SLERP). If one model’s values are much larger than the other’s, rescale them first.</p>
+
+<h4 class="q">What is linear combination?</h4>
+<p>Linear combination includes both a plain average and a weighted average. A weighted average gives some models more say than others. For two models, A and B, the weighted average is:</p>
+<div class="block definition"><p><b>Merge(A, B) = (w<sub>A</sub> · A + w<sub>B</sub> · B) / (w<sub>A</sub> + w<sub>B</sub>)</b></p></div>
+
+<figure class="book-fig" id="fig-7-15"><div class="fig-frame"><img src="assets/figures/fig-7-15.png" alt="Two small neural networks with numeric weights on the left and in the middle, and a merged network on the right. Each weight in the merged network is the average of the matching weights, for example 0.4 and 0.2 become 0.3." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-15</span>Merging parameters by averaging them, with weights w<sub>A</sub> = w<sub>B</sub> = 1.</figcaption>
+<div class="fig-notes"><ol>
+<li>The blue network on the left and the yellow network in the middle each hold their own weights.</li>
+<li>Each matching pair of weights is averaged. For example, 0.4 and 0.2 become 0.3.</li>
+<li>The green network on the right holds all the averaged values.</li>
+</ol></div></figure>
+
+<details class="deep"><summary>Deep dive: averaging works on embeddings too</summary><div><p>Averaging works not just with weights but also with embeddings. For example, you can embed each word in a sentence and average the word embeddings into one sentence embedding.</p></div></details>
+<p>Linear combination works surprisingly well, given how simple it is. The idea that multiple models can be linearly combined into a better one was studied as early as the 1990s (Perrone, 1993). Linear combination is often used in federated learning (Wang et al., 2020).</p>
+<p>You can linearly combine entire models or parts of models. Model soups (Wortsman et al., 2022) showed that averaging the entire weights of multiple finetuned models can improve accuracy without increasing inference time. However, it is more common to merge specific components, such as their adapters.</p>
+
+<h4 class="q">What are task vectors?</h4>
+<p id="c-task-vector" data-def="A task vector is the difference between a finetuned model and its base model. It captures what finetuning added for a task. Task vectors are also called delta parameters.">A <b>task vector</b> is the difference between a finetuned model and its base model. It captures what finetuning added for a task. Task vectors are also called <b>delta parameters</b>.</p>
+<p>Linear combination works best for models finetuned on the same base model. You can view this through task vectors.</p>
+<p>Once you finetune a model for a task, subtract the base model from it. The result captures the essence of that task. If you finetuned with LoRA, you can build the task vector from the LoRA weights.</p>
+
+<figure class="diagram" id="dg-task-vector">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Task arithmetic. Row one: base model plus task vector equals finetuned model. Row two: adding two task vectors combines their skills. Row three: subtracting an unwanted task vector gives a model without that behavior.">
+  <text class="t-b" x="20" y="30">Task vector = finetuned model − base model</text>
+  <rect class="b7" x="20" y="44" width="164" height="56" rx="10"/>
+  <use href="#ic-model" class="ic i7" x="32" y="56" width="32" height="32"/>
+  <text class="mid t-b" x="124" y="77">Base model</text>
+  <circle class="b0" cx="206" cy="72" r="15"/>
+  <text class="mid t-lg" x="206" y="79">+</text>
+  <rect class="b3" x="226" y="44" width="170" height="56" rx="10"/>
+  <use href="#ic-vector" class="ic i3" x="238" y="56" width="32" height="32"/>
+  <text class="mid t-b" x="332" y="70">Task vector</text>
+  <text class="mid t-sm" x="332" y="88">finetuned − base</text>
+  <circle class="b0" cx="412" cy="72" r="15"/>
+  <text class="mid t-lg" x="412" y="79">=</text>
+  <rect class="b1" x="432" y="44" width="170" height="56" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="444" y="56" width="32" height="32"/>
+  <text class="mid t-b" x="539" y="68">Finetuned</text>
+  <text class="mid t-sm" x="539" y="86">model</text>
+
+  <text class="t-b" x="20" y="150">Adding task vectors combines skills</text>
+  <rect class="b3" x="20" y="164" width="170" height="52" rx="10"/>
+  <text class="mid t-b" x="105" y="190">Task vector A</text>
+  <text class="mid t-sm" x="105" y="207">from task A</text>
+  <circle class="b0" cx="206" cy="190" r="15"/>
+  <text class="mid t-lg" x="206" y="197">+</text>
+  <rect class="b3" x="226" y="164" width="170" height="52" rx="10"/>
+  <text class="mid t-b" x="311" y="190">Task vector B</text>
+  <text class="mid t-sm" x="311" y="207">from task B</text>
+  <circle class="b0" cx="412" cy="190" r="15"/>
+  <text class="mid t-lg" x="412" y="197">=</text>
+  <rect class="b2" x="432" y="164" width="170" height="52" rx="10"/>
+  <text class="mid t-b" x="517" y="190">Combined skills</text>
+  <text class="mid t-sm" x="517" y="207">both tasks</text>
+
+  <text class="t-b" x="20" y="260">Subtracting a task vector removes a behavior</text>
+  <rect class="b1" x="20" y="274" width="170" height="44" rx="10"/>
+  <text class="mid t-b" x="105" y="300">Finetuned model</text>
+  <circle class="b0" cx="206" cy="296" r="15"/>
+  <text class="mid t-lg" x="206" y="303">−</text>
+  <rect class="b5" x="226" y="274" width="170" height="44" rx="10"/>
+  <text class="mid t-b" x="311" y="300">Unwanted behavior</text>
+  <circle class="b0" cx="412" cy="296" r="15"/>
+  <text class="mid t-lg" x="412" y="303">=</text>
+  <rect class="b2" x="432" y="274" width="170" height="44" rx="10"/>
+  <text class="mid t-sm" x="517" y="293">Model without</text>
+  <text class="mid t-sm" x="517" y="309">that behavior</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Task arithmetic.</b> A task vector is what finetuning changed. Adding task vectors combines skills, and subtracting one can remove an unwanted behavior.</figcaption>
+<div class="legend"><span><i class="l7"></i>Base model</span><span><i class="l3"></i>Task vector</span><span><i class="l1"></i>Finetuned model</span><span><i class="l2"></i>Combined result</span><span><i class="l5"></i>Unwanted behavior</span></div>
+</figure>
+
+<p>Task vectors allow <b>task arithmetic</b> (Ilharco et al., 2022), which means adding and subtracting them. You can add two task vectors to combine their skills. You can subtract a task vector to reduce a specific skill.</p>
+<p>Task subtraction can be useful for removing undesirable behaviors. Examples include invasive capabilities such as facial recognition, or biases picked up during pre-training.</p>
+<p>Linear combination is straightforward when the components have the same design and size. It can also work for models that differ. If one model’s layer is larger than another’s, you can project (map) one or both layers into the same dimension.</p>
+<p>Some researchers align models before averaging. This makes sure that parameters doing similar jobs are averaged together. Examples include these papers:</p>
+<ul><li>“Model Fusion via Optimal Transport” (Singh and Jaggi, 2020)</li><li>“Git Re-Basin: Merging Models Modulo Permutation Symmetries” (Ainsworth et al., 2022)</li><li>“Merging by Matching Models in Task Parameter Subspaces” (Tam et al., 2023)</li></ul>
+<p>Aligning parameters is hard, so simple linear combination is more common.</p>
+
+<h4 class="q">What is SLERP?</h4>
+<p>Another common summing method is <b>SLERP</b>, short for spherical linear interpolation. It is based on a mathematical operator with the same name. <b>Interpolation</b> means estimating unknown values from known values.</p>
+<p>In model merging, the unknown value is the merged model, and the known values are the original models. Linear combination is one interpolation technique. SLERP is another.</p>
+<p>Think of each vector as a point on a sphere. To merge two vectors, draw the shortest path between the two points along the sphere’s surface. It is like the shortest path between two cities on the Earth’s surface.</p>
+<p>The merged vector is a point along that path. Its position depends on the <b>interpolation factor</b>, a number between 0 and 1.</p>
+<p>A factor below 0.5 brings the merged vector closer to the first vector, so the first task vector contributes more. A factor of 0.5 picks the point exactly halfway.</p>
+
+<figure class="book-fig" id="fig-7-16"><div class="fig-frame"><img src="assets/figures/fig-7-16.png" alt="Diagram of SLERP. A circle stands for the sphere. Two black arrows, t1 and t2, start at the centre and point to two dots on the circle. A red arc joins the two dots along the shorter path. A blue arrow, m, points to the middle of the red arc." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-16</span><b>SLERP on two task vectors.</b> The circle stands for the sphere the vectors live on. The red arc is the shortest path between the two task vectors. The merged vector m sits at the midpoint, a factor of 0.5.</figcaption>
+<div class="fig-notes"><ol>
+<li>The two black arrows, t<sub>1</sub> and t<sub>2</sub>, start at the centre. Each ends on the edge of the circle.</li>
+<li>The red arc is the shortest path between the two arrow tips, along the circle.</li>
+<li>The blue arrow m points to a dot in the middle of the red arc.</li>
+<li>That dot is the merged vector. A factor of 0.5 places it halfway along the arc.</li>
+</ol></div></figure>
+
+<p>SLERP is defined for only two vectors at a time. To merge more vectors, you can apply it in sequence. For example, merge A with B, and then merge that result with C.</p>
+
+<h4 class="q">How do you prune redundant task parameters?</h4>
+<p>During finetuning, many parameters are adjusted. Most of these adjustments are minor, and they add little to performance on the task. Adjustments like these are called <b>redundant</b>.</p>
+<p>Removing redundant parts is called <b>pruning</b>.</p>
+<details class="deep"><summary>Deep dive: the assumption behind pruning</summary><div><p>The assumption is that the parameters that change the most during finetuning are the ones most crucial for the target task.</p></div></details>
+<p>Yadav et al. (2023) wrote “TIES-Merging: Resolving Interference When Merging Models”. They showed that you can reset a large portion of task vector parameters with minimal performance loss.</p>
+<p>Resetting a parameter means changing the finetuned value back to its original value in the base model. That sets the task vector parameter to zero.</p>
+
+<figure class="book-fig" id="fig-7-17"><div class="fig-frame"><img src="assets/figures/fig-7-17.png" alt="Line chart. The horizontal axis is the percentage of top task-vector parameters kept, from 0 to 100. The vertical axis is average performance, from about 54 to about 75. Performance jumps from about 54 at 0 percent to about 71 at 10 percent, then stays between about 72 and 75." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-17</span>In Yadav et al.’s experiments, keeping the top 20% of task-vector parameters performs about as well as keeping all of them.</figcaption>
+<div class="fig-notes"><ol>
+<li>The horizontal axis shows how many task-vector parameters are kept, from 0% to 100%.</li>
+<li>Keeping none (0%) gives the lowest performance, around 54.</li>
+<li>Keeping about 10% already lifts performance sharply.</li>
+<li>From about 20% onward the curve is nearly flat, close to the 100% result. That is the insight.</li>
+</ol></div></figure>
+
+<p>Merging methods such as TIES (Yadav et al., 2023) and DARE (Yu et al., 2023) first prune the redundant parameters from task vectors. Then they merge them. Both papers showed that this practice can greatly improve the quality of the merged model.</p>
+<p>The more models you merge, the more important <a data-ref="pruning">pruning</a> becomes. There are more chances for one task’s redundant parameters to interfere with the other tasks.</p>
+<details class="deep"><summary>Deep dive: the names and the sparsity trade-off</summary><div><p>TIES is short for “TrIm, Elect Sign, and merge.” DARE is short for “Drop And REscale.”</p><p>Pruned task vectors become sparser, but the finetuned model itself does not. Pruning here is meant to improve performance, not to reduce memory or inference latency.</p></div></details>
+
+<h3 class="q">How does layer stacking work?</h3>
+<p>In layer stacking, you take different layers (stages of the model) from one or more models and stack them on top of each other. For example, you might take the first layer from model 1 and the second layer from model 2. This approach is also called <b>passthrough</b> or <b>frankenmerging</b>.</p>
+<p>It can create models with new designs and new parameter counts. Unlike summing, layer stacking usually needs more finetuning before the merged model performs well.</p>
+<p>Goliath-120B (alpindale, 2023) is an early success of frankenmerging. It was merged from two finetuned Llama 2-70B models (each with 70 billion parameters), named Xwin and Euryale. It took 72 out of 80 layers from each model and combined them.</p>
+
+<h4 class="q">How does layer stacking build a mixture-of-experts model?</h4>
+<p>Layer stacking can train <b>mixture-of-experts (MoE)</b> models, as introduced in “Sparse Upcycling: Training Mixture-of-Experts from Dense Checkpoints” (Komatsuzaki et al., 2022). An MoE model has several expert parts that each handle some inputs.</p>
+<p>Instead of training an MoE from scratch, you start with a pre-trained model. You make multiple copies of certain layers or modules.</p>
+<p>A router is then added to send each input to the most suitable copy. You further train the merged model along with the router to refine performance.</p>
+
+<figure class="book-fig" id="fig-7-18" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-18.png" alt="Top: an original dense block with layer norm, attention, a layer norm, and an MLP. Bottom: an upcycled MoE block. The layer norm and attention weights are copied across. The MLP is replaced by a router trained from scratch, several MLP copies numbered 1 to E, and a weighted sum." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-18</span>You can build an MoE model from a pre-trained model. Image adapted from Komatsuzaki et al. (2022).</figcaption>
+<div class="fig-notes"><ol>
+<li>The top row is the original dense block: layer norm, attention, layer norm, and an MLP.</li>
+<li>The dashed “copy weights” arrows copy the existing layers into the new block.</li>
+<li>The MLP is copied E times, to make the expert MLPs labeled 1 to E.</li>
+<li>The router, shown in red, is trained from scratch. A weighted sum combines the expert outputs.</li>
+</ol></div></figure>
+
+<p>Komatsuzaki et al. showed that layer stacking can produce models that outperform MoE models trained from scratch. Using this approach, Together AI combined six weaker open-source models into one system, called Mixture-of-Agents. It reached performance similar to OpenAI’s GPT-4o on some benchmarks (Wang et al., 2024).</p>
+
+<h4 class="q">What is model upscaling?</h4>
+<p><b>Model upscaling</b> studies how to create larger models using fewer resources. Sometimes you want a bigger model than you have, because bigger models often perform better.</p>
+<p>For example, your team may have trained a model that fits on a 40 GB GPU. If you then get an 80 GB machine, you can serve a bigger model.</p>
+<p>Instead of training a new model from scratch, you can use layer stacking to create a larger model from the existing one. One approach is <b>depthwise scaling</b>.</p>
+<p>Kim et al. (2023) used it to create SOLAR 10.7B from one 7B-parameter model with 32 layers. The procedure has three steps.</p>
+<ol class="steps">
+<li>Make a copy of the original pre-trained model.</li>
+<li>Merge the two copies. Sum some layers (add two layers into one) and stack the rest. Choose the layers to sum so the result matches the target size. For SOLAR 10.7B, 16 layers are summed, leaving 32 × 2 − 16 = 48 layers.</li>
+<li>Further train the upscaled model toward the target performance.</li>
+</ol>
+
+<figure class="diagram" id="dg-solar-math">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Layer arithmetic for SOLAR 10.7B. Each bar is one layer. Two copies of a 32-layer model give 64 layers. Summing 16 layers leaves 48 layers, shown as the tall stack on the right.">
+  <use href="#ic-model" class="ic i1" x="46" y="236" width="40" height="40"/>
+  <text class="mid t-b" x="200" y="128">Two copies, 32 layers each</text>
+  <text class="mid t-sm" x="200" y="146">64 layers in total</text>
+  <path class="f1" d="M100 296h90v3h-90zM100 292h90v3h-90zM100 288h90v3h-90zM100 284h90v3h-90zM100 280h90v3h-90zM100 276h90v3h-90zM100 272h90v3h-90zM100 268h90v3h-90zM100 264h90v3h-90zM100 260h90v3h-90zM100 256h90v3h-90zM100 252h90v3h-90zM100 248h90v3h-90zM100 244h90v3h-90zM100 240h90v3h-90zM100 236h90v3h-90zM100 232h90v3h-90zM100 228h90v3h-90zM100 224h90v3h-90zM100 220h90v3h-90zM100 216h90v3h-90zM100 212h90v3h-90zM100 208h90v3h-90zM100 204h90v3h-90zM100 200h90v3h-90zM100 196h90v3h-90zM100 192h90v3h-90zM100 188h90v3h-90zM100 184h90v3h-90zM100 180h90v3h-90zM100 176h90v3h-90zM100 172h90v3h-90z"/>
+  <path class="f1" d="M210 296h90v3h-90zM210 292h90v3h-90zM210 288h90v3h-90zM210 284h90v3h-90zM210 280h90v3h-90zM210 276h90v3h-90zM210 272h90v3h-90zM210 268h90v3h-90zM210 264h90v3h-90zM210 260h90v3h-90zM210 256h90v3h-90zM210 252h90v3h-90zM210 248h90v3h-90zM210 244h90v3h-90zM210 240h90v3h-90zM210 236h90v3h-90zM210 232h90v3h-90zM210 228h90v3h-90zM210 224h90v3h-90zM210 220h90v3h-90zM210 216h90v3h-90zM210 212h90v3h-90zM210 208h90v3h-90zM210 204h90v3h-90zM210 200h90v3h-90zM210 196h90v3h-90zM210 192h90v3h-90zM210 188h90v3h-90zM210 184h90v3h-90zM210 180h90v3h-90zM210 176h90v3h-90zM210 172h90v3h-90z"/>
+  <path class="ln arr" d="M322 222 H418"/>
+  <text class="mid t-sm" x="370" y="206">16 layers summed</text>
+  <text class="mid t-b" x="370" y="244">64 − 16 = 48</text>
+  <text class="mid t-b" x="485" y="86">Upscaled model</text>
+  <text class="mid t-sm" x="485" y="102">48 layers</text>
+  <path class="f2" d="M440 296h90v3h-90zM440 292h90v3h-90zM440 288h90v3h-90zM440 284h90v3h-90zM440 280h90v3h-90zM440 276h90v3h-90zM440 272h90v3h-90zM440 268h90v3h-90zM440 264h90v3h-90zM440 260h90v3h-90zM440 256h90v3h-90zM440 252h90v3h-90zM440 248h90v3h-90zM440 244h90v3h-90zM440 240h90v3h-90zM440 236h90v3h-90zM440 232h90v3h-90zM440 228h90v3h-90zM440 224h90v3h-90zM440 220h90v3h-90zM440 216h90v3h-90zM440 212h90v3h-90zM440 208h90v3h-90zM440 204h90v3h-90zM440 200h90v3h-90zM440 196h90v3h-90zM440 192h90v3h-90zM440 188h90v3h-90zM440 184h90v3h-90zM440 180h90v3h-90zM440 176h90v3h-90zM440 172h90v3h-90zM440 168h90v3h-90zM440 164h90v3h-90zM440 160h90v3h-90zM440 156h90v3h-90zM440 152h90v3h-90zM440 148h90v3h-90zM440 144h90v3h-90zM440 140h90v3h-90zM440 136h90v3h-90zM440 132h90v3h-90zM440 128h90v3h-90zM440 124h90v3h-90zM440 120h90v3h-90zM440 116h90v3h-90zM440 112h90v3h-90zM440 108h90v3h-90z"/>
+  <use href="#ic-model" class="ic i2" x="552" y="176" width="40" height="40"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The layer arithmetic behind SOLAR 10.7B.</b> Two copies of the 32-layer model have 64 layers. Summing 16 of them leaves 48 layers. Each thin bar stands for one layer.</figcaption>
+<div class="legend"><span><i class="l1"></i>Layers of the original copies</span><span><i class="l2"></i>Upscaled model</span></div>
+</figure>
+
+<figure class="book-fig" id="fig-7-19"><div class="fig-frame"><img src="assets/figures/fig-7-19.png" alt="Three steps. Step 1-1 copies a 32-layer model. Step 1-2 merges the two copies, rearranging blocks of 8 and 24 layers. Step 2, continued pretraining, turns the merged blocks into a single 48-layer model." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-19</span>Depthwise scaling creates a 48-layer model from a 32-layer model.</figcaption>
+<div class="fig-notes"><ol>
+<li>Step 1-1: copy the 32-layer model.</li>
+<li>Step 1-2: merge the two copies. The brackets show the blocks of 8 and 24 layers being combined.</li>
+<li>Step 2, <a data-ref="continued-pretraining">continued pretraining</a>: the merged model is trained further, and the result has 48 layers.</li>
+</ol></div></figure>
+
+<h3 class="q">What does concatenation do?</h3>
+<p>Instead of adding parameters together, you can <b>concatenate</b> them, which means joining them side by side. The merged part has as many parameters as all the original parts combined. If you merge two LoRA adapters with ranks r<sub>1</sub> and r<sub>2</sub>, the merged adapter’s rank is r<sub>1</sub> + r<sub>2</sub>.</p>
+
+<figure class="book-fig" id="fig-7-20"><div class="fig-frame"><img src="assets/figures/fig-7-20.png" alt="Adapter 1 with rank r1 holds A1 and B1, shown in blue. Adapter 2 with rank r2 holds A2 and B2, shown in orange. A concatenate step joins them into a merged adapter of rank r1 plus r2, with A1 and A2 side by side and B1 above B2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-20</span>Merging two LoRA adapters by concatenation gives a merged adapter whose rank is the sum of the two ranks.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left: adapter 1 has rank r<sub>1</sub>, with matrices A1 (blue) and B1 (blue).</li>
+<li>Middle: adapter 2 has rank r<sub>2</sub>, with matrices A2 (orange) and B2 (orange).</li>
+<li>The concatenate step joins the A matrices side by side, and stacks the B matrices.</li>
+<li>The merged adapter’s rank is r<sub>1</sub> + r<sub>2</sub>.</li>
+</ol></div></figure>
+
+<p>Concatenation is not recommended in most cases. It does not reduce the memory footprint compared with serving the models separately. It might give better performance, but the gain may not be worth the extra parameters.</p>
+<details class="deep"><summary>Deep dive: why the book covers it anyway</summary><div><p>The author debated for a long time whether to include concatenation, and decided to include it for completeness.</p></div></details>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of model merging?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>A merged model can beat each model used alone, when they are good at different things.</li><li>Two models can become one model with fewer parameters, which uses less memory.</li><li>Merging alone needs no GPUs, which helps developers with limited computing power.</li><li>The merged model does not have to be finetuned again.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Many merging techniques are experimental and may become outdated.</li><li>Layer stacking usually needs more finetuning before the merged model performs well.</li><li>The more models you merge, the more their redundant parameters can interfere with each other.</li><li>Concatenation does not reduce memory compared with serving the models separately.</li></ul></div></div>
+
+<h2 id="finetuning-tactics">Finetuning Tactics</h2>
+<div class="tldr"><p>Finetuning takes three choices: a base model, a finetuning method, and a framework. Start with cheap, fast tests of your code and data, then scale up. The hardest parts are deciding whether to finetune, getting data, and maintaining the model.</p></div>
+
+<h3 class="q" data-step="problem">What makes finetuning hard?</h3>
+<p>The steps of finetuning are simpler than the work around them. The hard parts are deciding whether to finetune, getting data, and maintaining the model.</p>
+<h3 class="q" data-step="what">What three choices do you make?</h3>
+<p>Once those hard parts are settled, you make three choices.</p>
+<ul class="points">
+<li><b>A base model.</b> The starting model that you adapt.</li>
+<li><b>A finetuning method.</b> For example, LoRA or full finetuning.</li>
+<li><b>A framework.</b> The tool that runs the finetuning, or a service that does it for you.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-arch-finetune-stack">
+<svg class="dg" viewBox="0 0 720 510" role="img" aria-label="Architecture of one finetuning project. Row one: you choose a base model, a finetuning method, and your data. Row two: a framework or API runs the training. Row three: a mid-tier GPU or cloud compute does the work, and distributed training is used across several machines. The result is your finetuned model.">
+  <rect class="zone" x="20" y="20" width="680" height="130" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">YOU CHOOSE</text>
+  <rect class="b7" x="40" y="54" width="200" height="82" rx="10"/><use href="#ic-model" class="ic i7" x="126" y="62" width="28" height="28"/><text class="mid t-b" x="140" y="107">Base model</text><text class="mid t-sm t-mute" x="140" y="125">the starting model</text>
+  <rect class="b4" x="260" y="54" width="200" height="82" rx="10"/><use href="#ic-gear" class="ic i4" x="346" y="62" width="28" height="28"/><text class="mid t-b" x="360" y="107">Finetuning method</text><text class="mid t-sm t-mute" x="360" y="125">LoRA or full finetuning</text>
+  <rect class="b1" x="480" y="54" width="200" height="82" rx="10"/><use href="#ic-dataset" class="ic i1" x="566" y="62" width="28" height="28"/><text class="mid t-b" x="580" y="107">Your data</text><text class="mid t-sm t-mute" x="580" y="125">high-quality, annotated</text>
+
+  <path class="ln arr" d="M140 136 V163 H250 V206"/>
+  <path class="ln arr" d="M360 136 V206"/>
+  <path class="ln arr" d="M580 136 V163 H470 V206"/>
+
+  <rect class="zone" x="20" y="176" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="198">TRAINING TOOL</text>
+  <rect class="b4" x="200" y="206" width="320" height="56" rx="10"/><use href="#ic-api" class="ic i4" x="216" y="220" width="28" height="28"/><text class="mid t-b" x="384" y="230">Framework or API</text><text class="mid t-sm t-mute" x="384" y="250">runs the training job</text>
+
+  <path class="ln arr" d="M240 262 V332"/>
+  <path class="ln dash arr" d="M440 262 V332"/>
+
+  <rect class="zone" x="20" y="302" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="324">COMPUTE</text>
+  <rect class="b6" x="60" y="332" width="280" height="60" rx="10"/><use href="#ic-gpu" class="ic i6" x="74" y="348" width="28" height="28"/><text class="mid t-b" x="222" y="359">Mid-tier GPU or cloud</text><text class="mid t-sm t-mute" x="222" y="379">often enough for adapter methods</text>
+  <rect class="b6 dash" x="380" y="332" width="280" height="60" rx="10"/><use href="#ic-cluster" class="ic i6" x="394" y="348" width="28" height="28"/><text class="mid t-b" x="542" y="359">Distributed training</text><text class="mid t-sm t-mute" x="542" y="379">when one machine is not enough</text>
+
+  <path class="ln arr" d="M200 392 V412 H320 V430"/>
+  <path class="ln dash arr" d="M520 392 V412 H400 V430"/>
+  <rect class="b2" x="250" y="430" width="220" height="56" rx="10"/><use href="#ic-model" class="ic i2" x="266" y="444" width="28" height="28"/><text class="mid t-b" x="384" y="456">Finetuned model</text><text class="mid t-sm t-mute" x="384" y="474">your model for your task</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The parts of one finetuning project.</b> You choose a base model, a method, and your data. A framework or API runs the training on compute, and distributed training is needed only across several machines.</figcaption>
+<div class="legend"><span><i class="l1"></i>Your data</span><span><i class="l7"></i>Base model</span><span><i class="l4"></i>Method or framework</span><span><i class="l6"></i>Compute</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why start with cheap tests?</h3>
+<p>A long training run can fail after hours of work. A cheap test run finds setup mistakes early.</p>
+<div class="block tip"><p><b>Why step 1 matters.</b> In college, the author let a model train overnight. It crashed after eight hours.</p><p>The cause was the checkpoint (a saved copy of the model’s progress). It was saved to a folder that did not exist, so all the progress was lost. A cheap test run would have caught this kind of mistake.</p></div>
+
+<h3 class="q" data-step="how">How do you choose a base model?</h3>
+<p>Chapter 4 covered <a data-ref="model-selection">model selection</a> criteria. They apply to both prompt-based methods and finetuning. Examples include model size, licenses, and <a data-ref="benchmark">benchmark</a> performance.</p>
+<p>At the start of an AI project, use the most powerful model you can afford. This shows whether your task is possible at all. If this model struggles, weaker models will likely do even worse.</p>
+<p>If the strongest model meets your needs, explore weaker models. Use the first model as the benchmark (the standard for comparison).</p>
+<p>The starting model varies by project. OpenAI’s finetuning best practices describe two development paths: the progression path and the <a data-ref="distillation">distillation path</a>.</p>
+
+<figure class="diagram" id="dg-paths">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Two finetuning development paths. The progression path has four steps: test code on the cheapest model, test data on a middling model, experiment with the best model, then train all models and choose a price-performance point. The distillation path has three steps: train the best model on a small dataset, use it to generate data, then train a cheaper model.">
+  <text class="t-b" x="20" y="30">Progression path</text>
+  <rect class="b4" x="20" y="44" width="150" height="120" rx="10"/>
+  <circle class="step" cx="36" cy="60" r="11"/><text class="step-t" x="36" y="64">1</text>
+  <use href="#ic-model" class="ic i4" x="81" y="54" width="28" height="28"/>
+  <text class="mid t-sm" x="95" y="104">Test the code on</text>
+  <text class="mid t-sm" x="95" y="121">the cheapest model</text>
+  <path class="ln arr" d="M172 104 H194"/>
+  <rect class="b4" x="196" y="44" width="150" height="120" rx="10"/>
+  <circle class="step" cx="212" cy="60" r="11"/><text class="step-t" x="212" y="64">2</text>
+  <use href="#ic-dataset" class="ic i4" x="257" y="54" width="28" height="28"/>
+  <text class="mid t-sm" x="271" y="104">Test the data on</text>
+  <text class="mid t-sm" x="271" y="121">a middling model</text>
+  <path class="ln arr" d="M348 104 H370"/>
+  <rect class="b4" x="372" y="44" width="150" height="120" rx="10"/>
+  <circle class="step" cx="388" cy="60" r="11"/><text class="step-t" x="388" y="64">3</text>
+  <use href="#ic-llm" class="ic i4" x="433" y="54" width="28" height="28"/>
+  <text class="mid t-sm" x="447" y="104">Experiment with</text>
+  <text class="mid t-sm" x="447" y="121">the best model</text>
+  <path class="ln arr" d="M524 104 H546"/>
+  <rect class="b4" x="548" y="44" width="150" height="120" rx="10"/>
+  <circle class="step" cx="564" cy="60" r="11"/><text class="step-t" x="564" y="64">4</text>
+  <use href="#ic-chart" class="ic i4" x="609" y="54" width="28" height="28"/>
+  <text class="mid t-sm" x="623" y="104">Train all models;</text>
+  <text class="mid t-sm" x="623" y="121">map the price and</text>
+  <text class="mid t-sm" x="623" y="138">performance frontier</text>
+
+  <text class="t-b" x="20" y="200">Distillation path</text>
+  <rect class="b3" x="20" y="214" width="150" height="120" rx="10"/>
+  <circle class="step" cx="36" cy="230" r="11"/><text class="step-t" x="36" y="234">1</text>
+  <use href="#ic-llm" class="ic i3" x="81" y="224" width="28" height="28"/>
+  <text class="mid t-sm" x="95" y="274">Small dataset, the</text>
+  <text class="mid t-sm" x="95" y="291">strongest affordable</text>
+  <text class="mid t-sm" x="95" y="308">model</text>
+  <path class="ln arr" d="M172 274 H194"/>
+  <rect class="b3" x="196" y="214" width="150" height="120" rx="10"/>
+  <circle class="step" cx="212" cy="230" r="11"/><text class="step-t" x="212" y="234">2</text>
+  <use href="#ic-dataset" class="ic i3" x="257" y="224" width="28" height="28"/>
+  <text class="mid t-sm" x="271" y="274">Use the finetuned</text>
+  <text class="mid t-sm" x="271" y="291">model to generate</text>
+  <text class="mid t-sm" x="271" y="308">more training data</text>
+  <path class="ln arr" d="M348 274 H370"/>
+  <rect class="b3" x="372" y="214" width="150" height="120" rx="10"/>
+  <circle class="step" cx="388" cy="230" r="11"/><text class="step-t" x="388" y="234">3</text>
+  <use href="#ic-model" class="ic i3" x="433" y="224" width="28" height="28"/>
+  <text class="mid t-sm" x="447" y="274">Train a cheaper</text>
+  <text class="mid t-sm" x="447" y="291">model on the</text>
+  <text class="mid t-sm" x="447" y="308">new dataset</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two development paths.</b> The progression path tests and scales one model family. The distillation path uses a strong model to train a cheaper one.</figcaption>
+<div class="legend"><span><i class="l4"></i>Progression path</span><span><i class="l3"></i>Distillation path</span></div>
+</figure>
+
+<h4 class="q">What is the progression path?</h4>
+<ol class="steps">
+<li>Test your finetuning code with the cheapest and fastest model. This makes sure the code works as expected.</li>
+<li>Test your data by finetuning a medium-sized model. Loss is a score for how wrong the model is. Lower loss is better. If the training loss does not go down as you add more data, something might be wrong.</li>
+<li>Run a few more experiments with the best model to see how far you can push performance.</li>
+<li>When results are good, do a training run with all the models. Map the price and performance frontier (the trade-off between cost and quality), and select the model that makes the most sense for your use case.</li>
+</ol>
+
+<h4 class="q">What is the distillation path?</h4>
+<ol class="steps">
+<li>Start with a small dataset and the strongest model you can afford. Train the best possible model. Because the base model is already strong, it needs less data to perform well.</li>
+<li>Use this finetuned model to generate more <a data-ref="training-data">training data</a> (examples for the cheaper model to learn from).</li>
+<li>Use the new dataset to train a cheaper model.</li>
+</ol>
+
+<p>Finetuning usually comes after experiments with prompt engineering. By the time you start finetuning, you should understand how the different models behave. Plan your development path from that understanding.</p>
+
+<h3 class="q" data-step="example">What does this look like for ShopNow?</h3>
+<div class="example illustrative" data-title="Illustrative: ShopNow product descriptions"><p>ShopNow, our running example, wants a model that writes short product descriptions. The team follows the progression path.</p><p>Step 1: run the training code on the cheapest model, with a small sample of data. This checks that the code works.</p><p>Step 2 tests the data on a medium-sized model. Step 3 tries the best model. Step 4 trains all models and picks the best price and quality trade-off.</p></div>
+
+<h3 class="q">Which finetuning method should you start with?</h3>
+<p>Adapter techniques like LoRA cost less, but they usually do not match the performance of full finetuning. If you are just starting, try something like LoRA first. Try full finetuning later.</p>
+<p>How much data you have also matters. Depending on the base model and task, full finetuning usually needs at least thousands of examples, and often many more.</p>
+<p>PEFT methods can work well with a much smaller dataset. With only a few hundred examples, full finetuning may not beat LoRA.</p>
+<p>Also consider how many finetuned models you need and how you will serve them. Adapter-based methods like LoRA let you serve several models that share the same base model efficiently.</p>
+<p>With LoRA, you serve one full base model plus small adapters. Full finetuning needs one full model for each finetuned version.</p>
+<table>
+<thead><tr><th>Question</th><th>LoRA (adapter-based)</th><th>Full finetuning</th></tr></thead>
+<tbody>
+<tr><td>Performance</td><td>Typically below full finetuning</td><td>Typically the strongest option</td></tr>
+<tr><td>Data needed</td><td>Can perform well with a much smaller dataset</td><td>Typically at least thousands of examples, often more</td></tr>
+<tr><td>Models to serve for many finetuned versions</td><td>One full model plus small adapters</td><td>One full model for each finetuned version</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="how">How do you run the finetuning?</h3>
+<p>The easiest way is a <b>finetuning API</b>, which is a service you call over the internet. You upload your data, select a base model, and get back a finetuned model. Model providers, cloud providers, and third-party providers offer these APIs, much like model inference APIs.</p>
+<p>The limit is that you can use only the base models the API supports. The API may also not give you all the settings you need for the best performance.</p>
+<p>Finetuning APIs suit people who want something quick and easy. They can be frustrating for people who want more customization.</p>
+<p>You can also use a finetuning framework, which is a software tool that runs finetuning for you. Examples include LLaMA-Factory, unsloth, PEFT, Axolotl, and LitGPT. They support many finetuning methods, especially adapter-based techniques.</p>
+<p>For full finetuning, many base models publish open-source training code on GitHub. You can clone (copy) that code and run it with your own data. The book points to Llama Police for a more comprehensive, up-to-date list of finetuning frameworks and model repositories.</p>
+
+<figure class="diagram html-dg" id="dg-tactics-tools"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-api"/></svg>Finetuning API<small>upload data, get a model back</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-tool"/></svg>Your own framework<small>LLaMA-Factory, unsloth, PEFT, Axolotl, LitGPT</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-cluster"/></svg>Distributed training<small>DeepSpeed, PyTorch Distributed, ColossalAI</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three ways to run finetuning.</b> Start with an API for speed. Move to your own framework for control. Use distributed training only when one machine is not enough.</figcaption></figure>
+
+<p>Doing your own finetuning gives you more control. But you must arrange your own compute, which means computing power.</p>
+<p>If you use only adapter-based techniques, a mid-tier GPU may be enough for most models. If you need more compute, choose a framework that works well with your cloud provider.</p>
+<p>To finetune across more than one machine, you need a framework for distributed training (training that spreads the work over several machines). Examples include DeepSpeed, PyTorch Distributed, and ColossalAI.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a finetuning API?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It is the easiest way to start. You upload data, pick a base model, and get a model back.</li><li>You do not need to arrange your own computing power.</li><li>It suits people who want something quick and easy.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>You can use only the base models that the API supports.</li><li>It may not offer all the settings needed for the best results.</li><li>It can be frustrating for people who want more customization.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the ways to run finetuning?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Finetuning API</td><td>A service. You upload data and get a model back.</td><td>You want something quick and easy.</td></tr>
+<tr><td>Your own framework</td><td>A tool such as LLaMA-Factory, unsloth, PEFT, Axolotl, or LitGPT. You run it yourself.</td><td>You want more control and can arrange your own compute.</td></tr>
+<tr><td>Open-source training code</td><td>Code that a model maker publishes. You clone it and add your data.</td><td>You want to finetune a base model that publishes its training code.</td></tr>
+</tbody></table>
+<p>Start with an API if you want speed. Move to your own framework when you need control.</p>
+
+<h3 class="q">Which hyperparameters matter most?</h3>
+<p>A <b>hyperparameter</b> is a setting you choose before training starts. The model does not learn it. Depending on the base model and finetuning method, many hyperparameters can make finetuning more efficient.</p>
+<p>Check the documentation for your base model or framework. It lists the settings that fit your use case. The book covers a few important ones that appear often.</p>
+
+<h4 class="q">What is the learning rate?</h4>
+<p id="c-learning-rate" data-def="The learning rate sets how far the model’s parameters change at each learning step. A rate that is too small learns slowly, and a rate that is too large can overshoot and never converge.">The <b>learning rate</b> determines how fast the model’s parameters change with each learning step. Think of learning as finding a path toward a goal. The learning rate is the step size.</p>
+<p>If the step is too small, it takes too long to reach the goal. If the step is too big, you may overshoot the goal, and the model might never settle on a good answer (converge).</p>
+<p>There is no universal best learning rate. Try different rates, typically between 1e-7 and 1e-3 (0.0000001 to 0.001), to see which works best.</p>
+<p>A common practice is this. Take the learning rate from the end of pre-training. Then multiply it by a constant between 0.1 and 1.</p>
+
+<figure class="diagram" id="dg-loss-curves">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three loss curves. Left: a jagged curve that fluctuates a lot, which suggests the learning rate is too big. Middle: a smooth curve that falls slowly, which suggests the rate is too small. Right: a steady curve that falls and then flattens while staying stable.">
+  <text class="mid t-b" x="120" y="36">Too big</text>
+  <rect class="b0" x="20" y="50" width="200" height="164" rx="8"/>
+  <path class="ln3 thick" d="M36 80 L56 150 L76 84 L96 160 L116 92 L136 166 L156 100 L176 170 L196 120"/>
+  <text class="mid t-sm" x="120" y="250">Fluctuates a lot</text>
+  <text class="mid t-sm" x="120" y="266">so likely too big</text>
+
+  <text class="mid t-b" x="350" y="36">Too small</text>
+  <rect class="b0" x="250" y="50" width="200" height="164" rx="8"/>
+  <path class="ln1 thick" d="M266 84 C 320 96, 380 104, 434 112"/>
+  <text class="mid t-sm" x="350" y="250">Stable but slow</text>
+  <text class="mid t-sm" x="350" y="266">so likely too small</text>
+
+  <text class="mid t-b" x="580" y="36">Stable</text>
+  <rect class="b0" x="480" y="50" width="200" height="164" rx="8"/>
+  <path class="ln2 thick" d="M496 80 C 540 150, 600 180, 664 186"/>
+  <text class="mid t-sm" x="580" y="250">Stable and falling</text>
+  <text class="mid t-sm" x="580" y="266">raise the rate while stable</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading the loss curve.</b> Fluctuation means the step is too big. A slow, flat decline means it is too small. Raise the rate as far as the curve stays stable.</figcaption>
+<div class="legend"><span><i class="l3"></i>Unstable: rate probably too big</span><span><i class="l1"></i>Slow: rate probably too small</span><span><i class="l2"></i>Stable and falling</span></div>
+</figure>
+
+<p>The loss curve (a graph of loss over training) gives you hints. If it fluctuates a lot, the learning rate is likely too big.</p>
+<p>If it is stable but takes a long time to decrease, the learning rate is likely too small. Raise the learning rate as far as the loss curve stays stable.</p>
+<p>You can also vary the learning rate during training, using larger rates at the beginning and smaller ones near the end. Algorithms that decide how the learning rate changes over training are called <b>learning rate schedules</b>.</p>
+
+<h4 class="q">What is batch size?</h4>
+<p>The <b>batch size</b> is how many examples the model learns from before it updates its weights. A batch size that is too small, such as fewer than eight, can make training unstable.</p>
+<p>A larger batch combines signals from many examples. This gives steadier, more reliable updates.</p>
+<details class="deep"><summary>Deep dive: why small batches are unstable</summary><div><p>It is commonly acknowledged that small batch sizes lead to unstable training. The author was not able to find good explanations for why that is the case.</p></div></details>
+<p>The larger the batch size, the faster the model goes through the training examples. However, a larger batch needs more memory to run the model. So the batch size is limited by your hardware.</p>
+<p>This is a trade-off between cost and speed. More expensive compute allows faster finetuning.</p>
+<p>As of this writing, compute is still a bottleneck for finetuning. That means it limits how fast you can finetune. Models are often so large, and memory so limited, that only small batches fit.</p>
+<p>To address this, use <b>gradient accumulation</b>. Gradients are signals that show how each weight should change.</p>
+<p>Instead of updating after each batch, collect the gradients from several batches. Then update the weights once, with enough reliable gradients.</p>
+
+<figure class="diagram" id="dg-grad-accum">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Top row: a small batch, then a weight update, repeated three times. Bottom row: three batches feed one accumulated gradient step, which produces a single weight update.">
+  <text class="t-b" x="20" y="30">Small batches: update after every batch</text>
+  <rect class="b1" x="20" y="44" width="92" height="52" rx="8"/><text class="mid t-sm" x="66" y="75">Batch 1</text>
+  <path class="ln arr" d="M114 70 H136"/>
+  <rect class="b3" x="138" y="44" width="92" height="52" rx="8"/><text class="mid t-sm" x="184" y="75">Update</text>
+  <path class="ln arr" d="M232 70 H254"/>
+  <rect class="b1" x="256" y="44" width="92" height="52" rx="8"/><text class="mid t-sm" x="302" y="75">Batch 2</text>
+  <path class="ln arr" d="M350 70 H372"/>
+  <rect class="b3" x="374" y="44" width="92" height="52" rx="8"/><text class="mid t-sm" x="420" y="75">Update</text>
+  <path class="ln arr" d="M468 70 H490"/>
+  <rect class="b1" x="492" y="44" width="92" height="52" rx="8"/><text class="mid t-sm" x="538" y="75">Batch 3</text>
+  <path class="ln arr" d="M586 70 H608"/>
+  <rect class="b3" x="610" y="44" width="82" height="52" rx="8"/><text class="mid t-sm" x="651" y="75">Update</text>
+
+  <text class="t-b" x="20" y="134">Gradient accumulation: update less often</text>
+  <rect class="b1" x="20" y="148" width="92" height="52" rx="8"/><text class="mid t-sm" x="66" y="179">Batch 1</text>
+  <path class="ln arr" d="M114 174 H136"/>
+  <rect class="b1" x="138" y="148" width="92" height="52" rx="8"/><text class="mid t-sm" x="184" y="179">Batch 2</text>
+  <path class="ln arr" d="M232 174 H254"/>
+  <rect class="b1" x="256" y="148" width="92" height="52" rx="8"/><text class="mid t-sm" x="302" y="179">Batch 3</text>
+  <path class="ln arr" d="M350 174 H372"/>
+  <rect class="b4" x="374" y="148" width="150" height="52" rx="8"/><text class="mid t-sm" x="449" y="179">Accumulate gradients</text>
+  <path class="ln arr" d="M526 174 H548"/>
+  <rect class="b2" x="550" y="148" width="140" height="52" rx="8"/><text class="mid t-sm" x="620" y="179">One weight update</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Gradient accumulation.</b> Instead of updating after each small batch, the gradients from several batches are combined first. The weights then change once, with a more reliable signal.</figcaption>
+<div class="legend"><span><i class="l1"></i>Batch of examples</span><span><i class="l3"></i>Update after a small batch</span><span><i class="l4"></i>Combine gradients</span><span><i class="l2"></i>Single reliable update</span></div>
+</figure>
+
+<p>When compute cost is not the most important factor, you can experiment with different batch sizes. See which one gives the best model performance.</p>
+<details class="deep"><summary>Deep dive: where gradient accumulation came from</summary><div><p>The author could not find the first paper that introduced gradient accumulation. Its use in deep learning was mentioned as early as 2016, in “Ako: Decentralised Deep Learning with Partial Gradient Exchange” (Watcharapichat et al., 2016). The concept seems to come from distributed training, where gradients computed on different machines are accumulated and used to update the weights.</p></div></details>
+
+<h4 class="q">How many epochs should you train?</h4>
+<p>An <b>epoch</b> is one pass over the training data. The number of epochs determines how many times each training example is used. Small datasets may need more epochs than large ones.</p>
+<p>For a dataset with millions of examples, one or two epochs might be sufficient. A dataset with thousands of examples might still improve after 4 to 10 epochs.</p>
+<figure class="diagram" id="dg-epochs">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="Three epochs over the same four examples. Each epoch passes over examples 1 to 4 once, so each example is used three times.">
+  <text class="t-b" x="40" y="65">Epoch 1</text>
+  <rect class="b1" x="200" y="40" width="110" height="40" rx="8"/><text class="mid" x="255" y="65">Example 1</text>
+  <rect class="b1" x="326" y="40" width="110" height="40" rx="8"/><text class="mid" x="381" y="65">Example 2</text>
+  <rect class="b1" x="452" y="40" width="110" height="40" rx="8"/><text class="mid" x="507" y="65">Example 3</text>
+  <rect class="b1" x="578" y="40" width="110" height="40" rx="8"/><text class="mid" x="633" y="65">Example 4</text>
+
+  <text class="t-b" x="40" y="125">Epoch 2</text>
+  <rect class="b1" x="200" y="100" width="110" height="40" rx="8"/><text class="mid" x="255" y="125">Example 1</text>
+  <rect class="b1" x="326" y="100" width="110" height="40" rx="8"/><text class="mid" x="381" y="125">Example 2</text>
+  <rect class="b1" x="452" y="100" width="110" height="40" rx="8"/><text class="mid" x="507" y="125">Example 3</text>
+  <rect class="b1" x="578" y="100" width="110" height="40" rx="8"/><text class="mid" x="633" y="125">Example 4</text>
+
+  <text class="t-b" x="40" y="185">Epoch 3</text>
+  <rect class="b1" x="200" y="160" width="110" height="40" rx="8"/><text class="mid" x="255" y="185">Example 1</text>
+  <rect class="b1" x="326" y="160" width="110" height="40" rx="8"/><text class="mid" x="381" y="185">Example 2</text>
+  <rect class="b1" x="452" y="160" width="110" height="40" rx="8"/><text class="mid" x="507" y="185">Example 3</text>
+  <rect class="b1" x="578" y="160" width="110" height="40" rx="8"/><text class="mid" x="633" y="185">Example 4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One epoch is one full pass.</b> Each epoch shows the model every example once. With 4 examples and 3 epochs, the model sees 12 examples in total, each one three times.</figcaption>
+</figure>
+<p>Compare the training loss with the validation loss. The validation loss is measured on examples the model did not train on.</p>
+<p>If both still decrease steadily, more epochs (and more data) may help. If the training loss still decreases but the validation loss increases, the model is overfitting. Try fewer epochs.</p>
+<table>
+<thead><tr><th>What you see</th><th>What it suggests</th></tr></thead>
+<tbody>
+<tr><td>Training and validation loss both still decrease</td><td>More epochs, and more data, may help</td></tr>
+<tr><td>Training loss decreases, validation loss increases</td><td>Overfitting. Try fewer epochs.</td></tr>
+</tbody>
+</table>
+
+<h4 class="q">What is prompt loss weight?</h4>
+<p>In instruction finetuning, each example has a prompt (the question or instruction) and a response (the answer). Both can add to the model’s loss during training. During inference, though, users provide the prompts, and the model only generates responses.</p>
+<p>So response tokens should usually count more toward the training loss than prompt tokens. The <b>prompt loss weight</b> sets how much prompts count compared with responses.</p>
+<p>At 100%, prompts count as much as responses, so the model learns equally from both. At 0%, the model learns only from responses.</p>
+
+<figure class="diagram" id="dg-prompt-weight">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="A scale from 0 to 100 percent for prompt loss weight, with three cards. At 0 percent the model learns only from responses. At 10 percent, the default, it learns some from prompts and mostly from responses. At 100 percent prompts count as much as responses.">
+  <path class="ln thick" d="M80 80 H640"/>
+  <circle class="f1" cx="80" cy="80" r="8"/>
+  <circle class="f2" cx="136" cy="80" r="8"/>
+  <circle class="f3" cx="640" cy="80" r="8"/>
+  <text class="mid t-b" x="80" y="56">0%</text>
+  <text class="mid t-b" x="136" y="56">10%</text>
+  <text class="mid t-sm t-mute" x="136" y="100">default</text>
+  <text class="mid t-b" x="640" y="56">100%</text>
+
+  <rect class="b1" x="20" y="124" width="210" height="66" rx="10"/>
+  <text class="mid t-sm" x="125" y="150">Learns only from</text>
+  <text class="mid t-sm" x="125" y="170">responses</text>
+  <rect class="b2" x="255" y="124" width="210" height="66" rx="10"/>
+  <text class="mid t-sm" x="360" y="150">Some from prompts,</text>
+  <text class="mid t-sm" x="360" y="170">mostly from responses</text>
+  <rect class="b3" x="490" y="124" width="210" height="66" rx="10"/>
+  <text class="mid t-sm" x="595" y="150">Prompts count as much</text>
+  <text class="mid t-sm" x="595" y="170">as responses</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Prompt loss weight.</b> The setting ranges from 0% to 100%. The default is 10%, so the model learns mostly from responses.</figcaption>
+<div class="legend"><span><i class="l1"></i>0%: responses only</span><span><i class="l2"></i>10%: default</span><span><i class="l3"></i>100%: equal weight</span></div>
+</figure>
+
+<p>The default for this setting is typically 10%. The model then learns a little from prompts but mostly from responses.</p>
+
+<div class="takeaways"><ul>
+<li>Full finetuning updates every parameter. For a 7B model, weights, gradients, and Adam states in 16-bit need about 56 GB.</li>
+<li>PEFT trains a small share of the parameters and aims for performance close to full finetuning.</li>
+<li>Adapters add layers, which slows inference. LoRA merges its small matrices back into the original weights, so it adds no extra latency.</li>
+<li>LoRA writes each weight update as two small matrices, A and B, of rank r. Only A and B are trained, and W stays intact.</li>
+<li>QLoRA stores base weights in 4 bits (NF4) and converts them to BF16 for computation. Paged optimizers manage GPU memory.</li>
+<li>Soft prompts are trainable vectors added alongside the input. They are not human-readable.</li>
+<li>Model merging combines models by summing, layer stacking, or concatenation. Each approach has its own use.</li>
+<li>Task vectors (finetuned minus base) allow task arithmetic. Pruning redundant parameters, as in TIES and DARE, improves merged models.</li>
+<li>Start with LoRA and a cheap test run. Use the loss curves to tune the learning rate, batch size, and epochs.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="peft">Parameter-efficient finetuning (PEFT)</a> · <a data-ref="full-finetuning">Full finetuning</a> · <a data-ref="lora">LoRA</a> · <a data-ref="qlora">QLoRA</a> · <a data-ref="adapter">Adapters</a> · <a data-ref="soft-prompt">Soft prompts</a> · <a data-ref="model-merging">Model merging</a> · <a data-ref="task-vector">Task vectors</a> · <a data-ref="learning-rate">Learning rate</a> · <a data-ref="quantization">Quantization</a> · <a data-ref="trainable-parameters">Trainable parameters</a> · <a data-ref="finetuning">Finetuning</a></p></div>

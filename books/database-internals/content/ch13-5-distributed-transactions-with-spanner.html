@@ -1,0 +1,608 @@
+<h1>Distributed Transactions with Spanner</h1>
+<p class="lead">Spanner is another way to run distributed transactions. A distributed transaction changes data on more than one server. Spanner runs two-phase commit, a protocol where all parts commit or none do, and it orders commits with TrueTime, a clock service.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How does Spanner order transactions, compared with Calvin?</li>
+<li>What is TrueTime, and why does Spanner wait for its uncertainty bound?</li>
+<li>What are the three operation types in Spanner?</li>
+<li>What are spanservers, tablets, and Paxos groups?</li>
+<li>How does a multishard commit work, and what is external consistency?</li>
+</ul></div>
+
+<h2 id="spanner-overview">Spanner and Calvin: two ways to order transactions</h2>
+<div class="tldr"><p>Calvin agrees on one global order first. Spanner gives each shard its own group of copies, and it orders commits with TrueTime timestamps.</p></div>
+
+<h3 class="q" id="c-spanner" data-step="what" data-def="Spanner is a distributed database design that runs two-phase commit across shards and orders transactions with TrueTime timestamps.">What is Spanner?</h3>
+<p><b>Spanner</b> is a distributed database design. It splits data into shards, and each shard keeps its own group of copies.</p>
+<p>A <b>shard</b> is one part of the data. For example, a bank can keep account A on shard 1 and account B on shard 2.</p>
+<p>Several open source databases copy Spanner's design. The best known are CockroachDB and YugaByte DB.</p>
+<p>Spanner's setup is complex. This book covers only the main ideas.</p>
+
+<h3 class="q" data-step="why">Why does Spanner need one order across shards?</h3>
+<p>One transaction can change data on several shards. All the shards must still agree on the order of commits.</p>
+<p>Calvin reaches one global order through sequencers. Sequencers are components that fix the order of transactions.</p>
+<p>Spanner takes a different path. It uses two-phase commit across shards, and TrueTime timestamps set the order.</p>
+
+<h3 class="q" data-step="how">How does Spanner order transactions?</h3>
+<p>Spanner uses three building blocks. Each one solves one part of the problem.</p>
+<ol class="steps">
+<li><b>Paxos groups</b> keep the copies of each shard in agreement.</li>
+<li><b>Two-phase commit</b> lets one transaction commit across several shards.</li>
+<li><b>TrueTime</b> gives each commit a timestamp, and the timestamps set the order.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-spanner-parts">
+<svg class="dg" viewBox="0 0 720 384" role="img" aria-label="Architecture: two shards, each holding a Paxos group of server copies. A dashed 2PC link joins the two groups. A TrueTime clock above orders the commits. A bar below shows the result: external consistency.">
+  <rect class="b7" x="40" y="16" width="640" height="64" rx="10"/>
+  <use href="#ic-clock" class="ic i7" x="62" y="26" width="44" height="44"/>
+  <text class="t-b" x="122" y="45">TrueTime clock</text>
+  <text class="t-sm t-mute" x="122" y="65">timestamps order the commits</text>
+  <rect class="zone" x="40" y="108" width="300" height="192" rx="12"/>
+  <text class="t-sm t-mute t-b" x="60" y="132">SHARD 1</text>
+  <rect class="zone" x="380" y="108" width="300" height="192" rx="12"/>
+  <text class="t-sm t-mute t-b" x="400" y="132">SHARD 2</text>
+  <rect class="b4" x="60" y="146" width="260" height="118" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="108" y="158" width="44" height="44"/>
+  <use href="#ic-server" class="ic i4" x="168" y="158" width="44" height="44"/>
+  <use href="#ic-server" class="ic i4" x="228" y="158" width="44" height="44"/>
+  <text class="mid t-b" x="190" y="228">Paxos group</text>
+  <text class="mid t-sm t-mute" x="190" y="248">copies agree</text>
+  <rect class="b4" x="400" y="146" width="260" height="118" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="448" y="158" width="44" height="44"/>
+  <use href="#ic-server" class="ic i4" x="508" y="158" width="44" height="44"/>
+  <use href="#ic-server" class="ic i4" x="568" y="158" width="44" height="44"/>
+  <text class="mid t-b" x="530" y="228">Paxos group</text>
+  <text class="mid t-sm t-mute" x="530" y="248">copies agree</text>
+  <path class="ln4 dash arr4" d="M322 205 H 398"/>
+  <text class="mid t-sm" x="360" y="198">2PC</text>
+  <rect class="b2" x="40" y="328" width="640" height="34" rx="8"/>
+  <text class="mid t-sm" x="360" y="350">External consistency: real-time order kept</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Shards, copies, and clocks.</b> Each shard is copied by a Paxos group. A dashed 2PC link joins the two groups in a cross-shard commit. TrueTime timestamps order the commits.</figcaption>
+<div class="legend"><span><i class="l7"></i>TrueTime</span><span><i class="l4"></i>Paxos group and 2PC</span><span><i class="l2"></i>Result order</span></div>
+</figure>
+
+<div class="compare">
+<div class="c1"><h4>Calvin</h4><p>Sequencers agree on one global transaction order.</p></div>
+<div class="c2"><h4>Spanner</h4><p>Each commit gets a TrueTime timestamp. Commits across shards use two-phase commit.</p></div>
+</div>
+
+<p>In short, Paxos keeps the copies in step, two-phase commit covers shards, and TrueTime sets the order.</p>
+
+<h3 class="q" data-step="example">Example: a transfer across two shards</h3>
+<div class="example illustrative" data-title="Illustrative: a transfer across two shards"><p>A bank stores account A on shard 1 and account B on shard 2. A transfer changes both accounts, so it runs as one Spanner transaction.</p><p>Spanner runs two-phase commit between the two shard groups. Then it gives the transfer one commit timestamp, and both accounts change together.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Spanner?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It gives external consistency, so the commit order matches real time.</li>
+<li>A transaction on one shard skips the extra two-phase commit round.</li>
+<li>Read-only transactions take no locks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A transaction across shards needs one more two-phase commit round than in Calvin.</li>
+<li>The setup is complex, with many moving parts.</li>
+<li>Commits must wait for the TrueTime uncertainty bound to pass.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Spanner?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Spanner</td><td>Paxos groups per shard, with TrueTime timestamps for order</td><td>You need real-time order across shards and can manage a complex setup</td></tr>
+<tr><td><a data-ref="calvin">Calvin</a></td><td>Sequencers agree on one global order before execution</td><td>Multishard transactions are common, and a fixed order is acceptable</td></tr>
+<tr><td>Two-phase commit over single nodes</td><td>Each shard is one node, not a Paxos group</td><td>You accept that one failed node can block a commit</td></tr>
+</tbody></table>
+<p>Spanner's design fits when real-time order matters and the team can handle the complexity.</p>
+
+<h2 id="truetime">TrueTime and the uncertainty bound</h2>
+<div class="tldr"><p>TrueTime is a precise clock service. It gives a clock reading and an uncertainty bound, which is the error range around that reading. A commit waits until the bound has passed its timestamp.</p></div>
+
+<h3 class="q" id="c-truetime" data-step="what" data-def="TrueTime is a high-precision clock API that also reports an uncertainty bound, which is the error range around each reading.">What is TrueTime?</h3>
+<p><b>TrueTime</b> is a precise wall-clock API. A wall clock shows the time of day, and programs can read it.</p>
+<p>TrueTime also reports an uncertainty bound. Real time lies somewhere inside that bound, so one reading is not exact on its own.</p>
+<div class="example illustrative" data-title="Illustrative: a clock reading with a bound"><p>TrueTime reads 10:00:00.000, with an uncertainty of 4 ms either way. So real time is between 09:59:59.996 and 10:00:00.004. A commit that picks 10:00:00.004 as its timestamp must wait until real time has passed it.</p></div>
+
+<h3 class="q" data-step="why">Why does Spanner wait for the uncertainty bound?</h3>
+<p>A clock reading can be off by a small amount. A commit timestamp taken from that reading might still lie in the future.</p>
+<p>So Spanner adds a deliberate delay. The commit waits until the whole bound has passed its timestamp.</p>
+
+<figure class="diagram" id="dg-truetime-wait">
+<svg class="dg" viewBox="0 0 720 296" role="img" aria-label="Timeline: a TrueTime reading sits inside an uncertainty bound, from its earliest to its latest value. The commit timestamp sits at the latest edge. A wait arrow runs from the earliest edge until the bound has passed the commit timestamp.">
+  <use href="#ic-clock" class="ic i7" x="40" y="16" width="40" height="40"/>
+  <text class="t-b" x="92" y="34">TrueTime</text>
+  <text class="t-sm t-mute" x="92" y="52">reading and bound</text>
+  <text class="mid" x="300" y="56">TrueTime reading</text>
+  <path class="ln dash" d="M300 66 V 80"/>
+  <path class="ln dash" d="M300 134 V 200"/>
+  <rect class="b1" x="200" y="84" width="200" height="56" rx="10"/>
+  <circle class="f7" cx="300" cy="100" r="5"/>
+  <text class="mid t-b" x="300" y="127">uncertainty bound</text>
+  <text class="end t-sm t-mute" x="192" y="162">earliest</text>
+  <text class="t-sm t-mute" x="408" y="162">latest</text>
+  <path class="ln4 dash" d="M400 60 V 200"/>
+  <text class="t-sm" x="412" y="58">commit timestamp</text>
+  <path class="ln3 arr3 thick" d="M200 214 H 396"/>
+  <text class="mid t-sm" x="298" y="234">wait</text>
+  <path class="ln arr" d="M40 262 H 690"/>
+  <text class="end t-sm t-mute" x="690" y="282">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The commit waits out the bound.</b> The commit timestamp sits at the latest edge of the bound. The arrow shows the wait, which ends when the bound has passed that timestamp.</figcaption>
+<div class="legend"><span><i class="l1"></i>Uncertainty bound</span><span><i class="l4"></i>Commit timestamp</span><span><i class="l3"></i>Wait</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a commit use the clock?</h3>
+<ol class="steps">
+<li>TrueTime gives a clock reading and an uncertainty bound.</li>
+<li>The commit picks a timestamp for itself.</li>
+<li>The commit waits until the bound has passed that timestamp.</li>
+<li>Only then can clients see the result.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-truetime">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: a TrueTime box gives a clock reading and an uncertainty bound. An arrow leads to the Commit box, which picks a timestamp. An arrow leads to the Wait box, which waits out the bound. An arrow then leads down to the Clients box, which sees the result.">
+  <rect class="b7" x="40" y="50" width="180" height="130" rx="10"/>
+  <use href="#ic-clock" class="ic i7" x="106" y="64" width="48" height="48"/>
+  <text class="mid t-b" x="130" y="136">TrueTime</text>
+  <text class="mid t-sm t-mute" x="130" y="156">reading + bound</text>
+  <path class="ln arr" d="M222 115 H 268"/>
+  <rect class="b4" x="270" y="50" width="180" height="130" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="336" y="64" width="48" height="48"/>
+  <text class="mid t-b" x="360" y="136">Commit</text>
+  <text class="mid t-sm t-mute" x="360" y="156">picks a timestamp</text>
+  <path class="ln arr" d="M452 115 H 498"/>
+  <rect class="b3" x="500" y="50" width="180" height="130" rx="10"/>
+  <use href="#ic-clock" class="ic i3" x="566" y="64" width="48" height="48"/>
+  <text class="mid t-b" x="590" y="136">Wait</text>
+  <text class="mid t-sm t-mute" x="590" y="156">waits out the bound</text>
+  <path class="ln2 arr2" d="M590 182 V 270 H 462"/>
+  <text class="mid t-sm" x="526" y="262">result</text>
+  <rect class="b2" x="260" y="224" width="200" height="92" rx="10"/>
+  <use href="#ic-users" class="ic i2" x="340" y="234" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="300">Clients</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>How a commit uses the clock.</b> TrueTime gives a reading and a bound. The commit waits for the bound to pass its timestamp. Only then can clients see the result.</figcaption>
+<div class="legend"><span><i class="l7"></i>TrueTime</span><span><i class="l4"></i>Commit</span><span><i class="l3"></i>Wait</span><span><i class="l2"></i>Clients</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of TrueTime?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The bound makes clock error visible, so the database knows how wrong a reading can be.</li>
+<li>Timestamps set the order without a central sequencer.</li>
+<li>Clients never see results with timestamps that are still in the future.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every commit pays the wait, so each commit takes longer.</li>
+<li>A wider uncertainty bound means a longer wait.</li>
+<li>The design depends on a precise clock service.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to TrueTime?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>TrueTime</td><td>Reports the clock error, then waits it out</td><td>Commits must follow real time, and a short wait is acceptable</td></tr>
+<tr><td><a data-ref="clock-synchronization">Clock synchronization</a> alone</td><td>Keeps clocks close, but reports no guaranteed error range</td><td>Clock error cannot break your ordering</td></tr>
+<tr><td><a data-ref="vector-clock">Vector clocks</a></td><td>Track cause and effect with counters, not real time</td><td>Only cause-and-effect order matters</td></tr>
+</tbody></table>
+<p>TrueTime fits when real-time order matters and a short wait is acceptable.</p>
+
+<h2 id="operation-types">The three operation types</h2>
+<div class="tldr"><p>Read-write transactions need locks and the leader. Read-only transactions and snapshot reads need no locks.</p></div>
+
+<h3 class="q" data-step="what">What are the three operation types?</h3>
+<p>Spanner has three kinds of operations. Each one needs a different amount of coordination.</p>
+<ul>
+<li><b>Read-write transaction:</b> changes data. It needs locks and the leader.</li>
+<li><b>Read-only transaction:</b> only reads data. It needs no locks, and it can run at any replica.</li>
+<li><b>Snapshot read:</b> reads data as it was at one timestamp. It needs no locks and no leader.</li>
+</ul>
+<p>A read at the latest timestamp still needs the leader. A snapshot read never needs it.</p>
+
+<h3 class="q" data-step="why">Why have three operation types?</h3>
+<p>Locks and leader visits take time. Many reads do not need them.</p>
+<p>So Spanner gives each operation only the coordination it needs.</p>
+
+<h3 class="q" data-step="how">How is each operation served?</h3>
+<p>Every write goes through the leader of a Paxos group. The next section explains the leader.</p>
+
+<figure class="diagram arch" id="dg-arch-spanner-ops">
+<svg class="dg" viewBox="0 0 720 372" role="img" aria-label="Architecture: a client sends three kinds of operation. Read-write transactions take locks and go to the leader. Read-only transactions go to any replica, and to the leader only for latest-timestamp reads. Snapshot reads go straight to a replica. The leader and the replicas sit in one Paxos group.">
+  <use href="#ic-user" class="ic i7" x="336" y="6" width="48" height="48"/>
+  <text class="t-b" x="394" y="36">Client</text>
+  <path class="ln" d="M360 56 V 96"/>
+  <path class="ln" d="M122 96 H 598"/>
+  <path class="ln arr" d="M122 96 V 110"/>
+  <path class="ln arr" d="M360 96 V 110"/>
+  <path class="ln arr" d="M598 96 V 110"/>
+  <rect class="b4" x="20" y="110" width="204" height="60" rx="10"/>
+  <text class="mid t-b" x="122" y="136">Read-write transaction</text>
+  <text class="mid t-sm t-mute" x="122" y="156">locks · leader</text>
+  <rect class="b1" x="258" y="110" width="204" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="136">Read-only transaction</text>
+  <text class="mid t-sm t-mute" x="360" y="156">no locks · any replica</text>
+  <rect class="b2" x="496" y="110" width="204" height="60" rx="10"/>
+  <text class="mid t-b" x="598" y="136">Snapshot read</text>
+  <text class="mid t-sm t-mute" x="598" y="156">no locks · no leader</text>
+  <rect class="zone" x="20" y="200" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="38" y="222">PAXOS GROUP</text>
+  <rect class="b4" x="50" y="236" width="260" height="92" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="66" y="252" width="40" height="40"/>
+  <text class="t-b" x="122" y="268">Leader</text>
+  <text class="t-sm t-mute" x="122" y="288">lock table</text>
+  <text class="t-sm t-mute" x="122" y="306">transaction manager</text>
+  <rect class="b2" x="410" y="236" width="260" height="92" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="426" y="252" width="40" height="40"/>
+  <text class="t-b" x="482" y="268">Replica</text>
+  <text class="t-sm t-mute" x="482" y="288">tablets</text>
+  <text class="t-sm t-mute" x="482" y="306">storage</text>
+  <path class="ln4 arr4" d="M160 170 V 234"/>
+  <text class="t-sm" x="172" y="206">writes</text>
+  <path class="ln1 dash arr1" d="M290 170 V 234"/>
+  <text class="t-sm" x="298" y="206">latest reads</text>
+  <path class="ln1 arr1" d="M430 170 V 234"/>
+  <text class="t-sm" x="438" y="206">any replica</text>
+  <path class="ln2 arr2" d="M598 170 V 234"/>
+  <text class="t-sm" x="606" y="206">direct read</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Who serves each operation.</b> Read-write transactions take locks and go through the leader. Read-only transactions can run at any replica. Snapshot reads read the data directly.</figcaption>
+<div class="legend"><span><i class="l4"></i>Read-write: locks and leader</span><span><i class="l1"></i>Read-only</span><span><i class="l2"></i>Snapshot read</span></div>
+</figure>
+
+<table>
+<thead><tr><th>Operation</th><th>Locks</th><th>Where it runs</th><th>Leader</th></tr></thead>
+<tbody>
+<tr><td>Read-write transaction</td><td>Yes, pessimistic concurrency control with <a data-ref="two-phase-locking">two-phase locking</a></td><td>Through the leader</td><td>Required</td></tr>
+<tr><td>Read-only transaction</td><td>No</td><td>Any replica</td><td>Only for reads at the latest timestamp</td></tr>
+<tr><td>Snapshot read</td><td>No</td><td>Data is read directly</td><td>Not required</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="how">How does a snapshot read find the right value?</h3>
+<p>Each data record gets a timestamp. The timestamp is the commit time of the transaction that wrote the value.</p>
+<p>So one record can keep several timestamped versions. A snapshot read at an older time finds the version that was current then.</p>
+
+<figure class="diagram" id="dg-spanner-versions">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="One data record with three dated versions, from the earliest at the top to the latest at the bottom. A snapshot read at 10:06 returns the 10:05 version. The 10:09 version is newer and is not returned.">
+  <use href="#ic-table" class="ic i7" x="40" y="114" width="48" height="48"/>
+  <text class="mid t-b" x="64" y="186">Account A</text>
+  <text class="mid t-sm t-mute" x="64" y="204">one record</text>
+  <path class="ln arr" d="M130 36 V 240"/>
+  <text class="mid t-sm t-mute" x="130" y="262">time</text>
+  <rect class="b0" x="150" y="36" width="300" height="52" rx="10"/>
+  <text class="t-mono" x="170" y="68">10:00</text>
+  <text x="270" y="68">balance 100</text>
+  <rect class="b2" x="150" y="112" width="300" height="52" rx="10"/>
+  <text class="t-mono" x="170" y="144">10:05</text>
+  <text class="t-b" x="270" y="144">balance 80</text>
+  <use href="#ic-check" class="ic i2" x="412" y="124" width="28" height="28"/>
+  <rect class="b0 dash" x="150" y="188" width="300" height="52" rx="10"/>
+  <text class="t-mono" x="170" y="220">10:09</text>
+  <text class="t-mute" x="270" y="220">balance 130</text>
+  <text class="t-sm t-mute" x="462" y="216">newer, not read</text>
+  <path class="ln2 arr2" d="M580 138 H 454"/>
+  <use href="#ic-user" class="ic i2" x="580" y="114" width="48" height="48"/>
+  <text class="mid t-sm" x="604" y="184">snapshot at 10:06</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One record, three dated versions.</b> Each version keeps its commit time. A version never changes once written. The 10:05 version is the newest one at 10:06, so the snapshot returns it.</figcaption>
+<div class="legend"><span><i class="l2"></i>Version the snapshot returns</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a balance report during a transfer</h3>
+<div class="example illustrative" data-title="Illustrative: a balance report during a transfer"><p>A bank runs a report of all balances as of 10:00. The report is a snapshot read at that timestamp.</p><p>A transfer at 10:01 changes two balances. The report still shows the data as of 10:00, because a snapshot does not change.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these operation types?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Read-only transactions and snapshot reads take no locks.</li>
+<li>Reads can run at any replica, so the leader is not always needed.</li>
+<li>A snapshot read is consistent, because each version is fixed once written.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Read-write transactions need locks and the leader, so they cost more.</li>
+<li>Each record can keep several versions, which takes more storage.</li>
+<li>Reads at the latest timestamp still need the leader.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these operation types?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Spanner's three types</td><td>Each operation uses only the coordination it needs</td><td>Reads and writes mix, and you need strict order</td></tr>
+<tr><td>Lock every read</td><td>Every read takes a lock through the leader</td><td>Reads are rare, and you always need the newest value</td></tr>
+<tr><td><a data-ref="snapshot-isolation">Snapshot isolation</a></td><td>Also uses versions and snapshot reads, usually inside one database</td><td>One database is enough, and cross-shard timestamps are not needed</td></tr>
+</tbody></table>
+
+<h2 id="spanservers-and-paxos-groups">Spanservers, tablets, and Paxos groups</h2>
+<div class="tldr"><p>A spanserver holds tablets, and Paxos groups copy them. Each group has one long-lived leader, and every write goes through that leader.</p></div>
+
+<h3 class="q" id="c-spanserver" data-label="Spanserver" data-step="what" data-def="A spanserver is a Spanner replica, a server instance that serves data to clients and holds several tablets.">What is a spanserver?</h3>
+<p>A <b>spanserver</b> is a Spanner replica. It is one server instance, and it serves data to clients.</p>
+<p>Each spanserver holds several <b>tablets</b>. A tablet is a chunk of data, with its versions kept inside.</p>
+<p>Paxos state machines are attached to the tablets. Each one is a program that keeps a tablet's copies in agreement. For example, spanserver 1 might hold tablet X for accounts A to M, and tablet Y for accounts N to Z.</p>
+
+<h3 class="q" id="c-paxos-group" data-label="Paxos group" data-step="what" data-def="A Paxos group is a set of replicas that copy data and transaction state, and it is the unit of data placement and replication.">What is a Paxos group?</h3>
+<p>Replicas are grouped into sets called <b>Paxos groups</b>. A Paxos group is the unit used to place and copy data.</p>
+<p><b>Paxos</b> is a method that lets copies agree, even when some of them fail. For example, a group of three copies can still agree when one copy is down.</p>
+
+<h3 class="q" data-step="why">Why do the copies of a shard need to agree?</h3>
+<p>Each copy of a shard must hold the same data. Otherwise, a read could return a value that a write has already changed.</p>
+<p>A Paxos group keeps its copies in agreement. It also keeps working when a few of its copies are down.</p>
+
+<h3 class="q" data-step="how">How are spanservers and Paxos groups arranged?</h3>
+<p>Figure 13-8 shows one Paxos group. Its leader sits in the middle, and two replicas sit below it.</p>
+
+<figure class="book-fig" id="fig-13-8" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-13-8.png" alt="Spanner architecture drawing. A Leader box sits in the middle, with 2PC, Transaction Manager and Lock Table stacked inside it. Dashed Leader boxes on the left and right join it with arrows, and dots show other groups. Below, two Replica boxes each hold Paxos, Tablet and Storage. Arrows join each replica's Paxos box to the middle leader's Paxos box." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-8</span><b>Spanner architecture.</b> One Paxos group: the middle leader holds the 2PC logic, transaction manager, and lock table. The two replicas below hold Paxos, tablets, and storage.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the top row. The dashed Leader boxes on the left and right have dots inside. They are leaders of other groups.</li>
+<li>Focus on the middle box. It is this group's leader, with 2PC, Transaction Manager and Lock Table stacked inside.</li>
+<li>The blue Paxos box under the leader links by arrows to the Paxos box in each replica.</li>
+<li>Each Replica box at the bottom holds a Tablet and its Storage.</li>
+<li>The arrows between the top boxes show leaders talking during multishard transactions.</li>
+</ol></div>
+</figure>
+
+<p>Each Paxos group has one long-lived leader, as in <a data-ref="multi-paxos">Multi-Paxos</a>. Multi-Paxos runs Paxos for a long series of decisions.</p>
+
+<h3 class="q" data-step="how">Who serves writes and reads?</h3>
+<p>Every write goes through the leader of its Paxos group. Reads can come straight from a tablet on an up-to-date replica.</p>
+<p>The leader holds a <b>lock table</b>, which lists the locked data. It also holds a <b>transaction manager</b> for transactions across shards.</p>
+<p>Operations that need coordination take locks, such as writes and reads inside a transaction. Snapshot reads read the data directly. The sequence below shows the path of a write.</p>
+
+<figure class="diagram seq" id="dg-seq-spanserver-write" data-seq-why="A write must follow a fixed order: the leader takes locks first, then Paxos copies the write to the replicas.">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Sequence: the client sends a write to the Paxos group leader, which takes locks from the lock table. The leader replicates the write through Paxos to a replica. The replicas agree, and the leader confirms the write to the client.">
+  <rect class="b1" x="30" y="16" width="140" height="88" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="85" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="100" y="72">Client</text>
+  <rect class="b4" x="290" y="16" width="140" height="88" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="345" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="72">Leader</text>
+  <text class="mid t-sm t-mute" x="360" y="90">Paxos group</text>
+  <rect class="b2" x="550" y="16" width="140" height="88" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="605" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="620" y="72">Replica</text>
+  <text class="mid t-sm t-mute" x="620" y="90">Paxos copy</text>
+  <path class="life" d="M100 104 V 324"/>
+  <path class="life" d="M360 104 V 324"/>
+  <path class="life" d="M620 104 V 324"/>
+  <path class="ln1 arr1" d="M102 150 H 358"/>
+  <text class="mid t-sm" x="230" y="142">send a write</text>
+  <rect class="b0" x="250" y="170" width="220" height="28" rx="8"/>
+  <text class="mid t-sm" x="360" y="188">takes locks from lock table</text>
+  <path class="ln4 arr4" d="M362 230 H 618"/>
+  <text class="mid t-sm" x="490" y="222">replicate through Paxos</text>
+  <path class="ln2 dash arr2" d="M618 270 H 362"/>
+  <text class="mid t-sm" x="490" y="262">replicas agree</text>
+  <path class="ln2 dash arr2" d="M358 310 H 102"/>
+  <text class="mid t-sm" x="230" y="302">write done</text>
+  <rect class="b0" x="140" y="326" width="440" height="28" rx="8"/>
+  <text class="mid t-sm" x="360" y="344">Reads can come from an up-to-date replica</text>
+  <circle class="step" cx="18" cy="150" r="11"/><text class="step-t" x="18" y="154">1</text>
+  <circle class="step" cx="18" cy="184" r="11"/><text class="step-t" x="18" y="188">2</text>
+  <circle class="step" cx="18" cy="230" r="11"/><text class="step-t" x="18" y="234">3</text>
+  <circle class="step" cx="18" cy="270" r="11"/><text class="step-t" x="18" y="274">4</text>
+  <circle class="step" cx="18" cy="310" r="11"/><text class="step-t" x="18" y="314">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A write goes through the leader.</b> The leader takes locks, Paxos copies the write to the replicas, and the leader confirms it. Every write goes through the Paxos group leader.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client request</span><span><i class="l4"></i>Leader and replication</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a write to account C</h3>
+<div class="example illustrative" data-title="Illustrative: a write to account C"><p>Spanserver 1 holds tablet X for accounts A to M. Account C is in that range, so a write to account C goes to the leader of tablet X's Paxos group.</p><p>That leader takes the lock, and the group copies the write to its replicas.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of spanservers and Paxos groups?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Copies stay in agreement, so one failed copy does not lose data.</li>
+<li>Data is placed in units of Paxos groups, which keeps each unit's copies together.</li>
+<li>Two-phase commit can keep going when some group members are down.</li>
+<li>Reads can run on an up-to-date replica, not only on the leader.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>All writes in a group pass through one leader, which can become a bottleneck.</li>
+<li>The leader does a lot: it takes locks, runs cross-shard transactions, and handles writes.</li>
+<li>The group must agree on each write before it finishes, which adds time.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to spanservers and Paxos groups?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Spanservers with Paxos groups</td><td>Copies agree through Paxos, and one leader takes writes</td><td>Data must survive failures, and writes need agreement</td></tr>
+<tr><td>Plain <a data-ref="replication">replication</a> with one leader</td><td>The leader sends changes to copies, with no Paxos vote on each change</td><td>A simpler setup is enough, and some failover risk is acceptable</td></tr>
+<tr><td>Single nodes as 2PC cohorts</td><td>Each participant is one node, not a group</td><td>You accept that one down node can block a commit</td></tr>
+</tbody></table>
+<p>Paxos groups suit data that must survive failures and stay consistent.</p>
+
+<h2 id="multishard-commit">Committing across shards</h2>
+<div class="tldr"><p>A multishard transaction runs two-phase commit between the leaders of Paxos groups. The coordinator picks a commit timestamp and waits before clients see the result.</p></div>
+
+<h3 class="q" data-step="what">What is a multishard transaction?</h3>
+<p>A <b>multishard transaction</b> changes data on more than one shard. For example, a transfer from account A on shard 1 to account B on shard 2 is one.</p>
+<p>The leaders of the shards work together. They use two-phase commit so the commit is all or nothing. They also use two-phase locking so that transactions stay separate from each other.</p>
+
+<h3 class="q" data-step="why">Why do Paxos groups replace single nodes?</h3>
+<p>In two-phase commit, every participant, meaning each shard taking part, must be up. So one failed node hurts availability, which is the system's ability to keep working.</p>
+<p>Spanner uses a whole Paxos group for each participant, not one node. So the commit can go on when some group members are down.</p>
+<p>Inside a group, two-phase commit talks only to the leader.</p>
+
+<h3 class="q" data-step="how">How does a multishard commit work?</h3>
+<p>One leader acts as the coordinator, which runs the commit. The other leaders take part as participants.</p>
+
+<figure class="diagram arch" id="dg-arch-spanner-multishard">
+<svg class="dg" viewBox="0 0 720 336" role="img" aria-label="Architecture: two Paxos groups side by side. In each group the leader runs two-phase commit and holds the lock table, and a replica below holds copies of the data. The two leaders are linked by a dashed 2PC arrow.">
+  <rect class="zone" x="30" y="30" width="310" height="230" rx="12"/>
+  <text class="t-sm t-mute t-b" x="46" y="54">PAXOS GROUP 1</text>
+  <rect class="zone" x="380" y="30" width="310" height="230" rx="12"/>
+  <text class="t-sm t-mute t-b" x="396" y="54">PAXOS GROUP 2</text>
+  <rect class="b4" x="60" y="72" width="250" height="84" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="76" y="86" width="40" height="40"/>
+  <text class="t-b" x="130" y="106">Leader</text>
+  <text class="t-sm t-mute" x="130" y="124">runs 2PC</text>
+  <text class="t-sm t-mute" x="130" y="142">holds the lock table</text>
+  <rect class="b4" x="410" y="72" width="250" height="84" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="426" y="86" width="40" height="40"/>
+  <text class="t-b" x="480" y="106">Leader</text>
+  <text class="t-sm t-mute" x="480" y="124">runs 2PC</text>
+  <text class="t-sm t-mute" x="480" y="142">holds the lock table</text>
+  <path class="ln arr" d="M185 156 V 190"/>
+  <text class="t-sm" x="196" y="177">Paxos copies</text>
+  <rect class="b2" x="60" y="190" width="250" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="76" y="198" width="40" height="40"/>
+  <text class="t-b" x="130" y="218">Replica</text>
+  <text class="t-sm t-mute" x="130" y="236">copies data by Paxos</text>
+  <path class="ln arr" d="M535 156 V 190"/>
+  <text class="t-sm" x="546" y="177">Paxos copies</text>
+  <rect class="b2" x="410" y="190" width="250" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="426" y="198" width="40" height="40"/>
+  <text class="t-b" x="480" y="218">Replica</text>
+  <text class="t-sm t-mute" x="480" y="236">copies data by Paxos</text>
+  <path class="ln4 dash arr4" d="M312 114 H 408"/>
+  <text class="mid t-sm" x="360" y="106">2PC</text>
+  <rect class="b0" x="120" y="282" width="480" height="30" rx="8"/>
+  <text class="mid t-sm" x="360" y="302">Only leaders talk across groups in multishard commits</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two groups, linked by their leaders.</b> Inside each group, two-phase commit contacts only the leader. Across groups, the two leaders run two-phase commit for a multishard transaction.</figcaption>
+<div class="legend"><span><i class="l4"></i>Leader and 2PC link</span><span><i class="l2"></i>Replica</span></div>
+</figure>
+
+<p>The commit runs in these steps.</p>
+<ol class="steps">
+<li>The Paxos leader gets write locks on the data it changes.</li>
+<li>It picks a write timestamp that is larger than all earlier transaction timestamps.</li>
+<li>It logs a 2PC prepare entry through Paxos.</li>
+<li>The coordinator collects the timestamps. It picks a commit timestamp larger than every prepare timestamp.</li>
+<li>The coordinator logs a commit entry through Paxos.</li>
+<li>It waits until the commit timestamp has passed. Then clients see only results with timestamps in the past.</li>
+<li>It sends the commit timestamp to the client and the other leaders.</li>
+<li>The leaders log the commit with the new timestamp in their own Paxos groups. Then they release their locks.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-multishard-commit" data-seq-why="The steps cross two groups, so the order of messages decides when the wait happens and when locks are released.">
+<svg class="dg" viewBox="0 0 720 392" role="img" aria-label="Sequence of a multishard commit. The coordinator leader sends a 2PC prepare to the other leader, which returns its prepare timestamp. The coordinator picks a commit timestamp, logs it, and waits. It sends the commit timestamp to the other leader and to the client. The other leader logs the commit and releases its locks.">
+  <rect class="b4" x="45" y="16" width="150" height="88" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="105" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="120" y="72">Coordinator</text>
+  <text class="mid t-sm t-mute" x="120" y="90">leader</text>
+  <rect class="b4" x="285" y="16" width="150" height="88" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="345" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="72">Other leader</text>
+  <text class="mid t-sm t-mute" x="360" y="90">other group</text>
+  <rect class="b1" x="525" y="16" width="150" height="88" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="585" y="24" width="30" height="30"/>
+  <text class="mid t-b" x="600" y="72">Client</text>
+  <text class="mid t-sm t-mute" x="600" y="90">receives result</text>
+  <path class="life" d="M120 104 V 378"/>
+  <path class="life" d="M360 104 V 378"/>
+  <path class="life" d="M600 104 V 378"/>
+  <path class="ln4 arr4" d="M122 150 H 358"/>
+  <text class="mid t-sm" x="240" y="142">2PC prepare</text>
+  <path class="ln2 dash arr2" d="M358 186 H 122"/>
+  <text class="mid t-sm" x="240" y="178">prepare timestamp</text>
+  <rect class="b0" x="30" y="206" width="180" height="50" rx="8"/>
+  <text class="mid t-sm" x="120" y="226">pick commit timestamp</text>
+  <text class="mid t-sm" x="120" y="244">log commit, then wait</text>
+  <path class="ln4 arr4" d="M122 276 H 358"/>
+  <text class="mid t-sm" x="240" y="268">commit timestamp</text>
+  <path class="ln4 dash arr4" d="M122 312 H 598"/>
+  <text class="mid t-sm" x="480" y="304">send timestamp</text>
+  <rect class="b2" x="262" y="336" width="196" height="34" rx="8"/>
+  <text class="mid t-sm" x="360" y="358">log commit, release locks</text>
+  <circle class="step" cx="13" cy="150" r="11"/><text class="step-t" x="13" y="154">1</text>
+  <circle class="step" cx="13" cy="186" r="11"/><text class="step-t" x="13" y="190">2</text>
+  <circle class="step" cx="13" cy="230" r="11"/><text class="step-t" x="13" y="234">3</text>
+  <circle class="step" cx="13" cy="276" r="11"/><text class="step-t" x="13" y="280">4</text>
+  <circle class="step" cx="13" cy="312" r="11"/><text class="step-t" x="13" y="316">5</text>
+  <circle class="step" cx="13" cy="353" r="11"/><text class="step-t" x="13" y="357">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The commit steps across two groups.</b> The coordinator prepares, then picks a commit timestamp and waits. It sends the timestamp to the other leader and the client. The other leader logs the commit, then releases its locks.</figcaption>
+<div class="legend"><span><i class="l4"></i>2PC message</span><span><i class="l2"></i>Reply or timestamp</span><span><i class="l1"></i>Client</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do single-shard transactions skip two-phase commit?</h3>
+<p>A transaction on one shard does not need the transaction manager. So it does not need a two-phase commit across shards.</p>
+<p>The shard's Paxos group and lock table are enough. They keep the order and consistency inside that shard.</p>
+
+<h3 class="q" data-step="example">Example: a commit after two prepares</h3>
+<div class="example illustrative" data-title="Illustrative: a commit after two prepares"><p>Shard 1 returns prepare timestamp 101, and shard 2 returns prepare timestamp 104. The coordinator picks commit timestamp 105, which is larger than both.</p><p>It waits until 105 has passed. Then it sends 105 to the client and to the other leader, and both log the commit.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a multishard commit?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>All shards commit together, or none of them do.</li>
+<li>Paxos groups let the commit continue when some members are down.</li>
+<li>Results follow timestamp order, so they match real time.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every multishard commit needs an extra two-phase commit round.</li>
+<li>Locks stay held until the commit is logged, so other transactions may wait.</li>
+<li>The coordinator must wait before clients can see the result.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a multishard commit?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Two-phase commit over Paxos groups</td><td>Each shard is a Paxos group, and timestamps order commits</td><td>Transactions cross shards, and the system must stay available</td></tr>
+<tr><td><a data-ref="calvin">Calvin</a></td><td>Sequencers fix one global order first, which costs less for multishard work</td><td>Multishard transactions are common, and a fixed order is acceptable</td></tr>
+<tr><td>Keep related data on one shard</td><td>Transactions stay on one shard, so no cross-shard commit is needed</td><td>Your data can be grouped so that related rows share a shard</td></tr>
+</tbody></table>
+<p>The right choice depends on how often transactions cross shards.</p>
+
+<h2 id="external-consistency">External consistency and its cost</h2>
+<div class="tldr"><p>Spanner's read-write transactions are externally consistent. If one transaction commits before another starts, its timestamp is smaller.</p></div>
+
+<h3 class="q" id="c-external-consistency" data-step="what" data-def="External consistency means transaction timestamps reflect the serialization order, even for distributed transactions.">What is external consistency?</h3>
+<p>A <b>serialization order</b> is the order in which transactions appear to run, one after another. Spanner's read-write transactions follow such an order.</p>
+<p>This guarantee is called <b>external consistency</b>. Transaction timestamps show the order, even for distributed transactions. For example, if T1 commits before T2 starts, T1 gets the smaller timestamp.</p>
+
+<h3 class="q" data-step="why">Why does real-time order matter?</h3>
+<p>If one transaction finishes before another starts, users expect the first one to count first. Real-time order gives that expectation.</p>
+<p>External consistency has the same real-time rules as <a data-ref="linearizability">linearizability</a>. Linearizability is a strict rule about the order of operations.</p>
+
+<h3 class="q" data-step="how">How do timestamps keep real-time order?</h3>
+<p>Take two transactions, T1 and T2. T1 commits first, and T2 starts only after that.</p>
+<p>Spanner gives T1 the smaller timestamp and T2 the larger one. Sorting by timestamp then gives the real-time order.</p>
+
+<figure class="diagram" id="dg-external-consistency">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Timeline with two transactions. T1 runs and commits first, with a smaller timestamp. T2 starts after T1 commits, with a larger timestamp. A dashed line marks the moment T1 commits.">
+  <path class="ln arr" d="M40 200 H 690"/>
+  <text class="end t-sm t-mute" x="690" y="220">time</text>
+  <rect class="b4" x="60" y="44" width="260" height="44" rx="8"/>
+  <use href="#ic-transaction" class="ic i4" x="72" y="50" width="32" height="32"/>
+  <text class="t-b" x="112" y="71">T1 runs and commits</text>
+  <path class="ln dash" d="M320 36 V 200"/>
+  <path class="ln1 arr1" d="M324 130 H 378"/>
+  <text class="mid t-sm" x="351" y="122">then</text>
+  <rect class="b1" x="380" y="108" width="300" height="44" rx="8"/>
+  <use href="#ic-transaction" class="ic i1" x="392" y="114" width="32" height="32"/>
+  <text class="t-b" x="434" y="135">T2 starts after T1 commits</text>
+  <use href="#ic-clock" class="ic i4" x="80" y="112" width="24" height="24"/>
+  <text class="t-sm t-c4" x="112" y="129">smaller timestamp</text>
+  <use href="#ic-clock" class="ic i1" x="400" y="162" width="24" height="24"/>
+  <text class="t-sm t-c1" x="432" y="179">larger timestamp</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Real-time order gives timestamp order.</b> T2 starts after T1 commits, so T1 gets the smaller timestamp. Sorting by timestamp matches the real-time order.</figcaption>
+<div class="legend"><span><i class="l4"></i>T1 (commits first)</span><span><i class="l1"></i>T2 (starts after)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a balance read after a transfer</h3>
+<div class="example illustrative" data-title="Illustrative: a bank balance read after a transfer"><p>A transfer, T1, commits first. Later, transaction T2 reads the account balance.</p><p>T1 committed first, so its timestamp is smaller. The timestamp order matches the real-time order.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of external consistency?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Timestamps match real-time order, which makes results easy to reason about.</li>
+<li>The guarantee covers transactions that span several shards.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The commit must wait for the TrueTime bound before its result is visible.</li>
+<li>Multishard transactions cost more than in Calvin, because of the extra two-phase commit round.</li>
+<li>The whole design is complex.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to external consistency?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>External consistency</td><td>Timestamps match real-time order across shards</td><td>Users must see transactions in the order they happened</td></tr>
+<tr><td><a data-ref="serializability">Serializability</a></td><td>Transactions look like they ran one after another, but real-time order is not promised</td><td>Only a valid order matters, not real-time order</td></tr>
+<tr><td><a data-ref="linearizability">Linearizability</a></td><td>Strict real-time order, but for single operations on one item</td><td>You need strict order for one value, not for whole transactions</td></tr>
+</tbody></table>
+<p>Spanner gives real-time order across shards, at the cost of waits and extra rounds.</p>
+
+<div class="takeaways"><ul>
+<li>Calvin orders transactions by consensus on sequencers. Spanner orders them with TrueTime timestamps.</li>
+<li>Spanner runs two-phase commit over consensus groups, one per shard.</li>
+<li>TrueTime exposes an uncertainty bound, and commits wait for it to pass.</li>
+<li>Read-write transactions need locks and the leader. Read-only transactions are lock-free.</li>
+<li>Snapshot reads read versioned data at a timestamp.</li>
+<li>A spanserver holds tablets, and Paxos groups replicate them with a long-lived leader.</li>
+<li>Multishard commits use 2PC between leaders. Paxos groups act as cohorts, which makes 2PC more available.</li>
+<li>External consistency means a transaction that commits before another starts gets the smaller timestamp.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="spanner">Spanner</a> · <a data-ref="truetime">TrueTime</a> · <a data-ref="external-consistency">External consistency</a> · <a data-ref="spanserver">Spanserver</a> · <a data-ref="paxos-group">Paxos group</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="calvin">Calvin</a> · <a data-ref="paxos">Paxos</a> · <a data-ref="multi-paxos">Multi-Paxos</a> · <a data-ref="linearizability">Linearizability</a></p></div>

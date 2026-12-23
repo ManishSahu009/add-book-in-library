@@ -1,0 +1,386 @@
+<h1>Transaction management in a microservice architecture</h1>
+<p class="lead">In a microservice system, each service has its own database. One business operation can change data in several of these databases. This section explains why the traditional fix does not suit modern systems, and introduces the saga.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is a transaction harder when data is spread across services?</li>
+<li>What are distributed transactions, and what problems do they cause?</li>
+<li>What is a saga, and how does it keep data consistent?</li>
+<li>How does a saga undo its finished steps when one step fails?</li>
+</ul></div>
+
+<h2 id="the-need-for-distributed-transactions-in-a-microservice-architecture">The need for distributed transactions in a microservice architecture</h2>
+<div class="tldr"><p>One business operation can change data in several services. Each service has its own database, as in the <a data-ref="database-per-service">database-per-service pattern</a>. So one local transaction cannot cover the whole operation.</p></div>
+
+<h3 class="q" data-step="what">What is a transaction?</h3>
+<p>A transaction is a group of database changes. The changes all succeed together, or none of them do.</p>
+<p>Most requests in an enterprise application run inside a transaction.</p>
+<p>Commit saves the changes for good. Roll back undoes them.</p>
+<p>Some frameworks offer an application programming interface (API), a set of code calls, to begin, commit, and roll back a transaction. Others, such as the Spring framework, are declarative: you mark a method, and the framework handles the transaction.</p>
+
+<h3 class="q" data-step="why">Why is one transaction easy in a monolith?</h3>
+<p id="c-acid" data-def="ACID transactions are database transactions with four guarantees: atomicity, consistency, isolation, and durability.">A transaction with these four guarantees is an <dfn>ACID transaction</dfn>. ACID stands for four properties:</p>
+<ul class="points">
+<li><b>Atomicity</b>All changes happen, or none of them happen.</li>
+<li><b>Consistency</b>The data keeps its rules and stays valid.</li>
+<li><b>Isolation</b>Transactions that run at the same time do not interfere.</li>
+<li><b>Durability</b>Saved changes survive a crash.</li>
+</ul>
+<p>Transaction management is straightforward in a monolithic application that uses one database. Spring's <code>@Transactional</code> annotation, a marker in Java code, runs a method inside a transaction.</p>
+<div class="example book" data-title="createOrder() in a monolith"><div class="example-head"><span class="src-badge book">From the book</span>createOrder() in a monolith</div><div class="example-body"><p>FTGO is the book's sample food-ordering application. In the monolithic FTGO application, all the data is easy to reach. You might use Spring's <code>@Transactional</code> annotation on the <code>createOrder()</code> service method.</p></div></div>
+<p>In practice, many applications use a lower isolation level to run faster. So they do not always follow full ACID rules.</p>
+
+<h3 class="q" data-step="problem">What makes it hard in a microservice architecture?</h3>
+<p>Transactions are harder when an application uses several databases or <a data-ref="message-broker">message brokers</a>. A message broker passes messages between programs.</p>
+<p>In microservices, one transaction can span several services. Each service has its own database.</p>
+<p>Because each database is separate, the application needs a mechanism to keep the data consistent. A single local transaction cannot change all of them.</p>
+
+<h3 class="q" data-step="how">How does createOrder() use several services?</h3>
+<p>The <code>createOrder()</code> operation reads data from Consumer Service. It updates data in Order Service, Kitchen Service, and Accounting Service. The data it needs is scattered across these services.</p>
+<figure class="book-fig" id="fig-4-1"><div class="fig-frame"><img src="assets/figures/fig-4-1.png" alt="The createOrder() call enters Order Service. Arrows labelled Reads go to Consumer Service. Arrows labelled Writes go to Kitchen Service and Accounting Service. A dashed band marks data consistency required." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-1</span>The <code>createOrder()</code> operation updates data in several services. It must use a mechanism to keep the data consistent across those services.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The <code>createOrder()</code> call enters Order Service through the order controller.</li>
+<li>The Order box inside Order Service is the data that service owns.</li>
+<li>The dashed band marks the part that needs data consistency.</li>
+<li>The arrow labelled Reads goes to Consumer Service.</li>
+<li>The two arrows labelled Writes go to Kitchen Service (Ticket) and Accounting Service (Account).</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: what must createOrder() do?</h3>
+<div class="example book" data-title="The FTGO createOrder() operation"><div class="example-head"><span class="src-badge book">From the book</span>The FTGO createOrder() operation</div><div class="example-body"><p>Imagine you are the FTGO developer who must write <code>createOrder()</code>. The operation has four jobs:</p><ol class="steps"><li>Verify that the consumer can place an order.</li><li>Verify the order details.</li><li>Authorize the consumer's credit card.</li><li>Create an Order in the database.</li></ol></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of one transaction?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One ACID transaction covers the whole operation.</li>
+<li>The database handles commit and rollback.</li>
+<li>The code stays simple, as with Spring's <code>@Transactional</code>.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>One local transaction cannot cover data in several services.</li>
+<li>A separate mechanism is needed to keep the data consistent.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to one transaction?</h3>
+<p>Choose the approach by where the data lives. The table compares the three options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Single ACID transaction</td><td>One database commits or rolls back all the changes.</td><td>All the data for the operation is in one database.</td></tr>
+<tr><td>Distributed transaction</td><td>Several databases commit or roll back together.</td><td>Modern systems avoid it. The next topic explains why.</td></tr>
+<tr><td>Saga</td><td>A chain of local transactions, with undo steps.</td><td>Data is spread across services. The saga topic below explains it.</td></tr>
+</tbody></table>
+
+<h2 id="the-trouble-with-distributed-transactions">The trouble with distributed transactions</h2>
+<div class="tldr"><p>A distributed transaction makes several databases commit or roll back together. It feels simple to developers. But many modern technologies do not support it, and it lowers availability.</p></div>
+
+<h3 class="q" data-step="what">What is a distributed transaction?</h3>
+<p id="c-distributed-transactions" data-def="A distributed transaction spans several databases, message brokers, or services, so that all of them commit or all of them roll back.">A <dfn>distributed transaction</dfn> spans several databases, message brokers, or services. All of them must commit, or all of them must roll back.</p>
+<p>For example, one <code>createOrder()</code> call could change data in Order Service, Kitchen Service, and Accounting Service in one transaction.</p>
+<p>The <dfn>de facto standard</dfn> for this is the X/Open Distributed Transaction Processing (DTP) Model. It is usually called X/Open XA. A de facto standard is one that people use widely, even without a formal rule.</p>
+<p>XA is the part of that standard that lets one transaction manager work with several resources, such as databases.</p>
+<p>An XA technology stack, a set of tools that work together, needs these parts:</p>
+<ul class="points">
+<li><b>XA-compliant resources</b>Databases and message brokers that support XA. Most SQL (Structured Query Language) databases do, and some message brokers do.</li>
+<li><b>Drivers and messaging APIs</b>Database drivers and messaging APIs that work with XA.</li>
+<li><b>A communication mechanism</b>It passes the XA global transaction ID, which identifies one transaction across the parts.</li>
+</ul>
+<p>Java EE (Java Enterprise Edition) applications can use JTA, the Java Transaction API.</p>
+
+<h3 class="q" data-step="why">Why do developers still like distributed transactions?</h3>
+<p>On the surface, distributed transactions are appealing. From a developer's view, they use the same programming model as local transactions.</p>
+
+<h3 class="q" data-step="problem">What problems do distributed transactions cause?</h3>
+<p>Distributed transactions cause three main problems:</p>
+<ul class="points">
+<li><b>Many modern technologies lack support</b>NoSQL databases (databases that do not use the classic SQL model), such as MongoDB and Cassandra, do not support them. Modern message brokers, such as <a data-ref="rabbitmq">RabbitMQ</a> and <a data-ref="apache-kafka">Apache Kafka</a>, do not either.</li>
+<li><b>They lower availability</b>They use synchronous <a data-ref="interprocess-communication">interprocess communication</a>. One service must wait for another to reply.</li>
+<li><b>Every participant must be up</b>To commit, every participating service must be available.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does two-phase commit work?</h3>
+<p id="c-two-phase-commit" data-def="Two-phase commit (2PC) is a protocol in which a coordinator first asks all participants to prepare, then tells all of them to commit or all of them to roll back.">XA uses <dfn>two-phase commit</dfn> (2PC) to make sure all participants either commit or roll back. This section does not show its steps, so here is the general idea. A coordinator, the component that manages the transaction, runs two phases:</p>
+<ol class="steps">
+<li><b>Phase 1, prepare.</b> The coordinator asks each participant if it can commit. Each participant votes yes or no.</li>
+<li><b>Phase 2, commit or roll back.</b> If all vote yes, the coordinator tells everyone to commit. If any participant votes no, it tells everyone to roll back.</li>
+</ol>
+<p>The book also notes that even Starbucks does not use two-phase commit.</p>
+<figure class="diagram" id="dg-two-phase-commit">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Two-phase commit. Phase 1 asks every participant to vote. If all vote yes, phase 2 commits. If any votes no, phase 2 rolls back.">
+  <rect class="b4" x="20" y="80" width="180" height="100" rx="10"/>
+  <use href="#ic-message" class="ic i4" x="75" y="88" width="30" height="30"/>
+  <text class="mid t-b" x="110" y="143">Phase 1: prepare</text>
+  <text class="mid t-sm t-mute" x="110" y="162">each participant votes</text>
+  <path class="ln arr" d="M200 130 H 236"/>
+  <rect class="b0" x="236" y="80" width="160" height="100" rx="10"/>
+  <text class="mid t-b" x="316" y="128">All voted yes?</text>
+  <text class="mid t-sm t-mute" x="316" y="150">one no vote is enough</text>
+  <path class="ln2 arr2" d="M316 80 V 50 H 466"/>
+  <text class="t-sm t-b" x="330" y="42">all vote yes</text>
+  <rect class="b2" x="466" y="20" width="234" height="60" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="482" y="30" width="30" height="30"/>
+  <text class="t-b" x="524" y="46">Phase 2: commit</text>
+  <text class="t-sm t-mute" x="524" y="66">everyone commits</text>
+  <path class="ln5 arr5" d="M316 180 V 210 H 466"/>
+  <text class="t-sm t-b" x="330" y="202">any vote no</text>
+  <rect class="b5" x="466" y="180" width="234" height="60" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="482" y="190" width="30" height="30"/>
+  <text class="t-b" x="524" y="206">Phase 2: roll back</text>
+  <text class="t-sm t-mute" x="524" y="226">everyone rolls back</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two-phase commit, simplified.</b> The coordinator collects the votes first. Then it sends one decision to every participant.</figcaption>
+<div class="legend"><span><i class="l4"></i>Ask for votes</span><span><i class="l2"></i>Commit</span><span><i class="l5"></i>Roll back</span></div>
+</figure>
+<div class="example illustrative" data-title="One no vote"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One no vote stops the whole transaction</div><div class="example-body"><p>Suppose Kitchen Service votes no in phase 1. The coordinator then tells every participant to roll back. No participant keeps its changes.</p></div></div>
+
+<h3 class="q" data-step="example">How much does availability drop?</h3>
+<p>Availability is the share of time that a service can respond. To get the overall availability, multiply the availability of each service.</p>
+<div class="example book" data-title="Two services at 99.5% availability"><div class="example-head"><span class="src-badge book">From the book</span>Two services at 99.5% availability</div><div class="example-body"><p>A distributed transaction involves two services that are each 99.5% available. The overall availability is then 99%, which is significantly less.</p><p>Each extra service lowers availability further.</p></div></div>
+<figure class="diagram" id="dg-availability-chain">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Availability multiplies. Two services at 99.5 percent each give about 99 percent overall. An illustrative third service gives about 98.5 percent.">
+  <text class="t-sm t-mute" x="30" y="32">From the book: two services</text>
+  <rect class="b1" x="30" y="44" width="150" height="110" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="85" y="52" width="40" height="40"/>
+  <text class="mid t-b" x="105" y="115">Service A</text>
+  <text class="mid t-sm t-mute" x="105" y="136">99.5% available</text>
+  <text class="mid t-xl" x="210" y="106">×</text>
+  <rect class="b1" x="240" y="44" width="150" height="110" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="295" y="52" width="40" height="40"/>
+  <text class="mid t-b" x="315" y="115">Service B</text>
+  <text class="mid t-sm t-mute" x="315" y="136">99.5% available</text>
+  <text class="mid t-xl" x="420" y="106">=</text>
+  <rect class="b3" x="450" y="44" width="240" height="110" rx="10"/>
+  <text class="mid t-xl" x="570" y="98">About 99%</text>
+  <text class="mid t-sm t-mute" x="570" y="122">overall availability</text>
+  <text class="t-sm t-mute" x="30" y="190">Illustrative: add a third service</text>
+  <rect class="b1" x="30" y="200" width="120" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="77" y="206" width="26" height="26"/>
+  <text class="mid t-b" x="90" y="258">99.5%</text>
+  <text class="mid t-xl" x="170" y="246">×</text>
+  <rect class="b1" x="190" y="200" width="120" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="237" y="206" width="26" height="26"/>
+  <text class="mid t-b" x="250" y="258">99.5%</text>
+  <text class="mid t-xl" x="330" y="246">×</text>
+  <rect class="b1" x="350" y="200" width="120" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="397" y="206" width="26" height="26"/>
+  <text class="mid t-b" x="410" y="258">99.5%</text>
+  <text class="mid t-xl" x="490" y="246">=</text>
+  <rect class="b3" x="510" y="200" width="180" height="80" rx="10"/>
+  <text class="mid t-xl" x="600" y="236">About 98.5%</text>
+  <text class="mid t-sm t-mute" x="600" y="260">overall, illustrative</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Availability multiplies.</b> Every participant must be up, so each availability multiplies the total. The top row is the book's example. The bottom row adds one illustrative service.</figcaption>
+<div class="legend"><span><i class="l1"></i>Service</span><span><i class="l3"></i>Lower overall availability</span></div>
+</figure>
+
+<h3 class="q">What does the CAP theorem say?</h3>
+<p id="c-cap-theorem" data-def="The CAP theorem says a distributed system can have only two of three properties: consistency, availability, and partition tolerance.">Eric Brewer's <dfn>CAP theorem</dfn> says that a system can have only two of three properties:</p>
+<ul class="points">
+<li><b>Consistency</b>Every reader sees the same, latest data.</li>
+<li><b>Availability</b>Every request gets a response.</li>
+<li><b>Partition tolerance</b>The system keeps working when the network splits into parts.</li>
+</ul>
+<p>Today, architects prefer a system that is available over one that is consistent.</p>
+<div class="example illustrative" data-title="A network split"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A network split between two data centers</div><div class="example-body"><p>Suppose the network between two data centers breaks. The system must then choose. It can refuse some requests, or it can answer with data that may be out of date.</p></div></div>
+<p id="c-eventual-consistency" data-def="Eventual consistency means data becomes consistent after some time, not at the same moment.">Eventual consistency means the data becomes consistent after some time, not at the same moment. Many important business processes work this way.</p>
+<div class="example book" data-title="Money between banks"><div class="example-head"><span class="src-badge book">From the book</span>Money between banks</div><div class="example-body"><p>The book's example is transferring money between accounts at different banks. This is eventually consistent.</p></div></div>
+
+<h3 class="q">What do modern systems use instead?</h3>
+<p>Distributed transactions are not a viable option for modern applications. The application needs a different mechanism. That mechanism builds on loosely coupled, asynchronous services.</p>
+<p>Loosely coupled means each service depends on the others as little as possible. Asynchronous means a sender does not wait for a reply before it continues.</p>
+<p>Chapter 3 showed how to send messages as part of a database transaction, without distributed transactions. That technique is called <a data-ref="transactional-messaging">transactional messaging</a>. The saga is the book's mechanism for this problem.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of distributed transactions?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>They use the same programming model as local transactions.</li>
+<li>All participants commit or roll back together.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Many modern databases and message brokers do not support them.</li>
+<li>They lower availability, because every participant must be up.</li>
+<li>Each extra service lowers availability further.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to distributed transactions?</h3>
+<p>Modern systems usually avoid them. The table shows the other options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Distributed transaction (2PC with XA)</td><td>All participants commit or roll back together, through two-phase commit.</td><td>All participants support XA, and lower availability is acceptable.</td></tr>
+<tr><td>Single ACID transaction</td><td>One database commits or rolls back all the changes.</td><td>All the data is in one database.</td></tr>
+<tr><td>Saga</td><td>A chain of local transactions, with undo steps.</td><td>Data is spread across services that cannot share one transaction.</td></tr>
+</tbody></table>
+
+<h2 id="using-the-saga-pattern-to-maintain-data-consistency">Using the Saga pattern to maintain data consistency</h2>
+<div class="tldr"><p>A saga keeps data consistent with a sequence of local transactions. Each step commits in its own service, and a message starts the next step. If a step fails, compensating transactions undo the earlier steps.</p></div>
+
+<h3 class="q" data-step="what">What is a saga?</h3>
+<p id="c-saga" data-def="A saga is a sequence of local transactions in several services, where each completed step starts the next one, and compensating transactions undo finished steps if a step fails.">A <dfn>saga</dfn> is a sequence of local transactions. Each local transaction changes data in one service, using the usual ACID tools.</p>
+<p>You define one saga for each system command that must update data in several services. For example, the Create Order Saga handles the <code>createOrder()</code> command.</p>
+<div class="block definition" data-label="Pattern: Saga"><p>Maintain data consistency across services using a sequence of local transactions that are coordinated using asynchronous messaging. See http://microservices.io/patterns/data/saga.html.</p></div>
+
+<h3 class="q" data-step="why">Why can a saga not roll back like an ACID transaction?</h3>
+<p>An ACID transaction can roll back when it finds a broken business rule. It runs a <code>ROLLBACK</code> statement, a database command that undoes every change.</p>
+<p>A saga cannot work this way. Each step commits its changes to its own database right away.</p>
+<div class="example book" data-title="Card fails in step 4"><div class="example-head"><span class="src-badge book">From the book</span>Card fails in step 4</div><div class="example-body"><p>Suppose the credit card authorization fails in the fourth step of the Create Order Saga. The FTGO application must then explicitly undo the changes made by the first three steps.</p></div></div>
+<p>A saga is ACD (atomicity, consistency, and durability), so it does not have isolation. <a data-ref="isolation-anomalies">Isolation</a> problems are covered in section 4.3.</p>
+
+<h3 class="q" data-step="how">How do the steps of a saga run?</h3>
+<ol class="steps">
+<li>The system operation starts the first local transaction.</li>
+<li>When a local transaction completes, its service sends a message.</li>
+<li>The message starts the next local transaction in the saga.</li>
+</ol>
+<p>A <a data-ref="message-broker">message broker</a> keeps each message until the next service can receive it. So a saga still finishes if a service is down for a while.</p>
+<p>Messaging also keeps the services loosely coupled.</p>
+<p><a data-ref="choreography">Choreography</a> means the services exchange events, with no central controller.</p>
+<p><a data-ref="orchestration">Orchestration</a> means a central controller tells each service what to do. Section 4.2 explains both.</p>
+
+<h3 class="q" data-step="example">Example: the Create Order Saga</h3>
+<div class="example book" data-title="The Create Order Saga"><div class="example-head"><span class="src-badge book">From the book</span>The Create Order Saga</div><div class="example-body"><p>The Order Service uses the Create Order Saga to implement <code>createOrder()</code>. The first local transaction starts with an outside request. The other five start when the previous step completes.</p>
+<ol class="steps">
+<li>Order Service: create an Order in the <code>APPROVAL_PENDING</code> state.</li>
+<li>Consumer Service: verify that the consumer can place an order.</li>
+<li>Kitchen Service: validate the order details and create a Ticket in the <code>CREATE_PENDING</code> state.</li>
+<li>Accounting Service: authorize the consumer's credit card.</li>
+<li>Kitchen Service: change the state of the Ticket to <code>AWAITING_ACCEPTANCE</code>.</li>
+<li>Order Service: change the state of the Order to <code>APPROVED</code>.</li>
+</ol></div></div>
+<figure class="book-fig" id="fig-4-2"><div class="fig-frame"><img src="assets/figures/fig-4-2.png" alt="Four columns for Order, Consumer, Kitchen and Accounting services. A dashed Saga box covers all four. Yellow tags Txn 1 to Txn 6 mark the six local transactions." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-2</span>Creating an order using a saga. The <code>createOrder()</code> operation is a saga of local transactions in several services.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each column is one service. Read the columns from left to right.</li>
+<li>The dashed Saga box covers all six local transactions.</li>
+<li>The yellow tags Txn:1 to Txn:6 show the order of the steps. Txn means transaction.</li>
+<li>Txn:1 and Txn:6 are both in Order Service, at the top and at the bottom.</li>
+<li>Txn:3 and Txn:5 are both in Kitchen Service.</li>
+</ol></div></figure>
+
+<h3 class="q">How does a saga undo finished steps?</h3>
+<p id="c-compensating-transaction" data-def="A compensating transaction is a local transaction that undoes the effects of an earlier step in a saga.">A <dfn>compensating transaction</dfn> undoes the effects of an earlier step. Each step T<sub>i</sub> has a matching compensating transaction, C<sub>i</sub>.</p>
+<p>For example, the compensating transaction for <code>createTicket()</code> is <code>rejectTicket()</code>. Table 4.1 lists the compensating transaction for each step.</p>
+<p><b>Table 4.1</b> The compensating transactions for the Create Order Saga.</p>
+<table><thead><tr><th>Step</th><th>Service</th><th>Transaction</th><th>Compensating transaction</th></tr></thead><tbody>
+<tr><td>1</td><td>Order Service</td><td><code>createOrder()</code></td><td><code>rejectOrder()</code></td></tr>
+<tr><td>2</td><td>Consumer Service</td><td><code>verifyConsumerDetails()</code></td><td>—</td></tr>
+<tr><td>3</td><td>Kitchen Service</td><td><code>createTicket()</code></td><td><code>rejectTicket()</code></td></tr>
+<tr><td>4</td><td>Accounting Service</td><td><code>authorizeCreditCard()</code></td><td>—</td></tr>
+<tr><td>5</td><td>Kitchen Service</td><td><code>approveTicket()</code></td><td>—</td></tr>
+<tr><td>6</td><td>Order Service</td><td><code>approveOrder()</code></td><td>—</td></tr>
+</tbody></table>
+<p>Read-only steps, such as <code>verifyConsumerDetails()</code>, need no compensating transaction. Nor do steps such as <code>authorizeCreditCard()</code>, which are followed by steps that always succeed.</p>
+<div class="block note" data-label="Note on the book"><p>The book says the first three steps must be undone. Step 2 only reads data, so only steps 1 and 3 have compensating transactions, as Table 4.1 shows.</p><p>The first list of states (PDF page 144) leaves out the word "state" after CREATE_PENDING. The second list (PDF page 146) includes it. This page uses "state" in both.</p></div>
+<p>The Create Order Saga can fail for several reasons:</p>
+<ul class="points">
+<li><b>Wrong consumer</b>The consumer information is invalid, or the consumer is not allowed to create orders.</li>
+<li><b>Restaurant cannot accept</b>The restaurant information is invalid, or the restaurant cannot accept orders.</li>
+<li><b>Card fails</b>The authorization of the consumer's credit card fails.</li>
+</ul>
+<p>If a local transaction fails, the coordination mechanism must run compensating transactions. They reject the Order and possibly the Ticket.</p>
+<p>Section 4.3 groups the steps by type. The first three steps are <a data-ref="compensatable-transaction">compensatable transactions</a>, because steps that can fail follow them.</p>
+<p>The fourth step is the <a data-ref="pivot-transaction">pivot transaction</a>, because steps that never fail follow it. The last two are <a data-ref="retriable-transaction">retriable transactions</a>, because they always succeed.</p>
+
+<h3 class="q">In what order do the undo steps run?</h3>
+<p>Suppose transaction n+1 fails. The effects of the first n transactions must then be undone.</p>
+<p>The saga runs the compensating transactions in reverse order: C<sub>n</sub> first, then down to C<sub>1</sub>. The completion of each C<sub>i</sub> starts C<sub>i-1</sub>.</p>
+<p>The sequencing works the same way as for the forward steps. Only the direction changes.</p>
+<figure class="book-fig" id="fig-4-3"><div class="fig-frame"><img src="assets/figures/fig-4-3.png" alt="A row of boxes inside a dashed Saga box: T1 up to Tn, then Tn+1 marked FAILS, then Cn down to C1. A bracket over T1 to Tn says the changes are committed. A bracket over Cn to C1 says they undo those changes." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-3</span>A step fails because of a business rule. The saga must undo the earlier updates by running compensating transactions.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the row from left to right. The forward steps come first.</li>
+<li>The bracket over T1 to Tn says those changes are already committed.</li>
+<li>The box marked Tn+1 FAILS is the step that fails.</li>
+<li>The boxes Cn to C1 come after it. They are the compensating transactions.</li>
+<li>The bracket over Cn to C1 says they undo the changes made by T1 to Tn.</li>
+</ol></div></figure>
+
+<h3 class="q">What happens when the card authorization fails?</h3>
+<div class="example book" data-title="Card authorization fails"><div class="example-head"><span class="src-badge book">From the book</span>Card authorization fails</div><div class="example-body"><p>Suppose the authorization of the consumer's credit card fails. The saga then runs these six steps:</p>
+<ol class="steps">
+<li>Order Service: create an Order in the <code>APPROVAL_PENDING</code> state.</li>
+<li>Consumer Service: verify that the consumer can place an order.</li>
+<li>Kitchen Service: validate the order details and create a Ticket in the <code>CREATE_PENDING</code> state.</li>
+<li>Accounting Service: authorize the consumer's credit card, which fails.</li>
+<li>Kitchen Service: change the state of the Ticket to <code>CREATE_REJECTED</code>.</li>
+<li>Order Service: change the state of the Order to <code>REJECTED</code>.</li>
+</ol><p>Steps 5 and 6 are compensating transactions. They undo the updates made by Kitchen Service and Order Service.</p></div></div>
+<figure class="diagram" id="dg-saga-failure-path">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Saga failure path. Steps 1 to 3 are done. Step 4 fails. Steps 5 and 6 undo steps 3 and 1, in reverse order.">
+  <text class="t-sm t-mute t-b" x="20" y="34">FORWARD STEPS</text>
+  <path class="ln arr" d="M160 103 H 200"/>
+  <path class="ln arr" d="M340 103 H 380"/>
+  <path class="ln arr" d="M520 103 H 560"/>
+  <rect class="b2" x="20" y="56" width="140" height="94" rx="10"/>
+  <circle class="step" cx="36" cy="56" r="12"/><text class="step-t" x="36" y="60">1</text>
+  <text class="mid t-b" x="90" y="90">Create order</text>
+  <text class="mid t-sm t-mute" x="90" y="108">Order Service</text>
+  <use href="#ic-check" class="ic i2" x="52" y="116" width="24" height="24"/>
+  <text class="t-sm t-b" x="80" y="133">done</text>
+  <rect class="b2" x="200" y="56" width="140" height="94" rx="10"/>
+  <circle class="step" cx="216" cy="56" r="12"/><text class="step-t" x="216" y="60">2</text>
+  <text class="mid t-b" x="270" y="90">Verify consumer</text>
+  <text class="mid t-sm t-mute" x="270" y="108">Consumer Service</text>
+  <use href="#ic-check" class="ic i2" x="232" y="116" width="24" height="24"/>
+  <text class="t-sm t-b" x="260" y="133">done</text>
+  <rect class="b2" x="380" y="56" width="140" height="94" rx="10"/>
+  <circle class="step" cx="396" cy="56" r="12"/><text class="step-t" x="396" y="60">3</text>
+  <text class="mid t-b" x="450" y="90">Create ticket</text>
+  <text class="mid t-sm t-mute" x="450" y="108">Kitchen Service</text>
+  <use href="#ic-check" class="ic i2" x="412" y="116" width="24" height="24"/>
+  <text class="t-sm t-b" x="440" y="133">done</text>
+  <rect class="b5" x="560" y="56" width="140" height="94" rx="10"/>
+  <circle class="step" cx="576" cy="56" r="12"/><text class="step-t" x="576" y="60">4</text>
+  <text class="mid t-b" x="630" y="90">Authorize card</text>
+  <text class="mid t-sm t-mute" x="630" y="108">Accounting Service</text>
+  <use href="#ic-crash" class="ic i5" x="592" y="116" width="24" height="24"/>
+  <text class="t-sm t-b" x="620" y="133">failed</text>
+  <text class="t-sm t-mute t-b" x="20" y="200">UNDO STEPS, IN REVERSE ORDER</text>
+  <path class="ln3 arr3" d="M630 150 V 185 H 450 V 220"/>
+  <text class="t-sm" x="470" y="178">step 4 failed</text>
+  <rect class="b3" x="380" y="220" width="140" height="94" rx="10"/>
+  <circle class="step" cx="396" cy="220" r="12"/><text class="step-t" x="396" y="224">5</text>
+  <text class="mid t-b" x="450" y="254">Reject ticket</text>
+  <text class="mid t-sm t-mute" x="450" y="272">Kitchen Service</text>
+  <use href="#ic-sync" class="ic i3" x="392" y="280" width="24" height="24"/>
+  <text class="t-sm t-b" x="422" y="297">undo step 3</text>
+  <path class="ln3 arr3" d="M380 267 H 160"/>
+  <text class="mid t-sm" x="270" y="260">in reverse order</text>
+  <rect class="b3" x="20" y="220" width="140" height="94" rx="10"/>
+  <circle class="step" cx="36" cy="220" r="12"/><text class="step-t" x="36" y="224">6</text>
+  <text class="mid t-b" x="90" y="254">Reject order</text>
+  <text class="mid t-sm t-mute" x="90" y="272">Order Service</text>
+  <use href="#ic-sync" class="ic i3" x="32" y="280" width="24" height="24"/>
+  <text class="t-sm t-b" x="62" y="297">undo step 1</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Failure path.</b> Steps 1 to 3 finish. Step 4 fails. Steps 5 and 6 then undo steps 3 and 1.</figcaption>
+<div class="legend"><span><i class="l2"></i>Done</span><span><i class="l5"></i>Failed</span><span><i class="l3"></i>Undo step</span></div>
+</figure>
+<p>The saga's coordination logic sequences both the forward and the compensating transactions.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sagas?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No distributed transaction is needed, so the saga avoids its problems.</li>
+<li>Services stay loosely coupled, because they talk through messages.</li>
+<li>A saga still finishes if a service is down for a while.</li>
+<li>Each step uses a normal local ACID transaction.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Sagas lack isolation, so other work can see partial results. <a data-ref="countermeasures">Countermeasures</a>, which are design techniques, reduce the problem.</li>
+<li>The application must write compensating transactions for each step that needs undo.</li>
+<li>A saga is ACD, not ACID, so developers must design for it.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a saga?</h3>
+<p>The book says a microservices-based application must use sagas. The table compares the options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Saga</td><td>Local transactions linked by messages, with undo steps.</td><td>Data is spread across services that cannot share one transaction.</td></tr>
+<tr><td>Distributed transaction</td><td>All participants commit or roll back together, through two-phase commit.</td><td>All participants support XA, and lower availability is acceptable.</td></tr>
+<tr><td>Single ACID transaction</td><td>One database commits or rolls back all the changes.</td><td>All the data is in one database.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>One business operation can change data in several services, and each service has its own database.</li>
+<li>Distributed transactions give all-or-nothing results, but many modern technologies do not support them.</li>
+<li>Distributed transactions lower availability, because every participant must be up.</li>
+<li>The CAP theorem says a system can have only two of consistency, availability, and partition tolerance.</li>
+<li>A saga is a sequence of local transactions, linked by asynchronous messages.</li>
+<li>Each saga step commits right away, so a saga cannot roll back by itself.</li>
+<li>A compensating transaction undoes an earlier step. Undo steps run in reverse order.</li>
+<li>A saga is ACD, not ACID. It lacks isolation, which section 4.3 covers.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="distributed-transactions">Distributed transactions</a> · <a data-ref="two-phase-commit">Two-phase commit (2PC)</a> · <a data-ref="acid">ACID transactions</a> · <a data-ref="cap-theorem">CAP theorem</a> · <a data-ref="eventual-consistency">Eventual consistency</a> · <a data-ref="saga">Saga pattern</a> · <a data-ref="compensating-transaction">Compensating transaction</a> · <a data-ref="choreography">Choreography-based saga</a> · <a data-ref="orchestration">Orchestration-based saga</a></p></div>

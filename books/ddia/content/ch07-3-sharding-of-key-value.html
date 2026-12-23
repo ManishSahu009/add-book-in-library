@@ -1,0 +1,882 @@
+<h1>Sharding of Key-Value Data</h1>
+<p class="lead">When you shard a large key-value dataset, you must decide which records go on which node. This section explains the two main answers, key-range sharding and hash sharding. It also covers hot spots and rebalancing.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do you spread data and load evenly across nodes?</li>
+<li>What is a hot spot, and why does skew hurt?</li>
+<li>How does key-range sharding work, and where does it fail?</li>
+<li>Why does hash mod N move so many keys, and what fixes it?</li>
+<li>What is consistent hashing, and how is it used?</li>
+<li>Should shard rebalancing be automatic or manual?</li>
+</ul></div>
+
+<h2 id="goals-and-skew">Goals, skew and the partition key</h2>
+<div class="tldr"><p>Sharding aims to give every node a fair share of data and load. Skew breaks that aim, and the partition key decides where each record goes.</p></div>
+
+<figure class="diagram arch" id="dg-arch-partition-nodes">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Architecture: a client sends a write with a partition key to a partition algorithm. The algorithm maps the key to a shard on one of four nodes. Node 3 is hot and takes most of the load.">
+  <rect class="zone" x="16" y="170" width="688" height="196" rx="12"/>
+  <text class="t-sm t-mute t-b" x="30" y="188">NODES</text>
+  <rect class="b1" x="30" y="40" width="180" height="64" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="42" y="52" width="40" height="40"/>
+  <text class="t-b" x="92" y="70">Client</text><text class="t-sm t-mute" x="92" y="89">sends a write</text>
+  <rect class="b4" x="330" y="40" width="260" height="64" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="342" y="52" width="40" height="40"/>
+  <text class="t-b" x="392" y="70">Partition algorithm</text><text class="t-sm t-mute" x="392" y="89">partition key → shard</text>
+  <path class="ln1 arr1" d="M212 72 H328"/><text class="mid t-sm" x="270" y="64">partition key</text>
+  <path class="ln" d="M460 104 V140 M105 140 H615"/>
+  <path class="ln arr" d="M105 140 V188"/>
+  <path class="ln arr" d="M275 140 V188"/>
+  <path class="ln3 arr3 thick" d="M445 140 V188"/>
+  <path class="ln arr" d="M615 140 V188"/>
+  <rect class="b2" x="30" y="190" width="150" height="166" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="85" y="198" width="40" height="40"/>
+  <text class="mid t-b" x="105" y="262">Node 1</text><text class="mid t-sm t-mute" x="105" y="279">holds shards</text>
+  <rect class="b7" x="45" y="290" width="120" height="24" rx="6"/><text class="mid t-sm" x="105" y="306">shard 1</text>
+  <rect class="b7" x="45" y="322" width="120" height="24" rx="6"/><text class="mid t-sm" x="105" y="338">shard 2</text>
+  <rect class="b2" x="200" y="190" width="150" height="166" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="255" y="198" width="40" height="40"/>
+  <text class="mid t-b" x="275" y="262">Node 2</text><text class="mid t-sm t-mute" x="275" y="279">holds shards</text>
+  <rect class="b7" x="215" y="290" width="120" height="24" rx="6"/><text class="mid t-sm" x="275" y="306">shard 3</text>
+  <rect class="b7" x="215" y="322" width="120" height="24" rx="6"/><text class="mid t-sm" x="275" y="338">shard 4</text>
+  <rect class="b3" x="370" y="190" width="150" height="166" rx="12"/>
+  <use href="#ic-server" class="ic i3" x="425" y="198" width="40" height="40"/>
+  <text class="mid t-b" x="445" y="262">Node 3</text><text class="mid t-sm t-b t-c3" x="445" y="279">takes most load</text>
+  <rect class="b7" x="385" y="290" width="120" height="24" rx="6"/><text class="mid t-sm" x="445" y="306">shard 5</text>
+  <rect class="b7" x="385" y="322" width="120" height="24" rx="6"/><text class="mid t-sm" x="445" y="338">shard 6</text>
+  <rect class="b2" x="540" y="190" width="150" height="166" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="595" y="198" width="40" height="40"/>
+  <text class="mid t-b" x="615" y="262">Node 4</text><text class="mid t-sm t-mute" x="615" y="279">holds shards</text>
+  <rect class="b7" x="555" y="290" width="120" height="24" rx="6"/><text class="mid t-sm" x="615" y="306">shard 7</text>
+  <rect class="b7" x="555" y="322" width="120" height="24" rx="6"/><text class="mid t-sm" x="615" y="338">shard 8</text>
+  <circle class="step" cx="270" cy="94" r="11"/><text class="step-t" x="270" y="98">1</text>
+  <circle class="step" cx="478" cy="124" r="11"/><text class="step-t" x="478" y="128">2</text>
+  <circle class="step" cx="462" cy="166" r="11"/><text class="step-t" x="462" y="170">3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Keys decide the shard, and shards sit on nodes.</b> (1) The client sends a write with a partition key. (2) The algorithm maps the key to one shard. (3) That shard lives on one node. Node 3 is hot, so it carries most of the load. The shard numbers are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Partition algorithm</span><span><i class="l2"></i>Node</span><span><i class="l3"></i>Hot node</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we shard data?</h3>
+<p>The goal is to spread the data and the query load evenly across nodes. If every node takes a fair share, 10 nodes should handle 10 times as much data as one node. They should also handle 10 times the read and write throughput, which is the number of operations per second, ignoring replication.</p>
+<p>When you add or remove a node, you also want to rebalance the load. Rebalancing means spreading the load evenly across the new number of nodes.</p>
+
+<h3 class="q" data-step="what">What is a partition key?</h3>
+<div class="block what"><div class="block-label">What it is</div><p>The <strong>partition key</strong> is the field whose value decides the shard of a record. Records with the same partition key always go to the same shard.</p></div>
+<p>In a key-value store, the partition key is usually the key, or the first part of the key. In a relational model, it can be any column of a table. It does not have to be the primary key.</p>
+
+<h3 class="q" data-step="how">How does the algorithm pick a shard?</h3>
+<p>To split a dataset into shards, you need an algorithm. The algorithm takes the record’s partition key as input. It returns the shard that holds that record.</p>
+<p>The algorithm must also be easy to rebalance. Rebalancing is how hot spots get relieved.</p>
+
+<h3 class="q" data-step="example">What does a partition key look like in a shop?</h3>
+<div class="example illustrative" data-title="Orders by customer ID">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>ShopNow orders by customer</div>
+<div class="example-body">
+<p>ShopNow can use the customer ID as the partition key of its orders. All orders from customer 4711 then sit in the same shard.</p>
+<p>A support agent who opens the orders of customer 4711 then reads one shard, not every shard.</p>
+</div></div>
+
+<h3 class="q" id="c-hot-spot" data-step="problem" data-label="Hot spot" data-def="A hot spot is a shard, node or key that carries disproportionately high load because of skew in the data or in the request rate.">What problem does skew cause, and what is a hot spot?</h3>
+<p>Skew means the sharding is unfair. Some shards get more data or more queries than others. Skew makes sharding much less effective.</p>
+<p>In an extreme case, all the load could end up on one shard. Nine out of ten nodes sit idle, and the one busy node becomes the bottleneck, the part that limits the whole system.</p>
+<p>A shard with disproportionately high load is a <strong>hot shard</strong>, or <strong>hot spot</strong>. If one key has very high load, such as a celebrity in a social network, it is a <strong>hot key</strong>.</p>
+
+<figure class="diagram" id="dg-skew-bars">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Two bar charts of load across four nodes. Left: even load, 25 percent on each node. Right: skewed load, where Node 3 takes 72 percent and the other nodes take 8 to 10 percent each">
+  <rect class="b0" x="20" y="20" width="330" height="330" rx="12"/>
+  <rect class="b0" x="370" y="20" width="330" height="330" rx="12"/>
+  <text class="mid t-lg t-b" x="185" y="50">Even load</text>
+  <text class="mid t-sm t-mute" x="185" y="72">each node serves 25% of requests</text>
+  <text class="mid t-lg t-b" x="535" y="50">Skewed load</text>
+  <text class="mid t-sm t-mute" x="535" y="72">one hot key sends 72% to Node 3</text>
+  <path class="ln" d="M40 260 H330 M390 260 H680"/>
+  <rect class="b2" x="56" y="210" width="56" height="50" rx="4"/>
+  <rect class="b2" x="128" y="210" width="56" height="50" rx="4"/>
+  <rect class="b2" x="200" y="210" width="56" height="50" rx="4"/>
+  <rect class="b2" x="272" y="210" width="56" height="50" rx="4"/>
+  <text class="mid" x="84" y="202">25%</text>
+  <text class="mid" x="156" y="202">25%</text>
+  <text class="mid" x="228" y="202">25%</text>
+  <text class="mid" x="300" y="202">25%</text>
+  <text class="mid" x="84" y="284">Node 1</text>
+  <text class="mid" x="156" y="284">Node 2</text>
+  <text class="mid" x="228" y="284">Node 3</text>
+  <text class="mid" x="300" y="284">Node 4</text>
+  <use href="#ic-server" class="ic i2" x="69" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i2" x="141" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i2" x="213" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i2" x="285" y="296" width="30" height="30"/>
+  <rect class="b2" x="406" y="244" width="56" height="16" rx="4"/>
+  <rect class="b2" x="478" y="240" width="56" height="20" rx="4"/>
+  <rect class="b5" x="550" y="116" width="56" height="144" rx="4"/>
+  <rect class="b2" x="622" y="240" width="56" height="20" rx="4"/>
+  <text class="mid" x="434" y="236">8%</text>
+  <text class="mid" x="506" y="232">10%</text>
+  <text class="mid t-b t-c5" x="578" y="108">72%</text>
+  <text class="mid" x="650" y="232">10%</text>
+  <text class="mid" x="434" y="284">Node 1</text>
+  <text class="mid" x="506" y="284">Node 2</text>
+  <text class="mid" x="578" y="284">Node 3</text>
+  <text class="mid" x="650" y="284">Node 4</text>
+  <use href="#ic-server" class="ic i2" x="419" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i2" x="491" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i5" x="563" y="296" width="30" height="30"/>
+  <use href="#ic-server" class="ic i2" x="635" y="296" width="30" height="30"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative numbers</span><b>Even versus skewed load.</b> Both panels have four nodes. Only the spread of load differs. The percentages are illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l2"></i>Normal share of load</span><span><i class="l5"></i>Hot node (bottleneck)</span></div>
+</figure>
+
+<h3 class="q" id="c-rebalancing" data-step="solution" data-label="Rebalancing" data-def="Rebalancing moves shards or data between nodes when nodes are added or removed, or when load becomes uneven, so that the work is fairly distributed again.">How do you keep the load fair when nodes change?</h3>
+<p>Rebalancing is the process of moving data and shards between nodes. You need it when a node joins or leaves the cluster.</p>
+<p>It also relieves hot spots. Databases split shards that grow too large or too busy, and they move the parts to other nodes.</p>
+<p>For example, a cluster has four nodes, and a fifth node joins. Rebalancing moves some shards from the four old nodes to the new one. Each node then carries a fair share again.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharding?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Data and load spread across many nodes, so the system can grow past one machine.</li>
+<li>Each node holds only a fraction of the data.</li>
+<li>Adding nodes adds capacity, as long as the load is spread fairly.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Skew leaves some nodes busy and others idle.</li>
+<li>A hot key can overload one shard, even when the other shards are free.</li>
+<li>Rebalancing moves data between nodes, which costs time and network traffic.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharding?</h3>
+<p>Sharding is not always needed. Choose it when one machine cannot hold the data or handle the load.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sharding by partition key</td><td>Each shard holds part of the data, on different nodes.</td><td>The data or the load is too big for one machine.</td></tr>
+<tr><td>One bigger machine</td><td>Keep one database and add more CPU, memory and disk.</td><td>The data still fits on one machine, and the load can grow.</td></tr>
+<tr><td>Replication only</td><td>Copy the whole dataset to several nodes. Chapter 6 covers replication.</td><td>Reads are the problem, and each node can hold all the data.</td></tr>
+</tbody></table>
+
+<h2 id="sharding-by-key-range">Sharding by Key Range</h2>
+<div class="tldr"><p>Key-range sharding gives each shard a block of neighbouring keys, like the volumes of an encyclopedia. Keys stay in order, but writes to nearby keys can overload one shard.</p></div>
+
+<h3 class="q" id="c-key-range-sharding" data-step="what" data-def="Key-range sharding assigns each shard a contiguous range of partition keys, which keeps keys sorted and makes range queries efficient but risks hot spots when nearby keys are written together.">What is key-range sharding?</h3>
+<p>Key-range sharding gives each shard a contiguous range of partition keys. A range has a minimum and a maximum. Contiguous means the keys in the range sit next to each other in sort order.</p>
+<div class="analogy"><p>Think of a paper encyclopedia. Each volume covers a range of titles. To find an entry, you find the volume that covers its title and take that book off the shelf.</p></div>
+<p>In the book’s example, the partition key is the entry’s title. Each volume is one shard. Figure 7-2 shows the twelve volumes.</p>
+
+<figure class="book-fig" id="fig-7-2" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-2.png" alt="Twelve encyclopedia volumes standing side by side, numbered 1 to 12. Each spine shows a title range, such as A-ak to Bayes on volume 1 and Trudeau to Zywiec on volume 12." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-2</span><b>A print encyclopedia is sharded by key range.</b> Each volume holds one contiguous range of titles. Volume 1 covers A to Bayes, and volume 12 covers Trudeau to Zywiec.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the numbers at the bottom of the volumes. They run from 1 to 12, from left to right.</li>
+<li>Read the labels on each spine. Each label shows the first and last title in that volume.</li>
+<li>Notice that the ranges are not equal in size. Volume 1 covers A and B, while volume 12 covers T to Z.</li>
+<li>Each volume is one shard. The title is the partition key.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why keep neighbouring keys together?</h3>
+<p>Many queries read a run of neighbouring keys, such as all readings from one month. Key-range sharding keeps those keys together in one place.</p>
+<p>The query then reads only the shards that cover that range, not every shard.</p>
+
+<h3 class="q" data-step="how">How are the key ranges chosen?</h3>
+<p>The ranges are not evenly spaced, because real data is not spread evenly. In the encyclopedia, volume 1 holds words starting with A and B. Volume 12 holds words starting with T, U, V, W, X, Y and Z.</p>
+<p>One volume per two letters would make some volumes much bigger than others. So the shard boundaries must adapt to the data.</p>
+
+<h3 class="q">Who chooses the boundaries?</h3>
+<p>An administrator can choose the boundaries by hand. Or the database can choose them automatically.</p>
+<p>Vitess, a sharding layer for MySQL, uses manual key-range sharding. Bigtable, and its open-source equivalent HBase, choose boundaries automatically.</p>
+<p>The range-based option in MongoDB also chooses automatically. So do CockroachDB, RethinkDB and FoundationDB.</p>
+<p>YugabyteDB offers both manual and automatic tablet splitting. In YugabyteDB, a shard is called a tablet.</p>
+
+<h3 class="q" data-step="how">How are keys stored inside a shard?</h3>
+<p>Within each shard, keys are stored in sorted order. The storage uses a <a data-ref="b-tree">B-tree</a> or <a data-ref="sstable">SSTables</a>, as discussed in Chapter 4.</p>
+<p>A B-tree keeps sorted keys in a tree of disk pages. An SSTable is a sorted file of key-value pairs.</p>
+<p>Keys sorted this way make range scans easy. A range scan reads all the keys between two values, in order.</p>
+<p>You can also use a concatenated index, a key made of several joined parts, to fetch related records in one query. See <a href="ch04-3-multidimensional-and-full-text.html">Multidimensional and Full-Text Indexes</a>.</p>
+
+<h3 class="q" data-step="example">What does a range scan look like for sensor data?</h3>
+<div class="example book" data-title="Sensor readings keyed by timestamp">
+<div class="example-head"><span class="src-badge book">From the book</span>A sensor database</div>
+<div class="example-body">
+<p>Consider an application that stores data from a network of sensors. The key is the timestamp of each measurement. Range scans are very useful here, because they fetch all readings from a particular month.</p>
+<div class="io"><div><b>Input</b>“All readings from March.”</div><div><b>Expected output</b>One range scan over the shard that covers March, returning the consecutive records in time order.</div></div>
+</div></div>
+
+<h3 class="q" data-step="problem">Why can key ranges create a hot shard?</h3>
+<p>Key ranges can create a hot shard when many writes go to nearby keys. Take a timestamp as the key. Each shard then holds a range of time, for example one month.</p>
+<p>Sensors write each measurement as it happens. So every write goes to the shard for the current month. That shard is overloaded, while the other shards sit idle.</p>
+
+<h3 class="q" data-step="solution">How do you avoid a hot shard for timestamps?</h3>
+<p>Use something other than the timestamp as the first part of the key. For example, prefix each timestamp with the sensor ID. The key then sorts by sensor first, and then by time.</p>
+<p>If many sensors are active at the same time, the writes spread across the shards.</p>
+<p>The cost is that reading several sensors over a time range needs a separate range query for each sensor.</p>
+
+<figure class="diagram" id="dg-sensor-keys">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Top row: timestamp-first keys put all writes on the current month's shard, June, while earlier months sit idle. Bottom row: sensor-first keys spread writes over four shards">
+  <use href="#ic-clock" class="ic i5" x="20" y="10" width="28" height="28"/>
+  <text class="t-lg t-b" x="56" y="30">Key = timestamp first</text>
+  <text class="t-sm t-mute" x="56" y="50">Hot spot: all new writes hit the current month</text>
+  <rect class="b0" x="20" y="66" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i7" x="28" y="72" width="22" height="22"/>
+  <text class="mid" x="95" y="92">Mar</text>
+  <text class="mid t-sm t-mute" x="95" y="112">idle</text>
+  <rect class="b0" x="190" y="66" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i7" x="198" y="72" width="22" height="22"/>
+  <text class="mid" x="265" y="92">Apr</text>
+  <text class="mid t-sm t-mute" x="265" y="112">idle</text>
+  <rect class="b0" x="360" y="66" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i7" x="368" y="72" width="22" height="22"/>
+  <text class="mid" x="435" y="92">May</text>
+  <text class="mid t-sm t-mute" x="435" y="112">idle</text>
+  <rect class="b5" x="530" y="66" width="170" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i5" x="538" y="72" width="22" height="22"/>
+  <text class="mid t-b" x="615" y="92">Jun (now)</text>
+  <text class="mid t-sm t-c5" x="615" y="112">all new writes</text>
+  <use href="#ic-key" class="ic i2" x="20" y="156" width="28" height="28"/>
+  <text class="t-lg t-b" x="56" y="176">Key = sensor ID first, then timestamp</text>
+  <text class="t-sm t-mute" x="56" y="196">Writes spread over four shards</text>
+  <rect class="b2" x="20" y="212" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="28" y="218" width="22" height="22"/>
+  <text class="mid" x="95" y="238">Shard 1</text>
+  <text class="mid t-sm t-mute" x="95" y="258">sensors 1 to 25</text>
+  <rect class="b2" x="190" y="212" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="198" y="218" width="22" height="22"/>
+  <text class="mid" x="265" y="238">Shard 2</text>
+  <text class="mid t-sm t-mute" x="265" y="258">sensors 26 to 50</text>
+  <rect class="b2" x="360" y="212" width="150" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="368" y="218" width="22" height="22"/>
+  <text class="mid" x="435" y="238">Shard 3</text>
+  <text class="mid t-sm t-mute" x="435" y="258">sensors 51 to 75</text>
+  <rect class="b2" x="530" y="212" width="170" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="538" y="218" width="22" height="22"/>
+  <text class="mid" x="615" y="238">Shard 4</text>
+  <text class="mid t-sm t-mute" x="615" y="258">sensors 76 to 100</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Choosing the first part of the key.</b> Timestamp-first keys create a moving hot shard. Sensor-first keys spread the write load, but a time-range query over several sensors needs one range query per sensor.</figcaption>
+<div class="legend"><span><i class="l5"></i>Hot shard</span><span><i class="l2"></i>Balanced shard</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Sensor keys worked through">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>Key design for 100 sensors</div>
+<div class="example-body">
+<p>Suppose 100 sensors each send one reading every second. With timestamp-first keys, all 100 writes per second go to the shard for the current month. With sensor-first keys, each sensor’s writes go to the shard that owns its ID range.</p>
+<p>The 100 sensors then spread across four shards, about 25 writes per second for each shard.</p>
+<div class="io"><div><b>Input</b>“Give me the readings of sensors 7 and 42 for the first hour of 1 March.”</div><div><b>Expected output</b>Two separate range queries, one for sensor 7 and one for sensor 42. Each query reads a contiguous span of that sensor’s keys and is fast, but there are two of them.</div></div>
+</div></div>
+
+<h3 class="q" data-step="how">How is key-range data rebalanced?</h3>
+<h4 class="q">What is pre-splitting?</h4>
+<p>When you first set up a database, there are no key ranges to split. Some databases, such as HBase and MongoDB, let you configure an initial set of shards on an empty database. This is called <dfn>pre-splitting</dfn>.</p>
+<p>Pre-splitting needs an idea of how the keys will be distributed. You need that idea to choose sensible boundaries.</p>
+<p>For example, a team expects keys that start with A to Z. It can create 26 empty shards before any data arrives, one for each letter (an illustrative setup).</p>
+
+<h4 class="q">How does a shard split?</h4>
+<p>As data volume and write throughput grow, a shard splits into two or more smaller shards. Each new shard holds a contiguous subrange, meaning keys that sit next to each other in sort order. The smaller shards can then be spread across several nodes.</p>
+<p>If large amounts of data are deleted, adjacent small shards can be <strong>merged</strong> into one bigger shard. This is similar to what happens at the top level of a B-tree.</p>
+<p>For example, shards covering A to C and D to F can merge into one shard covering A to F.</p>
+
+<figure class="diagram" id="dg-range-split">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Before and after a key-range split. Before: Node 1 holds shard 4 with keys A to M. After: the database splits shard 4 at key G. Shard 4a, keys A to F, stays on Node 1. Shard 4b, keys G to M, moves to Node 2.">
+  <text class="t-lg t-b" x="30" y="34">Before: one shard, too big or too hot</text>
+  <rect class="b2" x="30" y="50" width="300" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="46" y="62" width="36" height="36"/>
+  <text class="t-b" x="94" y="80">Node 1</text><text class="t-sm t-mute" x="94" y="98">holds shard 4</text>
+  <rect class="b0" x="50" y="110" width="260" height="28" rx="6"/><text class="mid t-sm" x="180" y="129">shard 4: keys A to M</text>
+  <circle class="step" cx="14" cy="100" r="11"/><text class="step-t" x="14" y="104">1</text>
+  <rect class="b4" x="200" y="164" width="320" height="34" rx="8"/><text class="mid t-sm" x="360" y="186">Split at key G (illustrative)</text>
+  <circle class="step" cx="180" cy="181" r="11"/><text class="step-t" x="180" y="185">2</text>
+  <text class="t-lg t-b" x="30" y="226">After: shard 4 is split, and one half moves</text>
+  <rect class="b2" x="30" y="240" width="300" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="46" y="252" width="36" height="36"/>
+  <text class="t-b" x="94" y="270">Node 1</text><text class="t-sm t-mute" x="94" y="288">keeps shard 4a</text>
+  <rect class="b0" x="50" y="300" width="260" height="28" rx="6"/><text class="mid t-sm" x="180" y="319">shard 4a: keys A to F</text>
+  <path class="ln3 arr3 thick" d="M332 300 H388"/><text class="mid t-sm" x="360" y="292">move</text>
+  <circle class="step" cx="360" cy="320" r="11"/><text class="step-t" x="360" y="324">3</text>
+  <rect class="b2" x="390" y="240" width="300" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="406" y="252" width="36" height="36"/>
+  <text class="t-b" x="454" y="270">Node 2</text><text class="t-sm t-mute" x="454" y="288">receives shard 4b</text>
+  <rect class="b3" x="410" y="300" width="260" height="28" rx="6"/><text class="mid t-sm" x="540" y="319">shard 4b: keys G to M</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative split point</span><b>Splitting a key-range shard.</b> The database splits shard 4 at key G, which is an illustrative split point. Shard 4a (A to F) stays on Node 1. Shard 4b (G to M) moves to Node 2. Merging is the reverse.</figcaption>
+<div class="legend"><span><i class="l4"></i>Database splits</span><span><i class="l2"></i>Stays on Node 1</span><span><i class="l3"></i>Moves to Node 2</span></div>
+</figure>
+
+<h4 class="q">When does an automatic split happen?</h4>
+<p>Databases that manage boundaries automatically split a shard when it reaches a set size. On HBase, the default size is 10 GB.</p>
+<p>For example, if a shard grows to 10 GB, it is split into two smaller shards. Each new shard holds a smaller range of keys.</p>
+<p>Some systems split a shard when its write throughput stays above a threshold. So a hot shard can be split even if it holds little data, to spread its writes.</p>
+
+<h4 class="q">How many shards does the system end up with?</h4>
+<p>The number of shards adapts to the data volume. A small amount of data needs only a few shards, which keeps overhead low.</p>
+<p>A huge amount of data is handled by limiting each shard to a configurable maximum size. When a shard reaches that maximum, it is split.</p>
+
+<h4 class="q">Why is splitting expensive?</h4>
+<p>Splitting rewrites all of the shard’s data into new files. This is similar to a <a data-ref="compaction">compaction</a> in a log-structured storage engine. Compaction merges sorted files and removes old values.</p>
+<p>For example, splitting a 10 GB shard means writing about 10 GB of new files.</p>
+<p>A shard that needs splitting is often under high load already. The cost of splitting can add to that load and overload the shard.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of key-range sharding?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Keys stay sorted, so range scans and related-record queries are efficient.</li>
+<li>Shard boundaries adapt to the data, and the number of shards grows with the volume.</li>
+<li>Automatic splitting can respond to hot shards even when they are small.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Writes to nearby keys, such as timestamps, concentrate on one shard.</li>
+<li>Splitting rewrites data, and it is most expensive when the shard is already busy.</li>
+<li>Sensor-style key fixes need one range query per sensor when reading across sensors.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to key-range sharding?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Key-range sharding</td><td>Each shard holds a block of neighbouring keys, in sorted order.</td><td>Range scans over the key matter, such as time windows.</td></tr>
+<tr><td>Hash sharding</td><td>Hashes each key first, so keys spread evenly. Key order is lost.</td><td>You mostly look up single keys, not ranges.</td></tr>
+<tr><td>Hash-range sharding</td><td>Each shard holds a range of hash values. Range scans over the key are slow.</td><td>You need shards that split as data grows, and rarely scan ranges.</td></tr>
+<tr><td>Manual or automatic boundaries</td><td>An administrator sets the boundaries, or the database sets them.</td><td>Manual when you know the key spread. Automatic when the data changes a lot.</td></tr>
+</tbody></table>
+
+<div class="block when"><div class="block-label">When to use key-range sharding</div>
+<p>Use it when range queries over the key matter, such as time-series data read by time window, or ordered lookups in a directory. Design the key so that concurrent writes are not all next to each other in key order.</p></div>
+
+<h2 id="sharding-by-hash-of-key">Sharding by Hash of Key</h2>
+<div class="tldr"><p>Hash sharding first hashes each partition key, then picks a shard from the hash. The hash spreads keys evenly, but it loses their order.</p></div>
+
+<h3 class="q" id="c-hash-sharding" data-step="what" data-label="Hash sharding" data-def="Hash sharding applies a hash function to each partition key before assigning it to a shard, which spreads keys uniformly across the shards but loses their natural order.">What is hash sharding?</h3>
+<p>A good hash function makes skewed data uniformly distributed. Say you have a 32-bit hash function that takes a string. Each new string gives a seemingly random number from 0 to 2<sup>32</sup> − 1.</p>
+<p>Even very similar input strings get hashes spread evenly across that range. The same input always gives the same output. That is what lets the system find a key again.</p>
+<p>For example, “user-1001” and “user-1002” differ by only one digit. Their hashes can still be far apart.</p>
+
+<h4 class="q">Does the hash need to be strong?</h4>
+<p>No. For sharding, the hash function does not need to be cryptographically strong. That means it does not need protection against attackers.</p>
+<p>MongoDB uses MD5, while Cassandra and ScyllaDB use Murmur3.</p>
+
+<h4 class="q">Can I use the language’s built-in hash?</h4>
+<p>Usually not. Many languages have simple hash functions for their hash tables. In Java, <code>Object.hashCode()</code>, and in Ruby, <code>Object#hash</code>, the same key can get a different hash in different processes.</p>
+<p>A key would then map to a different shard depending on which process computed it. That makes these functions unsuitable for sharding.</p>
+
+<h3 class="q" data-step="why">Why hash the key first?</h3>
+<p>Key-range sharding keeps records with nearby keys together, which suits timestamps. If you do not care whether keys are near each other, hash the key first. Tenant IDs in a multitenant application are a common example.</p>
+
+<h3 class="q" data-step="how">How do you turn a hash into a shard?</h3>
+<h4 class="q">What is hash modulo the number of nodes?</h4>
+<p>The first idea is to take the hash modulo the number of nodes. The modulo operator, <code>%</code>, gives the remainder after a division. Most programming languages have it.</p>
+<p>For example, <code>hash(key) % 10</code> returns a number from 0 to 9. With 10 nodes numbered 0 to 9, each key maps to one node.</p>
+
+<h3 class="q" data-step="problem">What goes wrong when the number of nodes changes?</h3>
+<p>If the number of nodes N changes, most keys must move from one node to another. Figure 7-3 shows three nodes growing to four.</p>
+<p>Before rebalancing, node 0 held the keys with hashes 0, 3, 6, 9 and so on. After the fourth node was added, key 3 moved to node 3. Key 6 moved to node 2, and key 9 moved to node 1.</p>
+
+<figure class="book-fig" id="fig-7-3"><div class="fig-frame"><img src="assets/figures/fig-7-3.png" alt="Top: three nodes, Node 0 to Node 2, each labelled with hash(key) % 3 and holding a set of keys from 0 to 23. Bottom: four nodes, Node 0 to Node 3, each labelled with hash(key) % 4, holding the same keys in new places." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-3</span><b>Keys move when the node count changes from 3 to 4.</b> The top panel shows the layout before, and the bottom panel shows it after. Key 3 moves from Node 0 to Node 3.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the top panel first. It shows three nodes, each labelled with hash(key) % 3.</li>
+<li>Each node box lists its keys. Node 0 holds 0, 3, 6, 9 and so on.</li>
+<li>Now read the bottom panel. It shows four nodes, each labelled with hash(key) % 4.</li>
+<li>Compare key 3. It sat in Node 0 before and sits in Node 3 after.</li>
+<li>Only keys 0, 1, 2, 12, 13 and 14 keep their node.</li>
+</ol></div></figure>
+
+<p>Mod N is easy to compute. But it causes a lot of unnecessary movement of records between nodes. We need an approach that moves as little data as possible.</p>
+
+<figure class="diagram" id="dg-mod-grid">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Keys 0 to 23 in two rows. Six keys, 0, 1, 2, 12, 13 and 14, keep their node. The other 18 keys move. Summary: 6 keys stay, 18 of 24 keys move.">
+  <text class="t-lg t-b" x="28" y="30">Which keys keep their node?</text>
+  <text class="t-sm t-mute" x="28" y="50">3 nodes, then 4 nodes</text>
+  <rect class="b2" x="28" y="66" width="48" height="56" rx="8"/><text class="mid t-b" x="52" y="92">0</text><text class="mid t-sm" x="52" y="112">stays</text>
+  <rect class="b2" x="84" y="66" width="48" height="56" rx="8"/><text class="mid t-b" x="108" y="92">1</text><text class="mid t-sm" x="108" y="112">stays</text>
+  <rect class="b2" x="140" y="66" width="48" height="56" rx="8"/><text class="mid t-b" x="164" y="92">2</text><text class="mid t-sm" x="164" y="112">stays</text>
+  <rect class="b3" x="196" y="66" width="48" height="56" rx="8"/><text class="mid" x="220" y="92">3</text><text class="mid t-sm" x="220" y="112">moves</text>
+  <rect class="b3" x="252" y="66" width="48" height="56" rx="8"/><text class="mid" x="276" y="92">4</text><text class="mid t-sm" x="276" y="112">moves</text>
+  <rect class="b3" x="308" y="66" width="48" height="56" rx="8"/><text class="mid" x="332" y="92">5</text><text class="mid t-sm" x="332" y="112">moves</text>
+  <rect class="b3" x="364" y="66" width="48" height="56" rx="8"/><text class="mid" x="388" y="92">6</text><text class="mid t-sm" x="388" y="112">moves</text>
+  <rect class="b3" x="420" y="66" width="48" height="56" rx="8"/><text class="mid" x="444" y="92">7</text><text class="mid t-sm" x="444" y="112">moves</text>
+  <rect class="b3" x="476" y="66" width="48" height="56" rx="8"/><text class="mid" x="500" y="92">8</text><text class="mid t-sm" x="500" y="112">moves</text>
+  <rect class="b3" x="532" y="66" width="48" height="56" rx="8"/><text class="mid" x="556" y="92">9</text><text class="mid t-sm" x="556" y="112">moves</text>
+  <rect class="b3" x="588" y="66" width="48" height="56" rx="8"/><text class="mid" x="612" y="92">10</text><text class="mid t-sm" x="612" y="112">moves</text>
+  <rect class="b3" x="644" y="66" width="48" height="56" rx="8"/><text class="mid" x="668" y="92">11</text><text class="mid t-sm" x="668" y="112">moves</text>
+  <rect class="b2" x="28" y="136" width="48" height="56" rx="8"/><text class="mid t-b" x="52" y="162">12</text><text class="mid t-sm" x="52" y="182">stays</text>
+  <rect class="b2" x="84" y="136" width="48" height="56" rx="8"/><text class="mid t-b" x="108" y="162">13</text><text class="mid t-sm" x="108" y="182">stays</text>
+  <rect class="b2" x="140" y="136" width="48" height="56" rx="8"/><text class="mid t-b" x="164" y="162">14</text><text class="mid t-sm" x="164" y="182">stays</text>
+  <rect class="b3" x="196" y="136" width="48" height="56" rx="8"/><text class="mid" x="220" y="162">15</text><text class="mid t-sm" x="220" y="182">moves</text>
+  <rect class="b3" x="252" y="136" width="48" height="56" rx="8"/><text class="mid" x="276" y="162">16</text><text class="mid t-sm" x="276" y="182">moves</text>
+  <rect class="b3" x="308" y="136" width="48" height="56" rx="8"/><text class="mid" x="332" y="162">17</text><text class="mid t-sm" x="332" y="182">moves</text>
+  <rect class="b3" x="364" y="136" width="48" height="56" rx="8"/><text class="mid" x="388" y="162">18</text><text class="mid t-sm" x="388" y="182">moves</text>
+  <rect class="b3" x="420" y="136" width="48" height="56" rx="8"/><text class="mid" x="444" y="162">19</text><text class="mid t-sm" x="444" y="182">moves</text>
+  <rect class="b3" x="476" y="136" width="48" height="56" rx="8"/><text class="mid" x="500" y="162">20</text><text class="mid t-sm" x="500" y="182">moves</text>
+  <rect class="b3" x="532" y="136" width="48" height="56" rx="8"/><text class="mid" x="556" y="162">21</text><text class="mid t-sm" x="556" y="182">moves</text>
+  <rect class="b3" x="588" y="136" width="48" height="56" rx="8"/><text class="mid" x="612" y="162">22</text><text class="mid t-sm" x="612" y="182">moves</text>
+  <rect class="b3" x="644" y="136" width="48" height="56" rx="8"/><text class="mid" x="668" y="162">23</text><text class="mid t-sm" x="668" y="182">moves</text>
+  <rect class="b2" x="28" y="214" width="324" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="44" y="222" width="40" height="40"/>
+  <text class="t-b" x="96" y="248">6 keys stay on their node</text>
+  <rect class="b3" x="368" y="214" width="324" height="56" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="384" y="222" width="40" height="40"/>
+  <text class="t-b" x="436" y="248">18 of 24 keys (75%) move</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same keys, two layouts.</b> Green keys keep their node when the count changes from 3 to 4. Orange keys move. Only 6 of 24 keys stay, so 18 keys (75 percent) move.</figcaption>
+<div class="legend"><span><i class="l2"></i>Stays on its node</span><span><i class="l3"></i>Moves to another node</span></div>
+</figure>
+
+<h3 class="q" data-step="example">How many keys move in this example?</h3>
+<div class="example illustrative" data-title="Counting the moves">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>Mod 3 to mod 4, then mod 10 to mod 11</div>
+<div class="example-body">
+<p>Using the 24 keys from the book figure, only six keep their node: 0, 1, 2, 12, 13 and 14. Eighteen of 24, which is 75 percent, must move when the cluster grows from three nodes to four.</p>
+<p>For larger clusters the picture is worse. Growing from 10 to 11 nodes leaves only about one key in 11 on its original node. So roughly 91 percent of keys move.</p>
+<div class="io"><div><b>Input</b>A cluster of 10 nodes using hash(key) % 10 gets an eleventh node.</div><div><b>Expected output</b>About 10 of every 11 keys change node, so almost the whole dataset is copied across the network for a one-node change.</div></div>
+</div></div>
+
+<h3 class="q" data-step="solution">How can you move fewer keys?</h3>
+<h4 class="q">What is a fixed number of shards?</h4>
+<p>One simple and widely used solution is to create many more shards than nodes. Several shards are then assigned to each node.</p>
+<p>For example, a database on a cluster of 10 nodes may be split into 1,000 shards from the start. That gives 100 shards per node. A key is stored in shard number <code>hash(key) % 1,000</code>, and the system separately records which shard is on which node.</p>
+
+<h4 class="q">How are shards moved when a node joins?</h4>
+<p>If a node is added, the system reassigns some shards from the existing nodes to the new node. This continues until the shards are fairly distributed again. If a node is removed, the same happens in reverse.</p>
+<p>Only entire shards move between nodes. That is cheaper than splitting shards. Figure 7-4 shows this with several shards per node.</p>
+
+<figure class="book-fig" id="fig-7-4"><div class="fig-frame"><img src="assets/figures/fig-7-4.png" alt="Top: four nodes, Node 0 to Node 3, each holding five shards labelled s0 to s19. Bottom: five nodes after Node 4 is added. Shards s4, s9, s14 and s19 move to the new Node 4, and all other shards stay where they were." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-4</span><b>Adding a node to a fixed-shard cluster.</b> There are always 20 shards, and the key-to-shard mapping does not change. Only four shards move, and all of them go to the new node.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the top row. It shows four nodes, and each holds five shard boxes.</li>
+<li>Check the labels s0 to s19. Each shard appears exactly once.</li>
+<li>Follow the solid arrows. They mark shards that migrate to another node.</li>
+<li>Find Node 4 at the bottom right. It receives s4, s9, s14 and s19.</li>
+<li>The dashed lines show shards that stay on their node.</li>
+</ol></div></figure>
+
+<p>The number of shards does not change, and neither does the assignment of keys to shards. Only the assignment of shards to nodes changes.</p>
+<p>The reassignment is not immediate. Transferring a large amount of data over the network takes time. Reads and writes during the transfer use the old assignment of shards.</p>
+
+<figure class="diagram" id="dg-key-shard-node-map">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two rows. Before: key 4711 is hashed to shard s9, which Node 1 owns. After: the same key still goes to shard s9, but the shard map now sends s9 to Node 4. Keys never change shard.">
+  <text class="t-b" x="30" y="40">Before rebalancing</text>
+  <rect class="b1" x="30" y="50" width="150" height="60" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="42" y="62" width="36" height="36"/>
+  <text class="t-b" x="88" y="78">key 4711</text><text class="t-sm t-mute" x="88" y="96">hashed</text>
+  <path class="ln arr" d="M182 80 H248"/><text class="mid t-sm" x="215" y="72">hash</text>
+  <rect class="b7" x="250" y="50" width="160" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i7" x="262" y="62" width="36" height="36"/>
+  <text class="t-b" x="308" y="78">shard s9</text><text class="t-sm t-mute" x="308" y="96">same in both</text>
+  <path class="ln arr" d="M412 80 H468"/><text class="mid t-sm" x="440" y="72">map</text>
+  <rect class="b2" x="470" y="50" width="220" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="482" y="62" width="36" height="36"/>
+  <text class="t-b" x="530" y="78">Node 1</text><text class="t-sm t-mute" x="530" y="96">owns s9 before</text>
+  <text class="t-b" x="30" y="160">After rebalancing</text>
+  <rect class="b1" x="30" y="170" width="150" height="60" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="42" y="182" width="36" height="36"/>
+  <text class="t-b" x="88" y="198">key 4711</text><text class="t-sm t-mute" x="88" y="216">hashed</text>
+  <path class="ln arr" d="M182 200 H248"/><text class="mid t-sm" x="215" y="192">hash</text>
+  <rect class="b7" x="250" y="170" width="160" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i7" x="262" y="182" width="36" height="36"/>
+  <text class="t-b" x="308" y="198">shard s9</text><text class="t-sm t-mute" x="308" y="216">same in both</text>
+  <path class="ln3 arr3 thick" d="M412 200 H468"/><text class="mid t-sm" x="440" y="192">moves</text>
+  <rect class="b2" x="470" y="170" width="220" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="482" y="182" width="36" height="36"/>
+  <text class="t-b" x="530" y="198">Node 4</text><text class="t-sm t-mute" x="530" y="216">owns s9 now</text>
+  <rect class="b0" x="30" y="250" width="660" height="40" rx="10"/>
+  <text class="mid t-b" x="360" y="275">Key to shard: fixed. Shard to node: changes.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative key</span><b>A key never changes its shard.</b> The key is hashed to shard s9 in both rows. Only the map from shard to node changes, so s9 moves from Node 1 to Node 4. For this small example the hash uses the 20 shards of Book figure 7-4.</figcaption>
+<div class="legend"><span><i class="l1"></i>Key</span><span><i class="l7"></i>Shard (fixed)</span><span><i class="l2"></i>Node</span><span><i class="l3"></i>Moved shard map</span></div>
+</figure>
+
+<h4 class="q">How do you pick the number of shards?</h4>
+<p>It is common to choose a number of shards that is divisible by many factors. The dataset then splits evenly across many node counts, without the node count being a power of two.</p>
+<p>For example, 1,000 shards divide evenly across 4, 5, 8, 10, 20 or 25 nodes.</p>
+<p>You can also account for mismatched hardware. Assigning more shards to more powerful nodes lets those nodes take a greater share of the load.</p>
+<p>For example, a node with twice the CPU power and memory can hold about twice as many shards.</p>
+<p>Citus (a sharding layer for PostgreSQL), Riak, Elasticsearch and Couchbase, among others, use this approach.</p>
+
+<h4 class="q">What are the limits of a fixed shard count?</h4>
+<p>The approach works well if you estimate the number of shards well at the start. You can then add or remove nodes easily. The only limit is that you cannot have more nodes than shards.</p>
+<p>If the number of shards turns out to be wrong, an expensive <strong>resharding</strong> operation is needed. This happens, for example, when you need more nodes than you have shards. Resharding splits each shard and writes it to new files, which uses a lot of extra disk space.</p>
+<p>Some systems do not allow resharding while writes continue. That makes it hard to change the number of shards without downtime.</p>
+
+<h4 class="q">What if the dataset size is hard to predict?</h4>
+<p>Choosing the shard count is hard when the total size varies a lot. A dataset might start small and later grow much larger.</p>
+<p>Each shard holds a fixed fraction of the total data. So each shard grows in proportion to the whole cluster.</p>
+<p>Very large shards make rebalancing and recovery from node failures expensive. Very small shards add too much overhead.</p>
+<p>The best performance comes from shards that are “just right”, neither too big nor too small. That is hard when the shard count is fixed but the data size varies.</p>
+
+<div class="example illustrative" data-title="Adding a node to a fixed-shard cluster">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>1,000 shards on 10 nodes, then 11 nodes</div>
+<div class="example-body">
+<div class="io"><div><b>Input</b>A cluster has 10 nodes with 100 shards each. An 11th node joins.</div><div><b>Expected output</b>The fair share is about 1,000 / 11, roughly 91 shards per node. Each old node gives up about 9 shards, so roughly 90 of 1,000 shards (about 9 percent of the data) move. The keys themselves never change shard.</div></div>
+</div></div>
+
+<h3 class="q" data-step="solution">What is hash-range sharding?</h3>
+<p>Key-range sharding has a risk of hot spots when there are many writes to nearby keys. Hash-range sharding combines the two ideas. Each shard holds a range of hash values, not a range of keys.</p>
+<p>Figure 7-5 uses a 16-bit hash function. It returns numbers from 0 to 65,535 (2<sup>16</sup> − 1). Real systems usually use 32 bits or more.</p>
+<p>Even similar keys, such as consecutive timestamps, get hashes spread across the range. Each shard then gets a range of hash values. For example, values 0 to 16,383 go to shard 0, and values 16,384 to 32,767 go to shard 1.</p>
+
+<figure class="book-fig" id="fig-7-5"><div class="fig-frame"><img src="assets/figures/fig-7-5.png" alt="Six timestamps, one second apart, are hashed to numbers between 0 and 65,535. Arrows drop each hash into one of four shards with boundaries at 16,383, 32,767 and 49,151. The timestamps land in shards 0, 1 and 3." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-5</span><b>Each shard owns a range of hash values.</b> The timestamps are consecutive, but their hashes land far apart. They fall into shards 0, 1 and 3.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the six timestamps on the left. They are one second apart.</li>
+<li>Follow each arrow to the hash number beside it, such as 7,372.</li>
+<li>Find the shard box that covers that number. The bar at the bottom shows shards 0 to 3.</li>
+<li>The boundaries are at 16,383, 32,767 and 49,151.</li>
+<li>The hashes are spread across the range, not next to each other.</li>
+</ol></div></figure>
+
+<h4 class="q">What is the downside of hash ranges?</h4>
+<p>Range queries over the partition key are not efficient. Keys in a range are now scattered across all the shards.</p>
+<p>If keys have two or more columns, you can still run efficient range queries over the later columns. This works when the partition key is only the first column.</p>
+<p>All records in such a query share the same partition key, so they live in one shard.</p>
+
+<div class="example illustrative" data-title="Compound key with a sensor ID as partition key">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>Readings keyed by (sensor ID, timestamp)</div>
+<div class="example-body">
+<div class="io"><div><b>Input</b>“Readings from sensor 42 in March.”</div><div><b>Expected output</b>The hash of sensor 42 selects one shard. Within it, records are ordered by timestamp, so the query reads one contiguous range there.</div></div>
+<div class="io"><div><b>Input</b>“Readings from all sensors in March.”</div><div><b>Expected output</b>No single partition key is given, so every shard is queried and the results are combined. <a href="ch07-5-sharding-and-secondary-indexes.html">Section 7.5</a> covers queries like this one.</div></div>
+</div></div>
+
+<h3 class="q" data-step="how">How do Cassandra and ScyllaDB use hash ranges?</h3>
+<p>YugabyteDB and DynamoDB use hash-range sharding, and MongoDB offers it as an option. Cassandra and ScyllaDB use a variant, shown in Figure 7-6.</p>
+<p>They split the range of possible hash values into contiguous ranges with random boundaries. Each node is then assigned several of these ranges.</p>
+
+<h4 class="q">How many ranges does each node get?</h4>
+<p>The number of ranges is proportional to the number of nodes. Figure 7-6 shows three ranges per node for clarity. In reality there are 16 per node in Cassandra by default, and 256 per node in ScyllaDB.</p>
+<p>The boundaries are random, so some ranges are bigger than others. With several ranges per node, these differences tend to even out.</p>
+
+<h4 class="q">What happens when a node joins?</h4>
+<p>The range boundaries are adjusted, and shards are split or merged to match. In Figure 7-6, node 3 joins. Node 1 gives parts of two of its ranges to node 3, and node 2 gives part of one of its ranges.</p>
+<p>The new node gets a roughly fair share of the data. This happens without moving more data than necessary between the existing nodes.</p>
+
+<figure class="book-fig" id="fig-7-6"><div class="fig-frame"><img src="assets/figures/fig-7-6.png" alt="Top: three nodes, each owning several contiguous hash ranges between 0 and 1024, with irregular boundaries. Bottom: after Node 3 joins, the boundaries move to 60, 276 and 551, and Node 3 takes three ranges." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-6</span><b>Cassandra and ScyllaDB split the hash range (0 to 1024) into random ranges.</b> Each node owns several ranges. When Node 3 joins, it takes three ranges. Nodes 1 and 2 give up parts of theirs, and Node 0 is unchanged.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top row shows three nodes. Each node owns several ranges, shown as boxes.</li>
+<li>The line in the middle is the hash range, from 0 to 1024. The numbers mark the boundaries.</li>
+<li>The bottom row adds Node 3. The new boundaries are at 60, 276 and 551.</li>
+<li>The ranges that changed boundaries are shaded green.</li>
+<li>Node 0 keeps the same three ranges, so it does not move any data.</li>
+</ol></div></figure>
+
+<div class="block note"><div class="block-label">Sidebar: Partitioning and range queries in data warehouses</div>
+<p>Data warehouses such as BigQuery, Snowflake and Delta Lake use a similar idea, under different names.</p>
+<ul>
+<li><b>BigQuery:</b> the partition key decides the partition. “Cluster columns” decide how records are sorted inside each partition.</li>
+<li><b>Snowflake:</b> assigns records to micro-partitions automatically. Users can define cluster keys for a table.</li>
+<li><b>Delta Lake:</b> supports manual and automatic partition assignment, and it supports cluster keys.</li>
+</ul>
+<p>Clustering improves range scan performance. It can also improve compression and filtering.</p></div>
+
+<h3 class="q" id="c-consistent-hashing" data-step="solution" data-label="Consistent hashing" data-def="Consistent hashing is a hashing algorithm that maps keys to shards so that each shard gets roughly equal numbers of keys, and as few keys as possible move when the number of shards changes.">What is consistent hashing?</h3>
+<p>A consistent hashing algorithm is a hash function that maps keys to a set number of shards. It has two properties:</p>
+<ul>
+<li>The number of keys mapped to each shard is roughly equal.</li>
+<li>When the number of shards changes, as few keys as possible move from one shard to another.</li>
+</ul>
+<p>The word <em>consistent</em> does not mean replica consistency (Chapter 6) or ACID consistency (Chapter 8). It means a key tends to stay in the same shard when it can.</p>
+<p>The algorithm used by Cassandra and ScyllaDB is similar to the original definition of consistent hashing.</p>
+<p>Other algorithms have also been proposed. Rendezvous hashing scores each node for a key and picks the best score. Jump consistent hashing maps a key to a shard number directly.</p>
+<p>These later approaches work differently. Instead of splitting a few existing shards, the new node is assigned individual keys that were scattered across all the other nodes. Which approach is better depends on the application.</p>
+
+<figure class="diagram arch" id="dg-hash-ring">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Ring of hash values with nodes A, B and C. Node D is added between A and B, and only the keys in the arc from A to D move, from B to D">
+  <circle class="ln thick" cx="220" cy="170" r="120"/>
+  <text class="mid t-sm t-mute" x="220" y="174">hash space, clockwise</text>
+  <circle class="b7" cx="220" cy="50" r="22"/><use href="#ic-server" class="ic i7" x="206" y="36" width="28" height="28"/>
+  <circle class="b2" cx="324" cy="110" r="22"/><use href="#ic-server" class="ic i2" x="310" y="96" width="28" height="28"/>
+  <circle class="b7" cx="280" cy="274" r="22"/><use href="#ic-server" class="ic i7" x="266" y="260" width="28" height="28"/>
+  <circle class="b7" cx="116" cy="230" r="22"/><use href="#ic-server" class="ic i7" x="102" y="216" width="28" height="28"/>
+  <text class="mid t-b" x="220" y="24">A</text>
+  <text class="t-b" x="352" y="104">D (new)</text>
+  <text class="mid t-b" x="280" y="318">B</text>
+  <text class="end t-b" x="86" y="236">C</text>
+  <circle class="f5" cx="261" cy="57" r="6"/>
+  <circle class="f5" cx="289" cy="72" r="6"/>
+  <circle class="f5" cx="303" cy="82" r="6"/>
+  <circle class="f1" cx="340" cy="170" r="6"/>
+  <circle class="f1" cx="324" cy="230" r="6"/>
+  <circle class="f1" cx="179" cy="283" r="6"/>
+  <circle class="f1" cx="116" cy="110" r="6"/>
+  <text class="t-lg t-b" x="430" y="140">Adding node D</text>
+  <text x="430" y="170">Red keys: B to D</text>
+  <text x="430" y="198">Other keys stay</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Consistent hashing on a ring.</b> Each key belongs to the first node found clockwise from its position. Adding node D takes over only the keys in the arc from A to D. With hash mod N, most keys would move instead.</figcaption>
+<div class="legend"><span><i class="l5"></i>Keys moved to D</span><span><i class="l1"></i>Keys that stayed</span><span><i class="l2"></i>New node D</span></div>
+</figure>
+
+<div class="block how"><div class="block-label">How the ring is used</div>
+<ol class="steps">
+<li><b>Place the nodes</b><br>Place each node at a point on a ring of hash values.</li>
+<li><b>Hash the key</b><br>The key’s hash gives a point on the same ring.</li>
+<li><b>Walk clockwise</b><br>The first node met is the owner of the key.</li>
+<li><b>Add a node</b><br>The new node takes over only the arc between itself and its counter-clockwise neighbour. Keys in other arcs keep their owners.</li>
+</ol></div>
+
+<p>For example, nodes A, B and C sit on a ring. A key whose hash falls between A and B belongs to B, the first node clockwise. If node D joins between A and B, only the keys in that arc move to D.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of hash sharding?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Hash sharding spreads keys evenly, so ordered keys such as timestamps do not form a hot spot.</li>
+<li>Consistent hashing and hash ranges move far fewer keys than hash mod N.</li>
+<li>Hash-range shards can split as the data grows.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Range queries over the partition key become inefficient.</li>
+<li>Hash mod N moves most keys when the node count changes.</li>
+<li>Splitting a shard is still expensive when it is already under load.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to hash sharding?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Hash sharding</td><td>Hashes each key, then maps the hash to a shard. Keys spread evenly, but order is lost.</td><td>You mostly look up single keys by an ID.</td></tr>
+<tr><td>Key-range sharding</td><td>Keeps neighbouring keys together in sorted order.</td><td>Range scans over the key matter, such as time windows.</td></tr>
+<tr><td>Hash mod N</td><td>Takes the hash modulo the node count. Simple, but most keys move when N changes.</td><td>The node count will never change.</td></tr>
+<tr><td>Hash-range sharding</td><td>Each shard holds a range of hash values, and splits as data grows.</td><td>You need shards that adapt to the data, and rarely scan ranges.</td></tr>
+<tr><td>Consistent hashing</td><td>Each key belongs to the next node clockwise. Few keys move when a node joins.</td><td>Nodes join and leave often.</td></tr>
+</tbody></table>
+
+<div class="block when"><div class="block-label">When to use hash sharding</div>
+<p>Use it when the partition key is an identifier, such as a tenant, user or device ID, and you mostly look up single keys. Systems built this way include Cassandra, ScyllaDB, DynamoDB and the hashed option in MongoDB.</p></div>
+
+<h2 id="skewed-workloads-and-relieving-hot-spots">Skewed Workloads and Relieving Hot Spots</h2>
+<div class="tldr"><p>Even good hashing cannot remove skew. A hot key may need a shard of its own, or its writes must be split across many keys.</p></div>
+
+<h3 class="q" data-step="what">What does a hot key look like in practice?</h3>
+<p>On a social media site, a post by a celebrity with millions of followers can cause a storm of activity. This leads to a large volume of reads and writes on the same key.</p>
+<p>The partition key might be the celebrity’s user ID. It might also be the ID of the action that people are commenting on.</p>
+
+<h3 class="q" data-step="why">Why doesn’t consistent hashing fix skew?</h3>
+<p>Consistent hashing makes sure keys are spread evenly across nodes. That does not mean the load is spread evenly.</p>
+<p>If the workload is highly skewed, some servers can be overloaded while others sit almost idle. This happens when some keys hold much more data, or receive many more requests, than others.</p>
+
+<h3 class="q" data-step="solution">How can a system isolate a hot key?</h3>
+<p>A more flexible sharding policy is needed in such situations. A system that defines shards by ranges of keys, or by ranges of hashes, can put one hot key in a shard by itself.</p>
+<p>That shard can even be given a dedicated machine.</p>
+<p>For example, a celebrity’s user ID can get its own shard on a dedicated machine.</p>
+
+<h3 class="q" data-step="how">How can the application split a hot key?</h3>
+<p>The application can also compensate for skew. If one key is known to be very hot, add a random number to the start or end of the key.</p>
+<p>Adding two random digits splits the writes evenly across 100 keys. Those keys can then go to different shards.</p>
+
+<figure class="diagram arch" id="dg-hot-key-fanout">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Architecture: writes to one hot key, post 42, are split into 100 sub-keys with random suffixes. The sub-keys are spread across three shards. A read must fetch all sub-keys and combine them">
+  <text class="mid t-sm t-mute" x="95" y="112">one key, all writes</text>
+  <rect class="b5" x="20" y="124" width="150" height="56" rx="10"/>
+  <use href="#ic-message" class="ic i5" x="28" y="134" width="28" height="28"/>
+  <text class="mid t-b" x="95" y="148">post:42</text>
+  <text class="mid t-sm t-mute" x="95" y="166">hot key</text>
+  <text class="mid t-sm t-mute" x="295" y="24">100 sub-keys with random suffixes</text>
+  <text class="mid t-sm t-mute" x="585" y="24">Shards</text>
+  <rect class="b3" x="210" y="40" width="170" height="44" rx="8"/><text class="mid" x="295" y="67">post:42#07</text>
+  <rect class="b3" x="210" y="106" width="170" height="44" rx="8"/><text class="mid" x="295" y="133">post:42#38</text>
+  <rect class="b3" x="210" y="172" width="170" height="44" rx="8"/><text class="mid" x="295" y="199">post:42#61</text>
+  <rect class="b3" x="210" y="238" width="170" height="44" rx="8"/><text class="mid" x="295" y="265">post:42#93</text>
+  <text class="mid t-sm t-mute" x="295" y="306">and so on, up to #99</text>
+  <path class="ln arr" d="M170 152 L210 62"/>
+  <path class="ln arr" d="M170 152 L210 128"/>
+  <path class="ln arr" d="M170 152 L210 194"/>
+  <path class="ln arr" d="M170 152 L210 260"/>
+  <path class="ln arr" d="M380 62 H470"/>
+  <path class="ln arr" d="M380 128 H470"/>
+  <path class="ln arr" d="M380 194 H470"/>
+  <path class="ln arr" d="M380 260 L470 206"/>
+  <rect class="b2" x="470" y="36" width="230" height="52" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="484" y="44" width="28" height="28"/>
+  <text class="mid t-b" x="585" y="67">Shard 1</text>
+  <rect class="b2" x="470" y="102" width="230" height="52" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="484" y="110" width="28" height="28"/>
+  <text class="mid t-b" x="585" y="133">Shard 2</text>
+  <rect class="b2" x="470" y="168" width="230" height="52" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="484" y="176" width="28" height="28"/>
+  <text class="mid t-b" x="585" y="199">Shard 3</text>
+  <rect class="b6" x="20" y="326" width="680" height="50" rx="10"/>
+  <use href="#ic-search" class="ic i6" x="40" y="334" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="348">Read post:42</text>
+  <text class="mid t-sm" x="360" y="366">fetch all 100 sub-keys, then combine them</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Spreading one hot key.</b> A random suffix turns one hot key into many keys that hash to different shards. Every read must then fan in from all of them, so the read work is not reduced. The sub-key names are illustrative.</figcaption>
+<div class="legend"><span><i class="l5"></i>Hot key</span><span><i class="l3"></i>Sub-key</span><span><i class="l2"></i>Shard</span><span><i class="l6"></i>Read path</span></div>
+</figure>
+
+<h4 class="q">What does splitting a hot key cost?</h4>
+<p>Reads now have extra work. A read must fetch the data from all 100 keys and combine it.</p>
+<p>The read load on each shard of the hot key is not reduced. Only the write load is split.</p>
+
+<h4 class="q">Which keys should be split?</h4>
+<p>Only the small number of hot keys should get a random number. For the vast majority of keys with low write rates, it is wasted work.</p>
+<p>So the system must track which keys are split. It also needs a process for turning a regular key into a specially managed hot key.</p>
+
+<h3 class="q" data-step="example">What does a split hot key look like for likes?</h3>
+<div class="example illustrative" data-title="A viral product counter">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>Likes on one ShopNow product</div>
+<div class="example-body">
+<p>A product page for a viral item receives 9,000 “like” writes per second, all to the key <code>product:88412:likes</code>. One shard cannot absorb that. The application splits the key into 100 sub-keys.</p>
+<div class="io"><div><b>Input</b>9,000 writes per second to one key.</div><div><b>Expected output</b>Each sub-key receives about 90 writes per second, and the writes spread across several shards.</div></div>
+<div class="io"><div><b>Input</b>500 reads per second need the total count.</div><div><b>Expected output</b>Each read now issues 100 sub-key reads, which is 50,000 sub-key reads per second. The write load is solved, but the read load has grown a hundredfold. This is why the technique suits keys that are hot for writes.</div></div>
+</div></div>
+
+<h3 class="q">How does load change over time?</h3>
+<p>Load also changes over time. A viral social media post may be hot for a couple of days, then calm down again.</p>
+<p>Some keys are hot for writes, while others are hot for reads. Each kind needs a different strategy.</p>
+<p>Some cloud services handle hot shards automatically. Amazon calls this heat management or adaptive capacity. The details of how these systems work are beyond the scope of this book.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of handling hot keys this way?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A hot key can get its own shard, or even a dedicated machine.</li>
+<li>Splitting a hot key spreads its write load across many shards.</li>
+<li>Only the few hot keys are split, so most keys stay simple.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every read of a split key must fetch all the sub-keys and combine them.</li>
+<li>The read load on each shard of the hot key does not drop.</li>
+<li>The system must track which keys are split, which adds bookkeeping.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to splitting a hot key?</h3>
+<p>The right choice depends on whether the hot key is hot for writes or for reads.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Random suffix on the key</td><td>Adds a random number to the key, so writes fan out to many shards.</td><td>Writes to one key overload a shard, and reads can combine many sub-keys.</td></tr>
+<tr><td>Isolate the key</td><td>Gives the hot key its own shard, or a dedicated machine.</td><td>One key is hot, and your sharding can place it alone.</td></tr>
+<tr><td>Automatic hot-shard handling</td><td>Cloud services move or split busy shards for you. Amazon calls this heat management or adaptive capacity.</td><td>You use a managed cloud database, and you accept that its internals are hidden.</td></tr>
+</tbody></table>
+
+<h2 id="operations-automatic-versus-manual-rebalancing">Operations: Automatic Versus Manual Rebalancing</h2>
+<div class="tldr"><p>Shards can be split and moved automatically, or by an administrator. Automation saves work, but it can trigger a cascading failure.</p></div>
+
+<h3 class="q" data-step="what">What are the choices for rebalancing?</h3>
+
+<figure class="diagram arch" id="dg-arch-rebalance-modes">
+<svg class="dg" viewBox="0 0 720 414" role="img" aria-label="Architecture: three ways to rebalance. Fully automatic: the system moves shards. Suggested then committed: the system suggests an assignment, an administrator commits it, and the nodes take effect. Fully manual: an administrator sets the assignment.">
+  <rect class="zone" x="20" y="20" width="680" height="120" rx="12"/>
+  <rect class="zone" x="20" y="152" width="680" height="120" rx="12"/>
+  <rect class="zone" x="20" y="284" width="680" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">1 · FULLY AUTOMATIC</text>
+  <text class="end t-sm t-mute" x="684" y="42">Example: DynamoDB</text>
+  <text class="t-sm t-mute t-b" x="36" y="174">2 · SUGGESTED, THEN COMMITTED</text>
+  <text class="end t-sm t-mute" x="684" y="174">Examples: Couchbase, Riak</text>
+  <text class="t-sm t-mute t-b" x="36" y="306">3 · FULLY MANUAL</text>
+  <rect class="b1" x="60" y="54" width="150" height="76" rx="10"/>
+  <use href="#ic-admin" class="ic i1" x="120" y="58" width="30" height="30"/>
+  <text class="mid t-b" x="135" y="104">Administrator</text><text class="mid t-sm t-mute" x="135" y="121">not in the loop</text>
+  <rect class="b4" x="285" y="54" width="150" height="76" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="345" y="58" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="104">System</text><text class="mid t-sm t-mute" x="360" y="121">decides and moves</text>
+  <rect class="b2" x="510" y="54" width="150" height="76" rx="10"/>
+  <use href="#ic-cluster" class="ic i2" x="570" y="58" width="30" height="30"/>
+  <text class="mid t-b" x="585" y="104">Cluster nodes</text><text class="mid t-sm t-mute" x="585" y="121">hold the shards</text>
+  <path class="ln4 arr4" d="M437 92 H508"/><text class="mid t-sm" x="472" y="84">moves</text>
+  <circle class="step" cx="472" cy="110" r="11"/><text class="step-t" x="472" y="114">1</text>
+  <rect class="b4" x="60" y="186" width="150" height="76" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="120" y="190" width="30" height="30"/>
+  <text class="mid t-b" x="135" y="236">System</text><text class="mid t-sm t-mute" x="135" y="253">suggests assignment</text>
+  <rect class="b1" x="285" y="186" width="150" height="76" rx="10"/>
+  <use href="#ic-admin" class="ic i1" x="345" y="190" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="236">Administrator</text><text class="mid t-sm t-mute" x="360" y="253">commits it</text>
+  <rect class="b2" x="510" y="186" width="150" height="76" rx="10"/>
+  <use href="#ic-cluster" class="ic i2" x="570" y="190" width="30" height="30"/>
+  <text class="mid t-b" x="585" y="236">Cluster nodes</text><text class="mid t-sm t-mute" x="585" y="253">take effect</text>
+  <path class="ln4 arr4" d="M212 224 H283"/><text class="mid t-sm" x="247" y="216">suggests</text>
+  <circle class="step" cx="247" cy="244" r="11"/><text class="step-t" x="247" y="248">1</text>
+  <path class="ln1 arr1" d="M437 224 H508"/><text class="mid t-sm" x="472" y="216">commits</text>
+  <circle class="step" cx="472" cy="244" r="11"/><text class="step-t" x="472" y="248">2</text>
+  <rect class="b1" x="60" y="318" width="150" height="76" rx="10"/>
+  <use href="#ic-admin" class="ic i1" x="120" y="322" width="30" height="30"/>
+  <text class="mid t-b" x="135" y="368">Administrator</text><text class="mid t-sm t-mute" x="135" y="385">sets the assignment</text>
+  <rect class="b2" x="510" y="318" width="150" height="76" rx="10"/>
+  <use href="#ic-cluster" class="ic i2" x="570" y="322" width="30" height="30"/>
+  <text class="mid t-b" x="585" y="368">Cluster nodes</text><text class="mid t-sm t-mute" x="585" y="385">hold the shards</text>
+  <path class="ln1 arr1" d="M212 356 H508"/><text class="mid t-sm" x="360" y="348">sets the shards</text>
+  <circle class="step" cx="360" cy="374" r="11"/><text class="step-t" x="360" y="378">1</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three ways to decide when shards move.</b> Fully automatic: the system decides and moves shards. Suggested, then committed: the system suggests an assignment, and an administrator commits it. Couchbase and Riak work this way. Fully manual: an administrator sets the assignment.</figcaption>
+<div class="legend"><span><i class="l1"></i>Person (administrator)</span><span><i class="l4"></i>System (automatic)</span><span><i class="l2"></i>Cluster nodes</span></div>
+</figure>
+
+<p>Do shard splits and moves happen automatically, or manually? Some systems decide by themselves when to split shards and when to move them. Others leave sharding to be configured by an administrator.</p>
+<p>There is also a middle ground. Couchbase and Riak generate a suggested shard assignment automatically. An administrator must commit it before it takes effect.</p>
+
+<h3 class="q" data-step="why">What is the case for automation?</h3>
+<p>Fully automated rebalancing is convenient. There is less operational work for normal maintenance.</p>
+<p>Such systems can even autoscale to adapt to changes in workload. Cloud databases such as DynamoDB are promoted as able to add and remove shards within minutes, to match big changes in load.</p>
+
+<h3 class="q" data-step="problem">What is the case against automation?</h3>
+<p>Automatic shard management can be unpredictable. Rebalancing is an expensive operation. It reroutes requests and moves a large amount of data from one node to another.</p>
+<p>If this is not done carefully, it can overload the network or the nodes. It can also harm the performance of other requests.</p>
+<p>The system must keep processing writes during rebalancing. If it is near its maximum write throughput, shard splitting may not keep up with incoming writes.</p>
+
+<h3 class="q" data-step="how">How can automation cause a cascading failure?</h3>
+<p>Automation is especially risky when it is combined with automatic failure detection. Say one node is overloaded and temporarily slow to respond.</p>
+<p>The other nodes conclude that it is dead. They automatically rebalance the cluster to move load away from it, which puts more load on the other nodes and the network.</p>
+<p>Other nodes can then become overloaded and be falsely suspected of being down. This is a <strong>cascading failure</strong>, where one failure causes more failures.</p>
+
+<h3 class="q" data-step="example">What does one slow node look like in practice?</h3>
+<div class="example illustrative" data-title="One slow node">
+<div class="example-head"><span class="src-badge ill">Illustrative example</span>Node 3 under a heavy query</div>
+<div class="example-body">
+<p>Node 3 slows down under a heavy query. The other nodes decide it is dead, and they move its shards to themselves.</p>
+<p>Now they carry more load, and some of them look dead too. The rebalancer then acts again.</p>
+</div></div>
+
+<figure class="diagram seq" id="dg-cascade" data-seq-why="A cascade is a chain of events over time, so the order of the steps is the lesson.">
+<svg class="dg" viewBox="0 0 720 480" role="img" aria-label="Sequence of a cascading failure: Node 3 is slow under heavy load. Other nodes decide it is dead, and the rebalancer moves its shards to them. They take more load, some look dead too, and the rebalancer acts again. A safer option keeps a human in the loop.">
+  <rect class="b5" x="40" y="20" width="140" height="64" rx="10"/>
+  <use href="#ic-server" class="ic i5" x="48" y="38" width="28" height="28"/>
+  <text class="mid t-b" x="128" y="47">Node 3</text><text class="mid t-sm t-mute" x="128" y="66">overloaded</text>
+  <rect class="b2" x="290" y="20" width="140" height="64" rx="10"/>
+  <use href="#ic-cluster" class="ic i2" x="298" y="38" width="28" height="28"/>
+  <text class="mid t-b" x="378" y="47">Other nodes</text><text class="mid t-sm t-mute" x="378" y="66">detect failures</text>
+  <rect class="b4" x="540" y="20" width="140" height="64" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="548" y="38" width="28" height="28"/>
+  <text class="mid t-b" x="628" y="47">Rebalancer</text><text class="mid t-sm t-mute" x="628" y="66">automatic</text>
+  <path class="life" d="M110 84 V392"/><path class="life" d="M360 84 V392"/><path class="life" d="M610 84 V392"/>
+  <path class="ln5 dash arr5" d="M112 140 H358"/><text class="mid t-sm" x="235" y="132">slow to respond</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <path class="ln3 arr3" d="M362 180 H608"/><text class="mid t-sm" x="485" y="172">decide Node 3 is dead</text>
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">2</text>
+  <path class="ln4 arr4" d="M608 220 H362"/><text class="mid t-sm" x="485" y="212">move its shards to them</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">3</text>
+  <rect class="b5" x="270" y="250" width="180" height="34" rx="8"/><text class="mid t-sm" x="360" y="271">take more load</text>
+  <path class="ln5 dash arr5" d="M362 320 H608"/><text class="mid t-sm" x="485" y="312">some nodes look dead too</text>
+  <circle class="step" cx="34" cy="320" r="11"/><text class="step-t" x="34" y="324">4</text>
+  <path class="ln4 arr4" d="M608 360 H362"/><text class="mid t-sm" x="485" y="352">rebalance again</text>
+  <circle class="step" cx="34" cy="360" r="11"/><text class="step-t" x="34" y="364">5</text>
+  <text class="mid t-sm t-c5" x="485" y="384">the cycle repeats</text>
+  <rect class="b2" x="20" y="404" width="680" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="428">Safer: keep a human in the loop</text>
+  <text class="mid t-sm" x="360" y="448">Slower, but it helps prevent surprises.</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>How automatic rebalancing can cascade.</b> Each automatic step is reasonable on its own. Together, with automatic failure detection, they can turn one slow node into a wider failure. Manual steps are slower, but they give time to prepare for known traffic peaks.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failure or overload</span><span><i class="l3"></i>Decision</span><span><i class="l4"></i>Automatic action</span><span><i class="l2"></i>Safer option</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">Should a human stay in the loop?</h3>
+<p>It can be good to have a human in the loop for rebalancing. Manual rebalancing is slower than a fully automatic process. But it can help prevent operational surprises.</p>
+<div class="example book" data-title="Planned traffic surge">
+<div class="example-head"><span class="src-badge book">From the book</span>Planned traffic surges</div>
+<div class="example-body">
+<p>Manual rebalancing is also useful when a surge in traffic is expected because of a known event. Examples are Cyber Monday holiday sales, or ticket sales for a popular athletic event such as the World Cup.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of automatic and manual rebalancing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Automatic: less routine work, and it can autoscale with the workload.</li>
+<li>Automatic: cloud services can add and remove shards within minutes.</li>
+<li>Manual: an operator prevents surprises and prepares for known peaks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Automatic: rebalancing can overload the network and nodes.</li>
+<li>Automatic plus failure detection: risk of cascading failures.</li>
+<li>Manual: slower, and it relies on people reacting in time.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to fully automatic rebalancing?</h3>
+<p>Most systems pick one of three approaches. The right one depends on how predictable your load is.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Fully automatic</td><td>The system decides when to split and move shards.</td><td>Load changes often, and you trust the failure detection.</td></tr>
+<tr><td>Suggested, then committed</td><td>The system suggests an assignment. An administrator commits it.</td><td>You want help from automation, but a person must approve each change.</td></tr>
+<tr><td>Fully manual</td><td>An administrator sets the shard assignment.</td><td>You know about big traffic events in advance, or you want no surprises.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Skew leaves a few nodes busy and the rest idle. Find hot shards and hot keys early.</li>
+<li>Key-range sharding keeps keys in order and suits range scans. Sequential keys, such as timestamps, can create a hot shard.</li>
+<li>Splitting a shard rewrites its data, so splitting is most expensive when the shard is already under load.</li>
+<li>Hash sharding spreads keys evenly, but it loses their order.</li>
+<li>Hash mod N moves most keys when the node count changes. A fixed number of shards or consistent hashing moves far fewer.</li>
+<li>Splitting a hot key into sub-keys spreads its writes, but every read must combine all the sub-keys.</li>
+<li>Automatic rebalancing is convenient, but combined with automatic failure detection it can cascade. It can be good to keep a human in the loop for big moves.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="sharding">Sharding</a> · <a data-ref="key-range-sharding">key-range sharding</a> · <a data-ref="hash-sharding">hash sharding</a> · <a data-ref="consistent-hashing">consistent hashing</a> · <a data-ref="hot-spot">hot spots</a> · <a data-ref="rebalancing">rebalancing</a> · <a data-ref="lsm-tree">LSM-tree</a> · <a data-ref="compaction">compaction</a> · <a data-ref="failover">failover</a> · <a data-ref="split-brain">split brain</a></p></div>

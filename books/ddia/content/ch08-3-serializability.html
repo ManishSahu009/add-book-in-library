@@ -1,0 +1,720 @@
+<h1>Serializability</h1>
+<p class="lead">Serializable isolation removes every race condition from the previous section. A race condition is a bug that appears when transactions overlap in time. This section explains three ways to build serializable isolation: running transactions one at a time, two-phase locking, and serializable snapshot isolation (SSI).</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why are weak isolation levels so hard to get right?</li>
+<li>What does serializable isolation promise?</li>
+<li>How can one thread running transactions one at a time be enough?</li>
+<li>How do two-phase locking and predicate locks prevent races?</li>
+<li>How does serializable snapshot isolation detect conflicts without blocking?</li>
+</ul></div>
+
+<h2 id="why-serializability">Why is serializability needed?</h2>
+<div class="tldr"><p>Weak isolation levels leave some race conditions open, and they are hard to use correctly. Serializable isolation removes all of them, but databases must implement it carefully to keep it fast.</p></div>
+
+<figure class="diagram arch" id="dg-arch-isolation-levels">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Architecture: your transactions run at the same time. Weak isolation leaves some races open. Serializable isolation uses one of three techniques.">
+  <use href="#ic-transaction" class="ic i1" x="336" y="6" width="48" height="48"/>
+  <text class="mid t-b" x="360" y="72">Your transactions</text><text class="mid t-sm t-mute" x="360" y="90">run at the same time</text>
+  <path class="ln" d="M360 98 V 116"/>
+  <path class="ln arr" d="M360 116 H 165 V 130"/>
+  <path class="ln arr" d="M360 116 H 515 V 130"/>
+  <rect class="zone" x="20" y="130" width="290" height="226" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="152">WEAK ISOLATION</text>
+  <rect class="b3" x="40" y="166" width="250" height="70" rx="10"/>
+  <use href="#ic-version" class="ic i3" x="54" y="184" width="34" height="34"/>
+  <text class="t-b" x="98" y="186">Read committed</text><text class="t-sm t-mute" x="98" y="204">and snapshot isolation</text><text class="t-sm t-mute" x="98" y="222">prevents some races</text>
+  <path class="ln arr" d="M165 236 V 256"/>
+  <rect class="b5" x="40" y="256" width="250" height="78" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="54" y="272" width="34" height="34"/>
+  <text class="t-b" x="98" y="282">Some races remain</text><text class="t-sm" x="98" y="302">write skew and phantoms</text><text class="t-sm" x="98" y="320">your code must handle them</text>
+  <rect class="zone" x="330" y="130" width="370" height="226" rx="12"/>
+  <text class="t-sm t-mute t-b" x="346" y="152">SERIALIZABLE ISOLATION</text>
+  <rect class="b4" x="350" y="164" width="330" height="44" rx="10"/>
+  <use href="#ic-queue" class="ic i4" x="364" y="171" width="28" height="28"/>
+  <text class="t-b" x="404" y="182">Actual serial execution</text><text class="t-sm t-mute" x="404" y="199">one transaction at a time</text>
+  <rect class="b4" x="350" y="232" width="330" height="44" rx="10"/>
+  <use href="#ic-lock" class="ic i4" x="364" y="239" width="28" height="28"/>
+  <text class="t-b" x="404" y="250">Two-phase locking</text><text class="t-sm t-mute" x="404" y="267">readers and writers take locks</text>
+  <rect class="b4" x="350" y="300" width="330" height="44" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="364" y="307" width="28" height="28"/>
+  <text class="t-b" x="404" y="318">Serializable snapshot isolation</text><text class="t-sm t-mute" x="404" y="335">checks conflicts at commit</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two families of isolation.</b> Weak levels are faster, but they leave some races open. Serializable isolation removes them all, using one of three techniques.</figcaption>
+<div class="legend"><span><i class="l1"></i>Your transactions</span><span><i class="l3"></i>Weak level</span><span><i class="l5"></i>Races left open</span><span><i class="l4"></i>Serializable technique</span></div>
+</figure>
+
+<h3 id="c-serializability" class="q" data-step="what" data-def="Serializability, or serializable isolation, is the strongest isolation level: concurrent transactions produce the same result as if they had run one at a time in some serial order.">What does serializable isolation promise?</h3>
+<p><dfn>Serializable isolation</dfn> is the strongest isolation level. Transactions may run in parallel. But the final result is the same as if they had run one at a time, in some serial order.</p>
+<p>So if each transaction behaves correctly when run alone, it still behaves correctly when run concurrently. In other words, the database prevents all possible race conditions.</p>
+<div class="example illustrative" data-title="Two transactions add 1 to the same counter"><p>A counter starts at 10. Two transactions each read the counter, add 1, and write the result back. Run one after the other, the final value is 12.</p><p>Run at the same time with no protection, both may read 10 and write 11. One increment is then lost. Serializable isolation makes the result 12, as if they had run one after the other.</p><div class="io"><div><b>Input</b>Two concurrent transactions, each adding 1 to a counter that starts at 10.</div><div><b>Expected output</b>The counter ends at 12.</div></div></div>
+
+<h3 class="q" data-step="why">Why are weak isolation levels hard to use?</h3>
+<p>Read committed and snapshot isolation prevent some race conditions. Others remain. The trickiest ones are write skew and phantoms.</p>
+<p>Write skew happens when two transactions read the same data, then write different parts of it. A phantom happens when one transaction changes the result of another transaction’s search. This makes the situation uncomfortable:</p>
+<ul class="points">
+<li><b>Hard to understand</b>Each database builds isolation levels in its own way. For example, the meaning of “repeatable read” varies a lot between databases.</li>
+<li><b>Hard to check</b>Looking at the application code, it is hard to tell whether an isolation level is safe. This is worse in a large application, where many things run at once.</li>
+<li><b>Hard to test</b>There are no good tools for finding race conditions. These bugs do not happen every time. They show up only when the timing is unlucky.</li>
+</ul>
+<p>This is not a new problem. It has existed since the 1970s, when weak isolation levels were first introduced. Researchers have given one answer all along: use serializable isolation.</p>
+<h3 class="q" data-step="how">How do databases implement serializability?</h3>
+<p>Serializability is hard to make fast. Most databases that provide it today use one of three techniques:</p>
+<ul class="points">
+<li><b>Actual serial execution</b>Run transactions one at a time, in serial order, on a single thread (see the next part).</li>
+<li><b>Two-phase locking (2PL)</b>For several decades, this was the only viable option.</li>
+<li><b>Optimistic concurrency control</b>Such as serializable snapshot isolation (SSI). Transactions run freely. At commit time, the database aborts (cancels) those that turn out to be unsafe.</li>
+</ul>
+
+<h3 class="q">What is materializing conflicts?</h3>
+<p>Materializing conflicts turns a phantom into an ordinary lock conflict. A lock stops other transactions from using the same rows until it is released.</p>
+<p>In the meeting-room example, you create a table ahead of time. It has one row for each room and each 15-minute slot, for the next six months.</p>
+<p>A booking transaction first locks the slot rows for its room and time, using <code>SELECT FOR UPDATE</code>. Then it checks for overlapping bookings and inserts its own booking.</p>
+<p>The slot table stores no booking data. It only supplies locks.</p>
+<p>This works. But it is hard to get right, and it mixes locking into the table design. Use it only as a last resort. A serializable isolation level is better in most cases.</p>
+
+<h2 id="actual-serial-execution">Actual Serial Execution</h2>
+<div class="tldr"><p>The simplest fix is to remove concurrency. Run one transaction at a time on one thread (a single worker), and the result is serializable by definition.</p></div>
+
+<figure class="diagram arch" id="dg-arch-serial-shards">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: stored procedure calls go to shards. Each shard has its own data in memory and one transaction thread. Cross-shard transactions must be coordinated across all shards.">
+  <use href="#ic-code" class="ic i1" x="344" y="6" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="56">Stored procedure calls</text><text class="mid t-sm t-mute" x="360" y="72">each touches one shard</text>
+  <path class="ln1 arr1" d="M360 78 V 96 H 120 V 116"/>
+  <path class="ln1 arr1" d="M360 96 V 116"/>
+  <path class="ln1 arr1" d="M360 96 H 600 V 116"/>
+  <rect class="zone" x="20" y="116" width="200" height="190" rx="12"/><text class="t-sm t-mute t-b" x="36" y="138">SHARD 1</text>
+  <use href="#ic-memory" class="ic i2" x="170" y="122" width="26" height="26"/>
+  <rect class="zone" x="260" y="116" width="200" height="190" rx="12"/><text class="t-sm t-mute t-b" x="276" y="138">SHARD 2</text>
+  <use href="#ic-memory" class="ic i2" x="410" y="122" width="26" height="26"/>
+  <rect class="zone" x="500" y="116" width="200" height="190" rx="12"/><text class="t-sm t-mute t-b" x="516" y="138">SHARD 3</text>
+  <use href="#ic-memory" class="ic i2" x="650" y="122" width="26" height="26"/>
+  <rect class="b4" x="40" y="152" width="160" height="80" rx="10"/>
+  <use href="#ic-cpu" class="ic i4" x="104" y="158" width="32" height="32"/>
+  <text class="mid t-b" x="120" y="210">Serial thread</text><text class="mid t-sm t-mute" x="120" y="226">one txn at a time</text>
+  <rect class="b2" x="40" y="252" width="160" height="44" rx="10"/><text class="mid t-b" x="120" y="279">In-memory data</text>
+  <path class="ln arr" d="M120 232 V 252"/>
+  <rect class="b4" x="280" y="152" width="160" height="80" rx="10"/>
+  <use href="#ic-cpu" class="ic i4" x="344" y="158" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="210">Serial thread</text><text class="mid t-sm t-mute" x="360" y="226">one txn at a time</text>
+  <rect class="b2" x="280" y="252" width="160" height="44" rx="10"/><text class="mid t-b" x="360" y="279">In-memory data</text>
+  <path class="ln arr" d="M360 232 V 252"/>
+  <rect class="b4" x="520" y="152" width="160" height="80" rx="10"/>
+  <use href="#ic-cpu" class="ic i4" x="584" y="158" width="32" height="32"/>
+  <text class="mid t-b" x="600" y="210">Serial thread</text><text class="mid t-sm t-mute" x="600" y="226">one txn at a time</text>
+  <rect class="b2" x="520" y="252" width="160" height="44" rx="10"/><text class="mid t-b" x="600" y="279">In-memory data</text>
+  <path class="ln arr" d="M600 232 V 252"/>
+  <path class="ln6 dash" d="M120 296 V 322 H 600 V 296"/>
+  <use href="#ic-sync" class="ic i6" x="170" y="324" width="22" height="22"/>
+  <text class="mid t-sm" x="366" y="342">cross-shard transactions: coordinated, much slower</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One thread per shard.</b> Each shard has its own data and runs its transactions on one thread. A transaction that spans shards must be coordinated across all of them, which is much slower.</figcaption>
+<div class="legend"><span><i class="l1"></i>Call</span><span><i class="l4"></i>Transaction thread</span><span><i class="l2"></i>Data in memory</span><span><i class="l6"></i>Cross-shard link</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is actual serial execution?</h3>
+<p id="c-serial-execution" data-def="Actual serial execution runs one transaction at a time on a single thread, so no concurrency control is needed and the isolation is serializable by definition.">The simplest way to avoid concurrency problems is to remove the concurrency entirely. Execute only one transaction at a time, in serial order, on a single thread. This is <dfn>actual serial execution</dfn>.</p>
+<p>No two transactions overlap, so there are no conflicts to detect. For example, T1 moves $50 from account A to account B. T2 starts only after T1 ends, so it sees the new balances.</p>
+
+<h3 class="q" data-step="why">Why did designers only recently accept a single thread?</h3>
+<p>The idea is simple. Yet database designers only decided in the 2000s that one thread could run transactions well enough. For the 30 years before that, concurrency was seen as essential for good performance. What changed?</p>
+<p>Two developments caused this rethink:</p>
+<ul class="points">
+<li><b>RAM became cheap</b>RAM is the computer’s fast working memory. For many use cases, the whole active dataset can now fit in RAM (see <a data-ref="in-memory-db">in-memory databases</a>). A transaction that finds all its data in memory runs much faster than one that waits for disk.</li>
+<li><b>OLTP transactions are short</b><a data-ref="oltp">OLTP</a> (online transaction processing) transactions usually make only a few reads and writes. Long analytical queries, which are big reports, are usually read-only. So they can run on a consistent snapshot, outside the serial loop.</li>
+</ul>
+<p>This approach is implemented in VoltDB/H-Store, Redis and Datomic, for example. A single-threaded system can sometimes beat a concurrent one, because it avoids the extra work of managing locks.</p>
+<p>However, its throughput (how many transactions finish per second) is limited to one CPU core, which is one processing unit of the computer. To get the most from that one thread, transactions must be written in a different style from the traditional one.</p>
+
+<h3 id="encapsulating-transactions-in-stored-procedures" class="q" data-step="problem">Why can a transaction not wait for a user?</h3>
+<p>In the early days, designers wanted one transaction to cover a whole user activity. For example, booking an airline ticket has many steps.</p>
+<p>You search routes, fares and seats. Then you choose an itinerary, book each flight, enter passenger details and take payment. It would be neat if the whole process were one atomic transaction, meaning all steps succeed or none do.</p>
+<p>Humans are slow to decide, though. If a transaction waits for a user, the database must keep many transactions open at once, most of them idle (doing nothing). Most databases cannot do that efficiently.</p>
+<p>So most OLTP applications keep transactions short, and never wait for a user inside one. On the web, a transaction commits within one HTTP request (one request from the browser to the server). A new request starts a new transaction.</p>
+
+<h3 class="q" data-step="problem">Why are interactive transactions a problem for serial execution?</h3>
+<p>Even without a human, transactions often run interactively, one statement at a time. The application runs a query, reads the result, and may run another query based on it. Each step is a network round trip: a message goes to the database and an answer comes back.</p>
+<p>If the database ran only one transaction at a time, throughput would be very low. It would spend most of its time waiting for the next query. So these systems do not allow interactive transactions with many statements.</p>
+<p id="c-stored-procedure" data-def="A stored procedure is transaction code that is submitted to the database ahead of time and executed inside it, so the whole transaction runs without waiting for round trips from the application.">The application must either use transactions with one statement each, or send the whole transaction code to the database ahead of time. This code is called a <dfn>stored procedure</dfn>. Figure 8-9 shows the difference.</p>
+
+<figure class="book-fig" id="fig-8-9"><div class="fig-frame"><img src="assets/figures/fig-8-9.png" alt="Two timelines across three lines: Application, Query processor and Storage. Top, an interactive transaction: select count, an if check in the application, and update each make a separate network hop. Bottom, a stored procedure: one execute call goes out, and select, if and update run inside the query processor before one OK returns." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-9</span><b>Interactive transaction versus stored procedure.</b> Top: the application sends each statement, and each one makes a network hop. Bottom: the whole procedure is sent once and runs inside the database. The example moves doctor Bryce off call only if at least two doctors are on call.</figcaption>
+<div class="fig-notes"><ol>
+  <li>The top panel is the interactive transaction. Read it from left to right, following time.</li>
+  <li>The first statement is <code>select count(*)</code>. Its arrow goes down to the query processor and back up with the answer, 2.</li>
+  <li>The application runs the <code>if</code> check itself, then sends the update. Each step makes its own round trip.</li>
+  <li>The bottom panel is the stored procedure, <code>take_doctor_off_call_if_safe</code>. One execute call goes out.</li>
+  <li>Inside the database, <code>select</code>, <code>if</code> and <code>update</code> run together. One OK returns to the application.</li>
+</ol></div></figure>
+
+<div class="block how">
+<p>A serial executor is the part of the database that runs transactions. It works through a queue of stored procedures, one at a time. No two transactions run at once, so nothing needs locks and nothing can conflict.</p>
+</div>
+
+<h3 id="encapsulating-stored-procedures-note" class="q" data-step="how">How does a serial executor work?</h3>
+<figure class="diagram" id="dg-serial-executor">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Single-threaded serial execution: stored procedure calls wait in a queue. One CPU thread takes them one at a time. Each transaction works on in-memory data, and each commit is written to a log before the next one starts.">
+  <rect class="zone" x="20" y="20" width="210" height="190" rx="12"/>
+  <use href="#ic-queue" class="ic i1" x="36" y="34" width="34" height="34"/>
+  <text class="t-b" x="80" y="50">Request queue</text><text class="t-sm t-mute" x="80" y="68">stored procedure calls</text>
+  <rect class="b1" x="40" y="96" width="170" height="30" rx="8"/><text class="mid t-sm t-b" x="125" y="116">Txn 3</text>
+  <rect class="b1" x="40" y="132" width="170" height="30" rx="8"/><text class="mid t-sm t-b" x="125" y="152">Txn 2</text>
+  <rect class="b1" x="40" y="168" width="170" height="30" rx="8"/><text class="mid t-sm t-b" x="125" y="188">Txn 1, next</text>
+  <path class="ln1 arr1" d="M210 183 H 262"/>
+  <rect class="b4" x="264" y="40" width="200" height="150" rx="12"/>
+  <use href="#ic-cpu" class="ic i4" x="346" y="56" width="36" height="36"/>
+  <text class="mid t-b" x="364" y="118">One thread</text><text class="mid t-sm t-mute" x="364" y="136">runs one txn at a time</text><text class="mid t-sm t-mute" x="364" y="154">so no locks are needed</text>
+  <rect class="zone" x="490" y="20" width="210" height="190" rx="12"/>
+  <path class="ln arr" d="M466 68 H 504"/>
+  <path class="ln arr" d="M466 160 H 504"/>
+  <rect class="b2" x="506" y="40" width="180" height="56" rx="10"/>
+  <use href="#ic-memory" class="ic i2" x="516" y="52" width="32" height="32"/>
+  <text class="t-b" x="558" y="70">In-memory data</text><text class="t-sm t-mute" x="558" y="86">data stays in RAM</text>
+  <rect class="b2" x="506" y="132" width="180" height="56" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="516" y="144" width="32" height="32"/>
+  <text class="t-b" x="558" y="162">Commit log</text><text class="t-sm t-mute" x="558" y="178">then the next txn</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Single-threaded serial execution.</b> Transactions run one after another, so the result equals a serial run. Each transaction must be short, because one slow transaction stalls everyone behind it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Waiting calls</span><span><i class="l4"></i>Worker thread</span><span><i class="l2"></i>Data and log</span></div>
+</figure>
+
+<h4 class="q">What are the pros and cons of stored procedures?</h4>
+<p>Stored procedures have existed in relational databases for a long time. They have been part of the SQL standard (SQL/PSM) since 1999. They have a mixed reputation for several reasons.</p>
+<div class="procon">
+<div class="con"><ul>
+<li>Each vendor has its own language, such as Oracle’s PL/SQL, SQL Server’s T-SQL and PostgreSQL’s PL/pgSQL. These languages have not kept up with general-purpose languages, and they lack their libraries.</li>
+<li>Code inside a database is harder to debug, test and deploy than code in an application server. It is also awkward to keep in version control (a system that tracks code changes). It is harder to connect to monitoring tools.</li>
+<li>One database instance is often shared by many application servers, so a badly written procedure can cause much more trouble. It may use too much memory or CPU, or even crash the server.</li>
+<li>In a multitenant system (many customers share one database), customers may write their own procedures. Running untrusted code inside the core of the database is a security risk.</li>
+</ul></div>
+<div class="pro"><ul>
+<li>Modern implementations dropped PL/SQL for general-purpose languages. VoltDB uses Java or Groovy, Datomic uses Java or Clojure, Redis uses Lua, and MongoDB uses JavaScript.</li>
+<li>They help when logic cannot live anywhere else. A GraphQL proxy, for example, may not support complex validation. A stored procedure can hold that logic, so no separate validation service is needed.</li>
+<li>With stored procedures and in-memory data, running all transactions on one thread is feasible. Procedures that never wait for I/O (reads and writes to disk or network) reach good throughput on one thread.</li>
+</ul></div>
+</div>
+
+<p>VoltDB also uses stored procedures for replication. Instead of copying a transaction’s writes to other nodes, it runs the same stored procedure on each replica (a copy of the data). So each stored procedure must be deterministic, meaning it gives the same result on every node.</p>
+<p>A procedure that needs the current date or time must use special deterministic APIs. These are functions that always give the same answer on every node.</p>
+<p>This approach is called state machine replication. Every copy runs the same steps in the same order. Chapter 10 returns to it.</p>
+
+<h3 id="serial-execution-and-sharding" class="q" data-step="solution">How do you scale beyond one CPU core?</h3>
+<p>Running all transactions one at a time keeps concurrency control (the rules for safe overlapping work) simple. But it limits throughput to the speed of one CPU core on one machine.</p>
+<p>Read-only transactions can run elsewhere, on snapshots. But for write-heavy applications (many writes), one thread can become a serious bottleneck. A bottleneck is the slowest part, and it limits the whole system.</p>
+<p>To scale across cores and nodes, you can shard the data (split it into parts, see <a data-ref="sharding">sharding</a>), as VoltDB supports. If each transaction reads and writes only within a single shard, each shard gets its own transaction thread. Each CPU core then owns a shard, and throughput grows in direct proportion to the number of cores.</p>
+<p>A transaction that touches several shards must be coordinated across all of them. For example, moving $50 from account 17 on shard 1 to account 902 on shard 2 touches two shards.</p>
+<p>Both shards must run their part in lockstep (together, step by step) to keep the whole system serializable. Cross-shard transactions carry extra overhead, so they are much slower.</p>
+<p>VoltDB reports about 1,000 cross-shard writes per second. That is orders of magnitude (many powers of ten) below its single-shard throughput, and adding machines does not raise it. More recent research has explored ways to make multishard transactions more scalable.</p>
+<p>Whether a transaction can stay within one shard depends on the data model (how the data is organized). Simple key-value data, where each item has one key and one value, often shards easily. Data with many secondary indexes (extra lookup lists on other columns) usually needs much more cross-shard coordination (see <a data-ref="secondary-index">secondary indexes</a>).</p>
+
+<h4 class="q">When does serial execution work well?</h4>
+<p>Serial execution is now a practical way to get serializable isolation, within these limits:</p>
+<ul class="points">
+<li><b>Small and fast</b>Every transaction must be short. One slow transaction stalls all processing.</li>
+<li><b>Data fits in memory</b>It works best when the active dataset fits in memory. Rarely used data could move to disk, but a single-threaded transaction that needs it would be very slow.</li>
+<li><b>Low write load</b>Write throughput must fit on one CPU core. Otherwise, the data must be sharded without cross-shard coordination.</li>
+<li><b>Cross-shard is hard</b>Cross-shard transactions are possible, but their throughput is hard to scale.</li>
+</ul>
+<div class="example illustrative" data-title="Serial execution for a ShopNow checkout"><p>A ShopNow checkout runs as one stored procedure. It checks the stock, writes one order row, and reduces the stock count. All the data is in memory, and each checkout is short.</p><p>This fits the limits above. Serial execution handles this workload well, as long as each checkout stays short.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of actual serial execution?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No locks, so no lock waits and no deadlocks.</li>
+<li>No overlapping transactions, so no conflicts to detect. The result is serializable by design.</li>
+<li>It can beat a concurrent system, because it skips the work of managing locks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Throughput is limited to one CPU core per shard.</li>
+<li>One slow transaction stalls everyone queued behind it.</li>
+<li>Cross-shard transactions are much slower.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to actual serial execution?</h3>
+<p>Serial execution fits only when its limits hold. The other approaches let more work run at once.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Actual serial execution</td><td>One thread runs one transaction at a time.</td><td>Transactions are short stored procedures, and the data fits in memory.</td></tr>
+<tr><td>Two-phase locking</td><td>Transactions take locks and wait for each other. Deadlocks are detected and aborted.</td><td>Transactions are interactive, or the data does not fit in memory.</td></tr>
+<tr><td>Serializable snapshot isolation</td><td>Transactions run on snapshots without blocking. Conflicts are checked at commit.</td><td>Reads dominate, read/write transactions are short, and aborts stay rare.</td></tr>
+</tbody></table>
+
+<h2 id="two-phase-locking">Two-Phase Locking</h2>
+<div class="tldr"><p>Two-phase locking (2PL) makes transactions take locks on what they touch, and hold them to the end. Readers and writers then block each other, which gives serializability at a high cost in speed.</p></div>
+
+<figure class="diagram arch" id="dg-arch-2pl-lock-table">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Architecture: transactions A, B and C send lock requests to a lock table. The lock table holds one shared or exclusive lock per object, including index entries, and it controls access to the rows.">
+  <use href="#ic-transaction" class="ic i1" x="95" y="4" width="40" height="40"/>
+  <text class="mid t-b" x="115" y="62">Transaction A</text>
+  <use href="#ic-transaction" class="ic i1" x="340" y="4" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="62">Transaction B</text>
+  <use href="#ic-transaction" class="ic i1" x="585" y="4" width="40" height="40"/>
+  <text class="mid t-b" x="605" y="62">Transaction C</text>
+  <path class="ln arr" d="M115 68 V 86 H 200 V 106"/>
+  <path class="ln arr" d="M360 68 V 106"/>
+  <path class="ln arr" d="M605 68 V 86 H 520 V 106"/>
+  <rect class="b4" x="160" y="106" width="400" height="60" rx="10"/>
+  <use href="#ic-lock" class="ic i4" x="178" y="118" width="36" height="36"/>
+  <text class="t-b" x="226" y="130">Lock table</text><text class="t-sm t-mute" x="226" y="150">one shared or exclusive lock per object</text>
+  <path class="ln" d="M240 166 V 190 H 145 V 218"/>
+  <path class="ln" d="M360 166 V 218"/>
+  <path class="ln" d="M480 166 V 190 H 575 V 218"/>
+  <rect class="b2" x="60" y="220" width="170" height="46" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="72" y="229" width="28" height="28"/>
+  <text class="t-b" x="112" y="240">Row X</text><text class="t-sm t-mute" x="112" y="257">table row</text>
+  <rect class="b2" x="275" y="220" width="170" height="46" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="287" y="229" width="28" height="28"/>
+  <text class="t-b" x="327" y="240">Row Y</text><text class="t-sm t-mute" x="327" y="257">table row</text>
+  <rect class="b2" x="490" y="220" width="170" height="46" rx="10"/>
+  <use href="#ic-tree" class="ic i2" x="502" y="229" width="28" height="28"/>
+  <text class="t-b" x="542" y="240">Index entries</text><text class="t-sm t-mute" x="542" y="257">range locks</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Locks sit between transactions and data.</b> Each transaction asks the lock table before it touches an object. A shared lock lets many readers in. An exclusive lock lets one writer in and makes the others wait.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Lock table</span><span><i class="l2"></i>Data (rows and index entries)</span></div>
+</figure>
+
+<h3 id="c-two-phase-locking" class="q" data-step="what" data-def="Two-phase locking (2PL) is a serializable concurrency control protocol in which transactions take shared or exclusive locks on objects as they go and hold them until commit or abort, so readers and writers block each other.">What is two-phase locking?</h3>
+<p>For around 30 years, <dfn>two-phase locking</dfn> (2PL) was the only widely used algorithm for serializability in databases. It is sometimes called strong strict two-phase locking (SS2PL), to distinguish it from other variants.</p>
+<div class="block note" data-label="Not the same as 2PC">
+<p>2PL and 2PC are very different things. 2PL provides serializable isolation, while <a data-ref="two-phase-commit">two-phase commit</a> provides atomic commit across nodes. The names are similar by accident, so treat them as separate concepts.</p>
+</div>
+
+<h3 class="q" data-step="why">Why is stronger locking needed?</h3>
+<p>Weak isolation lets races such as write skew slip through. Two-phase locking closes these gaps. It makes transactions wait for each other, so they cannot interfere.</p>
+
+<h3 class="q" data-step="how">How do locks stop races?</h3>
+<p>We saw earlier that locks prevent dirty writes. If two transactions write the same object, the lock makes the second writer wait until the first finishes. 2PL is similar, but its lock rules are much stronger.</p>
+<p>Several transactions may read the same object at once, as long as nobody writes it. As soon as anyone wants to write, modify or delete an object, it needs exclusive access:</p>
+<ul class="points">
+<li><b>Read, then write</b>If transaction A has read an object, transaction B must wait until A commits or aborts before B writes it. Then B cannot change the object without A knowing.</li>
+<li><b>Write, then read</b>If transaction A has written an object, transaction B must wait until A commits or aborts before B reads it. Reading an old version, as snapshot isolation does, is not acceptable under 2PL.</li>
+</ul>
+<p>In 2PL, writers block readers, and readers block writers. Snapshot isolation follows the rule that readers never block writers, and writers never block readers. This is the key difference between snapshot isolation and 2PL.</p>
+<p>Because 2PL is serializable, it protects against all the race conditions we have seen, including lost updates and write skew.</p>
+<div class="example illustrative" data-title="A read lock and a write lock on one bank balance"><p>A bank account row holds a balance of 100. Transaction A reads the balance to show it on screen. It takes a shared lock to do this.</p><p>Transaction B wants to change the balance to 80. It needs an exclusive lock, so it waits until A commits. Then B gets the lock, writes 80, and commits.</p></div>
+
+<h3 id="implementation-of-2pl" class="q" data-step="how">How are shared and exclusive locks used?</h3>
+<p>2PL is used by the serializable isolation level in MySQL/InnoDB and SQL Server. It is also used by the repeatable-read level in Db2.</p>
+<p>Blocking works by putting a lock on each object. A lock can be held in shared mode or in exclusive mode. Together, these are called a multi-reader, single-writer lock:</p>
+<ul>
+<li><b>Read:</b> the transaction first acquires the lock in shared mode. Several transactions can hold a shared lock at once. If another transaction holds an exclusive lock, they must wait.</li>
+<li><b>Write:</b> the transaction acquires the lock in exclusive mode. No other transaction may hold any lock on the object, shared or exclusive. If any lock exists, the transaction must wait.</li>
+<li><b>Read, then write:</b> the transaction may upgrade its shared lock to an exclusive lock. The upgrade works the same as acquiring an exclusive lock directly.</li>
+<li><b>Hold until the end:</b> after acquiring a lock, the transaction holds it until it commits or aborts. This is where the name “two-phase” comes from.</li>
+</ul>
+<p>The two phases are the growing phase and the shrinking phase. In the growing phase, locks are acquired while the transaction runs. In the shrinking phase, at the end, all locks are released.</p>
+<p>The phases must not overlap. Once a lock is released, no new lock may be acquired.</p>
+
+<figure class="diagram" id="dg-two-phases">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Chart of locks held by one transaction over time. The count rises in the growing phase as the transaction locks row X, row Y and an index entry Z. All locks are released together at commit, in the shrinking phase.">
+  <rect class="b1" x="80" y="14" width="390" height="48" rx="10"/><text class="mid t-b" x="275" y="36">Growing phase</text><text class="mid t-sm t-mute" x="275" y="54">locks are acquired, none released</text>
+  <rect class="b2" x="480" y="14" width="170" height="48" rx="10"/><text class="mid t-b" x="565" y="36">Shrinking phase</text><text class="mid t-sm t-mute" x="565" y="54">all released at commit</text>
+  <path class="grid" d="M80 80 H 650 M80 120 H 650 M80 160 H 650"/>
+  <text class="t-sm" x="20" y="84">3 locks</text>
+  <text class="t-sm" x="20" y="124">2 locks</text>
+  <text class="t-sm" x="20" y="164">1 lock</text>
+  <text class="t-sm" x="20" y="204">0 locks</text>
+  <path class="ln" d="M80 200 H 650"/>
+  <path class="ln dash" d="M470 62 V 200"/>
+  <path class="ln1 thick arr1" d="M80 200 H 160 V 160 H 240 V 120 H 320 V 80 H 470 V 200 H 650"/>
+  <text class="mid t-sm" x="80" y="222">start</text>
+  <text class="mid t-sm" x="160" y="222">lock X</text>
+  <text class="mid t-sm" x="240" y="222">lock Y</text>
+  <text class="mid t-sm" x="320" y="222">lock Z</text>
+  <text class="mid t-sm" x="470" y="222">commit</text>
+  <text class="end t-sm t-mute" x="650" y="250">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The two phases of 2PL.</b> The lock count rises as the transaction reads and writes. In strict 2PL, every lock is released together at commit or abort. After the first release, no new lock may be taken.</figcaption>
+<div class="legend"><span><i class="l1"></i>Growing phase: locks added</span><span><i class="l2"></i>Shrinking phase: locks released</span></div>
+</figure>
+
+<table>
+<thead><tr><th>Lock already held by another transaction</th><th>Request shared (read)</th><th>Request exclusive (write)</th></tr></thead>
+<tbody>
+<tr><td>None</td><td>Granted</td><td>Granted</td></tr>
+<tr><td>Shared</td><td>Granted</td><td>Wait</td></tr>
+<tr><td>Exclusive</td><td>Wait</td><td>Wait</td></tr>
+</tbody>
+</table>
+
+<figure class="diagram seq" id="dg-seq-2pl-wait" data-seq-why="A reader holds a lock, so a writer must wait. The order of commit and lock release is the whole point.">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Sequence: transaction A reads row X under a shared lock. Transaction B asks for an exclusive lock and waits. A commits and releases its lock. B gets the lock, writes X and commits.">
+  <rect class="b1" x="40" y="20" width="140" height="44" rx="10"/><text class="mid t-b" x="110" y="47">Transaction A</text>
+  <rect class="b2" x="290" y="20" width="140" height="44" rx="10"/><text class="mid t-b" x="360" y="39">Row X</text><text class="mid t-sm t-mute" x="360" y="56">one lock</text>
+  <rect class="b1" x="540" y="20" width="140" height="44" rx="10"/><text class="mid t-b" x="610" y="47">Transaction B</text>
+  <path class="life" d="M110 64 V 350"/><path class="life" d="M360 64 V 350"/><path class="life" d="M610 64 V 350"/>
+  <rect class="act" x="104" y="92" width="12" height="160" rx="3"/>
+  <path class="ln1 arr1" d="M110 100 H 354"/><text class="mid t-sm" x="235" y="92">read X: shared lock</text>
+  <path class="ln2 dash arr2" d="M354 140 H 116"/><text class="mid t-sm" x="235" y="132">OK, value of X</text>
+  <path class="ln3 dash arr3" d="M606 190 H 366"/><text class="mid t-sm" x="485" y="182">write X: must wait</text>
+  <path class="ln1 arr1" d="M110 240 H 354"/><text class="mid t-sm" x="235" y="232">commit, release lock</text>
+  <path class="ln2 dash arr2" d="M356 290 H 606"/><text class="mid t-sm" x="485" y="282">lock granted</text>
+  <path class="ln1 arr1" d="M606 330 H 366"/><text class="mid t-sm" x="485" y="322">write X, commit</text>
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">4</text>
+  <circle class="step" cx="34" cy="290" r="11"/><text class="step-t" x="34" y="294">5</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A writer waits for a reader.</b> A reads X under a shared lock and holds it. B asks for an exclusive lock, so it waits. A's commit releases the lock, and only then can B write X.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply or lock granted</span><span><i class="l3"></i>Blocked request</span></div>
+</figure>
+
+<h4 class="q">What happens when two transactions wait for each other?</h4>
+<p>With so many locks in use, transaction A can get stuck waiting for B to release a lock, while B waits for A. This situation is called a <dfn>deadlock</dfn>.</p>
+<p>For example, A locks row X and then wants row Y. At the same time, B locks row Y and then wants row X. Neither can move on.</p>
+
+<figure class="diagram" id="dg-deadlock-cycle">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Deadlock: transaction A holds row X and waits for row Y. Transaction B holds row Y and waits for row X. The waits form a circle, so neither can finish.">
+  <rect class="b1" x="60" y="56" width="180" height="56" rx="10"/><text class="mid t-b" x="150" y="80">Transaction A</text><text class="mid t-sm t-mute" x="150" y="98">holds X, waits for Y</text>
+  <rect class="b2" x="480" y="56" width="180" height="56" rx="10"/><text class="mid t-b" x="570" y="80">Row Y</text><text class="mid t-sm t-mute" x="570" y="98">table row</text>
+  <rect class="b2" x="60" y="196" width="180" height="56" rx="10"/><text class="mid t-b" x="150" y="220">Row X</text><text class="mid t-sm t-mute" x="150" y="238">table row</text>
+  <rect class="b1" x="480" y="196" width="180" height="56" rx="10"/><text class="mid t-b" x="570" y="220">Transaction B</text><text class="mid t-sm t-mute" x="570" y="238">holds Y, waits for X</text>
+  <path class="ln5 dash arr5" d="M242 84 H 476"/><text class="mid t-sm" x="360" y="76">A waits for Y</text>
+  <path class="ln5 dash arr5" d="M478 224 H 242"/><text class="mid t-sm" x="360" y="216">B waits for X</text>
+  <path class="ln arr" d="M570 114 V 194"/><text class="t-sm" x="582" y="158">held by B</text>
+  <path class="ln arr" d="M150 194 V 114"/><text class="t-sm" x="162" y="158">held by A</text>
+  <text class="mid t-sm t-mute" x="360" y="150">circular wait</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A deadlock.</b> A holds row X and waits for row Y. B holds row Y and waits for row X. Each waits for the other, so neither can finish. The database must abort one of them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Row</span><span><i class="l5"></i>Waiting</span></div>
+</figure>
+
+<p>The database detects deadlocks automatically and aborts one of the transactions, so the others can make progress. The application must retry the aborted transaction.</p>
+
+<h3 id="performance-of-2pl" class="q" data-step="problem">Why is 2PL slow?</h3>
+<p>The big downside of 2PL is performance. It is the reason 2PL has not been the default in most systems since the 1970s. Transaction throughput and query response times are much worse under 2PL than under weak isolation.</p>
+<p>Part of the cost is the overhead of acquiring and releasing many locks. The bigger cost is reduced concurrency, meaning fewer transactions can run at the same time. By design, if two transactions might cause a race condition, one must wait for the other to finish.</p>
+<p>Consider a transaction that reads a whole table, for a backup, an analytical query or an integrity check. It must take a shared lock on the whole table. First, it waits for all in-progress writers to the table to finish.</p>
+<p>Then, while the table is being read, every transaction that wants to write to it is blocked. For a large table, that can take a long time. In effect, the database becomes unavailable for writes for an extended period.</p>
+<p>For this reason, 2PL can have unstable latencies (response times that vary a lot). Under contention (many transactions fighting over the same data), it can be very slow at high percentiles (see <a data-ref="percentiles">percentiles</a>).</p>
+<p>One slow transaction, or one that touches much data and takes many locks, can bring the system to a halt. Teams use transaction timeouts and slow-query monitoring to limit such queries.</p>
+<p>Deadlocks can also happen under lock-based read committed. But they occur much more often under 2PL serializable isolation, depending on the access patterns. Each aborted transaction must redo all its work, so frequent deadlocks waste a lot of effort.</p>
+
+<h3 id="c-predicate-lock" class="q" data-def="A predicate lock belongs to all objects that match a search condition, including objects that do not exist yet, so it blocks phantom inserts that would change the query result.">What is a predicate lock?</h3>
+<p>Earlier, we skipped a subtle detail. A phantom happens when one transaction changes the result of another transaction’s search. A database with serializable isolation must prevent phantoms.</p>
+<p>In the meeting-room example, suppose one transaction has searched for bookings of a room in a time window. Another transaction must not insert or update a booking for the same room at an overlapping time. It is fine to book another room, or the same room at a time that does not affect the proposed booking.</p>
+<p>The tool that does this is a <dfn>predicate lock</dfn>. It works like the shared and exclusive locks above. But it belongs to all objects that match a search condition, called a predicate.</p>
+<p>Here is an example search:</p>
+<pre><code class="lang-sql">SELECT * FROM bookings
+  WHERE room_id = 123 AND
+    end_time   &gt; '2026-01-01 12:00' AND
+    start_time &lt; '2026-01-01 13:00';</code></pre>
+<div class="example illustrative" data-title="A predicate lock on room 123"><p>Transaction A runs the query above. Suppose it finds no bookings for room 123 from 12:00 to 13:00. It takes a shared predicate lock on that time range.</p><p>Transaction B wants to book room 123 from 12:30 to 13:30. That booking matches the predicate, so B must wait until A commits or aborts. A booking for room 456 at the same time is not blocked.</p></div>
+
+<p>A predicate lock restricts access in two ways:</p>
+<ul class="points">
+<li><b>Reading</b>If transaction A runs a query like that <code>SELECT</code>, it takes a shared predicate lock on the query’s conditions. If transaction B holds an exclusive lock on any matching object, A must wait until B releases it.</li>
+<li><b>Writing</b>If transaction A inserts, updates or deletes an object, it first checks whether the old or new value matches an existing predicate lock. If transaction B holds a matching predicate lock, A waits until B commits or aborts.</li>
+</ul>
+<p>The key idea is that a predicate lock applies even to objects that do not exist yet but might be added later. That is exactly what a phantom is. If 2PL uses predicate locks, it prevents all forms of write skew and other races, so its isolation is truly serializable.</p>
+
+<h3 id="index-range-locks" class="q">How do index-range locks approximate predicate locks?</h3>
+<p>Predicate locks do not perform well. If many active transactions hold them, checking each write against them becomes slow.</p>
+<p>So most databases that use 2PL implement <dfn>index-range locks</dfn>, also called next-key locking. These are a simpler approximation of predicate locks.</p>
+<p>It is safe to approximate a predicate with a larger set of objects. A predicate lock on bookings of room 123 from noon to 1 p.m. can be approximated in two ways.</p>
+<p>You can lock all bookings for room 123 at any time. Or you can lock all rooms from noon to 1 p.m. Either way is safe, because any write that matches the original predicate also matches the approximation.</p>
+<p>In the room-booking database, you would probably have an index (a sorted lookup list) on <code>room_id</code>, or indexes on <code>start_time</code> and <code>end_time</code>. Without an index, the query would be very slow on a large table.</p>
+<p>With a <code>room_id</code> index, the database attaches a shared lock to the index entry for room 123. With a time index, it attaches a shared lock to the range of index values for noon to 1 p.m.</p>
+<p>Then a transaction that changes a booking for that room, or for an overlapping time, must touch the same part of the index. It meets the shared lock and waits.</p>
+<p>These locks are less precise than predicate locks, because they may lock more than strictly necessary. But they have much lower overhead, so they are a good compromise.</p>
+
+<figure class="diagram" id="dg-index-range-approx">
+<svg class="dg" viewBox="0 0 720 248" role="img" aria-label="Three grids of rooms 121 to 124 by hourly slot, with room 123 searched at 12:00. The predicate lock covers one cell. The room_id index-range lock covers all of room 123. The start_time index-range lock covers the 12:00 column for all rooms">
+  <rect class="b0" x="20" y="16" width="220" height="212" rx="10"/>
+  <text class="t-b" x="32" y="40">Predicate lock</text>
+  <text class="t-sm t-mute" x="32" y="60">only room 123 at 12:00</text>
+  <text class="mid t-sm t-mute" x="128" y="100">11:00</text><text class="mid t-sm t-mute" x="170" y="100">12:00</text><text class="mid t-sm t-mute" x="212" y="100">13:00</text>
+  <text class="t-sm" x="32" y="127">room 121</text><rect class="b0" x="110" y="112" width="36" height="22" rx="4"/><rect class="b0" x="152" y="112" width="36" height="22" rx="4"/><rect class="b0" x="194" y="112" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="32" y="155">room 122</text><rect class="b0" x="110" y="140" width="36" height="22" rx="4"/><rect class="b0" x="152" y="140" width="36" height="22" rx="4"/><rect class="b0" x="194" y="140" width="36" height="22" rx="4"/>
+  <text class="t-sm t-b" x="32" y="183">room 123</text><rect class="b0" x="110" y="168" width="36" height="22" rx="4"/><rect class="b5" x="152" y="168" width="36" height="22" rx="4"/><rect class="b0" x="194" y="168" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="32" y="211">room 124</text><rect class="b0" x="110" y="196" width="36" height="22" rx="4"/><rect class="b0" x="152" y="196" width="36" height="22" rx="4"/><rect class="b0" x="194" y="196" width="36" height="22" rx="4"/>
+
+  <rect class="b0" x="250" y="16" width="220" height="212" rx="10"/>
+  <text class="t-b" x="262" y="40">Range lock: room_id</text>
+  <text class="t-sm t-mute" x="262" y="60">all of room 123</text>
+  <text class="mid t-sm t-mute" x="348" y="100">11:00</text><text class="mid t-sm t-mute" x="390" y="100">12:00</text><text class="mid t-sm t-mute" x="432" y="100">13:00</text>
+  <text class="t-sm" x="262" y="127">room 121</text><rect class="b0" x="330" y="112" width="36" height="22" rx="4"/><rect class="b0" x="372" y="112" width="36" height="22" rx="4"/><rect class="b0" x="414" y="112" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="262" y="155">room 122</text><rect class="b0" x="330" y="140" width="36" height="22" rx="4"/><rect class="b0" x="372" y="140" width="36" height="22" rx="4"/><rect class="b0" x="414" y="140" width="36" height="22" rx="4"/>
+  <text class="t-sm t-b" x="262" y="183">room 123</text><rect class="b3" x="330" y="168" width="36" height="22" rx="4"/><rect class="b3" x="372" y="168" width="36" height="22" rx="4"/><rect class="b3" x="414" y="168" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="262" y="211">room 124</text><rect class="b0" x="330" y="196" width="36" height="22" rx="4"/><rect class="b0" x="372" y="196" width="36" height="22" rx="4"/><rect class="b0" x="414" y="196" width="36" height="22" rx="4"/>
+
+  <rect class="b0" x="480" y="16" width="220" height="212" rx="10"/>
+  <text class="t-b" x="492" y="40">Range lock: start_time</text>
+  <text class="t-sm t-mute" x="492" y="60">all rooms at 12:00</text>
+  <text class="mid t-sm t-mute" x="588" y="100">11:00</text><text class="mid t-sm t-mute" x="630" y="100">12:00</text><text class="mid t-sm t-mute" x="672" y="100">13:00</text>
+  <text class="t-sm" x="492" y="127">room 121</text><rect class="b0" x="570" y="112" width="36" height="22" rx="4"/><rect class="b1" x="612" y="112" width="36" height="22" rx="4"/><rect class="b0" x="654" y="112" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="492" y="155">room 122</text><rect class="b0" x="570" y="140" width="36" height="22" rx="4"/><rect class="b1" x="612" y="140" width="36" height="22" rx="4"/><rect class="b0" x="654" y="140" width="36" height="22" rx="4"/>
+  <text class="t-sm t-b" x="492" y="183">room 123</text><rect class="b0" x="570" y="168" width="36" height="22" rx="4"/><rect class="b1" x="612" y="168" width="36" height="22" rx="4"/><rect class="b0" x="654" y="168" width="36" height="22" rx="4"/>
+  <text class="t-sm" x="492" y="211">room 124</text><rect class="b0" x="570" y="196" width="36" height="22" rx="4"/><rect class="b1" x="612" y="196" width="36" height="22" rx="4"/><rect class="b0" x="654" y="196" width="36" height="22" rx="4"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A predicate lock and its index-range approximations.</b> Each grid shows four rooms by three hourly slots. The red cell is the exact predicate: room 123 at 12:00. The orange row locks all of room 123, and the blue column locks all rooms at 12:00. A broader lock is always safe, but it blocks more work.</figcaption>
+<div class="legend"><span><i class="l5"></i>Exact predicate</span><span><i class="l3"></i>Index on room_id</span><span><i class="l1"></i>Index on start_time</span></div>
+</figure>
+
+<p>If no suitable index exists to attach a range lock to, the database can fall back to a shared lock on the entire table. This is a safe fallback, but it stops all other transactions from writing to the table, so it performs poorly.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of two-phase locking?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Full serializability, so no race conditions, including lost updates and write skew.</li>
+<li>Well understood, and implemented in several mainstream databases.</li>
+<li>Works well when contention is low and transactions are short.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Readers and writers block each other, so throughput and latency suffer under contention.</li>
+<li>A long read can stall writes across a whole table.</li>
+<li>Deadlocks force retries, and the slowest requests (tail latency) become hard to predict.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to two-phase locking?</h3>
+<p>Choose two-phase locking when you need serializability and contention is low. Other approaches trade waiting for aborts or weaker safety.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Two-phase locking</td><td>Readers and writers block each other, and deadlocks are aborted.</td><td>Serializability is needed, and contention is low.</td></tr>
+<tr><td>Serializable snapshot isolation</td><td>Readers and writers never block each other. Conflicts are checked at commit.</td><td>Reads dominate, and read/write transactions are short.</td></tr>
+<tr><td>Snapshot isolation</td><td>Readers and writers never block each other, but write skew and phantoms remain.</td><td>Some races are acceptable, and speed matters most.</td></tr>
+<tr><td>Actual serial execution</td><td>One thread runs one transaction at a time, so nothing blocks.</td><td>Transactions are short, and the data fits in memory.</td></tr>
+</tbody></table>
+
+<h2 id="serializable-snapshot-isolation">Serializable Snapshot Isolation</h2>
+<div class="tldr"><p>Serializable snapshot isolation (SSI) runs transactions on snapshots, so they never block each other. At commit time, it aborts any transaction that acted on stale (out-of-date) data.</p></div>
+
+<figure class="diagram arch" id="dg-arch-ssi-tracking">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: a transaction reads from a snapshot without waiting. A conflict tracker records what was read, and a write that hits those reads notifies it. The commit check then commits the transaction or aborts it for retry.">
+  <rect class="b1" x="20" y="96" width="140" height="60" rx="10"/><text class="mid t-b" x="90" y="122">Transaction</text><text class="mid t-sm t-mute" x="90" y="142">reads and writes</text>
+  <rect class="b2" x="200" y="96" width="140" height="60" rx="10"/><text class="mid t-b" x="270" y="122">Snapshot reads</text><text class="mid t-sm t-mute" x="270" y="142">no waiting</text>
+  <rect class="b4" x="380" y="96" width="140" height="60" rx="10"/><text class="mid t-b" x="450" y="122">Commit check</text><text class="mid t-sm t-mute" x="450" y="142">stale read?</text>
+  <rect class="b2" x="560" y="70" width="140" height="44" rx="10"/><text class="mid t-b" x="630" y="97">Commit</text>
+  <rect class="b5" x="560" y="164" width="140" height="44" rx="10"/><text class="mid t-b" x="630" y="191">Abort and retry</text>
+  <path class="ln arr" d="M160 126 H 198"/>
+  <path class="ln arr" d="M340 126 H 378"/>
+  <path class="ln arr" d="M520 114 H 540 V 92 H 558"/>
+  <path class="ln5 arr5" d="M520 138 H 540 V 186 H 558"/>
+  <rect class="b7" x="200" y="200" width="140" height="56" rx="10"/><text class="mid t-b" x="270" y="224">Conflict tracker</text><text class="mid t-sm t-mute" x="270" y="242">records reads</text>
+  <path class="ln arr" d="M270 156 V 198"/>
+  <path class="ln dash arr" d="M90 156 V 228 H 198"/>
+  <text class="t-sm t-mute" x="98" y="218">writes notify</text>
+  <path class="ln dash arr" d="M340 228 H 450 V 156"/>
+  <text class="mid t-sm t-mute" x="395" y="220">conflicts found</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>SSI in three parts.</b> Reads come from a snapshot and never wait. A tracker records what each transaction read. A write that hits those reads marks them as outdated. At commit, the check either commits the transaction or aborts it for retry.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Snapshot or commit</span><span><i class="l4"></i>Commit check</span><span><i class="l5"></i>Abort</span><span><i class="l7"></i>Conflict tracker</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need SSI?</h3>
+<p>So far, the picture looks bleak. 2PL is slow, and serial execution does not scale well. Weak isolation is fast, but it allows lost updates, write skew and phantoms.</p>
+
+<h3 id="c-ssi" class="q" data-step="what" data-def="Serializable snapshot isolation (SSI) runs transactions on snapshots without blocking and checks at commit time whether they acted on stale data, aborting those that did, which gives serializability at a small cost over snapshot isolation.">What is serializable snapshot isolation?</h3>
+<p>Are serializable isolation and good performance fundamentally in conflict? It seems not. An algorithm called <dfn>serializable snapshot isolation</dfn> (SSI) gives full serializability, with only a small performance cost compared with snapshot isolation.</p>
+<p>SSI is comparatively new. It was first described in 2008. Today, SSI and similar algorithms are used in:</p>
+<ul class="points">
+<li><b>Single-node databases</b>Databases that run on one machine: the serializable level in PostgreSQL, SQL Server’s In-Memory OLTP (Hekaton), and HyPer.</li>
+<li><b>Distributed databases</b>CockroachDB and FoundationDB.</li>
+<li><b>Embedded storage engines</b>Such as BadgerDB.</li>
+</ul>
+
+<h3 id="pessimistic-versus-optimistic-concurrency-control" class="q" data-step="how">Is SSI pessimistic or optimistic?</h3>
+<p>2PL is a <em>pessimistic</em> concurrency control mechanism. Pessimistic means it expects trouble, so it waits until the situation is safe. Its locks work like mutual exclusion in multithreaded programming, which stops two threads from using the same data at once.</p>
+<p>Serial execution is pessimistic to the extreme. It is like each transaction holding an exclusive lock on the whole database, or on one shard, for its full run. It works because each transaction is very fast, so the “lock” is held only briefly.</p>
+<p>SSI is an <em>optimistic</em> concurrency control technique. Optimistic means it expects things to go well. Instead of blocking when something risky happens, transactions keep going.</p>
+<p>When a transaction wants to commit, the database checks whether isolation was broken. If it was, the transaction aborts (is cancelled) and must be retried. Only transactions that ran serializably may commit.</p>
+
+<figure class="diagram" id="dg-pessimistic-vs-optimistic">
+<svg class="dg" viewBox="0 0 720 284" role="img" aria-label="Timeline comparing 2PL, where T2 waits for T1, with SSI, where both run and T2 aborts at commit if it conflicted">
+  <text class="t-b" x="20" y="30">Two-phase locking: pessimistic, T2 waits</text>
+  <text class="t-b" x="20" y="64">T1</text>
+  <text class="t-b" x="20" y="104">T2</text>
+  <rect class="b1" x="90" y="44" width="200" height="28" rx="6"/><text class="mid" x="190" y="63">T1 holds lock on row X</text>
+  <rect class="b0" x="90" y="84" width="200" height="28" rx="6"/><text class="mid" x="190" y="103">T2 waits for the lock</text>
+  <rect class="b2" x="290" y="84" width="210" height="28" rx="6"/><text class="mid" x="395" y="103">T2 runs, then commits</text>
+  <path class="ln dash" d="M290 40 V 122"/>
+  <text class="mid t-sm t-mute" x="290" y="136">T1 commits</text>
+
+  <text class="t-b" x="20" y="170">SSI: optimistic, both run, check at commit</text>
+  <text class="t-b" x="20" y="204">T1</text>
+  <text class="t-b" x="20" y="244">T2</text>
+  <rect class="b1" x="90" y="184" width="200" height="28" rx="6"/><text class="mid" x="190" y="203">T1 runs on its snapshot</text>
+  <rect class="b2" x="90" y="224" width="300" height="28" rx="6"/><text class="mid" x="240" y="243">T2 runs with no waiting</text>
+  <rect class="b5" x="400" y="224" width="200" height="28" rx="6"/><text class="mid" x="500" y="243">Conflict: abort and retry</text>
+  <path class="ln dash" d="M390 180 V 258"/>
+  <text class="mid t-sm t-mute" x="390" y="272">T2 reaches commit</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Pessimistic and optimistic concurrency control.</b> 2PL makes T2 wait at the lock. SSI lets T2 run, then decides at commit time whether its reads were still valid. Under SSI, T2 aborts only if it really conflicted with a committed write.</figcaption>
+<div class="legend"><span><i class="l2"></i>Runs without waiting</span><span><i class="l5"></i>Aborted and retried</span><span><i class="l1"></i>Transaction T1</span></div>
+</figure>
+
+<h4 class="q">When does optimistic concurrency control work best?</h4>
+<p>Optimistic concurrency control is an old idea, and its advantages and disadvantages have been debated for a long time.</p>
+<p>It performs badly under high contention, when many transactions access the same objects. A high share of them must abort. If the system is near its maximum throughput, the extra load from retries can make performance worse.</p>
+<p>But with spare capacity and not much contention, optimistic techniques usually beat pessimistic ones. Contention can also be reduced with commutative atomic operations, where the order does not change the result.</p>
+<p>For example, three users like the same post at once. Each transaction only adds 1 and never reads the count. So the updates never conflict, in any order.</p>
+<p>As the name suggests, SSI is based on snapshot isolation. All reads in a transaction come from one consistent snapshot (see <a data-ref="snapshot-isolation">snapshot isolation</a>).</p>
+<p>On top of that, SSI adds an algorithm. It detects conflicts between reads and writes, and decides which transactions to abort.</p>
+
+<h3 id="decisions-based-on-an-outdated-premise" class="q" data-step="problem">How does SSI catch decisions based on old data?</h3>
+<p>In the write skew discussion, we saw a repeating pattern. A transaction reads data, examines the result, and writes an action based on it. Under snapshot isolation, the result can be out of date by the time the transaction commits.</p>
+<p>The transaction acts on a premise. A premise is a fact that was true at the start, such as “there are currently two doctors on call”. By the time it commits, that premise may be false.</p>
+<p>The database does not know how the application uses a query result. So, to be safe, it must assume that any change in the result may make the transaction’s writes invalid. To provide serializable isolation, the database must detect when a transaction may have acted on an outdated premise, and abort it.</p>
+<p>How does the database know whether a query result might have changed? It considers two cases:</p>
+<ul class="points">
+<li><b>Stale MVCC read</b>The transaction read an old version of a row. The write that changed it had not committed when the snapshot was taken, but it committed before the reader did.</li>
+<li><b>Write after read</b>Another transaction changed data after the read happened.</li>
+</ul>
+
+<h3 class="q" data-step="example">What does a stale read look like in practice?</h3>
+<div class="example book" data-title="Doctors on call"><div class="example-head"><span class="src-badge book">From the book</span>Two doctors, one shift</div><div class="example-body">
+<p>Aaliyah and Bryce are on call for shift 1234. Transaction 42 takes Aaliyah off call.</p>
+<p>Transaction 43 counts the doctors on call, sees 2, and takes Bryce off call. If both commit, no doctor is left on call.</p>
+<p>SSI notices that 43 read data that 42 changed. So it aborts 43 at commit, and 43 retries.</p>
+</div></div>
+
+<h4 id="detection-of-stale-mvcc-reads" class="q">How does SSI detect stale MVCC reads?</h4>
+<p>Snapshot isolation is usually built with MVCC (see <a data-ref="mvcc">MVCC</a>), which keeps several versions of each row. A transaction reading from a consistent snapshot ignores writes by other transactions that had not committed when the snapshot was taken. Figure 8-10 shows what happens next.</p>
+
+<figure class="book-fig" id="fig-8-10" data-viz="seq" data-seq-why="Two transactions overlap in time. Which one commits first decides which one aborts, so the order is the point."><div class="fig-frame"><img src="assets/figures/fig-8-10.png" alt="Timeline with three lanes, Transaction 42, Database and Transaction 43, running left to right. Transaction 42 updates Aaliyah and commits. Transaction 43 counts 2 doctors on call, then tries to commit and aborts. A table of row versions sits below, with Aaliyah's old and new rows." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-10</span><b>Reading outdated values from an MVCC snapshot.</b> Transaction 42 changes Aaliyah’s on-call status but has not committed yet. Transaction 43 still sees her on call, so it counts 2. When 42 commits first, 43’s premise is outdated. So 43 aborts at commit and retries.</figcaption>
+<div class="fig-notes"><ol>
+  <li>Read the top lane, Transaction 42. It counts the doctors, updates Aaliyah, then commits.</li>
+  <li>The middle lane is the database. The circle links Transaction 43’s read to the table of row versions.</li>
+  <li>In the table, Aaliyah’s old row is <i>True</i> and was deleted by 42. Her new row is <i>False</i>, inserted by 42.</li>
+  <li>Transaction 43 runs in the bottom lane. Its count of 2 still uses Aaliyah’s old row.</li>
+  <li>42 commits first. Then 43 tries to commit, is aborted, and retries.</li>
+</ol></div></figure>
+
+<p>Transaction 43 sees Aaliyah as on call, because transaction 42, which changed her status, is not yet committed. By the time 43 wants to commit, 42 has committed. The write that 43 ignored has now taken effect, so 43’s premise is no longer true.</p>
+<p>Things get more complicated when a writer inserts data that did not exist before. Phantom writes need separate handling, which the next part covers.</p>
+<p>To prevent this, the database tracks when a transaction ignores another transaction’s writes, because the MVCC rules hide them. At commit time, it checks whether any ignored write has since committed. If one has, the transaction must abort.</p>
+<p>Why wait until commit, rather than abort transaction 43 at the stale read? If 43 is read-only, it has no risk of write skew, so it need not abort. When 43 reads, the database does not yet know whether it will write later.</p>
+<p>Also, transaction 42 may still abort, or may still be uncommitted when 43 commits. In that case the read was not stale after all. By avoiding unnecessary aborts, SSI keeps snapshot isolation’s support for long-running reads from a consistent snapshot.</p>
+
+<h4 id="detection-of-writes-that-affect-prior-reads" class="q">How does SSI detect writes that affect earlier reads?</h4>
+<p>The second case is a transaction that modifies data after another transaction has read it. In the two-phase locking section, we saw index-range locks. They lock access to all rows that match a query, such as <code>WHERE shift_id = 1234</code>.</p>
+<p>SSI uses a similar technique, with one difference. Its locks do not block other transactions. Figure 8-11 shows this.</p>
+
+<figure class="book-fig" id="fig-8-11"><div class="fig-frame"><img src="assets/figures/fig-8-11.png" alt="Timeline with three lanes, Transaction 42, Database and Transaction 43. Both transactions read shift 1234, and the index records both reads. Transaction 42 updates Aaliyah and commits. Transaction 43 is then marked as outdated and aborts. Two linked tables sit below: index-range locks on the left, and Aaliyah's old and new rows on the right." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-11</span><b>Detecting a write that affects an earlier read.</b> Both transactions read shift 1234, and the index records both reads. Transaction 42 changes Aaliyah’s status. That write acts as a tripwire, so 43’s read is marked as outdated. 42 commits first, so 43 aborts at commit.</figcaption>
+<div class="fig-notes"><ol>
+  <li>Transaction 42 is the top lane, and Transaction 43 is the bottom lane. Both count doctors for shift 1234.</li>
+  <li>The left circle, on the database lane, marks a read. The index records it in the bottom left table.</li>
+  <li>That table has one “Read by” row for 42 and one for 43.</li>
+  <li>The right circle marks Transaction 42’s update. It links to Aaliyah’s old and new rows, bottom right.</li>
+  <li>42 commits first. Then 43 aborts, because 42’s committed write changed a value 43 had read.</li>
+</ol></div></figure>
+
+<p>When a transaction writes to the database, it looks in the indexes for other transactions that recently read the affected data. This is similar to a write lock on that key range, but it does not block.</p>
+<p>Instead, it acts as a tripwire (an alarm). It simply tells those readers that their data may no longer be up to date.</p>
+<p>In Figure 8-11, the two transactions notify each other that their reads may be outdated.</p>
+<p>Transaction 42 commits first and succeeds. Transaction 43’s write has not taken effect yet, because 43 has not committed. When 43 tries to commit, 42’s conflicting write is already committed, so 43 must abort.</p>
+<p>The information about reads needs to be kept only while the transactions are running. After a transaction and all concurrent transactions finish, the database can forget what they read.</p>
+
+<div class="block key">
+<p>SSI in one sentence: reads use a snapshot and never block. Writes never block readers. At commit, the database aborts any transaction that read data another transaction has since changed.</p>
+</div>
+
+<h3 id="performance-of-serializable-snapshot-isolation" class="q">What does SSI cost in practice?</h3>
+<p>Many engineering details affect how well SSI works. One trade-off is how finely reads and writes are tracked.</p>
+<p>Detailed tracking aborts only the transactions that must abort, but its bookkeeping costs time and memory. Coarser tracking is faster, but it may abort more transactions than needed.</p>
+<p>Sometimes it is acceptable for a transaction to read information that another transaction overwrote. Depending on what else happened, the execution can still be proven serializable. PostgreSQL uses this theory to reduce unnecessary aborts.</p>
+<p>Compared with 2PL, the big advantage of SSI is that no transaction blocks while waiting for a lock. As with snapshot isolation, writers do not block readers, and readers do not block writers.</p>
+<p>This makes query latency more predictable and less variable. Read-only queries can run on a consistent snapshot without locks, which suits read-heavy workloads (workloads with many reads).</p>
+<p>Compared with serial execution, SSI is not limited to one CPU core. FoundationDB, for example, spreads the detection of serialization conflicts across many machines, so it can reach very high throughput. Transactions can read and write several shards and still be serializable.</p>
+<p>Compared with plain snapshot isolation, the check adds some overhead. People disagree on how much it matters.</p>
+<p>Some think serializability checks are not worth the cost. Others think serializable performance is now good enough that weaker snapshot isolation is no longer needed.</p>
+<p>The abort rate strongly affects SSI’s performance. A transaction that reads and writes over a long time is likely to conflict and abort. So SSI needs read/write transactions to be fairly short.</p>
+<p>Long-running read-only transactions are fine. SSI is also much less sensitive to slow transactions than 2PL or serial execution.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of SSI?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Full serializability with only a small overhead compared with snapshot isolation.</li>
+<li>No blocking between transactions, so readers and writers never wait for each other and latency is predictable.</li>
+<li>Read-only transactions run lock-free on consistent snapshots, and the check can be spread across machines.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>High contention or long read/write transactions raise the abort rate, and retried work is wasted.</li>
+<li>Conflict tracking costs memory and bookkeeping, and it must be tuned to avoid excessive aborts.</li>
+<li>Applications must retry aborted transactions. External side effects, such as sending an email, must be safe to repeat.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to SSI?</h3>
+<p>Choose SSI when reads dominate and read/write transactions are short. Other approaches trade waiting or aborts in other ways.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Serializable snapshot isolation</td><td>Transactions run on snapshots without blocking. Conflicts are checked at commit.</td><td>Reads dominate, read/write transactions are short, and spare capacity exists.</td></tr>
+<tr><td>Two-phase locking</td><td>Readers and writers block each other. Deadlocks can happen.</td><td>Contention is low, and transactions touch modest amounts of data.</td></tr>
+<tr><td>Snapshot isolation</td><td>Readers and writers never block each other, but write skew and phantoms remain.</td><td>Some races are acceptable, and speed matters most.</td></tr>
+<tr><td>Actual serial execution</td><td>One thread runs one transaction at a time.</td><td>Transactions are short, and the data fits in memory.</td></tr>
+</tbody></table>
+
+<h2 id="comparing-serializability-approaches">Comparing the three approaches</h2>
+<div class="tldr"><p>Each approach trades blocking, aborts and throughput differently. Pick the one that matches your workload.</p></div>
+
+<h3 class="q" data-step="what">What are the three routes to serializability?</h3>
+<p>Serial execution, two-phase locking and SSI all give serializable isolation. They differ in where a transaction waits or gets checked.</p>
+
+<h3 class="q" data-step="why">Why does the choice matter?</h3>
+<p>Each route pays its cost in a different place. Serial execution limits throughput, 2PL adds waiting and deadlocks, and SSI adds aborts.</p>
+
+<h3 class="q" data-step="how">How does each route handle a conflict?</h3>
+<p>Each route sends a transaction down a different path. The figure shows where it waits or gets checked.</p>
+<figure class="diagram arch" id="dg-arch-three-approaches">
+<svg class="dg" viewBox="0 0 720 326" role="img" aria-label="Architecture: serializable isolation can be reached by serial execution, two-phase locking, or serializable snapshot isolation. Each route has a different place where a transaction waits or is checked.">
+  <rect class="b7" x="240" y="14" width="240" height="44" rx="10"/><text class="mid t-b" x="360" y="41">Serializable isolation</text>
+  <path class="ln arr" d="M360 58 V 70 H 120 V 82"/>
+  <path class="ln arr" d="M360 70 V 82"/>
+  <path class="ln arr" d="M360 58 V 70 H 600 V 82"/>
+  <rect class="zone" x="20" y="84" width="200" height="226" rx="12"/><text class="t-sm t-mute t-b" x="36" y="106">SERIAL EXECUTION</text><use href="#ic-queue" class="ic i4" x="180" y="90" width="26" height="26"/>
+  <rect class="zone" x="260" y="84" width="200" height="226" rx="12"/><text class="t-sm t-mute t-b" x="276" y="106">TWO-PHASE LOCKING</text><use href="#ic-lock" class="ic i4" x="430" y="90" width="26" height="26"/>
+  <rect class="zone" x="500" y="84" width="200" height="226" rx="12"/><text class="t-sm t-mute t-b" x="516" y="106">SSI</text><use href="#ic-search" class="ic i4" x="660" y="90" width="26" height="26"/>
+  <rect class="b1" x="30" y="118" width="180" height="50" rx="10"/><text class="mid t-b" x="120" y="139">Transaction</text><text class="mid t-sm t-mute" x="120" y="157">sent by your code</text>
+  <path class="ln arr" d="M120 168 V 184"/>
+  <rect class="b4" x="30" y="184" width="180" height="50" rx="10"/><text class="mid t-b" x="120" y="205">Waits in queue</text><text class="mid t-sm t-mute" x="120" y="223">one thread at a time</text>
+  <path class="ln arr" d="M120 234 V 250"/>
+  <rect class="b2" x="30" y="250" width="180" height="44" rx="10"/><text class="mid t-b" x="120" y="270">Commit</text><text class="mid t-sm t-mute" x="120" y="286">nothing to check</text>
+  <rect class="b1" x="270" y="118" width="180" height="50" rx="10"/><text class="mid t-b" x="360" y="139">Transaction</text><text class="mid t-sm t-mute" x="360" y="157">takes locks as it goes</text>
+  <path class="ln arr" d="M360 168 V 184"/>
+  <rect class="b4" x="270" y="184" width="180" height="50" rx="10"/><text class="mid t-b" x="360" y="205">Waits for locks</text><text class="mid t-sm t-mute" x="360" y="223">deadlock: one is aborted</text>
+  <path class="ln arr" d="M360 234 V 250"/>
+  <rect class="b2" x="270" y="250" width="180" height="44" rx="10"/><text class="mid t-b" x="360" y="270">Commit</text><text class="mid t-sm t-mute" x="360" y="286">releases all locks</text>
+  <rect class="b1" x="510" y="118" width="180" height="50" rx="10"/><text class="mid t-b" x="600" y="139">Transaction</text><text class="mid t-sm t-mute" x="600" y="157">reads a snapshot</text>
+  <path class="ln arr" d="M600 168 V 184"/>
+  <rect class="b4" x="510" y="184" width="180" height="50" rx="10"/><text class="mid t-b" x="600" y="205">Runs without waiting</text><text class="mid t-sm t-mute" x="600" y="223">tracks reads and writes</text>
+  <path class="ln arr" d="M600 234 V 250"/>
+  <rect class="b2" x="510" y="250" width="180" height="44" rx="10"/><text class="mid t-b" x="600" y="270">Commit or abort</text><text class="mid t-sm t-mute" x="600" y="286">stale reads abort it</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three routes to the same guarantee.</b> Each route has a different place where a transaction waits or gets checked. Serial execution waits in a queue, 2PL waits for locks, and SSI runs on and is checked at commit.</figcaption>
+<div class="legend"><span><i class="l7"></i>Goal</span><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Wait or check</span><span><i class="l2"></i>Commit</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the strengths and limits of each route?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Serial execution:</b> simple, with no locks and no conflicts to detect.</li>
+<li><b>Two-phase locking:</b> well understood, and used in MySQL, SQL Server and Db2.</li>
+<li><b>SSI:</b> no blocking, so readers and writers never wait for each other.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Serial execution:</b> throughput is capped at one CPU core per shard.</li>
+<li><b>Two-phase locking:</b> readers and writers block each other, and deadlocks happen.</li>
+<li><b>SSI:</b> aborts and retries rise under contention.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">Which approach should you choose?</h3>
+<p>The table shows when each approach fits best.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Actual serial execution</td><td>Transactions queue on one thread, so none conflict. The limit is one CPU core per shard, and one slow transaction stalls everyone.</td><td>Transactions are short stored procedures, and the data fits in memory.</td></tr>
+<tr><td>Two-phase locking</td><td>Readers and writers block each other. Deadlocks are detected and aborted. Long reads can block writes.</td><td>Contention is low, and transactions touch modest amounts of data.</td></tr>
+<tr><td>Serializable snapshot isolation</td><td>Nothing blocks. Conflicts are detected at commit, and the transaction aborts.</td><td>Reads dominate, read/write transactions are short, and spare capacity exists.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="example">What do real systems use?</h3>
+<div class="example" data-title="Real systems"><div class="example-head">Approaches in real databases</div><div class="example-body">
+<p><strong>Real-world systems.</strong> Serial execution appears in VoltDB/H-Store, Redis and Datomic. Two-phase locking backs the serializable level in MySQL/InnoDB and SQL Server.</p>
+<p>SSI is used by PostgreSQL’s serializable level, SQL Server’s In-Memory OLTP, CockroachDB and FoundationDB. Many systems combine approaches. For example, they use snapshots for read-only analytics while write transactions run serially.</p>
+</div></div>
+
+<div class="takeaways"><ul>
+<li>Serializable isolation guarantees that concurrent transactions produce the same result as some serial order. This removes every race condition from the previous section.</li>
+<li>Actual serial execution is simple and fast. It works when transactions are short and the data fits in memory. Throughput must fit one CPU core, or the data must be sharded without cross-shard transactions.</li>
+<li>Stored procedures run a whole transaction inside the database. This avoids network waits and allows single-thread execution, but they must be deterministic when replicated.</li>
+<li><a data-ref="two-phase-locking">Two-phase locking</a> provides serializability by making readers and writers block each other. It is slow under contention, and it deadlocks.</li>
+<li><a data-ref="predicate-lock">Predicate locks</a> prevent phantoms by locking a search condition. Index-range locks approximate them more cheaply.</li>
+<li><a data-ref="ssi">SSI</a> runs transactions optimistically on snapshots. At commit, it aborts those whose reads became stale or were overwritten.</li>
+<li>Choose by workload. Serial execution suits short in-memory work, 2PL suits low-contention work, and SSI suits read-heavy work with short read/write transactions.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="serializability">Serializability</a> · <a data-ref="serial-execution">Actual serial execution</a> · <a data-ref="stored-procedure">Stored procedures</a> · <a data-ref="two-phase-locking">Two-phase locking</a> · <a data-ref="predicate-lock">Predicate and index-range locks</a> · <a data-ref="ssi">Serializable snapshot isolation</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="sharding">Sharding</a> · <a data-ref="two-phase-commit">Two-phase commit</a></p></div>

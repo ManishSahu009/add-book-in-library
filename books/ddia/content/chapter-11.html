@@ -1,0 +1,314 @@
+<h1>Batch Processing</h1>
+<p class="lead">Batch processing reads a fixed set of input data and writes new results from scratch. It handles jobs too big for one interactive request, such as AI training or large analytics. This chapter starts with Unix tools on one machine, then moves to clusters and the models that make batch work practical.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>What makes a batch job different from an online request?</li>
+<li>Why is it safer to rebuild batch output than to repair data in place?</li>
+<li>How can Unix tools analyze a large log file?</li>
+<li>How do distributed filesystems, object stores and orchestrators support batch jobs?</li>
+<li>How do MapReduce, dataflow engines, SQL and DataFrames process data?</li>
+<li>Which real tasks use batch processing?</li>
+</ul></div>
+
+<div class="block quote"><p>A system cannot be successful if it is too strongly influenced by a single person. Once the initial design is complete and fairly robust, the real test begins as people with many different viewpoints undertake their own experiments.</p><p>— Donald Knuth, “The Errors of TeX” (1989)</p></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>A batch job reads fixed input and writes output from scratch. It answers more slowly than a web request, but it handles more data than an interactive request can.</p></div>
+
+<h3 class="q">What is an online system?</h3>
+<p>Much of this book covers requests, queries and responses. A web browser requests a page, and a service calls a remote API.</p>
+<p>Databases, caches and search indexes work the same way. We call all of these <strong>online systems</strong>.</p>
+<p>Their main measure is response time, the time between a request and its answer. They often need <a data-ref="fault-tolerance">fault tolerance</a>, which lets them keep working when some parts fail. This keeps them highly available.</p>
+
+<h3 class="q">What is a batch processing job?</h3>
+<p>Sometimes you need a bigger computation than an interactive request can handle. You might train an AI model, transform a large dataset into another form, or compute analytics over a very large dataset.</p>
+<p>These tasks are <a data-ref="batch-processing">batch processing jobs</a>. The systems that run them are sometimes called <strong>offline systems</strong>.</p>
+
+<figure class="diagram" id="dg-ch11-online-batch">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Two flows compared. An online system takes a request from a browser and sends back a response quickly. A batch job reads fixed input and writes output built from scratch. A dashed loop shows the output can be deleted and rebuilt.">
+  <text class="t-b" x="30" y="34">Online</text>
+  <text class="t-sm t-mute" x="100" y="34">main measure: response time</text>
+  <rect class="b1" x="30" y="50" width="160" height="64" rx="10"/>
+  <text class="mid t-b" x="110" y="75">Browser</text>
+  <text class="mid t-sm" x="110" y="95">sends a request</text>
+  <path class="ln arr" d="M190 82 H258"/>
+  <rect class="b4" x="260" y="50" width="196" height="64" rx="10"/>
+  <text class="mid t-b" x="358" y="75">Online system</text>
+  <text class="mid t-sm" x="358" y="95">answers quickly</text>
+  <path class="ln arr" d="M456 82 H526"/>
+  <rect class="b1" x="528" y="50" width="160" height="64" rx="10"/>
+  <text class="mid t-b" x="608" y="75">Response</text>
+  <text class="mid t-sm" x="608" y="95">sent back</text>
+  <text class="t-b" x="30" y="186">Batch</text>
+  <text class="t-sm t-mute" x="100" y="186">main measure: throughput</text>
+  <rect class="b2" x="30" y="202" width="160" height="64" rx="10"/>
+  <text class="mid t-b" x="110" y="227">Input data</text>
+  <text class="mid t-sm" x="110" y="247">read-only, fixed</text>
+  <path class="ln arr" d="M190 234 H258"/>
+  <rect class="b4" x="260" y="202" width="196" height="64" rx="10"/>
+  <text class="mid t-b" x="358" y="227">Batch job</text>
+  <text class="mid t-sm" x="358" y="247">reads all the input</text>
+  <path class="ln arr" d="M456 234 H526"/>
+  <rect class="b2" x="528" y="202" width="160" height="64" rx="10"/>
+  <text class="mid t-b" x="608" y="227">Output data</text>
+  <text class="mid t-sm" x="608" y="247">built from scratch</text>
+  <path class="ln dash arr" d="M608 266 V300 H110 V266"/>
+  <text class="mid t-sm t-mute" x="360" y="320">Not right? Delete, fix and rerun</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Online and batch at a glance.</b> An online system answers one request quickly. A batch job reads fixed input and writes new output, which can always be rebuilt.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request or response</span><span><i class="l4"></i>Processing</span><span><i class="l2"></i>Stored data</span></div>
+</figure>
+
+<h4 class="q">What goes in, and what comes out?</h4>
+<p>A batch job reads input data, which it treats as read-only. It writes output data, which it builds from scratch each time it runs.</p>
+<p>Unlike a read/write transaction, it usually does not change existing data in place. The output is <a data-ref="derived-data">derived</a> from the input. If you do not like the output, delete it, change the job's logic, and run the job again.</p>
+
+<h3 class="q">Why is batch processing worth the trade-off?</h3>
+<p>Batch jobs treat their inputs as read-only. They also avoid side effects, such as writing to an external database. A side effect is any change a job makes outside its own output.</p>
+<p>These choices give batch jobs several benefits.</p>
+
+<h4 class="q">How does a batch job recover from bugs?</h4>
+<p>If a bug makes the output wrong or corrupted, roll back to an older version of the code. Then rerun the job, and the output is correct again. Even simpler, keep the old output in another directory and switch back to it.</p>
+<p>Most object stores and open table formats support this. The feature is called <strong>time travel</strong>. Most databases with read/write transactions do not have it.</p>
+<p>Rolling back the code does not fix bad data that the buggy code already wrote. The ability to recover from buggy code is called <strong>human fault tolerance</strong>.</p>
+
+<figure class="diagram" id="dg-ch11-rollback">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Two rows. In a batch job, buggy code gives wrong output. Rolling back the code and rerunning the job gives correct output. In a read/write database, rolling back the code leaves the bad data in place.">
+  <text class="t-b" x="28" y="30">Batch job</text>
+  <text class="t-sm t-mute" x="112" y="30">roll back the code, then rerun</text>
+  <rect class="b5" x="28" y="46" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="96" y="71">Buggy code</text>
+  <text class="mid t-sm" x="96" y="91">wrong output</text>
+  <path class="ln arr" d="M164 78 H202"/>
+  <rect class="b4" x="204" y="46" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="272" y="71">Roll back</text>
+  <text class="mid t-sm" x="272" y="91">older version</text>
+  <path class="ln arr" d="M340 78 H378"/>
+  <rect class="b4" x="380" y="46" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="448" y="71">Rerun job</text>
+  <text class="mid t-sm" x="448" y="91">from scratch</text>
+  <path class="ln arr" d="M516 78 H554"/>
+  <rect class="b2" x="556" y="46" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="624" y="71">Correct output</text>
+  <text class="mid t-sm" x="624" y="91">rebuilt cleanly</text>
+  <text class="t-b" x="28" y="180">Read/write database</text>
+  <text class="t-sm t-mute" x="212" y="180">roll back the code only</text>
+  <rect class="b5" x="136" y="196" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="204" y="221">Buggy code</text>
+  <text class="mid t-sm" x="204" y="241">writes bad rows</text>
+  <path class="ln arr" d="M272 228 H310"/>
+  <rect class="b4" x="312" y="196" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="380" y="221">Roll back</text>
+  <text class="mid t-sm" x="380" y="241">older version</text>
+  <path class="ln arr" d="M448 228 H486"/>
+  <rect class="b5" x="488" y="196" width="136" height="64" rx="10"/>
+  <text class="mid t-b" x="556" y="221">Bad data stays</text>
+  <text class="mid t-sm" x="556" y="241">not repaired</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Rolling back code.</b> In a batch job, a rollback and a rerun give correct output. In a read/write database, the rollback leaves the bad data in place.</figcaption>
+<div class="legend"><span><i class="l5"></i>Bad data</span><span><i class="l4"></i>Fix step</span><span><i class="l2"></i>Correct output</span></div>
+</figure>
+
+<h4 class="q">Why does this make development faster?</h4>
+<p>When a mistake can be undone, development can move faster. A mistake does not cause irreversible damage, so teams can try changes more often.</p>
+<p>This principle of <strong>minimizing irreversibility</strong> also suits Agile software development. Agile is a way of building software in short, frequent steps.</p>
+
+<h4 class="q">Why reuse the same input files?</h4>
+<p>The same set of files can be the input for many kinds of jobs. For example, a monitoring job can calculate metrics from the data.</p>
+<p>A monitoring job can also check whether a job's output has the expected characteristics. It might compare the output with the previous run and measure the differences.</p>
+
+<h4 class="q">Are batch frameworks efficient with resources?</h4>
+<p>Batch frameworks make efficient use of computing resources. You could also run batch work on online systems, such as <a data-ref="oltp">OLTP (online transaction processing)</a> databases and application servers. That is much more expensive in resources.</p>
+
+<h3 class="q">What are the costs of batch processing?</h3>
+<p>Batch processing is useful, but it has costs and limits.</p>
+<ul class="points">
+<li><b>Output arrives late.</b> With most frameworks, other jobs can use the output only after the whole job finishes.</li>
+<li><b>Small changes cost a full rerun.</b> Any change to the input, even a single byte, means reprocessing the entire input dataset.</li>
+<li><b>Jobs can run for a long time.</b> A batch job may take minutes, hours or even days. Jobs are often scheduled to run periodically, such as once a day.</li>
+<li><b>Throughput is the main measure.</b> <a data-ref="throughput">Throughput</a> is how much data a job processes per unit of time.</li>
+<li><b>Faults are handled in two ways.</b> Some systems abort and restart the whole job. Others are fault tolerant, so a job can finish even if some nodes (machines in the cluster) crash.</li>
+</ul>
+
+<h3 class="q">Where does batch end and online begin?</h3>
+<p>The line between online and batch systems is not always clear. A long-running database query looks quite a lot like a batch process.</p>
+<p>Batch processing still has traits that make it a useful building block. It helps build reliable, scalable and maintainable applications. It often plays a role in <a data-ref="data-integration">data integration</a>.</p>
+<p>Data integration means combining several data systems to do things that no one system can do alone. <a data-ref="etl">ETL</a> (extract, transform, load) is one example.</p>
+<p>The alternative to batch is <a data-ref="stream-processing">stream processing</a>. A stream job does not finish when it has read its input. It keeps watching the input and processes changes shortly after they happen, as Chapter 12 explains.</p>
+
+<h3 class="q">How has batch processing changed over time?</h3>
+<p>Google published <a data-ref="mapreduce">MapReduce</a> in 2004. Modern batch processing was heavily influenced by it. Open source systems such as Hadoop, CouchDB and MongoDB then implemented it.</p>
+<p>MapReduce is a low-level programming model. It is less sophisticated than the parallel query engines in data warehouses. When it was new, it was a big step up in the scale of processing on commodity hardware (ordinary, low-cost machines).</p>
+<p>Today it is largely obsolete, and Google no longer uses it. The table shows what has replaced it.</p>
+
+<table>
+<thead><tr><th>Area</th><th>Earlier</th><th>Today</th></tr></thead>
+<tbody>
+<tr><td>Processing</td><td>MapReduce</td><td>Spark, Flink and data warehouse query engines</td></tr>
+<tr><td>Workflow scheduling</td><td>Oozie and Azkaban, tied to Hadoop</td><td>Airflow, Dagster and Prefect</td></tr>
+<tr><td>Storage</td><td>Distributed filesystems such as HDFS, GlusterFS and CephFS</td><td>Object storage such as S3</td></tr>
+</tbody>
+</table>
+
+<h4 class="q">What replaced MapReduce?</h4>
+<p>Batch work is now more often done with Spark or Flink, or with data warehouse query engines. Like MapReduce, they rely heavily on <a data-ref="sharding">sharding</a> (splitting data across machines) and parallel execution.</p>
+<p>They also have far more sophisticated caching and execution strategies. As these systems matured, operational concerns were largely solved. The focus moved to usability.</p>
+
+<h4 class="q">What else has changed?</h4>
+<p>Dataflow APIs, query languages and DataFrame APIs are now widely supported. Hadoop-centric schedulers such as Oozie and Azkaban have been replaced by general tools. Airflow, Dagster and Prefect support a wide range of batch frameworks and cloud data warehouses.</p>
+<p>Cloud computing is now everywhere. Batch storage is moving from distributed filesystems to object storage such as S3. Cloud data warehouses such as BigQuery and Snowflake blur the line between data warehouses and batch processing.</p>
+
+<h3 class="q">How does the chapter fit together?</h3>
+<p>To build an intuition, the chapter starts with a small example. It uses standard Unix tools on one machine. It then extends the same processing to many machines.</p>
+<p>Like an operating system, a distributed batch framework has a scheduler and a filesystem. The chapter then explores the processing models used to write batch jobs. It finishes with common batch use cases.</p>
+
+<figure class="diagram arch" id="dg-ch11-map">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Concept map of chapter 11. A batch job at the top leads to four sections in order: Unix tools on one machine, cluster basics, job models from MapReduce to SQL, and use cases. Stream processing is an alternative at the bottom.">
+  <rect class="b0" x="200" y="18" width="320" height="64" rx="10"/>
+  <text class="mid t-lg t-b" x="360" y="45">Batch job</text>
+  <text class="mid t-sm" x="360" y="66">read-only input, derived output</text>
+  <path class="ln" d="M360 82 V112"/>
+  <path class="ln" d="M108 112 H612"/>
+  <path class="ln arr" d="M108 112 V142"/>
+  <path class="ln arr" d="M276 112 V142"/>
+  <path class="ln arr" d="M444 112 V142"/>
+  <path class="ln arr" d="M612 112 V142"/>
+  <rect class="b1" x="36" y="142" width="144" height="100" rx="10"/>
+  <text class="mid t-sm t-b t-c1" x="108" y="164">11.1</text>
+  <text class="mid t-b" x="108" y="188">Unix tools</text>
+  <text class="mid t-sm" x="108" y="212">one machine</text>
+  <rect class="b1" x="204" y="142" width="144" height="100" rx="10"/>
+  <text class="mid t-sm t-b t-c1" x="276" y="164">11.2</text>
+  <text class="mid t-b" x="276" y="188">Cluster basics</text>
+  <text class="mid t-sm" x="276" y="212">files, schedulers</text>
+  <rect class="b1" x="372" y="142" width="144" height="100" rx="10"/>
+  <text class="mid t-sm t-b t-c1" x="444" y="164">11.3</text>
+  <text class="mid t-b" x="444" y="188">Job models</text>
+  <text class="mid t-sm" x="444" y="212">MapReduce to SQL</text>
+  <rect class="b1" x="540" y="142" width="144" height="100" rx="10"/>
+  <text class="mid t-sm t-b t-c1" x="612" y="164">11.4</text>
+  <text class="mid t-b" x="612" y="188">Use cases</text>
+  <text class="mid t-sm" x="612" y="212">ETL and analytics</text>
+  <rect class="b6" x="180" y="276" width="360" height="36" rx="10"/>
+  <text class="mid t-sm" x="360" y="299">Alternative: stream processing (Chapter 12)</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The chapter as a map.</b> A batch job is the hub. Four sections follow in reading order, from one machine to real uses. Stream processing is the alternative for unbounded input.</figcaption>
+<div class="legend"><span><i class="l6"></i>Alternative approach</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The four sections follow one path. They start on one machine, move to a cluster, then show how to write jobs and what they are used for.</p></div>
+
+<figure class="diagram html-dg" id="dg-ch11-path"><div class="flow"><div class="node"><b>11.1 One machine</b><small>Unix tools and pipes</small></div><div class="arrow">→</div><div class="node"><b>11.2 Many machines</b><small>storage and scheduling</small></div><div class="arrow">→</div><div class="node"><b>11.3 Writing jobs</b><small>MapReduce, dataflow, SQL</small></div><div class="arrow">→</div><div class="node"><b>11.4 Real uses</b><small>ETL, analytics, ML</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>Reading path.</b> Each section builds on the one before it.</figcaption></figure>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch11-1-batch-processing-with-unix.html"><span class="num">11.1</span><span class="title">Batch Processing with Unix Tools</span><span class="desc">A log analysis built from Unix pipes, and the trade-off between sorting and in-memory aggregation.</span><span class="subs">Simple log analysis · Chain of commands versus custom program · Sorting versus in-memory aggregation</span></a>
+  <a class="sec-card" href="ch11-2-batch-processing-in-distributed.html"><span class="num">11.2</span><span class="title">Batch Processing in Distributed Systems</span><span class="desc">Distributed filesystems, object stores, and the orchestrators that schedule and recover batch jobs.</span><span class="subs">Distributed filesystems · Object stores · Distributed job orchestration</span></a>
+  <a class="sec-card" href="ch11-3-batch-processing-models.html"><span class="num">11.3</span><span class="title">Batch Processing Models</span><span class="desc">MapReduce, dataflow engines, the shuffle, joins, and the move toward SQL and DataFrames.</span><span class="subs">MapReduce · Dataflow engines · Shuffling data · Joins and grouping · Query languages · DataFrames</span></a>
+  <a class="sec-card" href="ch11-4-batch-use-cases.html"><span class="num">11.4</span><span class="title">Batch Use Cases</span><span class="desc">ETL pipelines, analytics, machine learning, and delivering derived data to production systems.</span><span class="subs">Extract–transform–load · Analytics · Machine learning · Serving derived data</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Batch jobs turn fixed input into new output, so they can be rerun safely. A framework coordinates the jobs, stores the data and does the computing.</p></div>
+
+<h3 class="q">What did the Unix tools teach us?</h3>
+<p>The chapter began with the classic Unix toolchain: awk, sort and uniq. These tools show basic batch primitives, such as sorting and counting. A primitive is a simple building block.</p>
+<p>The chapter then scaled up to distributed batch processing systems.</p>
+
+<h3 class="q">What are the parts of a batch framework?</h3>
+<p>Batch frameworks process <strong>immutable</strong> (unchangeable) and <strong>bounded</strong> (fixed in size) input datasets. They produce output data from them.</p>
+<p>This allows jobs to be rerun and debugged without side effects. Three main components do the work:</p>
+<ul class="points">
+<li><b>Orchestration layer</b>Decides where and when jobs run.</li>
+<li><b>Storage layer</b>Persists the data.</li>
+<li><b>Computation layer</b>Processes the actual data.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch11-layers">
+<svg class="dg" viewBox="0 0 720 386" role="img" aria-label="Three stacked layers under a batch job. The orchestration layer decides where and when jobs run. The computation layer processes the data. The storage layer persists data. The orchestration layer acts like an operating system scheduler, and the storage layer acts like a filesystem.">
+  <rect class="b0" x="40" y="16" width="460" height="56" rx="10"/>
+  <text class="mid t-b" x="270" y="40">Your batch job</text>
+  <text class="mid t-sm" x="270" y="60">reads input, writes output</text>
+  <path class="ln arr" d="M270 72 V102"/>
+  <rect class="b4" x="40" y="104" width="460" height="70" rx="10"/>
+  <text class="mid t-b" x="270" y="132">Orchestration layer</text>
+  <text class="mid t-sm" x="270" y="154">decides where and when jobs run</text>
+  <rect class="b1" x="40" y="200" width="460" height="70" rx="10"/>
+  <text class="mid t-b" x="270" y="228">Computation layer</text>
+  <text class="mid t-sm" x="270" y="250">processes the actual data</text>
+  <rect class="b2" x="40" y="296" width="460" height="70" rx="10"/>
+  <text class="mid t-b" x="270" y="324">Storage layer</text>
+  <text class="mid t-sm" x="270" y="346">persists data</text>
+  <text class="t-sm t-mute" x="524" y="132">Like an OS: scheduler</text>
+  <text class="t-sm t-mute" x="524" y="324">Like an OS: filesystem</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three layers of a batch framework.</b> Orchestration decides when and where. Computation does the work. Storage keeps the data. This is the same split as an operating system's scheduler and filesystem.</figcaption>
+<div class="legend"><span><i class="l4"></i>Orchestration</span><span><i class="l1"></i>Computation</span><span><i class="l2"></i>Storage</span></div>
+</figure>
+
+<h3 class="q">How do storage systems and orchestrators help?</h3>
+<p>The chapter looked at how distributed filesystems and object stores manage large files. They use block-based replication, caching and metadata services. Modern batch frameworks use them through pluggable APIs.</p>
+<p>A pluggable API is an interface that many systems can implement. Job orchestrators schedule tasks, allocate resources and handle faults in large clusters.</p>
+<p>The chapter also compared them with workflow orchestrators. These manage a collection of jobs that run in a dependency graph.</p>
+
+<h3 class="q">Which processing models did we study?</h3>
+<p>The chapter then surveyed batch processing models. It started with MapReduce and its map and reduce functions.</p>
+<p>Next came dataflow engines, such as Spark and Flink. They offer simpler dataflow APIs and better performance.</p>
+<p>To understand how batch jobs scale, the chapter covered the shuffle. The shuffle is the foundational operation that makes grouping, joining and aggregation possible.</p>
+
+<h3 class="q">Why did the focus move to usability?</h3>
+<p>As batch systems matured, the focus moved to usability. High-level query languages such as SQL, and DataFrame APIs, make batch jobs more accessible. They also make jobs easier to optimize.</p>
+<p>The framework takes jobs written in these languages. It automatically works out how to run them efficiently on a cluster of machines.</p>
+
+<figure class="diagram html-dg" id="dg-ch11-models"><div class="flow"><div class="node"><b>MapReduce</b><small>map and reduce functions</small></div><div class="arrow">→</div><div class="node"><b>Dataflow engines</b><small>Spark and Flink, simpler APIs</small></div><div class="arrow">→</div><div class="node"><b>SQL and DataFrames</b><small>the framework plans the run</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>How batch models evolved.</b> The later models ask for less hand-written code. The framework does more of the planning.</figcaption></figure>
+
+<h3 class="q">What is batch processing used for?</h3>
+<p>The chapter finished with four common use cases:</p>
+<ul class="points">
+<li><b>ETL pipelines</b>Extract, transform and load data between systems using scheduled workflows.</li>
+<li><b>Analytics</b>Batch jobs support both pre-aggregated queries and ad hoc queries. Ad hoc queries are one-off questions.</li>
+<li><b>Machine learning</b>Batch jobs prepare and process large training datasets.</li>
+<li><b>Serving derived data</b>Batch outputs fill the production systems that users rely on, often through streams or bulk-loading tools. This lets those systems serve the derived data to users.</li>
+</ul>
+
+<h3 class="q">What comes next?</h3>
+<p>In the next chapter we turn to stream processing. Here the input is unbounded, meaning it is a never-ending stream of data.</p>
+<p>A stream job is never complete, because more work may arrive at any time. Stream and batch processing are similar in some ways. But unbounded input has a big effect on how systems are built.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>These are the core facts of the chapter in one place. Use them to check what you know before the questions.</p></div>
+
+  <figure class="diagram html-dg" id="dg-ch11-cycle"><div class="flow"><div class="node"><b>Fixed input</b><small>read-only</small></div><div class="arrow">→</div><div class="node"><b>Batch job</b><small>builds output from scratch</small></div><div class="arrow">→</div><div class="node n2"><b>Derived output</b><small>can be deleted and rebuilt</small></div><div class="arrow">→</div><div class="node n5"><b>Output is wrong?</b><small>fix the job and rerun</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>The batch cycle.</b> If the output is wrong, delete it, fix the job, and run it again.</figcaption></figure>
+
+  <ul>
+    <li>Batch jobs read fixed, read-only input and write output built from scratch. That output is derived data, so you can delete it and rebuild it after a fix. Throughput, not response time, is the main measure.</li>
+    <li>Rolling back code repairs batch output. It does not repair bad data that buggy code already wrote to a read/write database.</li>
+    <li>A Unix pipeline chains small tools, such as awk, sort, uniq and head, to analyze logs. A hash table works well when the distinct keys fit in memory. Sorting works beyond memory because GNU sort spills to disk.</li>
+    <li>Distributed filesystems (DFS) split files into large blocks, 128 MB by default in HDFS. They protect blocks by replication or erasure coding, and a NameNode or similar service keeps the metadata.</li>
+    <li>Object stores hold immutable objects in buckets. "Directories" are only key prefixes, so a rename copies every object and deletes the old one, which is not atomic.</li>
+    <li>A job orchestrator works like a cluster's operating system. Its scheduler places tasks, its resource manager holds the global view, and its executors run and monitor tasks. Scheduling is NP-hard, so schedulers use heuristics such as FIFO, dominant resource fairness and bin-packing.</li>
+    <li>A workflow is a DAG (directed acyclic graph) of batch jobs. Workflow schedulers such as Airflow, Dagster and Prefect start a job only when all of its inputs have completed.</li>
+    <li>Batch jobs survive faults by retrying independent tasks. MapReduce writes intermediate data to the DFS, Spark recomputes lost data, and Flink checkpoints its tasks.</li>
+    <li>MapReduce runs a mapper and a reducer around a sort. Joins must be coded by hand, and each job reads and writes files.</li>
+    <li>Dataflow engines such as Spark and Flink run a whole workflow as one job. They keep intermediate data in memory or on local disk.</li>
+    <li>The shuffle is a distributed sort by key. It brings all records with the same key to the same reducer, which makes joins and aggregations possible.</li>
+    <li>A sort-merge join uses a secondary sort so the reducer sees a user record first. A broadcast hash join, which the book's pages for this chapter do not cover, copies a small table to every node.</li>
+    <li>SQL and DataFrames let the engine choose the execution plan. Distributed DataFrames are generally not indexed or ordered.</li>
+    <li>Batch jobs should not write straight into production databases. A stream, or a bulk load into a new database followed by a switch to it, is cleaner.</li>
+    <li>Batch use cases include ETL, analytics, machine learning and serving derived data.</li>
+  </ul>
+
+  <h4>Key terms</h4>
+  <p><a data-ref="batch-processing">Batch processing</a> · <a data-ref="unix-philosophy">Unix philosophy</a> · <a data-ref="throughput">Throughput</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="distributed-filesystem">Distributed filesystems</a> · <a data-ref="object-store">Object stores</a> · <a data-ref="job-orchestration">Job orchestration</a> · <a data-ref="mapreduce">MapReduce</a> · <a data-ref="dataflow-engine">Dataflow engines</a> · <a data-ref="shuffle">Shuffle</a> · <a data-ref="sort-merge-join">Sort-merge joins</a> · <a data-ref="broadcast-join">Broadcast hash joins</a> · <a data-ref="dataframe">DataFrames</a> · <a data-ref="etl">ETL</a> · <a data-ref="olap">OLAP</a> · <a data-ref="data-lake">Data lake</a> · <a data-ref="data-integration">Data integration</a> · <a data-ref="stream-processing">Stream processing</a></p>
+
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>Why is it safe to delete a batch job's output and rebuild it after a bug fix?</summary><div><p>Batch inputs are read-only, and the output is built from scratch. So the output is derived data, and rerunning the fixed job replaces it.</p><p>Keeping the old output in another directory also allows a switch back, which is called time travel. A database that received bad writes cannot be repaired by rolling back the code.</p></div></details>
+    <details class="deep"><summary>When is an in-memory hash table a better choice than sorting for counting URLs?</summary><div><p>When the working set fits in memory. The working set here is the distinct URLs and their counters. The job then reads the log once and never sorts it.</p><p>If the working set is larger than memory, sorting has the advantage. Sorted chunks can be written to disk and merged, using sequential access that disks handle well.</p></div></details>
+    <details class="deep"><summary>Why do distributed filesystems use blocks of 128 MB when a local filesystem uses 4 KB blocks?</summary><div><p>HDFS defaults to 128 MB blocks, while ext4 uses 4,096-byte blocks. Larger blocks mean less metadata to track, which matters for petabyte-sized datasets. They also lower the overhead of seeking to a block relative to reading it.</p><p>A local filesystem must write whole blocks, so a small file wastes part of a block. A distributed filesystem does not have this problem, because it has large blocks and usually sits on an operating system filesystem. For example, a 900 MB file uses seven 128 MB blocks and one 4 MB block.</p></div></details>
+    <details class="deep"><summary>How does a sort-merge join avoid holding all the activity events in memory?</summary><div><p>A secondary sort makes the reducer see the user's date-of-birth record first. The reducer stores that one record in a local variable.</p><p>It then outputs each activity event as it arrives. It keeps only one user record in memory at a time, and it makes no network requests during the join.</p></div></details>
+    <details class="deep"><summary>Why is it a bad idea for a batch job to write straight into a production database, and what does a stream fix?</summary><div><p>Each record becomes a network request, which is orders of magnitude slower than normal batch throughput. Many parallel tasks can also overwhelm the database. Partial results can become visible, and retried tasks can duplicate output.</p><p>A stream such as Kafka accepts bulk writes efficiently and buffers them. Downstream systems can throttle their reads, and several systems can read the same output.</p><p>A stream does not solve the all-or-nothing problem alone. Consumers must hide the data until the job sends a completion notice.</p></div></details>
+    <details class="deep"><summary>What are the three main components of a distributed batch framework?</summary><div><p>The orchestration layer decides where and when jobs run. The storage layer persists data, and the computation layer processes the actual data.</p><p>Like an operating system, the framework has a scheduler and a filesystem.</p></div></details>
+  </div>
+</section>

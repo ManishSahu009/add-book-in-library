@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Plan and brief the WRITING of a new book (content written from scratch).
+  python3 jobs/mknewbook.py <slug> --plan [--pages 14] [--sections 3]   add jobs to jobs/jobs.json (section jobs + chapter-overview jobs)
+  python3 jobs/mknewbook.py <slug> [ids...]                             write briefs to jobs/new/<slug>/n<id>.txt
+Brief = book facts (files, pages, h2 ids, priorities, owned concepts, figures, listings) + the reader's rules
+(docs/NEW_BOOK_PROMPT.md rules 1-6) + pointers to the specs and to finished example pages."""
+import json, os, re, sys, glob
+R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(R)
+JOBS = "jobs/jobs.json"
+
+def load(slug):
+    B = f"books/{slug}"
+    d = {"B": B, "book": json.load(open(f"{B}/book.json")), "man": json.load(open(f"{B}/manifest.json")),
+         "figs": json.load(open(f"{B}/figs.json")) if os.path.exists(f"{B}/figs.json") else [],
+         "prio": json.load(open(f"{B}/priority.json")) if os.path.exists(f"{B}/priority.json") else {}}
+    cs = []
+    for line in open(f"{B}/concepts.txt"):
+        if line.startswith("#") or "|" not in line: continue
+        k, o, l = [x.strip() for x in line.split("|", 2)]; cs.append((k, o, l))
+    d["concepts"] = cs
+    pages = {}
+    for p in glob.glob(f"{B}/pages/*.txt"): pages[int(os.path.basename(p)[:4])] = open(p).read()
+    d["pages"] = pages
+    return d
+
+def first_page(d, pat, lo, hi):
+    for p in range(lo, hi + 1):
+        if re.search(pat, d["pages"].get(p, "")): return p
+    return None
+
+def plan(slug, maxpages, maxsec):
+    d = load(slug); jobs = json.load(open(JOBS)); jobs = [j for j in jobs if j.get("book") != slug]
+    nid = max([j["id"] for j in jobs] + [-1]) + 1; new = []
+    for c in d["man"]:
+        cur = []; pg = 0
+        def flush():
+            nonlocal cur, pg, nid
+            if cur:
+                new.append({"book": slug, "files": [s["file"] for s in cur], "chapters": [c["n"]], "overviews": [], "id": nid, "pages": pg}); nid += 1
+            cur = []; pg = 0
+        for s in c["sections"]:
+            n = max(1, s["end"] - s["start"])
+            if cur and (pg + n > maxpages or len(cur) >= maxsec): flush()
+            cur.append(s); pg += n
+        flush()
+    ch = [c["n"] for c in d["man"]]
+    for i in range(0, len(ch), 3):
+        new.append({"book": slug, "files": [], "chapters": ch[i:i + 3], "overviews": ch[i:i + 3], "id": nid, "pages": 0}); nid += 1
+    json.dump(jobs + new, open(JOBS, "w"), indent=1)
+    print(f"{len(new)} jobs added for {slug}: " + ", ".join(f"{j['id']}({len(j['files']) or 'ov'})" for j in new))
+
+HINTS = {
+ "microservices-patterns": ('This book\'s diagrams are colourful and clear: use the book\'s own image for every book figure (option "book figure with reading guide"; never redraw it). Add new icon diagrams only where the book explains something in words or code with no picture.', 'Code: this is a Java and microservices book. Put every code listing in `<pre><code class="lang-java">` (or lang-xml, lang-yaml, lang-sql, lang-json, lang-bash, lang-text), reproduced exactly with its indentation, caption "Listing N.M …" and a line-by-line plain-English explanation after it. Keep Java identifiers and the book\'s example names (FTGO, Order Service, Kitchen Service, Consumer, Restaurant, Ticket, …) exactly.\nIMPORTANT: the extracted page text LOSES THE INDENTATION of code. Before you write any code listing, look at its page as an image to get the real layout and line breaks: `python3 scripts/pageimg.py microservices-patterns <page> [<page>…]` writes /tmp/pageimg/microservices-patterns-NNNN.png (0-based PDF page, same numbers as pages/NNNN.txt); open it with the Read tool. Copy the code exactly as printed (indentation, line breaks, the book\'s own typos too, with a short note on the page where the book has an obvious error).'),
+ "software-architecture-hard-parts": (
+  "This book's diagrams are mostly coloured and clear: use the book's own image for every book figure (never redraw, crop or rearrange it). A few black-and-white figures have a colour-filled copy in books/@SLUG@/figures-color/ that the build uses automatically; you still reference assets/figures/fig-C-N.png. Add new icon diagrams only where the book explains something in words or code with no picture, and for chapter concept maps.",
+  "Code: the book has few listings (captioned 'Example N-M'): Java and C# annotations/attributes, pseudocode, SQL (DDL views), JSON documents, a NetArchTest (C#) rule and similar. Put every listing in `<pre><code class=\"lang-java\">` (or lang-csharp, lang-sql, lang-json, lang-text for pseudocode, lang-xml, lang-yaml, lang-bash), reproduced exactly with its indentation, caption 'Example N-M …' and a line-by-line plain-English explanation after it. Keep the book's own example names (Sysops Squad, Ticket, Survey Service, Notification Service, Customer Registration, Ticket Assignment, …) exactly.\nIMPORTANT: the extracted page text LOSES THE INDENTATION of code. Before you write any listing, look at its page as an image: `python3 scripts/pageimg.py @SLUG@ <page> [<page>…]` writes /tmp/pageimg/@SLUG@-NNNN.png (0-based PDF page, same numbers as pages/NNNN.txt); open it with the Read tool. Copy the code exactly as printed (the book's own typos too, with a short note on the page where the book has an obvious error).\nThe book's tables (trade-off tables, scoring tables, comparison grids) must also appear on the page as real HTML tables with every row and number. Several chapters are dense Sysops Squad story sections ('Sysops Squad Saga'): they contain the book's worked examples, discussions, ADRs and trade-off tables; keep every decision, option, score and consequence. Known book typo: 'Quantative' in a heading on p421 (keep the book's spelling in the heading, add a note)."
+ ),
+}
+
+PARTNOTE = {
+ ("software-architecture-hard-parts", 2): "Part I intro: PDF pages 40-41 ('Part I: Pulling Things Apart', with its epigraph and the Part I overview) sit between Chapter 1 and Chapter 2 in the PDF. Cover that text in the 'big picture' of THIS overview page (it introduces the part that Chapters 2-7 belong to). Also note that chapter-01.html must not repeat it.",
+ ("software-architecture-hard-parts", 8): "Part II intro: PDF page 234 ('Part II: Putting Things Back Together', with its epigraph) and the Chapter 8 opening pages 236-237 (DRY/WET, 'reuse is abuse', 'share nothing') belong in the 'big picture' of THIS overview page. The section pages already use some of the 236-237 ideas; keep your text short and point to them.",
+ ("software-architecture-hard-parts", 9): "The chapter opening page 266 has a Sysops Squad dialogue; the section page ch09-1 already covers it inside its example. Do not repeat it in detail; summarise it in one or two sentences and link to ch09-1.",
+}
+
+def rules():
+    s = open("docs/NEW_BOOK_PROMPT.md").read()
+    a = s.index("## A. My rules"); b = s.index("### 7. Priority tags")
+    return s[a:b].strip()
+
+def section_block(d, s, c):
+    B = d["B"]; fn = s["file"]; pre = fn.split("-")[0] + "-" + fn.split("-")[1]
+    out = [f'### {fn} — "{s["title"]}" (Chapter {c["n"]} "{c["title"]}"), PDF pages {s["start"]}–{s["end"]} (0-based; text in {B}/pages/NNNN.txt; the first/last page may be shared with the neighbouring section: cover only your section)']
+    subs = s["subs"]
+    if subs:
+        out.append("h2 topics (ids are fixed; write them in this order). Priority decides the required explanation parts:")
+        sid = re.sub(r"[^a-z0-9]+", "-", s["title"].lower().replace("’", "").replace("'", "")).strip("-")
+        if f"{fn}#{sid}" in d["prio"]:
+            out.append(f'- id="{sid}" — {s["title"]} (opening part, starts PDF page {s["start"]}) — priority {d["prio"][f"{fn}#{sid}"]["p"]} — write this FIRST as an h2 that covers the text before the first sub-topic below')
+        for b in subs:
+            pr = d["prio"].get(f"{fn}#{b['id']}", {}).get("p", "medium")
+            out.append(f'- id="{b["id"]}" — {b["title"]} (starts PDF page {b["page"]}) — priority {pr}')
+    else:
+        slugid = re.sub(r"[^a-z0-9]+", "-", s["title"].lower().replace("’", "").replace("'", "")).strip("-")
+        out.append(f'This section has no subsections in the manifest: write your own h2 topics. Use h2 id="{slugid}" for the main topic (priority {d["prio"].get(f"{fn}#{slugid}", {}).get("p", "low")} — see books/{d["B"].split("/")[-1]}/priority.json; the steps your topic needs depend on it) and more h2s only if the text clearly has separate topics (then also add them as low in your report).')
+    own = [(k, l) for k, o, l in d["concepts"] if o == pre]
+    if own:
+        out.append(f"Concepts you must DEFINE (put id=\"c-KEY\" and a one-sentence data-def on the heading or paragraph that explains it): " + "; ".join(f"{k} ({l})" for k, l in own))
+    figs = []
+    for f in d["figs"]:
+        cn, nn = f["fig"].split("-")
+        if int(cn) != c["n"]: continue
+        ref = first_page(d, rf"[Ff]igure {cn}[-.]{nn}\b", c["start"], f["page"]) or f["page"]
+        if s["start"] <= ref < s["end"] or (s is c["sections"][-1] and ref == s["end"]): figs.append(f)
+    if figs:
+        out.append(f"Book figures to include (each exactly once, on this page; first mentioned on the listed page): " + "; ".join(f'fig-{f["fig"]} ({f["file"]}, p{f["page"]}: {f["caption"][:70]})' for f in figs))
+    else: out.append("Book figures: none assigned to this section (check the pages anyway).")
+    lst = []
+    for p in range(s["start"], s["end"] + 1):
+        for m in re.finditer(r"^(Listing|Example) (\d+[-.]\d+)\.", d["pages"].get(p, ""), re.M):
+            k = m.group(1) + " " + m.group(2)
+            if k not in lst: lst.append(k)
+    out.append("Code listings with a caption in your pages (include EVERY one in full, with its number): " + (", ".join(lst) if lst else "none captioned") + ". Also include every uncaptioned snippet, command, configuration, SQL and pseudo-code block in the text.")
+    return "\n".join(out)
+
+def brief(d, j):
+    book = d["book"]; B = d["B"]; slug = B.split("/")[-1]; chap = {c["n"]: c for c in d["man"]}
+    head = f"""You are writing part of a static study-website library: an illustrated, simple-English study edition of "{book['title']}" ({book['subtitle']}) by {book['authors']}.
+Root: {R} (run all commands from here; use absolute paths). Book slug: {d['B'].split('/')[-1]}. The pages are written FROM SCRATCH by you (nothing exists yet for your files).
+
+READ FIRST, fully (in this order): docs/AUTHORING2.md (page structure, components, SVG rules; where it conflicts with the rules below, the rules below and docs/VISUAL_PASS.md win),
+docs/VISUAL_PASS.md (book figures, icon diagrams, strict sequence rule, explanation steps), docs/PLAIN_PASS.md §1–§2 (simple English), docs/DIAGRAMS.md (rubric), docs/AUTHORING.md (component and cross-reference vocabulary; search it for "SVG vocabulary").
+Finished example pages to copy the markup from (look at them before you write): {R}/books/ddia/content/ch08-3-serializability.html (section page: steps, proscons, alternatives, book figures with fig-notes, icon diagrams, sequence with data-seq-why) and {R}/books/ddia/content/chapter-08.html (chapter overview).
+Book source text: {B}/pages/NNNN.txt (0-based PDF pages). Book figures: {B}/figures/fig-C-N.png (the images the reader sees; LOOK at each with the Read tool before you caption it) and {B}/figs.json. Concept vocabulary for data-ref links: {B}/concepts.txt. Manifest: {B}/manifest.json. Priorities: {B}/priority.json (do not edit).
+{HINTS.get(slug, HINTS["microservices-patterns"])[0].replace("@SLUG@", slug)}
+{HINTS.get(slug, HINTS["microservices-patterns"])[1].replace("@SLUG@", slug)}
+
+THE READER'S RULES (all apply):
+{rules()}
+"""
+    body = []
+    if j["files"]:
+        body.append("YOUR FILES (write each as books/%s/content/<file>; one section page per file):\n" % d["B"].split("/")[-1])
+        for fn in j["files"]:
+            for c in d["man"]:
+                for s in c["sections"]:
+                    if s["file"] == fn: body.append(section_block(d, s, c) + "\n")
+    if j["overviews"]:
+        body.append("YOUR CHAPTER OVERVIEW PAGES (docs/AUTHORING2.md §2 'Chapter overview page'; copy the markup of the example chapter-08.html). Write them AFTER reading the finished section pages of the chapter in %s/content/ (list the sections as cards in manifest order, summarise the chapter, add a concept-map diagram with icons, quick revision, key terms and 4–6 quiz questions). Section pages already exist; do not edit them.\n" % d["B"])
+        for n in j["overviews"]:
+            c = chap[n]; first = c["sections"][0]["start"]
+            opening = []
+            for f in d["figs"]:
+                cn, nn = f["fig"].split("-")
+                if int(cn) != n: continue
+                ref = first_page(d, rf"[Ff]igure {cn}[-.]{nn}\b", c["start"], f["page"]) or f["page"]
+                if ref < first: opening.append(f)
+            body.append(f'### {c["file"]} — Chapter {n} "{c["title"]}", PDF pages {c["start"]}–{c["end"]}; the chapter opening ("big picture") is pages {c["start"]}–{first}; the chapter summary page is {c.get("summary_page", "near " + str(c["end"]))}. Sections (manifest order): ' + "; ".join(f'{s["file"]} "{s["title"]}"' for s in c["sections"]) + ". The overview page has its own h2 ids (big-picture, sections, summary, revision); it carries no priority tags.")
+            body.append(PARTNOTE.get((d["B"].split("/")[-1], n), ""))
+            if opening:
+                body.append(f"Book figures on the chapter opening pages (put each exactly once in the 'big picture' part of the overview page, as a book figure with caption, alt text and fig-notes): " + "; ".join(f'fig-{f["fig"]} ({f["file"]}, p{f["page"]}: {f["caption"][:70]})' for f in opening))
+    tail = f"""
+CHECKS (all must print OK for every one of your files; fix and repeat):
+  python3 scripts/build.py --check {B}/content/<file>.html
+  python3 scripts/plaincheck.py {B}/content/<file>.html
+  python3 scripts/vizcheck.py {B}/content/<file>.html        (section pages only: NOFIG / REDRAW / SEQWHY / NOICON / BADICON / STEPS)
+Render every new SVG with `python3 scripts/render_dg.py {B}/content/<file>.html` and LOOK at the PNGs in dgpng/ (delete dgpng/ files you created when done). HTML flows are not rendered by that tool; check their markup.
+Do not run the full build. Only write your own files; do not touch other pages, priority.json, concepts.txt, figures, scripts or docs. Other agents write other pages at the same time and share the dgpng/ folder: delete only the dgpng PNGs you created, by exact file name (never a wildcard like ch05-*). If you must add an h2 that is not listed above, report its id so it can be rated. Write big pages in chunks (Write the first part, then append with Edit) and validate at the end.
+Before you finish: (1) re-read your source pages and tick every paragraph off against your page; (2) count the code listings in your pages and confirm each is on your page; (3) confirm each book figure assigned to you appears exactly once.
+REPORT (short): per file — topics written, book figures used, new diagrams / sequence diagrams kept, code listings included (count vs the book), concepts defined, checks result, and anything unclear or inconsistent in the book."""
+    return head + "\n" + "\n".join(body) + tail
+
+if __name__ == "__main__":
+    a = sys.argv[1:]; slug = a[0]
+    if "--plan" in a:
+        mp = int(a[a.index("--pages") + 1]) if "--pages" in a else 14
+        ms = int(a[a.index("--sections") + 1]) if "--sections" in a else 3
+        plan(slug, mp, ms)
+    else:
+        d = load(slug); jobs = [j for j in json.load(open(JOBS)) if j["book"] == slug]
+        ids = [int(x) for x in a[1:]] or [j["id"] for j in jobs]
+        os.makedirs(f"jobs/new/{slug}", exist_ok=True)
+        for j in jobs:
+            if j["id"] in ids: open(f"jobs/new/{slug}/n{j['id']}.txt", "w").write(brief(d, j))
+        print("wrote", len([j for j in jobs if j["id"] in ids]), "briefs to", f"jobs/new/{slug}/")

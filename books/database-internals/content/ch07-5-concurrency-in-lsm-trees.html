@@ -1,0 +1,370 @@
+<h1>Concurrency in LSM Trees</h1>
+<p class="lead">Concurrent work (many things happening at once) in an LSM Tree raises two main problems. The first is switching the table view, the set of tables that reads and writes use. The second is keeping the write-ahead log (WAL, a log of writes saved to disk) in step with memtable flushes.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Which parts of an LSM Tree are hard to run concurrently?</li>
+<li>What is a table view, and how does it change?</li>
+<li>What rules must a memtable flush follow?</li>
+<li>Why must the log be truncated only after a flush completes?</li>
+</ul></div>
+
+<h2 id="main-challenges">The main challenges</h2>
+<div class="tldr"><p>Two things make concurrency hard in LSM Trees. They are switching table views and synchronizing the log. Synchronizing means keeping two things in step, so they never disagree.</p></div>
+
+<h3 class="q" data-step="what">What makes concurrency hard in an LSM Tree?</h3>
+<p>The main concurrency challenges in LSM Trees are switching table views and log synchronization. The table view changes during a flush and during compaction.</p>
+<p>Memtables are also accessed by many threads at once (threads are separate paths of work in a program). Core-partitioned stores, such as ScyllaDB, are the exception. These stores split their data across CPU cores, so each core works on its own part.</p>
+<p>Concurrent in-memory data structures are out of scope for this book.</p>
+
+<figure class="diagram arch" id="dg-arch-main-challenges">
+<svg class="dg" viewBox="0 0 720 376" role="img" aria-label="Architecture: client writes are logged and applied to a memtable in the table view. A flush moves the memtable to a disk table, and the log is truncated after the flush. The two challenges sit in the table view and the log.">
+  <rect class="b0" x="60" y="24" width="220" height="64" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="76" y="38" width="36" height="36"/>
+  <text class="t-b" x="122" y="50">Writes</text><text class="t-sm t-mute" x="122" y="70">accepted writes</text>
+  <rect class="b6" x="440" y="24" width="220" height="64" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="456" y="38" width="36" height="36"/>
+  <text class="t-b" x="502" y="50">Write-ahead log</text><text class="t-sm t-mute" x="502" y="70">log segments</text>
+  <path class="ln6 arr6" d="M282 56 H438"/><text class="mid t-sm" x="360" y="48">append</text>
+  <rect class="zone" x="20" y="116" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="138">TABLE VIEW</text>
+  <path class="ln1 arr1" d="M160 88 V154"/><text class="t-sm" x="172" y="128">writes</text>
+  <rect class="b1" x="60" y="156" width="240" height="88" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="76" y="176" width="40" height="40"/>
+  <text class="t-b" x="128" y="194">Memtable</text><text class="t-sm t-mute" x="128" y="214">memory-resident</text>
+  <rect class="b2" x="420" y="156" width="240" height="88" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="436" y="176" width="40" height="40"/>
+  <text class="t-b" x="488" y="194">Disk tables</text><text class="t-sm t-mute" x="488" y="214">disk-resident</text>
+  <path class="ln3 dash arr3" d="M302 200 H418"/><text class="mid t-sm" x="360" y="192">flush</text>
+  <path class="ln6 dash arr6" d="M560 156 V90"/><text class="end t-sm" x="548" y="130">truncate log</text>
+  <circle class="step" cx="360" cy="222" r="11"/><text class="step-t" x="360" y="226">1</text>
+  <circle class="step" cx="600" cy="118" r="11"/><text class="step-t" x="600" y="122">2</text>
+  <circle class="step" cx="40" cy="322" r="11"/><text x="60" y="327">Switching the table view</text>
+  <circle class="step" cx="40" cy="352" r="11"/><text x="60" y="357">Log synchronization</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the two challenges sit.</b> Writes are logged and go to a memtable. A flush changes the table view, and the log is truncated after the flush.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l6"></i>Log</span><span><i class="l3"></i>Flush in flight</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do reads stay correct during a flush?</h3>
+<p>A read keeps using the old table view until the swap is done. The swap is an <b>atomic swap</b>. Atomic means it is one step that cannot be split in two.</p>
+<p>So a reader sees either the old view or the new view, never a mix. The sequence below shows one read before and after a flush.</p>
+<figure class="diagram seq" id="dg-seq-read-during-flush" data-seq-why="The order of a read and the atomic swap decides which view the reader sees.">
+<svg class="dg" viewBox="0 0 720 502" role="img" aria-label="Sequence: a read asks the table view and gets an answer from the old view. A flush writes a disk table. Then an atomic swap puts the disk table in the view, and the next read is answered from it.">
+  <rect class="b1" x="60" y="16" width="140" height="92" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="113" y="24" width="34" height="34"/>
+  <text class="mid t-b" x="130" y="82">Reader</text><text class="mid t-sm t-mute" x="130" y="100">a read</text>
+  <rect class="b0" x="230" y="16" width="140" height="92" rx="10"/>
+  <use href="#ic-table" class="ic i7" x="283" y="24" width="34" height="34"/>
+  <text class="mid t-b" x="300" y="82">Table view</text><text class="mid t-sm t-mute" x="300" y="100">current tables</text>
+  <rect class="b4" x="400" y="16" width="140" height="92" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="453" y="24" width="34" height="34"/>
+  <text class="mid t-b" x="470" y="82">Flush</text><text class="mid t-sm t-mute" x="470" y="100">process</text>
+  <rect class="b2" x="570" y="16" width="140" height="92" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="623" y="24" width="34" height="34"/>
+  <text class="mid t-b" x="640" y="82">Disk table</text><text class="mid t-sm t-mute" x="640" y="100">new table</text>
+  <path class="life" d="M130 108 V440"/><path class="life" d="M300 108 V440"/><path class="life" d="M470 108 V440"/><path class="life" d="M640 108 V440"/>
+  <path class="ln1 arr1" d="M132 154 H298"/><text class="mid t-sm" x="215" y="146">read key</text>
+  <path class="ln2 dash arr2" d="M298 194 H132"/><text class="mid t-sm" x="215" y="186">old view answers</text>
+  <path class="ln3 arr3" d="M472 254 H638"/><text class="mid t-sm" x="555" y="246">write to disk</text>
+  <path class="ln2 dash arr2" d="M638 294 H472"/><text class="mid t-sm" x="555" y="286">table ready</text>
+  <path class="ln4 arr4" d="M468 334 H302"/><text class="mid t-sm" x="385" y="326">atomic swap</text>
+  <path class="ln1 arr1" d="M132 384 H298"/><text class="mid t-sm" x="215" y="376">read key</text>
+  <path class="ln2 dash arr2" d="M298 424 H132"/><text class="mid t-sm" x="215" y="416">found in disk table</text>
+  <circle class="step" cx="34" cy="154" r="11"/><text class="step-t" x="34" y="158">1</text>
+  <circle class="step" cx="34" cy="194" r="11"/><text class="step-t" x="34" y="198">2</text>
+  <circle class="step" cx="34" cy="254" r="11"/><text class="step-t" x="34" y="258">3</text>
+  <circle class="step" cx="34" cy="294" r="11"/><text class="step-t" x="34" y="298">4</text>
+  <circle class="step" cx="34" cy="334" r="11"/><text class="step-t" x="34" y="338">5</text>
+  <circle class="step" cx="34" cy="384" r="11"/><text class="step-t" x="34" y="388">6</text>
+  <circle class="step" cx="34" cy="424" r="11"/><text class="step-t" x="34" y="428">7</text>
+  <rect class="b0" x="60" y="452" width="580" height="34" rx="8"/><text class="mid t-sm" x="350" y="473">Old data stays visible until the swap</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A read during a flush.</b> The first read gets its answer from the old view. The flush writes a disk table, and an atomic swap then puts it into the view. The next read is answered from the disk table.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read</span><span><i class="l4"></i>Table view change</span><span><i class="l3"></i>Flush work</span><span><i class="l2"></i>Answer</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: which view does a read see?</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>The view holds the flushing memtable <i>M1</i> and disk tables <i>D1</i> and <i>D2</i>. A read for key <i>a</i> finds <i>a</i> in <i>M1</i>.</p>
+<p>The flush writes <i>M1</i> to a new disk table, <i>D3</i>. After the atomic swap, a read for key <i>a</i> finds it in <i>D3</i>.</p>
+</div></div>
+
+<h2 id="table-view">Table views</h2>
+<div class="tldr"><p>A table view is the current set of memory-resident and disk-resident tables. It changes during flushes and compactions, so every change has to keep reads correct.</p></div>
+
+<h3 class="q" data-step="what">What is a table view?</h3>
+<p id="c-table-view" data-def="A table view is the set of memory-resident and disk-resident tables that an LSM Tree uses. It changes during memtable flushes and compactions.">A <b>table view</b> is the set of tables that a read can use. It holds memory-resident tables (memtables in memory) and disk-resident tables (tables on disk). The set changes during a flush and during compaction.</p>
+<p>A reader must still find every record while the view changes. Old data must stay reachable until its new copy is ready.</p>
+
+<figure class="diagram arch" id="dg-table-view-flush">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Before the flush, the table view holds memtable M1 and disk tables D1 and D2. After the flush, it holds new memtable M2, D1, D2, and D3, a copy of M1 on disk.">
+  <rect class="b0" x="30" y="20" width="300" height="270" rx="12"/>
+  <text class="mid t-b" x="180" y="50">Before the flush</text>
+  <rect class="b3" x="54" y="66" width="252" height="44" rx="10"/>
+  <use href="#ic-memory" class="ic i3" x="66" y="73" width="30" height="30"/>
+  <text x="108" y="87" class="t-b">M1</text><text x="108" y="102" class="t-sm t-mute">being flushed</text>
+  <rect class="b2" x="54" y="122" width="252" height="44" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="66" y="129" width="30" height="30"/>
+  <text x="108" y="143" class="t-b">D1</text><text x="108" y="158" class="t-sm t-mute">disk table</text>
+  <rect class="b2" x="54" y="178" width="252" height="44" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="66" y="185" width="30" height="30"/>
+  <text x="108" y="199" class="t-b">D2</text><text x="108" y="214" class="t-sm t-mute">disk table</text>
+  <rect class="b0 dash" x="54" y="234" width="252" height="44" rx="10"/>
+  <text class="mid t-sm t-mute" x="180" y="261">no D3 yet</text>
+  <path class="ln arr" d="M336 160 H384"/><text class="mid t-sm" x="360" y="152">flush</text>
+  <rect class="b0" x="390" y="20" width="300" height="270" rx="12"/>
+  <text class="mid t-b" x="540" y="50">After the flush</text>
+  <rect class="b1" x="414" y="66" width="252" height="44" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="426" y="73" width="30" height="30"/>
+  <text x="468" y="87" class="t-b">M2</text><text x="468" y="102" class="t-sm t-mute">takes new writes</text>
+  <rect class="b2" x="414" y="122" width="252" height="44" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="426" y="129" width="30" height="30"/>
+  <text x="468" y="143" class="t-b">D1</text><text x="468" y="158" class="t-sm t-mute">disk table</text>
+  <rect class="b2" x="414" y="178" width="252" height="44" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="426" y="185" width="30" height="30"/>
+  <text x="468" y="199" class="t-b">D2</text><text x="468" y="214" class="t-sm t-mute">disk table</text>
+  <rect class="b2" x="414" y="234" width="252" height="44" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="426" y="241" width="30" height="30"/>
+  <text x="468" y="255" class="t-b">D3</text><text x="468" y="270" class="t-sm t-mute">copy of M1 on disk</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The table view before and after a flush.</b> The flushing memtable, M1, is replaced by a new memtable, M2. Its copy on disk, D3, joins the disk tables. D1 and D2 do not change.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l3"></i>Being flushed</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: what changes in a flush?</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>A table view holds one memtable, <i>M1</i>, and two disk tables, <i>D1</i> and <i>D2</i>. A read for a key checks <i>M1</i>, then <i>D1</i>, then <i>D2</i>.</p>
+<p>A flush writes <i>M1</i> to a new disk table, <i>D3</i>. A new empty memtable, <i>M2</i>, takes new writes. The view now holds <i>M2</i>, <i>D1</i>, <i>D2</i>, and <i>D3</i>.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does a compaction change the table view?</h3>
+<p>During <a data-ref="compaction">compaction</a>, the table view also changes. The process is simpler than a flush.</p>
+<p>Old disk-resident tables are discarded, and the compacted version is added instead. Old tables must stay accessible for reads until the new table is fully written.</p>
+<p>The new table replaces the old ones for reads only when it is ready. The same tables must not take part in several compactions running in parallel (at the same time).</p>
+
+<figure class="diagram arch" id="dg-table-view-compaction">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Before compaction, the table view holds a memtable and two disk tables, A and B. An arrow labelled compaction leads to an after view that holds the memtable and one compacted table. Tables A and B are discarded.">
+  <rect class="b0" x="30" y="40" width="270" height="230" rx="10"/>
+  <text class="mid t-b" x="165" y="68">Before compaction</text>
+  <rect class="b1" x="56" y="86" width="218" height="44" rx="8"/>
+  <use href="#ic-memory" class="ic i1" x="68" y="93" width="30" height="30"/>
+  <text x="108" y="113" class="t-b">Memtable</text>
+  <rect class="b2" x="56" y="144" width="218" height="44" rx="8"/>
+  <use href="#ic-disk" class="ic i2" x="68" y="151" width="30" height="30"/>
+  <text x="108" y="171" class="t-b">Old table A</text>
+  <rect class="b2" x="56" y="202" width="218" height="44" rx="8"/>
+  <use href="#ic-disk" class="ic i2" x="68" y="209" width="30" height="30"/>
+  <text x="108" y="229" class="t-b">Old table B</text>
+  <path class="ln arr" d="M312 150 H406"/>
+  <text class="mid t-sm t-mute" x="359" y="140">compaction</text>
+  <rect class="b0" x="420" y="40" width="270" height="230" rx="10"/>
+  <text class="mid t-b" x="555" y="68">After compaction</text>
+  <rect class="b1" x="446" y="86" width="218" height="44" rx="8"/>
+  <use href="#ic-memory" class="ic i1" x="458" y="93" width="30" height="30"/>
+  <text x="498" y="113" class="t-b">Memtable</text>
+  <rect class="b2" x="446" y="144" width="218" height="44" rx="8"/>
+  <use href="#ic-disk" class="ic i2" x="458" y="151" width="30" height="30"/>
+  <text x="498" y="171" class="t-b">Compacted table</text>
+  <rect class="b0 dash" x="446" y="202" width="218" height="44" rx="8"/>
+  <use href="#ic-cross" class="ic i5" x="458" y="209" width="30" height="30"/>
+  <text x="498" y="229" class="t-sm">A and B are discarded</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A compaction changes the table view.</b> Old tables A and B are replaced by one compacted table. They stay readable until the new table is ready. The names A and B are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory-resident</span><span><i class="l2"></i>Disk-resident</span></div>
+</figure>
+
+<h2 id="memtable-flush">Memtable flush</h2>
+<div class="tldr"><p>A memtable flush writes an in-memory table to disk. Its rules keep reads and writes correct while the table view switches.</p></div>
+
+<figure class="diagram arch" id="dg-arch-flush-parts">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: writes go to the new memtable, while the old memtable stays visible for reads. The flush writes the old memtable to a disk table. The WAL segment for the flushed memtable is truncated after the flush.">
+  <rect class="b0" x="60" y="20" width="240" height="50" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="72" y="28" width="34" height="34"/>
+  <text class="t-b" x="116" y="42">Writes</text><text class="t-sm t-mute" x="116" y="60">go to the new memtable</text>
+  <rect class="zone" x="20" y="100" width="680" height="110" rx="12"/>
+  <path class="ln1 arr1" d="M180 70 V138"/>
+  <text class="t-sm t-mute t-b" x="36" y="122">MEMORY</text>
+  <rect class="b1" x="60" y="140" width="240" height="56" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="72" y="152" width="32" height="32"/>
+  <text class="t-b" x="116" y="166">New memtable</text><text class="t-sm t-mute" x="116" y="184">takes new writes</text>
+  <rect class="b1" x="420" y="140" width="240" height="56" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="432" y="152" width="32" height="32"/>
+  <text class="t-b" x="476" y="166">Old memtable</text><text class="t-sm t-mute" x="476" y="184">readable until the swap</text>
+  <rect class="zone" x="20" y="232" width="680" height="96" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="254">DISK AND LOG</text>
+  <path class="ln3 dash arr3" d="M540 196 V264"/><text class="t-sm" x="550" y="222">flush</text>
+  <rect class="b2" x="420" y="266" width="240" height="52" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="432" y="276" width="32" height="32"/>
+  <text class="t-b" x="476" y="290">Disk table</text><text class="t-sm t-mute" x="476" y="308">on disk, flushed</text>
+  <rect class="b6" x="60" y="266" width="240" height="52" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="72" y="276" width="32" height="32"/>
+  <text class="t-b" x="116" y="290">WAL segment</text><text class="t-sm t-mute" x="116" y="308">log of the flushed writes</text>
+  <path class="ln6 dash arr6" d="M418 292 H302"/><text class="mid t-sm" x="360" y="284">after flush</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The parts of a flush.</b> New writes go to the new memtable. The old memtable stays readable while it is written to a disk table. The log segment is truncated last.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l6"></i>Log</span><span><i class="l3"></i>Flush in flight</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a memtable flush?</h3>
+<p id="c-memtable-flush" data-def="A memtable flush writes the contents of an in-memory memtable to disk as a new disk-resident table, while keeping reads and writes correct during the switch.">A <b>memtable flush</b> writes the contents of a <a data-ref="memtable">memtable</a> to disk. A memtable is an in-memory table that holds recent writes. The flushing memtable becomes a disk-resident table.</p>
+<p>During the flush, the table view changes from a memtable to a disk table. Several rules keep that change safe.</p>
+
+<h3 class="q" data-step="example">Example: flushing one memtable</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>A memtable holds writes for keys <i>a</i>, <i>b</i>, and <i>c</i>. A flush starts. New writes, such as for key <i>d</i>, go to a new memtable.</p>
+<p>The old memtable is written to a disk table that holds <i>a</i>, <i>b</i>, and <i>c</i>. Then the swap makes that disk table visible. Finally, the log segment for <i>a</i>, <i>b</i>, and <i>c</i> is discarded.</p>
+</div></div>
+
+<h3 class="q" data-step="how">What rules must a flush follow?</h3>
+<ul class="points">
+<li><b>Serve writes from the new memtable.</b> The new memtable has to become available for reads and writes.</li>
+<li><b>Keep the old memtable visible.</b> The old, flushing memtable has to remain visible for reads.</li>
+<li><b>Write the old memtable to disk.</b> The flushing memtable has to be written on disk.</li>
+<li><b>Swap in one atomic step.</b> An atomic step cannot be split. Discarding the flushed memtable and making the disk table available must happen together, as one operation.</li>
+<li><b>Discard the log segment.</b> A log segment is a part of the write-ahead log. The segment that holds the operations applied to the flushed memtable has to be discarded.</li>
+</ul>
+
+<h3 class="q" data-step="how">What are the synchronization points?</h3>
+<p>A synchronization point is a moment when the state that readers and writers see changes. A flush has three of them.</p>
+
+<figure class="diagram" id="dg-flush-timeline">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="A timeline with three numbered points. Point 1, memtable switch, sends writes to a new memtable. Point 2, flush finalization, replaces the old memtable with a disk table. Point 3, log truncation, discards the log segment. A bar shows that the old memtable stays visible for reads until point 2.">
+<path class="ln arr" d="M40 52 H650"/>
+<use href="#ic-clock" class="ic i7" x="660" y="30" width="40" height="40"/>
+<circle class="step" cx="130" cy="52" r="12"/><text class="step-t" x="130" y="56">1</text>
+<circle class="step" cx="360" cy="52" r="12"/><text class="step-t" x="360" y="56">2</text>
+<circle class="step" cx="590" cy="52" r="12"/><text class="step-t" x="590" y="56">3</text>
+<rect class="b1" x="30" y="84" width="200" height="180" rx="10"/>
+<use href="#ic-memory" class="ic i1" x="110" y="100" width="40" height="40"/>
+<text class="mid t-b" x="130" y="166">Memtable switch</text>
+<text class="mid t-sm" x="130" y="190">New writes go to</text>
+<text class="mid t-sm" x="130" y="208">the new memtable.</text>
+<text class="mid t-sm" x="130" y="226">The old one stays</text>
+<text class="mid t-sm" x="130" y="244">readable for reads.</text>
+<rect class="b4" x="260" y="84" width="200" height="180" rx="10"/>
+<use href="#ic-disk" class="ic i2" x="340" y="100" width="40" height="40"/>
+<text class="mid t-b" x="360" y="166">Flush finalization</text>
+<text class="mid t-sm" x="360" y="190">The disk table replaces</text>
+<text class="mid t-sm" x="360" y="208">the old memtable in</text>
+<text class="mid t-sm" x="360" y="226">the table view.</text>
+<rect class="b6" x="490" y="84" width="200" height="180" rx="10"/>
+<use href="#ic-log" class="ic i6" x="570" y="100" width="40" height="40"/>
+<text class="mid t-b" x="590" y="166">Log truncation</text>
+<text class="mid t-sm" x="590" y="190">The log segment for</text>
+<text class="mid t-sm" x="590" y="208">the flushed memtable</text>
+<text class="mid t-sm" x="590" y="226">is discarded.</text>
+<rect class="b3" x="30" y="290" width="430" height="28" rx="6"/>
+<text class="mid t-sm" x="245" y="309">old memtable stays visible for reads</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three synchronization points.</b> Writes move to the new memtable first. The disk table replaces the old memtable second. The log segment is discarded last.</figcaption>
+<div class="legend"><span><i class="l1"></i>Writes</span><span><i class="l4"></i>Table view</span><span><i class="l6"></i>Log</span><span><i class="l3"></i>Old memtable visible</span></div>
+</figure>
+
+<ul class="points">
+<li><b>Memtable switch.</b> After this, all writes go only to the new memtable, which becomes the primary one. The old memtable is still available for reads.</li>
+<li><b>Flush finalization.</b> The old memtable is replaced by the flushed disk-resident table in the table view.</li>
+<li><b>Write-ahead log truncation.</b> The log segment that holds records of the flushed memtable is discarded. Truncation means cutting the log short by removing that part.</li>
+</ul>
+
+<h3 class="q" data-step="problem">What goes wrong if the steps run in the wrong order?</h3>
+<p>These steps affect correctness, which means whether the data stays right. If writes keep going to the old memtable, data can be lost.</p>
+<p>For example, a write may land in a part of the memtable that was already flushed. That write is never copied to disk.</p>
+<p>Failing to keep the old memtable available for reads has a different effect. Until its disk-resident counterpart is ready, reads return incomplete results.</p>
+
+<h3 class="q" data-step="example">Example: how Apache Cassandra coordinates writes and flushes</h3>
+<p>Apache Cassandra uses <b>operation order barriers</b>. A barrier is a point where work must wait.</p>
+<p>All operations that were accepted for write are waited upon before the memtable flush.</p>
+<p>The flush process acts as a consumer. Other processes act as producers, which create the work. The flush knows which of them it depends on.</p>
+
+<h2 id="log-truncation">Log truncation and flushes</h2>
+<div class="tldr"><p>The log can be truncated only after the flush it protects is complete. Truncating (cutting) it earlier can lose data after a crash.</p></div>
+
+<h3 class="q" data-step="what">What is log truncation?</h3>
+<p>Log truncation means cutting the write-ahead log (WAL) short. The database removes a log segment, which is one part of the log.</p>
+<p>This is safe only when the segment's writes are already on disk in a table.</p>
+
+<h3 class="q" data-step="why">Why must log truncation wait for the flush?</h3>
+<p>In B-Trees, log truncation has to be coordinated with flushing dirty pages from the <a data-ref="page-cache">page cache</a>. Dirty pages are pages that changed in memory but are not yet on disk. This guarantees durability (data that survives a crash).</p>
+<p>LSM Trees have a similar requirement. Writes are buffered in a memtable, and their contents are not durable until they are fully flushed.</p>
+
+<h3 class="q" data-step="problem">What happens if the log is truncated too early?</h3>
+<p>Suppose a log segment is discarded before its flush is complete. If the node then crashes, the database cannot replay that log. Replay means re-applying logged writes after a restart.</p>
+<p>The data from that segment is not restored. This is data loss.</p>
+
+<h3 class="q" data-step="example">Example: data lost after an early truncation</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>A memtable holds writes <i>w1</i> to <i>w3</i>. Their copies sit in the WAL segment. The flush has not finished yet.</p>
+<p>If the segment is deleted now and the node crashes, <i>w1</i> to <i>w3</i> exist nowhere. The memtable was in memory, and the disk table was never written. They are lost.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does the log follow the flush?</h3>
+<p>So log truncation must be coordinated with memtable flushes. The steps run in this order:</p>
+<ol>
+<li>The memtable is written to a disk table.</li>
+<li>When the flush completes, the log manager learns the latest flushed log segment.</li>
+<li>The log manager discards that WAL segment. Its contents are now safe on disk.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-log-truncation">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: a memtable is flushed to a disk table. The flush tells the log manager which log segment is now flushed. The log manager discards that WAL segment. Discarding it before the flush would lose data after a crash.">
+  <rect class="b1" x="40" y="30" width="220" height="60" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="52" y="44" width="32" height="32"/>
+  <text class="t-b" x="96" y="58">Memtable</text><text class="t-sm t-mute" x="96" y="76">not durable yet</text>
+  <rect class="b2" x="460" y="30" width="220" height="60" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="472" y="44" width="32" height="32"/>
+  <text class="t-b" x="516" y="58">Disk table</text><text class="t-sm t-mute" x="516" y="76">durable once written</text>
+  <path class="ln3 arr3" d="M262 60 H458"/><text class="mid t-sm" x="360" y="52">flush</text>
+  <path class="ln4 arr4" d="M570 90 V180 H472"/><text class="t-sm" x="582" y="130">latest flushed</text><text class="t-sm" x="582" y="148">segment</text>
+  <rect class="b6" x="250" y="150" width="220" height="60" rx="10"/>
+  <use href="#ic-gear" class="ic i6" x="262" y="164" width="32" height="32"/>
+  <text class="t-b" x="306" y="178">Log manager</text><text class="t-sm t-mute" x="306" y="196">tracks flushed segment</text>
+  <path class="ln6 dash arr6" d="M360 210 V246"/><text class="t-sm" x="372" y="232">discard</text>
+  <rect class="b6" x="250" y="250" width="220" height="54" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="262" y="261" width="32" height="32"/>
+  <text class="t-b" x="306" y="278">WAL segment</text><text class="t-sm t-mute" x="306" y="296">log of flushed writes</text>
+  <rect class="b5" x="24" y="250" width="196" height="54" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="36" y="261" width="32" height="32"/>
+  <text class="t-b" x="80" y="278">Too early</text><text class="t-sm" x="80" y="296">lost after a crash</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>How the log follows the flush.</b> The flush tells the log manager which segment is now on disk. Only then can the WAL segment be discarded.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l6"></i>Log manager and WAL</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of truncating after the flush?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No data is lost. Each write stays in the log until its disk copy exists.</li>
+<li>The log stays bounded. Old segments are removed once their data is safely flushed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Old log segments stay on disk until the flush finishes, so the log uses more space for a while.</li>
+<li>The flush and the log manager must coordinate, which adds design and timing rules.</li>
+<li>A slow flush delays truncation, so the log keeps growing while the flush runs.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to truncating after the flush?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Truncate after the flush</td><td>A log segment is removed only after its data is on disk.</td><td>Durable writes matter, and disk space must stay bounded.</td></tr>
+<tr><td>Coordinate with dirty pages (B-Trees)</td><td>Log truncation follows the flush of changed pages from the page cache.</td><td>The engine updates pages in place, as a B-Tree does.</td></tr>
+<tr><td>Keep the whole log</td><td>No segment is removed, so replay always has every write.</td><td>The log is small, or the full history must be kept.</td></tr></tbody></table>
+<p>For an LSM Tree, truncating after the flush is the usual choice, because it protects writes that are still in memory.</p>
+
+<div class="block warn" data-label="Three ways to get the order wrong">
+<ul>
+<li><b>Writing to a flushed memtable</b> can lose data, because the write lands where no flush will copy it.</li>
+<li><b>Hiding the old memtable too early</b> gives reads incomplete results until the disk table is ready.</li>
+<li><b>Truncating the log before the flush</b> loses data after a crash, because the segment is never replayed.</li>
+</ul>
+</div>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>The main concurrency problems in LSM Trees are switching table views and synchronizing the log.</li>
+<li>A table view is the set of memory-resident and disk-resident tables, and it changes during flush and compaction.</li>
+<li>During compaction, old tables are discarded and the compacted table is added. Old tables stay readable until the new table is ready.</li>
+<li>A memtable flush has a switch, a finalization, and a log truncation, in that order.</li>
+<li>The old memtable must stay visible for reads until its disk table is ready.</li>
+<li>The write-ahead log segment can be discarded only after the flush is complete.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="table-view">Table view</a> · <a data-ref="memtable-flush">Memtable flush</a> · <a data-ref="memtable">Memtable</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="lsm-tree">LSM tree</a> · <a data-ref="wal">WAL (write-ahead log)</a></p></div>

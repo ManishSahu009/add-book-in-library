@@ -1,0 +1,461 @@
+<h1>Multidimensional and Full-Text Indexes</h1>
+<p class="lead">Sometimes one key is not enough. For example, you may need to search a map area by latitude and longitude. This section covers multidimensional indexes, full-text search indexes, and vector indexes for semantic search.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does a concatenated index fail on a map query?</li>
+<li>How do spatial indexes such as R-trees group nearby points?</li>
+<li>How does an inverted index find documents with several keywords?</li>
+<li>How do trigram indexes and edit distance handle substrings and typos?</li>
+<li>What is a vector embedding, and how does semantic search use one?</li>
+<li>How do flat, IVF and HNSW vector indexes trade speed for accuracy?</li>
+</ul></div>
+
+<p>B-trees and LSM-trees, from the first section of this chapter, allow range queries on one attribute (one column of data). For example, if the key is a username, they can find all the names that start with L.</p>
+<p>But searching by one attribute is often not enough. So several other kinds of index exist.</p>
+
+<h2 id="multidimensional-indexes">Multidimensional indexes</h2>
+<div class="tldr"><p>A multidimensional index lets a query limit several columns at once. For example, a range of latitudes and a range of longitudes.</p></div>
+
+<h3 class="q" data-step="what">What is a concatenated index?</h3>
+<p>The most common multicolumn index is the concatenated index. It joins several fields end to end to make one key. The index definition sets the order of the fields.</p>
+<p>A paper phone book works this way. It is sorted by (lastname, firstname) and maps each name to a phone number.</p>
+
+<table>
+<thead><tr><th>Lookup</th><th>Does a (lastname, firstname) index help?</th></tr></thead>
+<tbody>
+<tr><td>Everyone with the last name Smith</td><td>Yes. All the Smiths sit next to each other.</td></tr>
+<tr><td>Everyone named John Smith</td><td>Yes. Last name, then first name, is the sort order.</td></tr>
+<tr><td>Everyone with the first name John</td><td>No. The Johns are spread across the whole index.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="what" id="c-multidimensional-index"data-def="A multidimensional index lets you query several columns or fields at once, for example a range of latitudes and a range of longitudes together, instead of only one attribute.">What is a multidimensional index?</h3>
+<p>A <a data-ref="multidimensional-index">multidimensional index</a> lets you query several columns at once. A concatenated index can fix the first field and search a range on the second.</p>
+<p>But it cannot answer a query that limits two fields independently. This matters most for geospatial data (data about places on Earth).</p>
+
+<h3 class="q" data-step="why">Why does a concatenated index fail on a map?</h3>
+<p>A restaurant search website stores the latitude and longitude of each restaurant. Latitude is how far north or south a point is. Longitude is how far east or west.</p>
+<p>When a user looks at a map, the site must find every restaurant inside the visible rectangle. That needs a two-dimensional range query:</p>
+
+<div class="example book" data-title="A two-dimensional range query for restaurants on a map">
+<pre><code class="lang-sql">SELECT * FROM restaurants WHERE latitude  &gt; 51.4946 AND latitude  &lt; 51.5079
+                            AND longitude &gt; -0.1162 AND longitude &lt; -0.1004;</code></pre>
+<p>A concatenated index over the latitude and longitude columns cannot answer this efficiently. It can give you all the restaurants in a range of latitudes, at any longitude. Or it can give you all the restaurants in a range of longitudes, anywhere between the North and South Poles.</p>
+<p>It cannot give you both limits at the same time.</p>
+</div>
+
+<figure class="diagram" id="dg-multidim-query">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Left: a concatenated index reads a whole latitude band and then filters by longitude. Right: a spatial index groups nearby points in boxes and reads only the boxes that overlap the map view.">
+  <rect class="b0" x="16" y="16" width="340" height="236" rx="12"/>
+  <text class="mid t-b" x="186" y="42">Concatenated index</text>
+  <text class="mid t-sm t-mute" x="186" y="60">(latitude, longitude)</text>
+  <rect class="b7" x="40" y="110" width="290" height="50" rx="6"/>
+  <text class="mid t-sm t-mute" x="186" y="100">every point in the latitude band</text>
+  <rect class="b3" x="150" y="122" width="110" height="26" rx="4"/>
+  <text class="mid t-sm" x="205" y="139">map view</text>
+  <circle class="f1" cx="62" cy="134" r="4"/><circle class="f1" cx="92" cy="150" r="4"/><circle class="f1" cx="120" cy="138" r="4"/><circle class="f1" cx="170" cy="150" r="4"/><circle class="f1" cx="196" cy="116" r="4"/><circle class="f1" cx="240" cy="152" r="4"/><circle class="f1" cx="270" cy="134" r="4"/><circle class="f1" cx="300" cy="146" r="4"/><circle class="f1" cx="318" cy="128" r="4"/>
+  <circle class="f1" cx="70" cy="190" r="4"/><circle class="f1" cx="110" cy="200" r="4"/><circle class="f1" cx="200" cy="196" r="4"/><circle class="f1" cx="250" cy="208" r="4"/><circle class="f1" cx="300" cy="192" r="4"/><circle class="f1" cx="150" cy="78" r="4"/><circle class="f1" cx="260" cy="72" r="4"/>
+  <text class="mid t-sm" x="186" y="226">Reads the whole band, then filters</text>
+  <text class="mid t-sm" x="186" y="242">by longitude. Most reads are wasted.</text>
+
+  <rect class="b0" x="374" y="16" width="330" height="236" rx="12"/>
+  <text class="mid t-b" x="539" y="42">Spatial index (R-tree style)</text>
+  <rect class="b1" x="390" y="70" width="110" height="78" rx="6"/>
+  <rect class="b2" x="520" y="110" width="120" height="66" rx="6"/>
+  <rect class="b4" x="390" y="168" width="120" height="50" rx="6"/>
+  <rect class="b6" x="540" y="186" width="120" height="34" rx="6"/>
+  <rect class="b3" x="508" y="122" width="110" height="26" rx="4"/>
+  <text class="mid t-sm" x="563" y="139">map view</text>
+  <circle class="f1" cx="410" cy="92" r="4"/><circle class="f1" cx="438" cy="118" r="4"/><circle class="f1" cx="470" cy="100" r="4"/><circle class="f1" cx="424" cy="136" r="4"/>
+  <circle class="f1" cx="528" cy="166" r="4"/><circle class="f1" cx="580" cy="150" r="4"/><circle class="f1" cx="632" cy="118" r="4"/><circle class="f1" cx="552" cy="162" r="4"/>
+  <circle class="f1" cx="420" cy="196" r="4"/><circle class="f1" cx="452" cy="208" r="4"/><circle class="f1" cx="600" cy="200" r="4"/>
+  <text class="mid t-sm" x="539" y="232">Reads only the boxes that overlap</text>
+  <text class="mid t-sm" x="539" y="248">the map view.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why a concatenated index is not enough for maps.</b> A concatenated index on latitude and longitude has to read every point in a latitude band, most of which lies outside the longitude range. A spatial index groups nearby points under bounding boxes. A query then reads only the few boxes that overlap the query rectangle.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How do spatial indexes solve this?</h3>
+<p>One option turns a two-dimensional location into a single number, using a space-filling curve. A space-filling curve is a path that visits every cell of a grid. A regular B-tree can then index that number.</p>
+
+<figure class="diagram" id="dg-space-filling">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Illustration: a 4 by 4 grid whose cells are numbered 0 to 15 along a Z-shaped path. The highlighted cell in row 1, column 2 gets the number 6, which a B-tree can index.">
+  <rect class="b0" x="60" y="40" width="56" height="56" rx="4"/><rect class="b0" x="116" y="40" width="56" height="56" rx="4"/><rect class="b0" x="172" y="40" width="56" height="56" rx="4"/><rect class="b0" x="228" y="40" width="56" height="56" rx="4"/>
+  <rect class="b0" x="60" y="96" width="56" height="56" rx="4"/><rect class="b0" x="116" y="96" width="56" height="56" rx="4"/><rect class="b3" x="172" y="96" width="56" height="56" rx="4"/><rect class="b0" x="228" y="96" width="56" height="56" rx="4"/>
+  <rect class="b0" x="60" y="152" width="56" height="56" rx="4"/><rect class="b0" x="116" y="152" width="56" height="56" rx="4"/><rect class="b0" x="172" y="152" width="56" height="56" rx="4"/><rect class="b0" x="228" y="152" width="56" height="56" rx="4"/>
+  <rect class="b0" x="60" y="208" width="56" height="56" rx="4"/><rect class="b0" x="116" y="208" width="56" height="56" rx="4"/><rect class="b0" x="172" y="208" width="56" height="56" rx="4"/><rect class="b0" x="228" y="208" width="56" height="56" rx="4"/>
+  <path class="ln1" d="M88 68 L144 68 L88 124 L144 124 L200 68 L256 68 L200 124 L256 124 L88 180 L144 180 L88 236 L144 236 L200 180 L256 180 L200 236 L256 236"/>
+  <text class="t-sm" x="68" y="56">0</text><text class="t-sm" x="124" y="56">1</text><text class="t-sm" x="180" y="56">4</text><text class="t-sm" x="236" y="56">5</text>
+  <text class="t-sm" x="68" y="112">2</text><text class="t-sm" x="124" y="112">3</text><text class="t-b" x="180" y="112">6</text><text class="t-sm" x="236" y="112">7</text>
+  <text class="t-sm" x="68" y="168">8</text><text class="t-sm" x="147" y="201">9</text><text class="t-sm" x="180" y="168">12</text><text class="t-sm" x="236" y="168">13</text>
+  <text class="t-sm" x="68" y="224">10</text><text class="t-sm" x="124" y="224">11</text><text class="t-sm" x="180" y="224">14</text><text class="t-sm" x="236" y="224">15</text>
+  <text class="mid t-sm t-mute" x="172" y="290">Nearby cells often get close numbers.</text>
+  <rect class="b1" x="340" y="96" width="340" height="56" rx="10"/><text class="mid t-b" x="510" y="120">Point in row 1, column 2</text><text class="mid t-sm t-mute" x="510" y="138">cell number 6</text>
+  <path class="ln arr" d="M510 152 V 176"/>
+  <rect class="b2" x="340" y="180" width="340" height="56" rx="10"/><use href="#ic-tree" class="ic i2" x="354" y="192" width="32" height="32"/><text class="mid t-b" x="510" y="204">Regular B-tree</text><text class="mid t-sm t-mute" x="510" y="222">indexes the single number 6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A space-filling curve numbers the cells.</b> This is a simple Z-shaped curve drawn for illustration, not a figure from the book. Each cell gets one number, so a two-dimensional point becomes a single number that a B-tree can index.</figcaption>
+<div class="legend"><span><i class="l3"></i>Point of interest</span><span><i class="l2"></i>Index on one number</span></div>
+</figure>
+
+<p>More often, specialized spatial indexes are used, such as R-trees or Bkd-trees. Both divide up the space.</p>
+<p>An R-tree is a tree of boxes. Each node stores a box that covers everything below it. These indexes divide up the space, so nearby data points tend to fall in the same subtree.</p>
+<p>PostGIS, for example, implements geospatial indexes as R-trees. It uses PostgreSQL's Generalized Search Tree (GiST) facility, which lets you build custom index types. Another option is a regular grid of triangles, squares or hexagons.</p>
+
+<figure class="diagram arch" id="dg-arch-rtree">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: an R-tree has a root node, two internal nodes and four leaf boxes. Each node stores a box that covers everything below it, and each leaf box holds nearby points.">
+  <rect class="b4" x="60" y="20" width="600" height="56" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="78" y="33" width="30" height="30"/>
+  <text class="t-b" x="122" y="43">Root node</text>
+  <text class="t-sm t-mute" x="122" y="62">one box around everything below</text>
+  <path class="ln arr" d="M190 76 V 124"/>
+  <path class="ln arr" d="M530 76 V 124"/>
+  <rect class="b1" x="60" y="124" width="260" height="104" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="74" y="132" width="26" height="26"/>
+  <text class="t-b" x="108" y="150">Node A</text>
+  <rect class="b2" x="74" y="170" width="110" height="46" rx="8"/>
+  <circle class="f1" cx="92" cy="188" r="4"/><circle class="f1" cx="112" cy="200" r="4"/><circle class="f1" cx="132" cy="186" r="4"/><circle class="f1" cx="152" cy="200" r="4"/><circle class="f1" cx="166" cy="190" r="4"/>
+  <rect class="b2" x="200" y="170" width="110" height="46" rx="8"/>
+  <circle class="f1" cx="218" cy="190" r="4"/><circle class="f1" cx="240" cy="202" r="4"/><circle class="f1" cx="262" cy="186" r="4"/><circle class="f1" cx="284" cy="200" r="4"/><circle class="f1" cx="298" cy="190" r="4"/>
+  <rect class="b1" x="400" y="124" width="260" height="104" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="414" y="132" width="26" height="26"/>
+  <text class="t-b" x="448" y="150">Node B</text>
+  <rect class="b2" x="414" y="170" width="110" height="46" rx="8"/>
+  <circle class="f1" cx="432" cy="190" r="4"/><circle class="f1" cx="452" cy="202" r="4"/><circle class="f1" cx="474" cy="186" r="4"/><circle class="f1" cx="496" cy="200" r="4"/><circle class="f1" cx="512" cy="190" r="4"/>
+  <rect class="b2" x="540" y="170" width="110" height="46" rx="8"/>
+  <circle class="f1" cx="558" cy="190" r="4"/><circle class="f1" cx="580" cy="202" r="4"/><circle class="f1" cx="602" cy="186" r="4"/><circle class="f1" cx="624" cy="200" r="4"/><circle class="f1" cx="640" cy="190" r="4"/>
+  <text class="mid t-sm t-mute" x="360" y="270">Boxes that miss the map view are skipped</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>An R-tree groups nearby points in boxes.</b> Each node stores a box that covers everything below it. A map search can skip whole branches whose boxes lie outside the view.</figcaption>
+<div class="legend"><span><i class="l4"></i>Root</span><span><i class="l1"></i>Internal node</span><span><i class="l2"></i>Leaf: nearby points</span></div>
+</figure>
+
+
+<h3 class="q" data-step="example">Where else are multidimensional indexes used?</h3>
+<p>Multidimensional indexes are not only for maps. An ecommerce site could index the (red, green, blue) values of products. It could then find products in a range of colors.</p>
+
+<div class="example book" data-title="Weather observations on (date, temperature)">
+<p>A two-dimensional index on (date, temperature) can search a database of weather observations. For example, it can find the readings in a given year where the temperature was between 25°C and 30°C.</p>
+<div class="io"><div><b>Input</b>Find every observation during a given year where the temperature was between 25°C and 30°C.</div>
+<div><b>Output</b>With a one-dimensional index, you would have to read all the records from that year and then filter by temperature. Or you could filter by temperature first and then check the dates. A two-dimensional index narrows the results by date and temperature at the same time.</div></div>
+</div>
+
+<p>For a ShopNow map of physical stores, a latitude and longitude index supports the "stores near me" search. For the product catalog, a multidimensional index on color values supports the same kind of range search as the weather example.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives for searching by location?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Concatenated index</td><td>Sorted by latitude, then longitude. One range is fast, but two ranges are not.</td><td>The query fixes one field and ranges over the other.</td></tr>
+<tr class="this"><td>R-tree or Bkd-tree</td><td>Boxes nest inside boxes. A search skips any box that misses the query area.</td><td>The query limits two or more fields, such as a map view.</td></tr>
+<tr><td>Space-filling curve</td><td>Each cell gets one number, and a B-tree indexes that number.</td><td>You want to reuse a normal B-tree index.</td></tr>
+<tr><td>Regular grid</td><td>Space is cut into triangles, squares or hexagons.</td><td>You want a simple, fixed split of the area.</td></tr>
+</tbody></table>
+<p>Use a concatenated index when one field is fixed. Use a spatial index when the query limits two fields at once.</p>
+
+<h2 id="full-text-search">Full-text search</h2>
+<div class="tldr"><p>Full-text search finds documents that contain keywords anywhere in their text. An inverted index makes this fast by storing, for each word, the list of documents that contain it.</p></div>
+
+<h3 class="q" data-step="what">What is full-text search?</h3>
+<p>Full-text search lets you search a collection of text documents, such as web pages or product descriptions. You search by keywords that might appear anywhere in the text.</p>
+<p>Information retrieval (the field of finding information in text) is a large, specialist topic. Some languages, including several Asian languages, are written without spaces between words. So splitting text into words needs a model that finds the word boundaries.</p>
+<p>Full-text search must also match words that are similar but not identical. Examples are typos, different grammar forms of a word, and synonyms (words with the same meaning). Those problems go beyond the scope of this book.</p>
+
+<h3 class="q" data-step="why">Why is full-text search a multidimensional query?</h3>
+<p>Think of each word that might appear in a text, called a <em>term</em>, as a dimension. A document that contains term x has a value of 1 in dimension x. A document without x has a value of 0.</p>
+<p>Searching for documents that mention "red apples" means finding a 1 in the "red" dimension. It also means finding a 1 in the "apples" dimension, at the same time.</p>
+<p>The number of dimensions can therefore be very large, one for each distinct word.</p>
+
+<h3 class="q" data-step="what" id="c-inverted-index"data-def="An inverted index maps each term to a postings list of the IDs of the documents that contain it, so that a keyword query becomes a set operation on those lists.">What is an inverted index?</h3>
+<p>Many search engines use an <a data-ref="inverted-index">inverted index</a> for this. It is a key-value structure, or lookup table, where each key is a term.</p>
+<p>The value is the <strong>postings list</strong>: the IDs of all the documents that contain that term.</p>
+
+<h3 class="q" data-step="how">How is an inverted index built and queried?</h3>
+<div class="block how">
+<ol class="steps">
+<li><b>Break documents into terms.</b> Split each document into words, cleaned up as the search engine requires (for example, in lower case). Some languages need a model to find the word boundaries.</li>
+<li><b>Append document IDs.</b> For each term, add the ID of the document to that term's postings list.</li>
+<li><b>Store term to postings.</b> Keep the mapping from term to postings list as a key-value structure. If the document IDs are sequential numbers (1, 2, 3, and so on), the postings list can be stored as a sparse bitmap. A sparse bitmap is one that is mostly 0s. In that bitmap, the nth bit for term x is 1 if document n contains x.</li>
+<li><b>Answer a query.</b> For "red apples", load the postings lists for "red" and "apples" and intersect them (keep only the IDs that appear in both lists). With bitmaps, that is a single bitwise AND.</li>
+</ol>
+</div>
+
+<figure class="diagram arch" id="dg-inverted-index">
+<svg class="dg" viewBox="0 0 720 222" role="img" aria-label="Architecture: three documents are broken into terms. The inverted index maps each term to its postings list. The query red AND apples intersects the postings for red and apples, leaving document 1.">
+  <text class="mid t-b" x="134" y="22">Documents</text>
+  <text class="mid t-b" x="390" y="22">Inverted index: term → postings</text>
+  <text class="mid t-b" x="615" y="22">Query</text>
+  <rect class="b0" x="16" y="36" width="236" height="40" rx="8"/><use href="#ic-file" class="ic i7" x="26" y="40" width="32" height="32"/><text class="mid t-sm" x="156" y="60">Doc 1: red apples, sweet</text>
+  <rect class="b0" x="16" y="96" width="236" height="40" rx="8"/><use href="#ic-file" class="ic i7" x="26" y="100" width="32" height="32"/><text class="mid t-sm" x="156" y="120">Doc 2: green apples, tart</text>
+  <rect class="b0" x="16" y="156" width="236" height="40" rx="8"/><use href="#ic-file" class="ic i7" x="26" y="160" width="32" height="32"/><text class="mid t-sm" x="156" y="180">Doc 3: red grapes</text>
+  <path class="ln arr" d="M256 116 H 286"/>
+  <rect class="b1" x="290" y="36" width="200" height="32" rx="6"/><text class="mid t-sm" x="390" y="57">red → [1, 3]</text>
+  <rect class="b1" x="290" y="76" width="200" height="32" rx="6"/><text class="mid t-sm" x="390" y="97">apples → [1, 2]</text>
+  <rect class="b1" x="290" y="116" width="200" height="32" rx="6"/><text class="mid t-sm" x="390" y="137">green → [2]</text>
+  <rect class="b1" x="290" y="156" width="200" height="32" rx="6"/><text class="mid t-sm" x="390" y="177">grapes → [3]</text>
+  <rect class="b6" x="530" y="36" width="170" height="40" rx="8"/><use href="#ic-search" class="ic i6" x="538" y="40" width="32" height="32"/><text class="mid t-sm" x="634" y="60">red AND apples</text>
+  <path class="ln dash" d="M600 76 L 530 102"/>
+  <path class="ln1 arr1" d="M492 52 L 512 100"/>
+  <path class="ln1 arr1" d="M492 92 L 512 104"/>
+  <circle class="step" cx="520" cy="110" r="11"/><text class="step-t" x="520" y="114">&amp;</text>
+  <path class="ln2 arr2" d="M520 122 V 186 H 536"/>
+  <rect class="b2" x="540" y="166" width="160" height="44" rx="8"/><text class="mid t-b" x="620" y="186">Result: [1]</text>
+  <text class="mid t-sm t-mute" x="620" y="202">Doc 1 has both terms</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>An inverted index answering a two-term query.</b> Each term points at the list of documents that contain it. For "red AND apples" the engine intersects the postings for "red" and "apples", which leaves document 1. A document must appear in both lists to match. The same step works with bitmaps, where it is a bitwise AND.</figcaption>
+<div class="legend"><span><i class="l1"></i>Postings lists</span><span><i class="l6"></i>Query</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 class="q">How is this like a data warehouse query?</h3>
+<p>Finding documents that contain both terms x and y is similar to a data warehouse query with two conditions. You load the two bitmaps for x and y and compute their bitwise AND. Even run-length-encoded bitmaps can be combined very efficiently.</p>
+<p>Lucene, the full-text indexing engine used by Elasticsearch and Solr, works this way. It stores the mapping from term to postings list in SSTable-like sorted files. Lucene merges those files in the background.</p>
+<p>It uses the log-structured approach from earlier in this chapter to do this merging. PostgreSQL's GIN index type also uses postings lists. It supports full-text search and indexing of text inside JSON documents.</p>
+
+<h4 class="q">How do trigram indexes handle substrings?</h4>
+<p>An alternative to breaking text into words is to split it into substrings (parts of text) of length n. These are called <strong>n-grams</strong>. For example, the trigrams (n = 3) of the string <code>hello</code> are <code>hel</code>, <code>ell</code>, and <code>llo</code>.</p>
+<p>If you build an inverted index of all trigrams, you can search for any substring that is at least three characters long. Trigram indexes even allow regular expressions (search patterns) in queries.</p>
+<p>The downside is that they are quite large.</p>
+
+<div class="example illustrative" data-title="A trigram index for product search at ShopNow">
+<div class="io"><div><b>Input</b>A shopper searches for the substring <code>phone</code> in product names.</div>
+<div><b>Output</b>The trigrams of <code>phone</code> are <code>pho</code>, <code>hon</code>, and <code>one</code>. The engine keeps only the products that appear in all three postings lists. That gives candidate products such as "wireless phone case" and "phonebook stand". Each candidate is then checked against the actual name, because trigrams alone cannot confirm that the characters appear in that exact order.</div></div>
+</div>
+
+<h4 class="q">How does search tolerate typos?</h4>
+<p>To cope with typos in documents or queries, Lucene can search for words within a certain edit distance. An edit distance of 1 means one letter is added, removed, or replaced.</p>
+<p>Lucene stores the set of terms as a finite state automaton. This is a small machine that reads the characters of each key, one at a time. Its structure is similar to a trie, a tree where each path from the root spells the start of a word.</p>
+<p>Lucene then transforms that automaton into a Levenshtein automaton. This supports efficient search for words within a given edit distance.</p>
+
+<div class="example illustrative" data-title="Searching ShopNow for a misspelled product">
+<div class="io"><div><b>Input</b>The query <code>headphnes</code> with an edit distance of 1.</div>
+<div><b>Output</b>The engine finds the term <code>headphones</code>, because adding one missing letter (o) turns the query into the indexed word. The postings list for <code>headphones</code> is then returned, with no need to compare the query against every product name.</div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of an inverted index?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A keyword query becomes a fast set operation on postings lists.</li>
+<li>When document IDs are sequential, postings lists can be sparse bitmaps.</li>
+<li>Major search engines, such as Lucene, use this structure.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Matches must be exact words, so typos and synonyms need extra work.</li>
+<li>Substring and pattern search need a larger index, such as trigrams.</li>
+<li>Each new document updates the postings list of each of its words.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a word-based inverted index?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Word inverted index</td><td>Maps each word to the documents that contain it.</td><td>Users search by keywords that appear in the text.</td></tr>
+<tr><td>Trigram index</td><td>Maps each three-character substring to the documents that contain it.</td><td>Users need substring or pattern search. The index is large.</td></tr>
+<tr><td>Edit-distance search</td><td>Finds words within a few typos, using a Levenshtein automaton.</td><td>Typos are common in queries or documents.</td></tr>
+<tr><td>Vector search</td><td>Compares meanings using embeddings. Covered in the next section.</td><td>Matches must work even when they share no words.</td></tr>
+</tbody></table>
+<p>Use a word index for fast keyword search. Add trigrams or edit distance only when the search needs them.</p>
+
+<h2 id="vector-embeddings">Vector embeddings</h2>
+<div class="tldr"><p>A vector embedding turns text into a list of numbers that places it in a space of meaning. Similar meanings land near each other, so a search can find matches that share no words with the query.</p></div>
+
+
+<h3 class="q" data-step="what" id="c-vector-embedding"data-def="A vector embedding is an array of floating-point numbers, produced by an embedding model, that places a document at a point in a multidimensional space so that semantically similar documents lie near each other.">What is a vector embedding?</h3>
+<p>To understand a document's meaning, a semantic search index uses an embedding model. The model turns the text into a <a data-ref="vector-embedding">vector embedding</a>: a list of floating-point (decimal) numbers. Often the model is an LLM.</p>
+<p>The vector is a point in a multidimensional space. Each number gives the document's position along one axis (one direction in the space). Documents with similar meanings get vectors that sit near each other.</p>
+
+<div class="block note" data-label="Two meanings of vector">
+<p>The word vector has a different meaning here. In vectorized processing, a vector is a batch of bits. In embedding models, a vector is a list of floating-point numbers that marks a location in a multidimensional space.</p>
+</div>
+
+<h3 class="q" data-step="example">What does a vector look like?</h3>
+<p>A three-dimensional example makes this concrete. A vector embedding for a Wikipedia page about agriculture might be [0.38, 0.83, 0.41]. A page about vegetables would be quite near, perhaps with an embedding of [0.36, 0.64, 0.67].</p>
+<p>A page about star schemas might have an embedding of [0.85, 0.10, -0.52], which is far away. You can tell by looking that the first two vectors are closer than the third.</p>
+<p>Embedding models use much larger vectors, often with over 1,000 numbers. The principle is the same.</p>
+<p>The numbers are only a way to point to a location in an abstract space. We do not need to know what each number means.</p>
+
+<h4 class="q" data-step="how">How is the distance between two vectors measured?</h4>
+<p>Search engines use distance functions to compare vectors. Cosine similarity measures the angle between two vectors. A small angle means the vectors point the same way, so the meanings are close.</p>
+<p>Euclidean distance measures the straight-line distance between two points. A short distance also means the meanings are close.</p>
+
+<figure class="diagram" id="dg-vector-distance">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Illustration in two dimensions. Left: Euclidean distance is the straight dashed line between page A and page B. Right: cosine similarity compares the small angle between two arrows from the origin.">
+  <rect class="b0" x="16" y="16" width="336" height="228" rx="12"/>
+  <rect class="b0" x="368" y="16" width="336" height="228" rx="12"/>
+  <text class="mid t-b" x="184" y="42">Euclidean distance</text>
+  <text class="mid t-sm t-mute" x="184" y="60">straight-line gap between two points</text>
+  <path class="ln dash" d="M120 150 L300 90"/>
+  <circle class="f1" cx="120" cy="150" r="7"/><circle class="f3" cx="300" cy="90" r="7"/>
+  <text class="t-sm" x="104" y="138">page A</text><text class="t-sm" x="284" y="76">page B</text>
+  <text class="mid t-sm" x="184" y="206">short gap means similar meaning</text>
+
+  <text class="mid t-b" x="536" y="42">Cosine similarity</text>
+  <text class="mid t-sm t-mute" x="536" y="60">angle between two arrows from the origin</text>
+  <path class="ln1 arr1" d="M420 210 L 560 110"/>
+  <path class="ln3 arr3" d="M420 210 L 640 150"/>
+  <path class="ln dash" d="M468.8 175.1 A60 60 0 0 1 477.9 194.2"/>
+  <text class="t-sm" x="572" y="106">page A</text><text class="t-sm" x="648" y="146">page B</text>
+  <text class="mid t-sm" x="536" y="232">small angle means similar meaning</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to measure closeness.</b> Euclidean distance is the straight-line gap between two points. Cosine similarity compares the angle between two arrows from the origin. This is a two-dimensional illustration, not a figure from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Page A</span><span><i class="l3"></i>Page B</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Comparing the three example embeddings">
+<div class="io"><div><b>Input</b>agriculture = [0.38, 0.83, 0.41], vegetables = [0.36, 0.64, 0.67], star schemas = [0.85, 0.10, -0.52]. These are the book's three example vectors.</div>
+<div><b>Output</b>The values were computed for this illustration. Euclidean distance: agriculture to vegetables is about 0.32, and agriculture to star schemas is about 1.27. Cosine similarity: agriculture to vegetables is about 0.95, and agriculture to star schemas is about 0.19. Both measures agree: the agriculture and vegetables pages are close, and the star schema page is far away.</div></div>
+</div>
+
+<h4 class="q">Which models create embeddings?</h4>
+<p>Many early embedding models worked with text. Word2Vec, BERT, and GPT are examples. They are usually neural networks (networks of connected math units that learn from data).</p>
+<p>Researchers later built embedding models for video, audio, and images. Newer models are multimodal. This means one model can create vectors for several kinds of content, such as text and images.</p>
+
+<h3 class="q" data-step="why">Why do we need semantic search?</h3>
+<p>Semantic search (search by meaning) goes beyond synonyms and typos. It tries to understand what a document is about and what the user wants. It is becoming an important part of AI applications.</p>
+<p>One example is retrieval-augmented generation (RAG). RAG combines search results with a large language model (LLM). The LLM can then use those results when it writes its answer.</p>
+<p>If your help pages contain a page titled "canceling your subscription," users should still find it. They may search for "how to close my account" or "terminate contract." Those phrases share no words with the title, but they are close in meaning.</p>
+
+<h3 class="q" data-step="how">How does a semantic search use the embeddings?</h3>
+<p>When a user types a query, the search engine sends the query to the embedding model. It may also send context, such as the user's location.</p>
+<p>The model returns the query's vector. The engine then finds stored documents with similar vectors, using a vector index.</p>
+
+<figure class="diagram arch" id="dg-semantic-search">
+<svg class="dg" viewBox="0 0 740 260" role="img" aria-label="Architecture: semantic search flow. The user query and optional context go to the embedding model, which produces a query vector. The vector index returns the closest vectors, which point to the matching subscription page.">
+  <rect class="b0" x="20" y="40" width="160" height="96" rx="10"/>
+  <use href="#ic-chat" class="ic i7" x="86" y="50" width="28" height="28"/>
+  <text class="mid t-b" x="100" y="102">User query</text>
+  <text class="mid t-sm t-mute" x="100" y="120">close my account</text>
+  <path class="ln arr" d="M182 88 H 198"/>
+  <rect class="b1" x="200" y="40" width="160" height="96" rx="10"/>
+  <use href="#ic-embedding" class="ic i1" x="266" y="50" width="28" height="28"/>
+  <text class="mid t-b" x="280" y="102">Embedding model</text>
+  <text class="mid t-sm t-mute" x="280" y="120">same model as index</text>
+  <path class="ln arr" d="M362 88 H 378"/>
+  <rect class="b3" x="380" y="40" width="160" height="96" rx="10"/>
+  <use href="#ic-vector" class="ic i3" x="446" y="50" width="28" height="28"/>
+  <text class="mid t-b" x="460" y="102">Query vector</text>
+  <text class="mid t-sm t-mute" x="460" y="120">list of numbers</text>
+  <path class="ln arr" d="M542 88 H 558"/>
+  <rect class="b2" x="560" y="40" width="160" height="96" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="626" y="50" width="28" height="28"/>
+  <text class="mid t-b" x="640" y="102">Vector index</text>
+  <text class="mid t-sm t-mute" x="640" y="120">closest vectors</text>
+  <path class="ln arr" d="M640 136 V 158"/>
+  <rect class="b4" x="560" y="160" width="160" height="84" rx="10"/>
+  <use href="#ic-page" class="ic i4" x="626" y="170" width="28" height="28"/>
+  <text class="mid t-b" x="640" y="218">Best match</text>
+  <text class="mid t-sm t-mute" x="640" y="236">subscription page</text>
+  <circle class="step" cx="20" cy="40" r="11"/><text class="step-t" x="20" y="44">1</text>
+  <circle class="step" cx="200" cy="40" r="11"/><text class="step-t" x="200" y="44">2</text>
+  <circle class="step" cx="380" cy="40" r="11"/><text class="step-t" x="380" y="44">3</text>
+  <circle class="step" cx="560" cy="40" r="11"/><text class="step-t" x="560" y="44">4</text>
+  <text class="t-sm t-mute" x="20" y="170">Optional context, such as location</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Semantic search, end to end.</b> The query and its context are turned into a vector, which is called embedding. The vector index then returns the documents with the closest vectors, even when they share no words with the query. Each document was turned into a vector by the same model when it was indexed, so the distances can be compared.</figcaption>
+</figure>
+
+
+<h3 class="q" data-step="how" id="vector-indexes">How are vector indexes organized?</h3>
+<p>A vector index stores the embeddings of a collection of documents. You pass in the embedding of the query, and the index returns the documents whose vectors are closest to it.</p>
+<p>R-trees do not work well for vectors with many dimensions. Specialized vector indexes are used instead. There are three common types.</p>
+
+<h4 id="flat-indexes" class="q">How does a flat index work?</h4>
+<p>In a flat index, vectors are stored as they are. A query must read every vector and measure its distance to the query vector. Flat indexes are accurate, but measuring the distance to every vector is slow.</p>
+
+<div class="example illustrative" data-title="A flat index over product vectors at ShopNow"><div class="io"><div><b>Input</b>A query vector for "wireless headphones", and 1 million product vectors.</div>
+<div><b>Output</b>The index measures the distance from the query to all 1 million product vectors. The answer is exact, but the work grows with every product added.</div></div></div>
+
+<h4 id="ivf-indexes" class="q">How does an inverted file (IVF) index work?</h4>
+<p>An IVF index clusters the vector space into partitions. Each partition has a centroid, which is its center point. This reduces the number of vectors that must be compared.</p>
+<p>IVF indexes are faster than flat indexes, but they give only approximate results (not always the exact best match). The query and a matching document may fall into different partitions, even though they are close to each other.</p>
+
+<div class="block how"><b>How an IVF query works.</b>
+<ol class="steps">
+<li><b>Partition at build time.</b> Group the stored vectors into partitions around centroids, so that each vector belongs to one partition.</li>
+<li><b>Choose the probes.</b> A query first defines probes, which are the number of partitions it will check.</li>
+<li><b>Compare within the probed partitions.</b> Compare the query vector only with the vectors in those partitions, and return the closest ones.</li>
+<li><b>Trade accuracy for speed.</b> Queries with more probes are more accurate but slower, because more vectors must be compared. Fewer probes are faster, but a close vector in an unchecked partition can be missed.</li>
+</ol>
+</div>
+
+<figure class="diagram" id="dg-ivf-probes">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Illustration of an IVF index. The vector space has six partitions, P1 to P6. A query falls in P2, near the border with P3. With 2 probes, P2 and P3 are checked, so a close document in P3 is found. With 1 probe, only P2 is checked and that document is missed.">
+  <rect class="b0" x="40" y="40" width="153" height="110" rx="6"/><rect class="b2" x="193" y="40" width="153" height="110" rx="6"/><rect class="b2" x="346" y="40" width="153" height="110" rx="6"/>
+  <rect class="b0" x="40" y="150" width="153" height="110" rx="6"/><rect class="b0" x="193" y="150" width="153" height="110" rx="6"/><rect class="b0" x="346" y="150" width="153" height="110" rx="6"/>
+  <text class="t-sm t-mute" x="48" y="58">P1</text><text class="t-sm t-mute" x="201" y="58">P2</text><text class="t-sm t-mute" x="354" y="58">P3</text>
+  <text class="t-sm t-mute" x="48" y="168">P4</text><text class="t-sm t-mute" x="201" y="168">P5</text><text class="t-sm t-mute" x="354" y="168">P6</text>
+  <circle class="f7" cx="117" cy="95" r="5"/><circle class="f7" cx="270" cy="95" r="5"/><circle class="f7" cx="423" cy="95" r="5"/>
+  <circle class="f7" cx="117" cy="205" r="5"/><circle class="f7" cx="270" cy="205" r="5"/><circle class="f7" cx="423" cy="205" r="5"/>
+  <circle class="f1" cx="60" cy="80" r="3.5"/><circle class="f1" cx="95" cy="125" r="3.5"/><circle class="f1" cx="140" cy="70" r="3.5"/>
+  <circle class="f1" cx="225" cy="80" r="3.5"/><circle class="f1" cx="300" cy="70" r="3.5"/><circle class="f1" cx="240" cy="128" r="3.5"/>
+  <circle class="f1" cx="400" cy="60" r="3.5"/><circle class="f1" cx="472" cy="100" r="3.5"/>
+  <circle class="f1" cx="60" cy="180" r="3.5"/><circle class="f1" cx="120" cy="240" r="3.5"/><circle class="f1" cx="150" cy="190" r="3.5"/>
+  <circle class="f1" cx="210" cy="230" r="3.5"/><circle class="f1" cx="280" cy="190" r="3.5"/><circle class="f1" cx="320" cy="240" r="3.5"/>
+  <circle class="f1" cx="370" cy="230" r="3.5"/><circle class="f1" cx="420" cy="180" r="3.5"/><circle class="f1" cx="470" cy="240" r="3.5"/>
+  <circle class="f2" cx="356" cy="120" r="5"/><text class="t-sm" x="386" y="138">close doc</text>
+  <circle class="f3" cx="330" cy="120" r="7"/><text class="t-sm" x="300" y="106">query</text>
+  <rect class="b0" x="530" y="40" width="170" height="96" rx="10"/><text class="mid t-b" x="615" y="66">1 probe</text><text class="mid t-sm t-mute" x="615" y="86">checks P2 only</text><text class="mid t-sm" x="615" y="106">misses the close doc</text>
+  <rect class="b2" x="530" y="160" width="170" height="96" rx="10"/><text class="mid t-b" x="615" y="186">2 probes</text><text class="mid t-sm t-mute" x="615" y="206">checks P2 and P3</text><text class="mid t-sm" x="615" y="226">finds the close doc</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>IVF partitions and probes.</b> The space is split into partitions, and each has a centroid (its center point, shown as a dark dot). A query checks its own partition plus the probed ones. A close document in an unchecked partition is missed. This is an illustration, not a figure from the book.</figcaption>
+<div class="legend"><span><i class="l2"></i>Checked partition</span><span><i class="l3"></i>Query vector</span><span><i class="l1"></i>Document</span><span><i class="l7"></i>Centroid</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Choosing the number of probes at ShopNow"><div class="io"><div><b>Input</b>1,000,000 product vectors split into 1,000 partitions of about 1,000 vectors each. A query uses 2 probes.</div>
+<div><b>Output</b>The query compares about 2,000 vectors, not 1,000,000. If the best match sits in a partition that was not probed, it is missed. More probes find more matches, but each probe adds comparisons.</div></div></div>
+
+<h4 id="hnsw-indexes" class="q">How does a Hierarchical Navigable Small World (HNSW) index search?</h4>
+<p>HNSW indexes keep several layers of the vector space. Each layer is a graph. In a graph, nodes are vectors and edges link nearby vectors.</p>
+<p>The top layer has few nodes. The bottom layer has all of them.</p>
+<p>A query starts at the nearest vector in the top layer. It then drops to the same node in the layer below.</p>
+<p>In that layer, which has more connections, it follows edges toward a vector closer to the query. It repeats this until it reaches the last layer. Like IVF indexes, HNSW indexes are approximate.</p>
+
+<figure class="book-fig" id="fig-4-11"><div class="fig-frame"><img src="assets/figures/fig-4-11.png" alt="Three stacked graph layers, labelled layer 2 at the top, layer 1 and layer 0 at the bottom. A black path starts at Start traversal on the top right, crosses a dashed Query vector line, drops through the layers, and ends at a node near the line in layer 0." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-11</span><b>HNSW search, layer by layer.</b> (1) The search starts at the top right of layer 2 and moves left past the query line. (2) It drops to the same node in layer 1 and moves right past the line. (3) It drops to layer 0, which holds every vector. (4) It makes its final steps there and stops at the node nearest the query vector.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top: layer 2 is the sparsest, with few nodes. The black path starts at "Start traversal" and moves left toward the query line.</li>
+<li>Middle: the path drops to the same node in layer 1, which has more nodes. It moves right, past the line.</li>
+<li>Bottom: layer 0 is the densest. It holds every vector, and the path drops down to it.</li>
+<li>The final black steps in layer 0 end at the node closest to the dashed "Query vector" line.</li>
+<li>The search measures distance only at the nodes it visits, not at every vector in the index.</li>
+</ol></div></figure>
+
+<p>Many popular vector databases implement IVF and HNSW indexes. Facebook's Faiss library (a library for vector search) has several variations of each. PostgreSQL's pgvector supports both.</p>
+<p>The full details of the IVF and HNSW algorithms are beyond the scope of this book. The papers that introduced them are excellent resources.</p>
+
+<table>
+<thead><tr><th>Index</th><th>How it finds neighbours</th><th>Results</th><th>Main trade-off</th></tr></thead>
+<tbody>
+<tr><td>Flat</td><td>Compares the query with every stored vector</td><td>Exact</td><td>Accurate, but slow on large collections</td></tr>
+<tr><td>IVF</td><td>Compares only the vectors in the nearest partitions (probes)</td><td>Approximate</td><td>More probes improve accuracy but cost time</td></tr>
+<tr><td>HNSW</td><td>Walks a layered graph from sparse layers down to dense ones</td><td>Approximate</td><td>Graph navigation avoids scanning most vectors</td></tr>
+</tbody>
+</table>
+
+<div class="block when"><b>When to use which.</b> A flat index is a good fit when the collection is small or when exact answers are required. IVF and HNSW suit large collections where approximate answers are acceptable. That is typical for semantic search and for retrieval-augmented generation, where the model needs a few relevant passages rather than a perfect ranking.</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of vector search?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Finds matches that share no words with the query.</li>
+<li>Works for text, and newer models also cover images and audio.</li>
+<li>Large collections stay fast with IVF or HNSW indexes.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>IVF and HNSW give approximate answers, not always the exact best match.</li>
+<li>Embeddings often have over 1,000 numbers each, which takes storage.</li>
+<li>Documents and queries must use the same embedding model.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to vector search?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Semantic (vector) search</td><td>Embeddings and a vector index. Finds meaning, not only shared words.</td><td>Users phrase the same need in many different ways.</td></tr>
+<tr><td>Keyword search</td><td>Matches the words in the text, through an inverted index.</td><td>Users type the exact words that appear in the text.</td></tr>
+<tr><td>Flat vector index</td><td>Compares the query with every stored vector. Exact results.</td><td>The collection is small, or exact answers are required.</td></tr>
+<tr><td>IVF or HNSW index</td><td>IVF searches only some partitions. HNSW walks a layered graph. Both are approximate.</td><td>The collection is large, and approximate answers are fine.</td></tr>
+</tbody></table>
+<p>Use keyword search when the words match. Use vector search when the meaning matters more than the words.</p>
+
+<div class="takeaways"><ul>
+<li>Multidimensional indexes, such as R-trees and space-filling curves, let a query constrain several dimensions at once, which a concatenated index cannot do well.</li>
+<li>Full-text search treats each term as a dimension. An inverted index stores a postings list for each term, and a query combines those lists with AND or OR.</li>
+<li>Lucene stores postings in sorted files that it merges in the background. PostgreSQL's GIN index also uses postings lists.</li>
+<li>Trigram indexes support substring and regular expression search at the cost of a large index. Edit-distance search finds words that are a few typos away.</li>
+<li>Embedding models map text to vectors, so nearby vectors mean similar meaning. This powers semantic search and retrieval-augmented generation.</li>
+<li>Flat vector indexes are exact but slow. IVF partitions the space and checks a few partitions, and HNSW navigates a layered graph. Both are approximate.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="multidimensional-index">Multidimensional index</a> · <a data-ref="inverted-index">Inverted index</a> · <a data-ref="vector-embedding">Vector embedding</a> · <a data-ref="b-tree">B-tree</a> · <a data-ref="lsm-tree">LSM-tree</a> · <a data-ref="sstable">SSTable</a> · <a data-ref="column-storage">Column-oriented storage</a></p></div>

@@ -1,0 +1,851 @@
+<h1>Creating an Embedding Model</h1>
+<p class="lead">You can create an embedding model from scratch with contrastive learning. This page builds contrastive examples from the MNLI dataset, a large collection of sentence pairs. It then trains a model, evaluates it in depth, and compares loss functions, with each code step explained.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do we turn natural language inference (NLI) labels into positive and negative examples?</li>
+<li>How do we train an embedding model from a base model?</li>
+<li>How do we evaluate a model beyond one benchmark score?</li>
+<li>Which loss functions work well, and why?</li>
+<li>What are hard negatives, and why do they help?</li>
+</ul></div>
+
+<h2 id="creating-an-embedding-model">Creating an Embedding Model</h2>
+<div class="tldr"><p>Embedding models are often created with contrastive learning. This needs three things: good examples, training, and a proper evaluation.</p></div>
+
+<figure class="diagram arch" id="dg-arch-pipeline">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: a BERT base model, NLI pairs and a loss function go into one trainer. The trainer produces an embedding model, which the evaluators score.">
+  <rect class="b7" x="30" y="16" width="180" height="92" rx="10"/><use href="#ic-llm" class="ic i7" x="98" y="24" width="44" height="44"/><text class="mid t-b" x="120" y="84">BERT base</text><text class="mid t-sm t-mute" x="120" y="100">starting point</text>
+  <rect class="b1" x="30" y="132" width="180" height="92" rx="10"/><use href="#ic-table" class="ic i1" x="98" y="140" width="44" height="44"/><text class="mid t-b" x="120" y="200">NLI pairs</text><text class="mid t-sm t-mute" x="120" y="216">MNLI, 50,000 pairs</text>
+  <rect class="b7" x="30" y="248" width="180" height="92" rx="10"/><use href="#ic-judge" class="ic i7" x="98" y="256" width="44" height="44"/><text class="mid t-b" x="120" y="316">Loss function</text><text class="mid t-sm t-mute" x="120" y="332">scores the pairs</text>
+  <rect class="b4" x="270" y="132" width="180" height="92" rx="10"/><use href="#ic-gear" class="ic i4" x="338" y="140" width="44" height="44"/><text class="mid t-b" x="360" y="200">Trainer</text><text class="mid t-sm t-mute" x="360" y="216">trains the model</text>
+  <rect class="b2" x="510" y="132" width="180" height="92" rx="10"/><use href="#ic-vector" class="ic i2" x="578" y="140" width="44" height="44"/><text class="mid t-b" x="600" y="200">Embedding model</text><text class="mid t-sm t-mute" x="600" y="216">the trained result</text>
+  <rect class="b6" x="510" y="248" width="180" height="92" rx="10"/><use href="#ic-chart" class="ic i6" x="578" y="256" width="44" height="44"/><text class="mid t-b" x="600" y="316">Evaluators</text><text class="mid t-sm t-mute" x="600" y="332">STSB, then MTEB</text>
+  <path class="ln arr" d="M212 62 L268 150"/>
+  <path class="ln arr" d="M212 178 H268"/>
+  <path class="ln arr" d="M212 294 L268 206"/>
+  <path class="ln4 arr4" d="M452 178 H508"/>
+  <path class="ln arr" d="M600 226 V 246"/>
+  <circle class="step" cx="240" cy="156" r="11"/><text class="step-t" x="240" y="160">1</text>
+  <circle class="step" cx="480" cy="156" r="11"/><text class="step-t" x="480" y="160">2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The pieces of this section.</b> (1) The NLI pairs go into one trainer, together with a base model and a loss function. (2) The trainer produces an embedding model, and evaluators score it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Data</span><span><i class="l7"></i>Inputs</span><span><i class="l4"></i>Training</span><span><i class="l2"></i>Result</span><span><i class="l6"></i>Evaluation</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is an embedding model made with contrastive learning?</h3>
+<p>An embedding model turns a text into a list of numbers, called an embedding. Texts with a similar meaning get similar embeddings.</p>
+<p><a data-ref="contrastive-learning">Contrastive learning</a> is a way to train such a model. It uses pairs of texts. Similar pairs are pulled closer together, and different pairs are pushed further apart.</p>
+
+<h3 class="q" data-step="why">Why is contrastive learning the usual choice?</h3>
+<p>There are many ways to create an embedding model. Generally, though, we look toward contrastive learning.</p>
+<p>This method helps the model learn meaning efficiently. However, it is not free of effort. Each step needs care.</p>
+
+<h3 class="q" data-step="how">How do we build one, step by step?</h3>
+<p>We need three skills: making contrastive examples, training the model, and evaluating it properly.</p>
+<p>The order is simple. First we build the examples, then we train, and then we evaluate. The fourth stage, choosing a loss function, comes later in this section.</p>
+
+<figure class="diagram" id="dg-creation-roadmap">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Four stages in a row, each with an icon: generate contrastive examples, train the model, evaluate in depth, and choose a loss function.">
+  <rect class="b1" x="36" y="30" width="136" height="150" rx="10"/>
+  <circle class="step" cx="56" cy="52" r="12"/><text class="step-t" x="56" y="56">1</text>
+  <use href="#ic-table" class="ic i1" x="82" y="40" width="44" height="44"/>
+  <text class="mid t-b" x="104" y="110">Generate</text>
+  <text class="mid t-b" x="104" y="128">contrastive</text>
+  <text class="mid t-b" x="104" y="146">examples</text>
+  <path class="ln arr" d="M176 105 H 202"/>
+  <rect class="b4" x="206" y="30" width="136" height="150" rx="10"/>
+  <circle class="step" cx="226" cy="52" r="12"/><text class="step-t" x="226" y="56">2</text>
+  <use href="#ic-gear" class="ic i4" x="252" y="40" width="44" height="44"/>
+  <text class="mid t-b" x="274" y="119">Train</text>
+  <text class="mid t-b" x="274" y="137">the model</text>
+  <path class="ln arr" d="M346 105 H 372"/>
+  <rect class="b6" x="376" y="30" width="136" height="150" rx="10"/>
+  <circle class="step" cx="396" cy="52" r="12"/><text class="step-t" x="396" y="56">3</text>
+  <use href="#ic-chart" class="ic i6" x="422" y="40" width="44" height="44"/>
+  <text class="mid t-b" x="444" y="119">Evaluate</text>
+  <text class="mid t-b" x="444" y="137">in depth</text>
+  <path class="ln arr" d="M516 105 H 542"/>
+  <rect class="b3" x="546" y="30" width="136" height="150" rx="10"/>
+  <circle class="step" cx="566" cy="52" r="12"/><text class="step-t" x="566" y="56">4</text>
+  <use href="#ic-judge" class="ic i3" x="592" y="40" width="44" height="44"/>
+  <text class="mid t-b" x="614" y="119">Choose</text>
+  <text class="mid t-b" x="614" y="137">a loss function</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The four stages of this section.</b> The book follows this order: build the examples, train, evaluate, then compare the losses.</figcaption>
+<div class="legend"><span><i class="l1"></i>Data</span><span><i class="l4"></i>Training</span><span><i class="l6"></i>Evaluation</span><span><i class="l3"></i>Loss choice</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does one full run look like?</h3>
+<div class="example illustrative" data-title="Illustrative: one run from start to finish"><p>Take the premise “He is in the cinema watching Coco” and the hypothesis “In the movie theater he is watching the Disney movie Coco.” The label is entailment, so this pair is a positive example.</p>
+<p>The trainer uses many pairs like this one. After each batch of pairs, it changes the model a little.</p>
+<p>After training, the evaluator compares the model with human similarity scores. The first run in this chapter scores 0.598.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of creating a model from scratch?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>The model learns from pairs that we choose, so it can fit our kind of data.</li><li>Contrastive learning helps the model learn meaning efficiently.</li><li>We control every step, from the examples to the loss.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>The book notes that this process can be costly and time-consuming.</li><li>We need good pairs. A small dataset makes training less stable.</li><li>Every step needs care, from the data to the evaluation.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to creating a model from scratch?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Create from scratch</td><td>We train a new model from a base model, using our own pairs.</td><td>No existing model fits, and we have time and compute.</td></tr>
+<tr><td>Fine-tune a pretrained model</td><td>We start from a model already trained on lots of data, then train it more for our goal.</td><td>We want a strong start and want to save time. This is the next section.</td></tr>
+<tr><td>Use a ready-made model</td><td>We use an existing embedding model as it is, with no training.</td><td>A public model already fits our task well.</td></tr>
+</tbody></table>
+<p>Creating from scratch is costly and slow. Choose it when no existing model fits your task, or when you want to learn the full method.</p>
+
+<h2 id="generating-contrastive-examples">Generating Contrastive Examples</h2>
+<div class="tldr"><p>NLI datasets label sentence pairs as entailment, neutral, or contradiction. Entailment gives positive examples, and contradiction gives negative examples.</p></div>
+
+<h3 class="q" data-step="what">What is natural language inference (NLI)?</h3>
+<p>When we <a data-ref="pretraining">pretrain</a> an embedding model (train it first on general data), we often use data from natural language inference (NLI) datasets.</p>
+<p>NLI checks how two sentences relate. The first is the <b>premise</b>, and the second is the <b>hypothesis</b>. The relation is one of three labels:</p>
+<ul class="points">
+<li><b>Entailment</b>The hypothesis follows from the premise.</li>
+<li><b>Contradiction</b>The hypothesis conflicts with the premise.</li>
+<li><b>Neutral</b>The hypothesis is neither entailed nor contradicted.</li>
+</ul>
+
+<h3 class="q" data-step="why">Why can NLI labels create contrastive examples?</h3>
+<p>Entailment and contradiction describe how similar two inputs are. An entailment says the two are alike. A contradiction says they are not.</p>
+<p>So we can use NLI datasets to generate positive examples (entailments) and negative examples (contradictions). This is the core of the approach.</p>
+
+<figure class="diagram" id="dg-nli-labels">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Three label cards for MNLI. Label 0 is entailment, a positive pair, marked with a check. Label 1 is neutral, treated as dissimilar in the cosine example, marked with a warning. Label 2 is contradiction, a negative pair, marked with a cross.">
+  <rect class="b2" x="30" y="40" width="200" height="140" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="110" y="52" width="40" height="40"/>
+  <text class="mid t-lg t-b" x="130" y="118">0 · Entailment</text>
+  <text class="mid t-sm" x="130" y="142">positive pair</text>
+  <text class="mid t-sm" x="130" y="162">similar</text>
+
+  <rect class="b7" x="260" y="40" width="200" height="140" rx="10"/>
+  <use href="#ic-warning" class="ic i7" x="340" y="52" width="40" height="40"/>
+  <text class="mid t-lg t-b" x="360" y="118">1 · Neutral</text>
+  <text class="mid t-sm" x="360" y="142">not a positive pair</text>
+  <text class="mid t-sm" x="360" y="162">dissimilar in cosine loss</text>
+
+  <rect class="b5" x="490" y="40" width="200" height="140" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="570" y="52" width="40" height="40"/>
+  <text class="mid t-lg t-b" x="590" y="118">2 · Contradiction</text>
+  <text class="mid t-sm" x="590" y="142">negative pair</text>
+  <text class="mid t-sm" x="590" y="162">dissimilar</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three NLI labels, three roles.</b> Entailment gives a positive pair. Contradiction gives a negative pair. Neutral is only treated as dissimilar in the cosine similarity example, which comes later.</figcaption>
+<div class="legend"><span><i class="l2"></i>Positive</span><span><i class="l7"></i>Neutral</span><span><i class="l5"></i>Negative</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does an NLI example look like?</h3>
+<p>The book uses a movie example. The premise is “He is in the cinema watching Coco.”</p>
+<div class="example book" data-title="Two hypotheses for one premise"><ul>
+<li><b>Hypothesis:</b> “He is watching Frozen at home.” These statements are contradictions.</li>
+<li><b>Hypothesis:</b> “In the movie theater he is watching the Disney movie Coco.” These statements are entailment.</li>
+</ul></div>
+
+<figure class="book-fig" id="fig-10-8"><div class="fig-frame"><img src="assets/figures/fig-10-8.png" alt="The premise He is in the cinema watching Coco branches into two hypotheses. The entailment hypothesis, In the movie theater, he is watching the Disney movie Coco, is a positive example. The contradiction hypothesis, He is watching Frozen at home, is a negative example." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-8</span>The structure of NLI data gives both negative examples (contradiction) and positive examples (entailment) for contrastive learning.</figcaption>
+<div class="fig-notes"><ol>
+<li>The premise sits on the left.</li>
+<li>One hypothesis is an entailment. It is a positive example.</li>
+<li>The other hypothesis is a contradiction. It is a negative example.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">Which dataset do we use, and how do we load it?</h3>
+<p>The data comes from the General Language Understanding Evaluation (GLUE) <a data-ref="benchmark">benchmark</a>. A benchmark is a standard set of tests for comparing models. GLUE has nine language understanding tasks.</p>
+<p>One of these tasks is the Multi-Genre Natural Language Inference (MNLI) corpus. A corpus is a large collection of texts. MNLI holds 392,702 sentence pairs, each labelled entailment, neutral, or contradiction.</p>
+<p>We use a subset (a part) of 50,000 labelled pairs. This keeps the example small. Training does not take hours on end.</p>
+
+<figure class="diagram arch" id="dg-arch-nli-data">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: the GLUE benchmark of nine tasks contains the MNLI corpus of 392,702 pairs. We keep a subset of 50,000 pairs. Each row has a premise, a hypothesis and a label, and the label gives the contrastive example.">
+  <rect class="b1" x="30" y="30" width="190" height="92" rx="10"/><use href="#ic-files" class="ic i1" x="103" y="38" width="44" height="44"/><text class="mid t-b" x="125" y="98">GLUE benchmark</text><text class="mid t-sm t-mute" x="125" y="114">nine language tasks</text>
+  <rect class="b1" x="265" y="30" width="190" height="92" rx="10"/><use href="#ic-dataset" class="ic i1" x="338" y="38" width="44" height="44"/><text class="mid t-b" x="360" y="98">MNLI corpus</text><text class="mid t-sm t-mute" x="360" y="114">392,702 sentence pairs</text>
+  <rect class="b1" x="500" y="30" width="190" height="92" rx="10"/><use href="#ic-filter" class="ic i1" x="573" y="38" width="44" height="44"/><text class="mid t-b" x="595" y="98">Our subset</text><text class="mid t-sm t-mute" x="595" y="114">50,000 pairs</text>
+  <path class="ln arr" d="M222 76 H263"/>
+  <path class="ln arr" d="M457 76 H498"/>
+  <circle class="step" cx="243" cy="56" r="11"/><text class="step-t" x="243" y="60">1</text>
+  <circle class="step" cx="478" cy="56" r="11"/><text class="step-t" x="478" y="60">2</text>
+  <rect class="zone" x="30" y="150" width="660" height="108" rx="12"/>
+  <text class="t-sm t-mute t-b" x="46" y="172">ONE ROW</text>
+  <rect class="b7" x="60" y="184" width="180" height="50" rx="10"/><use href="#ic-message" class="ic i7" x="72" y="195" width="28" height="28"/><text class="mid t-b" x="172" y="215">premise</text>
+  <rect class="b7" x="270" y="184" width="180" height="50" rx="10"/><use href="#ic-message" class="ic i7" x="282" y="195" width="28" height="28"/><text class="mid t-b" x="382" y="215">hypothesis</text>
+  <rect class="b7" x="480" y="184" width="180" height="50" rx="10"/><use href="#ic-token" class="ic i7" x="492" y="195" width="28" height="28"/><text class="mid t-b" x="592" y="215">label 0, 1, 2</text>
+  <path class="ln arr" d="M570 234 V 282"/>
+  <rect class="b2" x="440" y="282" width="260" height="56" rx="10"/><text class="mid t-b" x="570" y="306">Contrastive examples</text><text class="mid t-sm t-mute" x="570" y="324">label 0 = positive, 2 = negative</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>From the benchmark to one training row.</b> (1) GLUE contains the MNLI corpus, and we keep 50,000 of its pairs. (2) Each row holds a premise, a hypothesis, and a label. The label decides the contrastive role.</figcaption>
+<div class="legend"><span><i class="l1"></i>Dataset</span><span><i class="l7"></i>One row</span><span><i class="l2"></i>Examples</span></div>
+</figure>
+
+<pre><code class="lang-python">from datasets import load_dataset
+
+# Load MNLI dataset from GLUE
+# 0 = entailment, 1 = neutral, 2 = contradiction
+train_dataset = load_dataset(
+    "glue", "mnli", split="train"
+).select(range(50_000))
+train_dataset = train_dataset.remove_columns("idx")</code></pre>
+
+<ol class="steps">
+<li>Load the MNLI training split (the part of the data used for training) from GLUE.</li>
+<li>Keep 50,000 pairs with <code>select(range(50_000))</code>.</li>
+<li>Remove the <code>idx</code> column, which is not needed for training.</li>
+</ol>
+
+<h3 class="q">What does one training row look like?</h3>
+<p>The book looks at one row of the data. The book writes <code>dataset[2]</code>; this means the <code>train_dataset</code> created above.</p>
+<pre><code class="lang-python">train_dataset[2]</code></pre>
+<pre><code class="lang-text">{'premise': 'One of our number will carry out your instructions minutely.',
+ 'hypothesis': 'A member of my team will execute your orders with immense precision.',
+ 'label': 0}</code></pre>
+<p>The label is 0, which means entailment. The two sentences mean nearly the same thing. So this row is a positive pair.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of using NLI data?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>The pairs already have labels, so we do not label them ourselves.</li><li>The labels map well to positive and negative examples.</li><li>MNLI is large, with 392,702 pairs, so we can take a big sample.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>The neutral label does not fit neatly. We must treat it as dissimilar, or leave it out.</li><li>A small dataset makes training or fine-tuning less stable.</li><li>General sentence pairs may not match the topic of your own data.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to NLI data?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>NLI pairs (MNLI)</td><td>Sentence pairs labelled entailment, neutral, or contradiction.</td><td>A large labelled dataset is available, and you want an easy start.</td></tr>
+<tr><td>Matching pairs</td><td>Pairs that belong together, such as question and answer, or paper title and abstract.</td><td>Your field has natural matching pairs. These make good positives.</td></tr>
+<tr><td>Hand-labelled or generated pairs</td><td>People label hard negatives, or a generative model judges or writes sentence pairs.</td><td>You need hard negatives, or pairs for a niche topic.</td></tr>
+</tbody></table>
+<p>Use NLI data when you want a large, labelled start. Use matching pairs when your field has its own pairs that belong together.</p>
+
+<h2 id="train-model">Train Model</h2>
+<div class="tldr"><p>Training starts from a base Transformer model, a model that already reads words. We then define a loss, an evaluator, the training settings, and a trainer. Then we start training.</p></div>
+
+<h3 class="q" data-step="what">What is the base model we start with?</h3>
+<p>We usually choose an existing sentence-transformers model and <a data-ref="fine-tuning">fine-tune</a> it. Fine-tuning means training it a bit more for our goal. In this example, we train from scratch, starting from a general base model.</p>
+<p>That means we define two things. The first is a pretrained <a data-ref="transformer">Transformer</a> model that turns individual words into embeddings. The second is the loss function, which comes next.</p>
+<p>We use the <a data-ref="bert">BERT</a> base model (uncased). It is a good model for a first try. “Uncased” means the model does not tell capital letters from small letters.</p>
+<p>Many other models also work. For example, <code>microsoft/mpnet-base</code> often gives good results as a word embedding model.</p>
+
+<pre><code class="lang-python">from sentence_transformers import SentenceTransformer
+
+# Use a base model
+embedding_model = SentenceTransformer('bert-base-uncased')</code></pre>
+
+<h3 class="q">Are all layers of the model trained?</h3>
+<p>By default, all layers of an <a data-ref="llm">LLM</a> in sentence-transformers are trainable. A layer is one stage of the model’s network. You can freeze some layers, but this is generally not advised.</p>
+<div class="block note"><b>Freezing is possible, but usually not better.</b> Freezing a layer keeps its numbers fixed during training. Performance is often better when all layers are unfrozen. See also <a data-ref="freezing-layers">freezing layers</a>.</div>
+
+<h3 class="q">Which loss do we use first?</h3>
+<p>The loss function is a number that training tries to reduce (make smaller). One of the first sentence-transformers models used softmax loss.</p>
+<p>Softmax loss treats the task as classification, so the model must pick one of three labels. For illustration, we start with softmax loss. Better losses follow later in this section.</p>
+<pre><code class="lang-python">from sentence_transformers import losses
+
+# Define the loss function. In softmax loss, we will also need to explicitly set the number of labels.
+train_loss = losses.SoftmaxLoss(
+    model=embedding_model,
+    sentence_embedding_dimension=embedding_model.get_sentence_embedding_dimension(),
+    num_labels=3
+)</code></pre>
+<p>The number of labels is set to 3. It matches the three NLI labels: entailment, neutral, and contradiction.</p>
+
+<h3 class="q">How do we measure progress during training?</h3>
+<p>Before training, we define an evaluator, which is a tool that scores the model. It checks performance during training and decides which model is best to save.</p>
+<p>We use the Semantic Textual Similarity Benchmark (STSB). STSB is a set of human-labelled sentence pairs. People gave each pair a similarity score from 1 to 5.</p>
+<p>We divide the scores by 5, so all values are between 0 and 1.</p>
+<pre><code class="lang-python">from datasets import load_dataset
+from sentence_transformers.evaluation import EmbeddingSimilarityEvaluator
+
+# Create an embedding similarity evaluator for STSB
+val_sts = load_dataset("glue", "stsb", split="validation")
+evaluator = EmbeddingSimilarityEvaluator(
+    sentences1=val_sts["sentence1"],
+    sentences2=val_sts["sentence2"],
+    scores=[score/5 for score in val_sts["label"]],
+    main_similarity="cosine",
+)</code></pre>
+<p><code>main_similarity="cosine"</code> means cosine similarity is the main score of the evaluator. Cosine similarity compares the direction of two vectors. A value near 1 means the two texts are very similar.</p>
+
+<h3 class="q">Which training arguments do we set?</h3>
+<p>Training arguments are the settings for training. They are set in a way similar to Hugging Face Transformers, a popular library. The next chapter explores that approach in more detail.</p>
+<pre><code class="lang-python">from sentence_transformers.training_args import SentenceTransformerTrainingArguments
+
+# Define the training arguments
+args = SentenceTransformerTrainingArguments(
+    output_dir="base_embedding_model",
+    num_train_epochs=1,
+    per_device_train_batch_size=32,
+    per_device_eval_batch_size=32,
+    warmup_steps=100,
+    fp16=True,
+    eval_steps=100,
+    logging_steps=100,
+)</code></pre>
+<p>The book explains the most important arguments:</p>
+<ul class="points">
+<li><b>num_train_epochs</b>The number of training rounds. One round (an epoch) is one full pass over the training data. The book keeps it at 1 for faster training. It is generally advised to increase this value.</li>
+<li><b>per_device_train_batch_size</b>The number of samples in each batch (a group of samples processed together) on each device, such as a GPU or CPU, during training. Higher values generally mean faster training.</li>
+<li><b>per_device_eval_batch_size</b>The number of samples processed at the same time on each device during evaluation. Higher values generally mean faster evaluation.</li>
+<li><b>warmup_steps</b>The learning rate (how big each update step is) rises linearly from zero to its starting value during these steps. This is called warmup. The book does not set a custom learning rate.</li>
+<li><b>fp16</b>Mixed-precision training. Some computations use 16-bit numbers (FP16) instead of 32-bit numbers (FP32). This reduces memory use and can speed up training.</li>
+</ul>
+<p>The book also sets <code>eval_steps=100</code> and <code>logging_steps=100</code> without explaining them. In plain words, they set how often the model is evaluated and how often progress is logged.</p>
+
+<h3 class="q" data-step="how">How do we start training?</h3>
+<p>All the parts are now defined. We pass them to the <code>SentenceTransformerTrainer</code>, and then we start training.</p>
+<pre><code class="lang-python">from sentence_transformers.trainer import SentenceTransformerTrainer
+
+# Train embedding model
+trainer = SentenceTransformerTrainer(
+    model=embedding_model,
+    args=args,
+    train_dataset=train_dataset,
+    loss=train_loss,
+    evaluator=evaluator
+)
+trainer.train()</code></pre>
+
+<figure class="diagram arch" id="dg-trainer-parts">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Architecture: five inputs on the left, an embedding model, training arguments, training data, a loss function and an evaluator, flow into the SentenceTransformer trainer. The trainer then produces a trained model.">
+  <rect class="b7" x="30" y="20" width="230" height="50" rx="10"/><use href="#ic-model" class="ic i7" x="44" y="30" width="30" height="30"/><text class="t-b" x="88" y="41">Embedding model</text><text class="t-sm t-mute" x="88" y="58">bert-base-uncased</text>
+  <rect class="b7" x="30" y="94" width="230" height="50" rx="10"/><use href="#ic-gear" class="ic i7" x="44" y="104" width="30" height="30"/><text class="t-b" x="88" y="115">Training arguments</text><text class="t-sm t-mute" x="88" y="132">epochs, batch size</text>
+  <rect class="b7" x="30" y="168" width="230" height="50" rx="10"/><use href="#ic-dataset" class="ic i7" x="44" y="178" width="30" height="30"/><text class="t-b" x="88" y="189">Training data</text><text class="t-sm t-mute" x="88" y="206">50,000 NLI pairs</text>
+  <rect class="b7" x="30" y="242" width="230" height="50" rx="10"/><use href="#ic-judge" class="ic i7" x="44" y="252" width="30" height="30"/><text class="t-b" x="88" y="263">Loss function</text><text class="t-sm t-mute" x="88" y="280">softmax, cosine, or MNR</text>
+  <rect class="b7" x="30" y="316" width="230" height="50" rx="10"/><use href="#ic-chart" class="ic i7" x="44" y="326" width="30" height="30"/><text class="t-b" x="88" y="337">Evaluator</text><text class="t-sm t-mute" x="88" y="354">STSB scores</text>
+  <path class="ln arr" d="M262 45 L328 170"/>
+  <path class="ln arr" d="M262 119 L328 182"/>
+  <path class="ln arr" d="M262 193 L328 193"/>
+  <path class="ln arr" d="M262 267 L328 204"/>
+  <path class="ln arr" d="M262 341 L328 216"/>
+  <rect class="b4" x="330" y="153" width="200" height="80" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="415" y="158" width="30" height="30"/>
+  <text class="mid t-b" x="430" y="207">SentenceTransformer</text>
+  <text class="mid t-sm" x="430" y="224">Trainer</text>
+  <path class="ln arr" d="M532 193 H558"/>
+  <rect class="b2" x="560" y="153" width="140" height="80" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="615" y="158" width="30" height="30"/>
+  <text class="mid t-b" x="630" y="207">Trained model</text>
+  <text class="mid t-sm" x="630" y="224">after train()</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Five parts go into one trainer.</b> The trainer uses the model, the settings, the data, the loss, and the evaluator. Then <code>trainer.train()</code> produces the trained model.</figcaption>
+<div class="legend"><span><i class="l7"></i>Inputs</span><span><i class="l4"></i>Trainer</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 class="q">What happens during a training run?</h3>
+<p>You hand the parts to the trainer and call <code>train()</code>. During training, the evaluator checks progress and helps choose the best model to save.</p>
+
+<figure class="diagram seq" id="dg-seq-training-run" data-seq-why="The trainer and the evaluator take turns during training, and the scores decide which model is saved.">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: you set up the parts and call trainer.train(). The trainer optimizes the model. The evaluator checks progress, and its scores decide which model is saved. After training, you run the evaluator and get pearson_cosine 0.598.">
+  <rect class="b1" x="35" y="20" width="150" height="84" rx="10"/><use href="#ic-user" class="ic i1" x="95" y="26" width="30" height="30"/><text class="mid t-b" x="110" y="74">You (developer)</text><text class="mid t-sm t-mute" x="110" y="92">set up and run</text>
+  <rect class="b4" x="205" y="20" width="150" height="84" rx="10"/><use href="#ic-sync" class="ic i4" x="265" y="26" width="30" height="30"/><text class="mid t-b" x="280" y="74">Trainer</text><text class="mid t-sm t-mute" x="280" y="92">SentenceTransformer</text>
+  <rect class="b2" x="375" y="20" width="150" height="84" rx="10"/><use href="#ic-model" class="ic i2" x="435" y="26" width="30" height="30"/><text class="mid t-b" x="450" y="74">Embedding model</text><text class="mid t-sm t-mute" x="450" y="92">being trained</text>
+  <rect class="b6" x="545" y="20" width="150" height="84" rx="10"/><use href="#ic-chart" class="ic i6" x="605" y="26" width="30" height="30"/><text class="mid t-b" x="620" y="74">Evaluator</text><text class="mid t-sm t-mute" x="620" y="92">STSB scores</text>
+  <path class="life" d="M110 104 V 400"/><path class="life" d="M280 104 V 400"/><path class="life" d="M450 104 V 400"/><path class="life" d="M620 104 V 400"/>
+  <path class="ln1 arr1" d="M110 146 H278"/><text class="mid t-sm" x="195" y="138">set up the parts</text>
+  <path class="ln1 arr1" d="M110 186 H278"/><text class="mid t-sm" x="195" y="178">trainer.train()</text>
+  <path class="ln4 arr4" d="M282 226 H448"/><text class="mid t-sm" x="365" y="218">optimize the model</text>
+  <path class="ln6 arr6" d="M282 266 H618"/><text class="mid t-sm" x="535" y="258">evaluate progress</text>
+  <path class="ln6 dash arr6" d="M618 306 H282"/><text class="mid t-sm" x="365" y="298">best model is saved</text>
+  <path class="ln arr" d="M110 346 H618"/><text class="mid t-sm" x="365" y="338">run the evaluator</text>
+  <path class="ln6 dash arr6" d="M618 386 H112"/><text class="mid t-sm" x="365" y="378">pearson_cosine 0.598</text>
+  <circle class="step" cx="34" cy="146" r="11"/><text class="step-t" x="34" y="150">1</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <circle class="step" cx="34" cy="226" r="11"/><text class="step-t" x="34" y="230">3</text>
+  <circle class="step" cx="34" cy="266" r="11"/><text class="step-t" x="34" y="270">4</text>
+  <circle class="step" cx="34" cy="306" r="11"/><text class="step-t" x="34" y="310">5</text>
+  <circle class="step" cx="34" cy="346" r="11"/><text class="step-t" x="34" y="350">6</text>
+  <circle class="step" cx="34" cy="386" r="11"/><text class="step-t" x="34" y="390">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Setting up and running training.</b> You pass the parts to the trainer and call train() (steps 1 and 2). The trainer optimizes the model (step 3). The evaluator checks progress, and it decides which model is saved (steps 4 and 5). After training, you run the evaluator for the final score (steps 6 and 7).</figcaption>
+<div class="legend"><span><i class="l1"></i>You</span><span><i class="l4"></i>Trainer</span><span><i class="l2"></i>Model</span><span><i class="l6"></i>Evaluation</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a trained model’s score look like?</h3>
+<p>After training, we run the evaluator on the model. It returns several scores. Each score measures how well the model agrees with the human scores in STSB.</p>
+<pre><code class="lang-python"># Evaluate our trained model
+evaluator(embedding_model)</code></pre>
+<pre><code class="lang-text">{'pearson_cosine': 0.5982288436666162,
+ 'spearman_cosine': 0.6026682018489217,
+ 'pearson_manhattan': 0.6100690915500567,
+ 'spearman_manhattan': 0.617732600131989,
+ 'pearson_euclidean': 0.6079280934202278,
+ 'spearman_euclidean': 0.6158926913905742,
+ 'pearson_dot': 0.38364924527804595,
+ 'spearman_dot': 0.37008497926991796,
+ 'pearson_max': 0.6100690915500567,
+ 'spearman_max': 0.617732600131989}</code></pre>
+<p>The main measure is <code>pearson_cosine</code>. It is the cosine similarity between centred vectors, a value from 0 to 1. A higher value means more similar.</p>
+<p>The book reads this score as about 0.59 and uses it as the baseline for the rest of the chapter. The printed value is 0.598.</p>
+
+<div class="block tip" data-label="Batch size and MNR loss"><p>Larger batch sizes tend to work better with multiple negatives ranking (MNR) loss. MNR loss is explained later on this page.</p><p>A larger batch makes the task harder. The model must find the best matching sentence in a larger set of possible pairs.</p><p>You can change the batch size in the code and see the effect.</p></div>
+
+<h3 class="q">Why restart the notebook after training?</h3>
+<p>When you finish training and evaluating, restart the notebook. Training uses <a data-ref="vram">VRAM</a>, the memory of the graphics card.</p>
+<p>A restart clears the VRAM. This frees the graphics memory for the next training run in this chapter.</p>
+
+<h2 id="in-depth-evaluation">In-Depth Evaluation</h2>
+<div class="tldr"><p>A good embedding model is more than one benchmark score. The Massive Text Embedding Benchmark (MTEB) tests many tasks, datasets, and languages, and it also records the evaluation time.</p></div>
+
+<h3 class="q" data-step="what">What is MTEB?</h3>
+<p>The Massive Text Embedding Benchmark (MTEB) is a standard set of tests for embedding models. It brings many evaluations together in one place.</p>
+<p>It spans 8 embedding tasks, covers 58 datasets, and includes 112 languages.</p>
+
+<figure class="diagram" id="dg-mteb-stats">
+<svg class="dg" viewBox="0 0 720 190" role="img" aria-label="Three tiles with icons: 8 embedding tasks, 58 datasets, and 112 languages, which describe the scope of MTEB.">
+  <rect class="b1" x="30" y="28" width="200" height="136" rx="10"/>
+  <use href="#ic-tool" class="ic i1" x="110" y="42" width="40" height="40"/>
+  <text class="mid t-xl" x="130" y="112">8</text>
+  <text class="mid t-b" x="130" y="140">embedding tasks</text>
+  <rect class="b4" x="260" y="28" width="200" height="136" rx="10"/>
+  <use href="#ic-database" class="ic i4" x="340" y="42" width="40" height="40"/>
+  <text class="mid t-xl" x="360" y="112">58</text>
+  <text class="mid t-b" x="360" y="140">datasets</text>
+  <rect class="b2" x="490" y="28" width="200" height="136" rx="10"/>
+  <use href="#ic-globe" class="ic i2" x="570" y="42" width="40" height="40"/>
+  <text class="mid t-xl" x="590" y="112">112</text>
+  <text class="mid t-b" x="590" y="140">languages</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The scope of MTEB.</b> One benchmark covers 8 tasks, 58 datasets, and 112 languages.</figcaption>
+</figure>
+
+<p>A <a data-ref="leaderboard">leaderboard</a> is a public ranking. It compares the scores of each embedding model across all tasks. This lets us compare the best (state-of-the-art) models in public.</p>
+
+<figure class="diagram arch" id="dg-arch-mteb">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: your model runs on the tasks inside MTEB. MTEB returns scores, which the leaderboard compares with the scores of other models.">
+  <rect class="b4" x="30" y="102" width="170" height="96" rx="10"/><use href="#ic-model" class="ic i4" x="99" y="110" width="32" height="32"/><text class="mid t-b" x="115" y="166">Your model</text><text class="mid t-sm t-mute" x="115" y="182">from this chapter</text>
+  <rect class="zone" x="250" y="30" width="230" height="200" rx="12"/>
+  <text class="t-sm t-mute t-b" x="266" y="52">MTEB: 8 TASKS</text>
+  <rect class="b1" x="266" y="66" width="198" height="60" rx="10"/><text class="mid t-sm t-b" x="365" y="92">Banking77Classification</text><text class="mid t-sm t-mute" x="365" y="112">one example task</text>
+  <rect class="b0" x="266" y="140" width="198" height="60" rx="10"/><text class="mid t-b" x="365" y="166">Other tasks</text><text class="mid t-sm t-mute" x="365" y="186">more of the 8 tasks</text>
+  <rect class="b2" x="520" y="40" width="170" height="96" rx="10"/><use href="#ic-chart" class="ic i2" x="589" y="48" width="32" height="32"/><text class="mid t-b" x="605" y="104">Scores</text><text class="mid t-sm t-mute" x="605" y="120">accuracy, F1, time</text>
+  <rect class="b7" x="520" y="170" width="170" height="96" rx="10"/><use href="#ic-table" class="ic i7" x="589" y="178" width="32" height="32"/><text class="mid t-b" x="605" y="234">Leaderboard</text><text class="mid t-sm t-mute" x="605" y="250">compare all models</text>
+  <path class="ln4 arr4" d="M202 150 H248"/>
+  <path class="ln2 arr2" d="M482 88 H518"/>
+  <path class="ln arr" d="M605 136 V 168"/>
+  <circle class="step" cx="225" cy="130" r="11"/><text class="step-t" x="225" y="134">1</text>
+  <circle class="step" cx="500" cy="70" r="11"/><text class="step-t" x="500" y="74">2</text>
+  <circle class="step" cx="620" cy="152" r="11"/><text class="step-t" x="620" y="156">3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where your model fits in MTEB.</b> (1) Your model runs on tasks inside MTEB. (2) MTEB returns the scores. (3) The leaderboard compares them with the scores of other models.</figcaption>
+<div class="legend"><span><i class="l4"></i>Your model</span><span><i class="l1"></i>Task</span><span><i class="l2"></i>Scores</span><span><i class="l7"></i>Leaderboard</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Is one STSB score enough?</h3>
+<p>No. A good embedding model is more than a good score on the STSB benchmark.</p>
+<p>GLUE has several tasks that can evaluate an embedding model. There are also many more benchmarks for embedding models.</p>
+
+<h3 class="q" data-step="how">How do we run MTEB on our model?</h3>
+<p>We choose the evaluation task first. In the book’s example, the task is Banking77Classification. This is a classification task that sorts banking questions into categories.</p>
+<pre><code class="lang-python">from mteb import MTEB
+
+# Choose evaluation task
+evaluation = MTEB(tasks=["Banking77Classification"])</code></pre>
+<p>Then we run the evaluation. The book passes the trained model in as <code>model</code>.</p>
+<pre><code class="lang-python"># Calculate results
+results = evaluation.run(model)</code></pre>
+<pre><code class="lang-text">{'Banking77Classification': {'mteb_version': '1.1.2',
+ 'mteb_dataset_name': 'Banking77Classification',
+ 'test': {'accuracy': 0.4926298701298701,
+ 'f1': 0.49083335791288685,
+ 'accuracy_stderr': 0.010217785746224237,
+ 'f1_stderr': 0.010265814957074591,
+ 'main_score': 0.4926298701298701,
+ 'evaluation_time': 31.83}}}</code></pre>
+
+<h3 class="q" data-step="example">What do the scores in this example mean?</h3>
+<p>The output gives several metrics for this one task. Accuracy is 0.4926. Accuracy is the share of answers the model got right.</p>
+<p>So the model gets about 49 out of 100 banking queries right on this task. The F1 score is 0.4908. F1 balances two things: how many predictions were right, and how many right answers were found.</p>
+<p>The output also includes the evaluation time (31.83 in the book’s run).</p>
+
+<h3 class="q">Why does evaluation time matter?</h3>
+<p>Many embedding models exist. We usually want models that are both accurate and fast. Speed here means low latency, which is a short wait for an answer.</p>
+<p>Tasks such as semantic search need fast inference, which means running the model quickly to get an answer. MTEB records the evaluation time too, so speed can be checked next to accuracy.</p>
+
+<div class="block warn" data-label="Running all of MTEB takes long"><p>Testing on the entire MTEB can take a couple of hours, depending on your <a data-ref="gpu">GPU</a>. This chapter uses the STSB benchmark for illustration instead.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of MTEB?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It covers 8 tasks, 58 datasets, and 112 languages in one place.</li><li>It records the evaluation time next to accuracy, so speed is visible.</li><li>A public leaderboard lets us compare our model with the best models.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>A full run can take a couple of hours, depending on your GPU.</li><li>Public datasets may not match the texts in your own application.</li><li>Many numbers appear, so we must choose the ones that matter for our task.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to running the full MTEB?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Full MTEB</td><td>Runs many tasks, datasets, and languages, and records the time.</td><td>You want a broad view, and you can wait a few hours.</td></tr>
+<tr><td>One MTEB task</td><td>Runs a single task, such as Banking77Classification.</td><td>You need a quick check for one use case.</td></tr>
+<tr><td>STSB only</td><td>Scores similarity with one benchmark. This is the choice in this chapter.</td><td>You want a fast check during training.</td></tr>
+<tr><td>Your own test data</td><td>Scores the model on texts from your own domain.</td><td>You need to know how the model does on your real data.</td></tr>
+</tbody></table>
+<p>Use the full MTEB for a broad view. Use your own test data for the final check on your task.</p>
+
+<h2 id="loss-functions">Loss Functions</h2>
+<div class="tldr"><p>Softmax loss is a simple start, but it is not advised for real use. Cosine similarity loss and multiple negatives ranking loss usually perform well.</p></div>
+
+<h3 class="q" data-step="what">What is a loss function?</h3>
+<div class="block definition" id="c-loss-function" data-def="A loss function is the number that training tries to reduce. It measures how far the model's output is from the goal, such as the labelled similarity."><b>Loss function.</b> The number that training tries to reduce. It measures how far the model’s output is from the goal, such as the labelled similarity. The choice of loss can have a major impact on performance.</div>
+
+<figure class="diagram arch" id="dg-arch-loss-inputs">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: each loss needs its own kind of training data. Softmax loss uses three NLI labels, cosine similarity loss uses similarity scores from 0 to 1, and MNR loss uses positive pairs with in-batch negatives. Each one produces a trained model with its STSB score.">
+  <rect class="b1" x="30" y="16" width="200" height="84" rx="10"/><use href="#ic-table" class="ic i1" x="116" y="24" width="28" height="28"/><text class="mid t-b" x="130" y="70">Three NLI labels</text><text class="mid t-sm t-mute" x="130" y="88">0, 1, and 2 as classes</text>
+  <path class="ln arr" d="M232 58 H268"/>
+  <rect class="b7" x="270" y="16" width="180" height="84" rx="10"/><use href="#ic-judge" class="ic i7" x="346" y="24" width="28" height="28"/><text class="mid t-b" x="360" y="70">Softmax loss</text><text class="mid t-sm t-mute" x="360" y="88">3 classes</text>
+  <path class="ln arr" d="M452 58 H488"/>
+  <rect class="b2" x="490" y="16" width="200" height="84" rx="10"/><use href="#ic-model" class="ic i2" x="576" y="24" width="28" height="28"/><text class="mid t-b" x="590" y="70">Trained model</text><text class="mid t-sm t-mute" x="590" y="88">STSB score 0.598</text>
+
+  <rect class="b1" x="30" y="124" width="200" height="84" rx="10"/><use href="#ic-chart" class="ic i1" x="116" y="132" width="28" height="28"/><text class="mid t-b" x="130" y="178">Similarity scores</text><text class="mid t-sm t-mute" x="130" y="196">labels from 0 to 1</text>
+  <path class="ln arr" d="M232 166 H268"/>
+  <rect class="b7" x="270" y="124" width="180" height="84" rx="10"/><use href="#ic-judge" class="ic i7" x="346" y="132" width="28" height="28"/><text class="mid t-b" x="360" y="178">Cosine similarity</text><text class="mid t-sm t-mute" x="360" y="196">loss</text>
+  <path class="ln arr" d="M452 166 H488"/>
+  <rect class="b2" x="490" y="124" width="200" height="84" rx="10"/><use href="#ic-model" class="ic i2" x="576" y="132" width="28" height="28"/><text class="mid t-b" x="590" y="178">Trained model</text><text class="mid t-sm t-mute" x="590" y="196">STSB score 0.722</text>
+
+  <rect class="b1" x="30" y="232" width="200" height="84" rx="10"/><use href="#ic-batch" class="ic i1" x="116" y="240" width="28" height="28"/><text class="mid t-b" x="130" y="286">Positive pairs</text><text class="mid t-sm t-mute" x="130" y="304">plus in-batch negatives</text>
+  <path class="ln arr" d="M232 274 H268"/>
+  <rect class="b7" x="270" y="232" width="180" height="84" rx="10"/><use href="#ic-judge" class="ic i7" x="346" y="240" width="28" height="28"/><text class="mid t-b" x="360" y="286">MNR loss</text><text class="mid t-sm t-mute" x="360" y="304">cross-entropy</text>
+  <path class="ln arr" d="M452 274 H488"/>
+  <rect class="b2" x="490" y="232" width="200" height="84" rx="10"/><use href="#ic-model" class="ic i2" x="576" y="240" width="28" height="28"/><text class="mid t-b" x="590" y="286">Trained model</text><text class="mid t-sm t-mute" x="590" y="304">STSB score 0.809</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Each loss needs its own kind of data.</b> The data goes into the loss, and the loss produces a trained model. The STSB scores are the values printed in the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Training data</span><span><i class="l7"></i>Loss</span><span><i class="l2"></i>Trained model</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why not keep softmax loss?</h3>
+<p>We used softmax loss to show how one of the first sentence-transformers models was trained. However, softmax loss is generally not advised, because better-performing losses exist.</p>
+<p>Two loss functions are typically used and perform generally well: cosine similarity loss and multiple negatives ranking (MNR) loss.</p>
+<div class="block note"><b>Many more losses exist.</b> The book notes that MarginMSE works well for training or fine-tuning a <a data-ref="cross-encoder">cross-encoder</a>. The sentence-transformers framework implements a number of other losses.</div>
+
+<h3 class="q" data-step="how">How does cosine similarity loss work?</h3>
+<p>Cosine similarity loss is easy to understand and easy to use. It works across many use cases and datasets. It is typically used in semantic textual similarity tasks, where each pair of texts gets a similarity score.</p>
+<p>Instead of strictly positive or negative pairs, the labels describe how similar a pair is. A typical label lies between 0 (dissimilar) and 1 (similar).</p>
+
+<figure class="book-fig" id="fig-10-9"><div class="fig-frame"><img src="assets/figures/fig-10-9.png" alt="A coordinate plot with a Sentence 1 point in blue and a similar Sentence 2 point in green close by, and a dissimilar Sentence 3 point in red far away. Arrows show the angle between the vectors, and the cosine similarity formula is shown below." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-9</span>Cosine similarity loss aims to minimize the cosine distance between semantically similar sentences and to maximize the distance between dissimilar ones.</figcaption>
+<div class="fig-notes"><ol>
+<li>Sentence 1 (blue) and sentence 2 (green) are similar, so their vectors point in nearly the same direction.</li>
+<li>Sentence 3 (red) is dissimilar, so its vector points in a different direction.</li>
+<li>The angle θ between two vectors is what cosine similarity measures.</li>
+<li>The loss pushes similar pairs closer and dissimilar pairs further apart.</li>
+</ol></div></figure>
+
+<p>Cosine similarity loss works best with pairs of sentences that have labels between 0 and 1, which indicate their similarity.</p>
+<p>The loss calculates the cosine similarity between the two embeddings. It then compares that value with the labelled similarity score. The model learns to recognize the degree of similarity between sentences.</p>
+
+<h3 class="q">How do we convert the NLI labels for this loss?</h3>
+<p>Cosine similarity loss needs labels between 0 and 1. So we convert the NLI labels into similarity scores.</p>
+<p>Entailment is a high similarity, so it gets 1. Neutral and contradiction both represent dissimilarity, so they get 0.</p>
+<p>In the code, the <code>mapping</code> dictionary does this. It turns label 0 (entailment) into 1, and labels 1 and 2 into 0.</p>
+<pre><code class="lang-python">from datasets import Dataset, load_dataset
+
+# Load MNLI dataset from GLUE
+# 0 = entailment, 1 = neutral, 2 = contradiction
+train_dataset = load_dataset(
+    "glue", "mnli", split="train"
+).select(range(50_000))
+train_dataset = train_dataset.remove_columns("idx")
+
+# (neutral/contradiction)=0 and (entailment)=1
+mapping = {2: 0, 1: 0, 0:1}
+train_dataset = Dataset.from_dict({
+    "sentence1": train_dataset["premise"],
+    "sentence2": train_dataset["hypothesis"],
+    "label": [float(mapping[label]) for label in train_dataset["label"]]
+})</code></pre>
+<p>The evaluator is the same STSB evaluator as before. Only the loss and the output folder change.</p>
+<pre><code class="lang-python">from sentence_transformers import losses, SentenceTransformer
+from sentence_transformers.trainer import SentenceTransformerTrainer
+from sentence_transformers.training_args import SentenceTransformerTrainingArguments
+
+# Define model
+embedding_model = SentenceTransformer("bert-base-uncased")
+
+# Loss function
+train_loss = losses.CosineSimilarityLoss(model=embedding_model)
+
+# Define the training arguments
+args = SentenceTransformerTrainingArguments(
+    output_dir="cosineloss_embedding_model",
+    num_train_epochs=1,
+    per_device_train_batch_size=32,
+    per_device_eval_batch_size=32,
+    warmup_steps=100,
+    fp16=True,
+    eval_steps=100,
+    logging_steps=100,
+)
+
+# Train model
+trainer = SentenceTransformerTrainer(
+    model=embedding_model,
+    args=args,
+    train_dataset=train_dataset,
+    loss=train_loss,
+    evaluator=evaluator
+)
+trainer.train()</code></pre>
+<pre><code class="lang-text">{'pearson_cosine': 0.7222322163831805,
+ 'spearman_cosine': 0.7250508271229599,
+ ...}</code></pre>
+<p>The main score rises to 0.72 (the printed value is 0.7222). The book calls this a big improvement over the softmax run. It shows how much the choice of loss function can change performance.</p>
+<p>Restart the notebook before the next loss, so the next run starts clean.</p>
+
+<div class="block warn" data-label="Check the numbers in the book"><p>The book later compares the MNR result with “softmax loss (0.72)”. The 0.72 belongs to the cosine similarity loss run, and the softmax run scored 0.59. This guide uses the printed values in the table below.</p></div>
+
+<h3 class="q" data-step="how">How does multiple negatives ranking (MNR) loss work?</h3>
+<p>Multiple negatives ranking (MNR) loss is also called InfoNCE or NTXentLoss. It uses either positive pairs of sentences, or triplets. A triplet is a set of three texts: a pair of positive sentences, plus one unrelated sentence.</p>
+<div class="block definition" id="c-multiple-negatives-ranking-loss" data-def="A loss that uses positive pairs, or triplets with an unrelated sentence. The other pairs in the same batch act as negatives, and the model must find the right match."><b>Multiple negatives ranking (MNR) loss.</b> A loss that uses positive pairs, or triplets with an unrelated sentence. The other pairs in the same batch act as negatives, and the model must find the right match among them.</div>
+
+<p>Pairs such as question and answer, image and caption, or paper title and abstract are useful. The book calls these hard positive pairs. We can be confident that they really match.</p>
+<p>An unrelated sentence in a triplet is called a negative. It shows that the two positive sentences are not alike.</p>
+<p>Negative pairs are built by mixing a positive pair with another positive pair. For a paper, the negative combines one title with a completely different abstract.</p>
+<p>These are called in-batch negatives. They come from the same batch, which is the group of examples used together in one step.</p>
+
+<figure class="diagram" id="dg-inbatch-grid">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="A four by four grid for one batch of four question and answer pairs. Each question is matched with its own answer on the diagonal, marked positive. All other answers in the batch are negatives.">
+  <text class="t-sm t-mute t-b" x="200" y="50">ANSWERS IN THE BATCH</text>
+  <text class="t-sm t-mute t-b" x="30" y="50">QUESTIONS</text>
+  <text class="mid t-b" x="256" y="72">Answer 1</text>
+  <text class="mid t-b" x="380" y="72">Answer 2</text>
+  <text class="mid t-b" x="504" y="72">Answer 3</text>
+  <text class="mid t-b" x="628" y="72">Answer 4</text>
+  <text class="end t-b" x="186" y="107">Question 1</text>
+  <text class="end t-b" x="186" y="161">Question 2</text>
+  <text class="end t-b" x="186" y="215">Question 3</text>
+  <text class="end t-b" x="186" y="269">Question 4</text>
+
+  <rect class="b2" x="200" y="80" width="112" height="46" rx="8"/><text class="mid t-b" x="256" y="108">positive</text>
+  <rect class="b5" x="324" y="80" width="112" height="46" rx="8"/><text class="mid t-sm" x="380" y="108">negative</text>
+  <rect class="b5" x="448" y="80" width="112" height="46" rx="8"/><text class="mid t-sm" x="504" y="108">negative</text>
+  <rect class="b5" x="572" y="80" width="112" height="46" rx="8"/><text class="mid t-sm" x="628" y="108">negative</text>
+
+  <rect class="b5" x="200" y="134" width="112" height="46" rx="8"/><text class="mid t-sm" x="256" y="162">negative</text>
+  <rect class="b2" x="324" y="134" width="112" height="46" rx="8"/><text class="mid t-b" x="380" y="162">positive</text>
+  <rect class="b5" x="448" y="134" width="112" height="46" rx="8"/><text class="mid t-sm" x="504" y="162">negative</text>
+  <rect class="b5" x="572" y="134" width="112" height="46" rx="8"/><text class="mid t-sm" x="628" y="162">negative</text>
+
+  <rect class="b5" x="200" y="188" width="112" height="46" rx="8"/><text class="mid t-sm" x="256" y="216">negative</text>
+  <rect class="b5" x="324" y="188" width="112" height="46" rx="8"/><text class="mid t-sm" x="380" y="216">negative</text>
+  <rect class="b2" x="448" y="188" width="112" height="46" rx="8"/><text class="mid t-b" x="504" y="216">positive</text>
+  <rect class="b5" x="572" y="188" width="112" height="46" rx="8"/><text class="mid t-sm" x="628" y="216">negative</text>
+
+  <rect class="b5" x="200" y="242" width="112" height="46" rx="8"/><text class="mid t-sm" x="256" y="270">negative</text>
+  <rect class="b5" x="324" y="242" width="112" height="46" rx="8"/><text class="mid t-sm" x="380" y="270">negative</text>
+  <rect class="b5" x="448" y="242" width="112" height="46" rx="8"/><text class="mid t-sm" x="504" y="270">negative</text>
+  <rect class="b2" x="572" y="242" width="112" height="46" rx="8"/><text class="mid t-b" x="628" y="270">positive</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>In-batch negatives in one batch.</b> Each question is matched with its own answer (green). Every other answer in the same batch is a negative (red). The batch here has four pairs.</figcaption>
+<div class="legend"><span><i class="l2"></i>Positive: the right answer</span><span><i class="l5"></i>Negative: another answer in the batch</span></div>
+</figure>
+
+<figure class="book-fig" id="fig-10-10"><div class="fig-frame"><img src="assets/figures/fig-10-10.png" alt="A question in blue at the top left. A related answer in green sits close to the question, while unrelated answers in red sit far away. Dotted arrows show related pairs moving together and unrelated pairs moving apart." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-10</span>MNR loss minimizes the distance between related pairs, such as questions and answers. It maximizes the distance between unrelated pairs.</figcaption>
+<div class="fig-notes"><ol>
+<li>The question (blue) is the anchor for the comparison.</li>
+<li>The related answer (green) moves closer to the question.</li>
+<li>The unrelated answers (red) move away from the question.</li>
+<li>In-batch negatives come from the other pairs in the same batch.</li>
+</ol></div></figure>
+
+<p>After making the positive and negative pairs, we calculate their embeddings. We apply cosine similarity to get scores.</p>
+<p>These scores answer one question: are these pairs negative or positive? The task is treated as classification, which means choosing the right label.</p>
+<p>So cross-entropy loss is used. Cross-entropy is a common loss for classification. It measures how wrong the chosen answer is, and it updates the model.</p>
+
+<h3 class="q">What happens step by step in MNR loss?</h3>
+<p>The batch goes into the model, which turns each text into an embedding. Cosine similarity gives the scores. Cross-entropy uses them to update the model.</p>
+
+<figure class="diagram" id="dg-seq-mnr-step">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A loop in four steps: the training batch goes into the embedding model. The model embeds each text. Cosine similarity gives scores. Cross-entropy uses the scores to update the model, which repeats for each batch. Other pairs in the batch act as negatives.">
+  <rect class="b1" x="30" y="30" width="136" height="120" rx="10"/><circle class="step" cx="48" cy="48" r="11"/><text class="step-t" x="48" y="52">1</text><use href="#ic-batch" class="ic i1" x="80" y="42" width="36" height="36"/><text class="mid t-b" x="98" y="100">Batch</text><text class="mid t-sm t-mute" x="98" y="120">pairs, triplets</text>
+  <rect class="b4" x="206" y="30" width="136" height="120" rx="10"/><circle class="step" cx="224" cy="48" r="11"/><text class="step-t" x="224" y="52">2</text><use href="#ic-model" class="ic i4" x="256" y="42" width="36" height="36"/><text class="mid t-b" x="274" y="100">Model</text><text class="mid t-sm t-mute" x="274" y="120">embeds each text</text>
+  <rect class="b2" x="382" y="30" width="136" height="120" rx="10"/><circle class="step" cx="400" cy="48" r="11"/><text class="step-t" x="400" y="52">3</text><use href="#ic-chart" class="ic i2" x="432" y="42" width="36" height="36"/><text class="mid t-b" x="450" y="100">Cosine scores</text><text class="mid t-sm t-mute" x="450" y="120">pair similarity</text>
+  <rect class="b7" x="558" y="30" width="136" height="120" rx="10"/><circle class="step" cx="576" cy="48" r="11"/><text class="step-t" x="576" y="52">4</text><use href="#ic-judge" class="ic i7" x="608" y="42" width="36" height="36"/><text class="mid t-b" x="626" y="100">Cross-entropy</text><text class="mid t-sm t-mute" x="626" y="120">updates the model</text>
+  <path class="ln arr" d="M168 90 H204"/>
+  <path class="ln arr" d="M342 90 H380"/>
+  <path class="ln arr" d="M518 90 H556"/>
+  <path class="ln4 arr4" d="M626 152 V 186 H274 V 152"/>
+  <text class="mid t-sm" x="450" y="206">repeat for every batch</text>
+  <rect class="b3" x="200" y="226" width="320" height="34" rx="8"/><text class="mid t-sm" x="360" y="248">other pairs in the batch = negatives</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One training step with MNR loss, as a loop.</b> The batch goes into the model (step 1). The model embeds each text (step 2). Cosine similarity gives the scores (step 3). Cross-entropy uses them to update the model (step 4), and the loop repeats for each batch.</figcaption>
+<div class="legend"><span><i class="l1"></i>Batch</span><span><i class="l4"></i>Model work</span><span><i class="l2"></i>Scores</span><span><i class="l7"></i>Loss</span></div>
+</figure>
+
+<h3 class="q">How do we build the triplets from MNLI?</h3>
+<div class="block definition" id="c-triplet-loss" data-def="A triplet is three texts: an anchor, a positive that is similar to it, and a negative that is not. A triplet loss trains the model so the anchor is closer to the positive than to the negative."><b>Triplet and triplet loss.</b> A triplet is three texts: an anchor, a positive that is similar to it, and a negative that is not. A triplet loss trains the model so the anchor ends up closer to the positive than to the negative. The book builds triplets for MNR loss, and does not present a separate triplet loss.</div>
+
+<p>We start with an anchor sentence. The anchor is the text we compare other texts with. The book labels it the “premise”.</p>
+<p>Then we keep only the sentence pairs labelled entailment as positives. For the negatives, we pick sentences at random and use them as the hypothesis.</p>
+
+<pre><code class="lang-python">import random
+from tqdm import tqdm
+from datasets import Dataset, load_dataset
+
+# Load MNLI dataset from GLUE
+mnli = load_dataset("glue", "mnli", split="train").select(range(50_000))
+mnli = mnli.remove_columns("idx")
+mnli = mnli.filter(lambda x: True if x["label"] == 0 else False)
+
+# Prepare data and add a soft negative
+train_dataset = {"anchor": [], "positive": [], "negative": []}
+soft_negatives = mnli["hypothesis"]
+random.shuffle(soft_negatives)
+for row, soft_negative in tqdm(zip(mnli, soft_negatives)):
+    train_dataset["anchor"].append(row["premise"])
+    train_dataset["positive"].append(row["hypothesis"])
+    train_dataset["negative"].append(soft_negative)
+train_dataset = Dataset.from_dict(train_dataset)</code></pre>
+
+<ol class="steps">
+<li>Load 50,000 MNLI pairs and keep only the entailment pairs (label 0).</li>
+<li>Use the premise as the anchor and the hypothesis as the positive.</li>
+<li>Shuffle (mix into a random order) all hypotheses. Then pair each premise with a shuffled hypothesis as the negative.</li>
+</ol>
+<p>Because we keep only entailment pairs, the number of rows drops from 50,000 to 16,875.</p>
+
+<h3 class="q" data-step="example">What does one triplet look like?</h3>
+<div class="example illustrative" data-title="Illustrative: one triplet"><p>This example is written for this guide. It uses the book’s premise. The negative is made up.</p>
+<p><b>Anchor (premise):</b> “He is in the cinema watching Coco.”</p>
+<p><b>Positive (entailment hypothesis):</b> “In the movie theater he is watching the Disney movie Coco.”</p>
+<p><b>Negative (a hypothesis picked at random from the data):</b> “The stock market closed higher today.”</p>
+<p>Training aims to place the anchor closer to the positive than to the negative.</p></div>
+
+<figure class="diagram" id="dg-triplet">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="One triplet in vector space. The anchor sits close to the positive text, with a short gap between them. The negative text sits far away, shown by a long bracket above.">
+  <rect class="zone" x="20" y="20" width="680" height="210" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">VECTOR SPACE</text>
+  <path class="ln5 dash" d="M150 120 V 72 H 580 V 120"/>
+  <text class="mid t-sm" x="365" y="62">far apart</text>
+  <path class="ln2 thick" d="M178 150 H 262"/>
+  <text class="mid t-sm" x="220" y="140">close</text>
+  <circle class="f1" cx="150" cy="150" r="24"/>
+  <circle class="f2" cx="290" cy="150" r="24"/>
+  <circle class="f5" cx="580" cy="150" r="24"/>
+  <text class="mid t-b" x="150" y="196">Anchor</text>
+  <text class="mid t-sm t-mute" x="150" y="214">reference text</text>
+  <text class="mid t-b" x="290" y="196">Positive</text>
+  <text class="mid t-sm t-mute" x="290" y="214">similar meaning</text>
+  <text class="mid t-b" x="580" y="196">Negative</text>
+  <text class="mid t-sm t-mute" x="580" y="214">not related</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One triplet in vector space.</b> The training goal: the anchor must end up closer to the positive than to the negative. The positions are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Anchor</span><span><i class="l2"></i>Positive: close</span><span><i class="l5"></i>Negative: far</span></div>
+</figure>
+
+<p>We train as before, but with MNR loss instead. The evaluator is the same STSB evaluator as before.</p>
+<pre><code class="lang-python">from sentence_transformers import losses, SentenceTransformer
+from sentence_transformers.trainer import SentenceTransformerTrainer
+from sentence_transformers.training_args import SentenceTransformerTrainingArguments
+
+# Define model
+embedding_model = SentenceTransformer('bert-base-uncased')
+
+# Loss function
+train_loss = losses.MultipleNegativesRankingLoss(model=embedding_model)
+
+# Define the training arguments
+args = SentenceTransformerTrainingArguments(
+    output_dir="mnrloss_embedding_model",
+    num_train_epochs=1,
+    per_device_train_batch_size=32,
+    per_device_eval_batch_size=32,
+    warmup_steps=100,
+    fp16=True,
+    eval_steps=100,
+    logging_steps=100,
+)
+
+# Train model
+trainer = SentenceTransformerTrainer(
+    model=embedding_model,
+    args=args,
+    train_dataset=train_dataset,
+    loss=train_loss,
+    evaluator=evaluator
+)
+trainer.train()</code></pre>
+<pre><code class="lang-text">{'pearson_cosine': 0.8093892326162132,
+ 'spearman_cosine': 0.8121064796503025,
+ ...}</code></pre>
+<p>The book’s text rounds the MNR score to 0.80 (the printed value is 0.8094). That is a much higher score than the softmax run. It is also higher than the cosine run.</p>
+<p>The batch-size tip under Train Model applies here too. A larger batch gives a harder task, which tends to work better with MNR loss.</p>
+
+<h3 class="q">Which loss scored best?</h3>
+<p>The three main runs on this page can be compared side by side. MNR loss has the highest STSB score.</p>
+
+<figure class="diagram" id="dg-loss-scores">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Horizontal bar chart of the pearson cosine score on STSB. Softmax loss 0.598, cosine similarity loss 0.722, and multiple negatives ranking loss 0.809. Bars grow longer as the score rises.">
+  <text class="t-b" x="30" y="28">Pearson cosine score on STSB (higher is better)</text>
+  <path class="ln" d="M230 44 V 206"/>
+  <text class="t-b" x="30" y="80">Softmax loss</text>
+  <rect class="b7" x="230" y="60" width="269" height="34" rx="6"/>
+  <text class="t-mono" x="510" y="82">0.598</text>
+  <text class="t-b" x="30" y="132">Cosine similarity loss</text>
+  <rect class="b1" x="230" y="112" width="325" height="34" rx="6"/>
+  <text class="t-mono" x="566" y="134">0.722</text>
+  <text class="t-b" x="30" y="184">MNR loss</text>
+  <rect class="b2" x="230" y="164" width="364" height="34" rx="6"/>
+  <text class="t-mono" x="605" y="186">0.809</text>
+  <path class="ln" d="M230 212 H 680"/>
+  <text class="mid t-sm t-mute" x="230" y="232">0</text>
+  <text class="mid t-sm t-mute" x="455" y="232">0.5</text>
+  <text class="mid t-sm t-mute" x="680" y="232">1.0</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three losses, one score.</b> Each bar is the main STSB score of one training run. The values are the printed scores from the book.</figcaption>
+<div class="legend"><span><i class="l7"></i>Softmax loss</span><span><i class="l1"></i>Cosine similarity loss</span><span><i class="l2"></i>MNR loss</span></div>
+</figure>
+
+<table>
+<thead><tr><th>Training run</th><th>Loss function</th><th>pearson_cosine</th><th>spearman_cosine</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Softmax loss</td><td>0.598</td><td>0.603</td></tr>
+<tr><td>2</td><td>Cosine similarity loss</td><td>0.722</td><td>0.725</td></tr>
+<tr><td>3</td><td>Multiple negatives ranking (MNR) loss</td><td>0.809</td><td>0.812</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="problem">Why can in-batch negatives be too easy?</h3>
+<p>MNR loss takes its negatives from other question and answer pairs in the batch. These in-batch negatives are often completely unrelated to the question.</p>
+<p>As a result, finding the right answer becomes quite easy for the model. The model does not have to learn small differences.</p>
+
+<h3 class="q" data-step="solution">How do hard negatives solve this problem?</h3>
+<div class="block definition" id="c-hard-negatives" data-def="A negative that is closely related to the question but is not the right answer. It makes the task harder, so the model learns more nuanced representations."><b>Hard negative.</b> A negative that is very related to the question but is not the right answer. It makes the task harder, so the model learns more nuanced (finer and more detailed) representations.</div>
+
+<p>Hard negatives make the embedding model work harder. The model must learn finer distinctions (small differences that matter), and its performance generally improves quite a bit.</p>
+
+<h3 class="q" data-step="example">What does a hard negative look like?</h3>
+<div class="example book" data-title="A hard negative for an Amsterdam question"><p>Take the question “How many people live in Amsterdam?” A related answer is “Almost a million people live in Amsterdam.”</p>
+<p>A good hard negative mentions Amsterdam and the number of people there, but it is not the actual answer. For example: “More than a million people live in Utrecht, which is more than Amsterdam.”</p></div>
+
+<figure class="book-fig" id="fig-10-11"><div class="fig-frame"><img src="assets/figures/fig-10-11.png" alt="A question, How many people live in Amsterdam, leads to an answer, Almost a million people live in Amsterdam. Three negatives follow: an easy negative about waiting for a bus, a semi-hard negative saying the capital of the Netherlands is Amsterdam, and a hard negative about a million people living in Utrecht." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-11</span>An easy negative is unrelated to both the question and the answer. A semi-hard negative shares the topic. A hard negative is very similar to the question but is the wrong answer.</figcaption>
+<div class="fig-notes"><ol>
+<li>The question and the correct answer are at the top.</li>
+<li>The easy negative is unrelated to both, so it is the simplest to separate.</li>
+<li>The semi-hard negative shares the topic, but it is still somewhat unrelated.</li>
+<li>The hard negative is very similar to the question, but it is the wrong answer.</li>
+</ol></div></figure>
+
+<h3 class="q">How do we gather negatives?</h3>
+<p>Negatives can be gathered in roughly three ways.</p>
+<ul class="points">
+<li><b>Easy negatives</b>Created by picking documents at random, as we did before.</li>
+<li><b>Semi-hard negatives</b>A pretrained embedding model (one that is already trained) compares all sentence embeddings with cosine similarity. It finds sentences that are highly related. This usually does not give hard negatives. It finds similar sentences, not question and answer pairs.</li>
+<li><b>Hard negatives</b>These often need to be labelled by hand, for instance after generating semi-hard negatives. Alternatively, a generative model (a model that writes text) can judge or generate sentence pairs.</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of MNR loss?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>It uses positive pairs, so we do not need a similarity score for every pair.</li><li>It needs no negative labels, because the other pairs in the batch act as negatives.</li><li>In this chapter it gives the best STSB score, 0.8094.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>In-batch negatives can be too easy, so the task may not teach fine differences.</li><li>Larger batches tend to work better, but they need more memory.</li><li>Good hard negatives often need manual labels, which takes time.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to MNR loss?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Multiple negatives ranking (MNR) loss</td><td>Uses positive pairs and in-batch negatives, with cross-entropy.</td><td>You have positive pairs, and a large batch fits in memory.</td></tr>
+<tr><td>Cosine similarity loss</td><td>Learns from pairs that have a similarity score between 0 and 1.</td><td>You have labelled similarity scores, such as STSB-style data.</td></tr>
+<tr><td>Softmax loss</td><td>Treats the three NLI labels as classes.</td><td>Only for illustration, as in this chapter. It is generally not advised.</td></tr>
+<tr><td>Triplet loss</td><td>Uses one positive and one negative for each anchor.</td><td>You build explicit triplets with your own negatives.</td></tr>
+</tbody></table>
+<p>Cosine similarity loss and MNR loss usually perform well. Softmax loss is useful only to show how the first models were trained.</p>
+
+<p>Restart the notebook before moving on. This prepares the next section, which explores the different methods of fine-tuning embedding models.</p>
+<p>The next section is <a href="ch10-5-fine-tuning-an-embedding.html">Fine-Tuning an Embedding Model</a>. It starts from a pretrained embedding model instead of training from scratch.</p>
+
+<div class="takeaways"><ul>
+<li>NLI labels give contrastive examples. Entailment gives positive pairs, and contradiction gives negative pairs.</li>
+<li>MNLI has 392,702 pairs. This chapter uses a subset of 50,000.</li>
+<li>Training starts from a base Transformer model, here BERT base (uncased), and uses a loss, an evaluator, the training arguments, and a trainer.</li>
+<li>STSB scores are divided by 5 to lie between 0 and 1. The main score is pearson_cosine.</li>
+<li>MTEB covers 8 tasks, 58 datasets, and 112 languages. It also records evaluation time.</li>
+<li>Restart the notebook after training to clear VRAM.</li>
+<li>Softmax loss scored about 0.59, cosine similarity loss about 0.72, and MNR loss about 0.80 on the STSB score.</li>
+<li>MNR loss uses in-batch negatives. These are often too easy.</li>
+<li>Hard negatives are closely related to the question but are not the right answer. They help the model learn finer distinctions.</li>
+<li>Negatives come from random sampling (easy), similarity search (semi-hard), or manual or generative methods (hard).</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="loss-function">Loss function</a> · <a data-ref="triplet-loss">Triplet loss</a> · <a data-ref="multiple-negatives-ranking-loss">Multiple negatives ranking loss</a> · <a data-ref="hard-negatives">Hard negatives</a> · <a data-ref="contrastive-learning">Contrastive learning</a> · <a data-ref="cosine-similarity">Cosine similarity</a> · <a data-ref="benchmark">Benchmark</a> · <a data-ref="leaderboard">Leaderboard</a> · <a data-ref="fine-tuning">Fine-tuning</a> · <a data-ref="vram">VRAM</a></p></div>

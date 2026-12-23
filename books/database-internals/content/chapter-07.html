@@ -1,0 +1,217 @@
+<h1>Log-Structured Storage</h1>
+<p class="lead">Immutable storage never edits a file in place, and it appends new records and merges them later. LSM Trees use this idea to turn random writes into sequential ones. This chapter covers how they are built, the unordered designs, and how stacked logs behave on SSDs.</p>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>Mutable storage changes records where they sit on disk. Immutable storage writes new records and reconstructs the final value when it is read.</p></div>
+
+<div class="block quote" data-label="Chapter epigraph"><p>“Accountants don’t use erasers or they end up in jail.”</p><p>Pat Helland</p></div>
+
+<div class="example book" data-title="Accountants and corrections (from the book)"><p>When accountants have to modify a record, they create a new record with a correction instead of erasing the existing value. When the quarterly report is published, it may contain minor modifications that correct the previous quarter’s results. To derive the bottom line, you go through the records and calculate a subtotal.</p></div>
+
+<h3 class="q">What is the difference between mutable and immutable storage?</h3>
+<p>Immutable storage structures do not allow changes to existing files. Their tables are written once and are never modified again. New records are appended to a new file, and the final value is rebuilt from several files.</p>
+<p>Mutable storage structures modify records on disk in place.</p>
+
+<figure class="diagram" id="dg-mutable-immutable">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Left panel, mutable: a record at offset 40 changes from A equals 5 to A equals 7 in the same place. Right panel, immutable: a new file holds A equals 7 beside the old file with A equals 5, and a read returns the newest value, 7.">
+<rect class="b0" x="30" y="40" width="310" height="200" rx="10"/>
+<text class="mid t-b" x="185" y="68">Mutable: update in place</text>
+<rect class="b7" x="60" y="90" width="250" height="44" rx="8"/><text class="mid t-b" x="185" y="117">Offset 40: A = 5</text>
+<path class="ln arr" d="M185 136 V166"/>
+<text class="t-sm t-mute" x="200" y="156">overwritten</text>
+<rect class="b1" x="60" y="170" width="250" height="44" rx="8"/><text class="mid t-b" x="185" y="197">Offset 40: A = 7</text>
+<rect class="b0" x="380" y="40" width="310" height="200" rx="10"/>
+<text class="mid t-b" x="535" y="68">Immutable: append, then read</text>
+<rect class="b7" x="410" y="88" width="250" height="32" rx="8"/><text class="mid t-sm" x="535" y="109">File 1: A = 5 (older)</text>
+<rect class="b2" x="410" y="128" width="250" height="32" rx="8"/><text class="mid t-sm" x="535" y="149">File 2: A = 7 (appended)</text>
+<path class="ln arr" d="M535 160 V178"/>
+<rect class="b1" x="410" y="180" width="250" height="44" rx="8"/><text class="mid t-b" x="535" y="207">Read returns A = 7</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to store an update.</b> The mutable structure overwrites the record where it sits. The immutable structure appends the new value and reconciles the copies on read.</figcaption>
+<div class="legend"><span><i class="l7"></i>Old value</span><span><i class="l2"></i>Appended value</span><span><i class="l1"></i>Current value</span></div>
+</figure>
+
+<h3 class="q">Why are immutable structures useful?</h3>
+<p>Immutable data structures are often used in functional programming languages. They are getting more popular because of their safety characteristics.</p>
+<p>Once created, an immutable structure does not change. All of its references can be accessed concurrently, and its integrity is guaranteed because it cannot be modified.</p>
+
+<h3 class="q">How do the two kinds treat old and new values?</h3>
+<p>There is a strict distinction between data inside a storage structure and data outside it. Inside, immutable files can hold multiple copies, with the more recent ones overwriting the older ones.</p>
+<p>Mutable files generally hold only the most recent value. When an immutable file is accessed, redundant copies are reconciled, and the most recent value is returned to the client.</p>
+
+<p>The book has already touched on immutability. It appeared in copy-on-write B-Trees, FD-Trees, and Bw-Trees. But there are more ways to implement immutable structures.</p>
+
+<h3 class="q">Which examples does this chapter use?</h3>
+<p>As do other books and papers on the subject, this book uses B-Trees as a typical mutable structure. It uses Log-Structured Merge Trees (LSM Trees) as a typical immutable structure.</p>
+<p>Immutable LSM Trees use append-only storage and merge the results during reconciliation. B-Trees locate data records on disk and update pages at their original offsets in the file.</p>
+
+<h3 class="q">What is the trade-off between the two?</h3>
+<p>In-place update structures are optimized for read performance. After the data is located, the record can be returned to the client.</p>
+<p>This comes at the expense of write performance. To update a record in place, it must first be located on disk.</p>
+<p>Append-only storage is optimized for write performance. Writes do not have to locate records on disk to overwrite them. The cost falls on reads, which must retrieve several versions of a record and reconcile them.</p>
+
+<h3 class="q">Why are B-Tree writes hard to make fast?</h3>
+<p>Because of how mutable B-Trees are built, most I/O during reads, writes, and maintenance is random. Each write must first locate the page that holds the record, and only then modify it.</p>
+<p>B-Trees need node splits and merges, which relocate records that were already written. Pages are fixed in size, and some free space is reserved for future writes.</p>
+<p>Even when only one cell in a page changes, the entire page must be rewritten. After some time, B-Tree pages may also need maintenance.</p>
+
+<h3 class="q">How can these problems be reduced?</h3>
+<p>Alternative approaches can mitigate these problems. They make some I/O operations sequential and avoid page rewrites during modifications.</p>
+<p>One of the ways to do this is to use immutable structures. This chapter focuses on LSM Trees: how they are built, what their properties are, and how they differ from B-Trees.</p>
+
+<h3 class="q">How does buffering help?</h3>
+<p>Buffering can reduce space overhead and write amplification in B-Trees, and it can be applied in two ways. One way postpones writes to disk-resident pages, as FD-Trees and WiredTiger do. The other way makes write operations sequential.</p>
+<p>The <b>LSM Tree</b> is one of the most popular immutable on-disk structures. It uses buffering and append-only storage to achieve sequential writes.</p>
+<p>An LSM Tree is a disk-resident structure similar to a B-Tree. Its nodes are fully occupied and optimized for sequential disk access. Patrick O’Neil and Edward Cheng first introduced the concept in a paper.</p>
+<p>Log-structured merge trees take their name from log-structured filesystems. Those filesystems write all modifications to disk in a log-like file.</p>
+
+<figure class="diagram arch" id="dg-ch07-map">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="A map of the chapter. The top box, log-structured storage, branches into three groups. The first group, how an LSM Tree works, holds sections 7.1 and 7.2. The second group, inside the tree, holds 7.3 and 7.5. The third group, other log-structured designs, holds 7.4, 7.6, and 7.7.">
+<rect class="b1" x="230" y="20" width="260" height="50" rx="10"/>
+<text class="mid t-b" x="360" y="50">Log-structured storage</text>
+<path class="ln" d="M360 70 V96 H130 V116 M360 96 V116 M360 96 H590 V116"/>
+<rect class="b2" x="30" y="116" width="200" height="184" rx="10"/>
+<text class="mid t-b" x="130" y="140">How an LSM Tree works</text>
+<rect class="b0" x="42" y="154" width="176" height="40" rx="6"/><text class="mid t-sm" x="130" y="179">7.1 LSM Trees</text>
+<rect class="b0" x="42" y="204" width="176" height="40" rx="6"/><text class="mid t-sm" x="130" y="229">7.2 Amplification</text>
+<rect class="b4" x="250" y="116" width="220" height="184" rx="10"/>
+<text class="mid t-b" x="360" y="140">Inside the tree</text>
+<rect class="b0" x="262" y="154" width="196" height="40" rx="6"/><text class="mid t-sm" x="360" y="179">7.3 Implementation</text>
+<rect class="b0" x="262" y="204" width="196" height="40" rx="6"/><text class="mid t-sm" x="360" y="229">7.5 Concurrency</text>
+<rect class="b3" x="490" y="116" width="200" height="184" rx="10"/>
+<text class="mid t-b" x="590" y="140">Other designs</text>
+<rect class="b0" x="502" y="154" width="176" height="40" rx="6"/><text class="mid t-sm" x="590" y="179">7.4 Unordered storage</text>
+<rect class="b0" x="502" y="204" width="176" height="40" rx="6"/><text class="mid t-sm" x="590" y="229">7.6 Log stacking</text>
+<rect class="b0" x="502" y="254" width="176" height="40" rx="6"/><text class="mid t-sm" x="590" y="279">7.7 LLAMA and stacking</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter map.</b> Section 7.1 introduces the LSM Tree. Sections 7.3 and 7.5 cover its parts and concurrency. Sections 7.4, 7.6, and 7.7 cover other log-structured designs.</figcaption>
+<div class="legend"><span><i class="l2"></i>Core idea</span><span><i class="l4"></i>Building blocks</span><span><i class="l3"></i>Other designs</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The chapter has seven sections. The first two cover the LSM Tree and its costs. The next five cover its implementation, unordered designs, concurrency, and the layers beneath it.</p></div>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch07-1-lsm-trees.html"><span class="num">7.1</span><span class="title">LSM Trees</span><span class="desc">How an LSM Tree is structured, updated, read, and maintained.</span><span class="subs">LSM Tree Structure · Updates and Deletes · LSM Tree Lookups · Merge-Iteration · Reconciliation · Maintenance in LSM Trees</span></a>
+  <a class="sec-card" href="ch07-2-read-write-and-space.html"><span class="num">7.2</span><span class="title">Read, Write, and Space Amplification</span><span class="desc">The cost model for reads, writes, and space, and the RUM conjecture.</span><span class="subs">RUM Conjecture</span></a>
+  <a class="sec-card" href="ch07-3-implementation-details.html"><span class="num">7.3</span><span class="title">Implementation Details</span><span class="desc">Disk tables, Bloom filters, skiplists, disk access, and compression.</span><span class="subs">Sorted String Tables · Bloom Filters · Skiplist · Disk Access · Compression</span></a>
+  <a class="sec-card" href="ch07-4-unordered-lsm-storage.html"><span class="num">7.4</span><span class="title">Unordered LSM Storage</span><span class="desc">Stores that keep records in insertion order, such as Bitcask and WiscKey.</span><span class="subs">Bitcask · WiscKey</span></a>
+  <a class="sec-card" href="ch07-5-concurrency-in-lsm-trees.html"><span class="num">7.5</span><span class="title">Concurrency in LSM Trees</span><span class="desc">Table views, memtable flushes, and log truncation.</span><span class="subs">Table views · Memtable flush · Log truncation</span></a>
+  <a class="sec-card" href="ch07-6-log-stacking.html"><span class="num">7.6</span><span class="title">Log Stacking</span><span class="desc">How stacked logs in SSDs and filesystems can repeat work.</span><span class="subs">Flash Translation Layer · Filesystem Logging</span></a>
+  <a class="sec-card" href="ch07-7-llama-and-mindful-stacking.html"><span class="num">7.7</span><span class="title">LLAMA and Mindful Stacking</span><span class="desc">The LLAMA storage layer under Bw-Trees, and Open-Channel SSDs.</span><span class="subs">LLAMA and Bw-Trees · Open-Channel SSDs</span></a>
+</div>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Start with 7.1 and 7.2<small>the LSM Tree and its costs</small></div><div class="arrow">→</div><div class="node n4">Then 7.3 and 7.5<small>parts and concurrency</small></div><div class="arrow">→</div><div class="node n2">Finish with 7.4, 7.6, 7.7<small>other designs</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Suggested reading order.</b> Learn the basic LSM Tree first. The other designs make more sense after that.</figcaption>
+</figure>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Log-structured storage batches small writes in memory and reclaims space with garbage collection. LSM Trees apply the same ideas to index structures.</p></div>
+
+<h3 class="q">Where is log-structured storage used?</h3>
+<p>Log-structured storage is used everywhere. It appears in the flash translation layer, in filesystems, and in database systems.</p>
+<p>It helps to reduce write amplification by batching small random writes together in memory. To reclaim the space of removed segments, LSS periodically triggers garbage collection.</p>
+
+<h3 class="q">How do LSM Trees use these ideas?</h3>
+<p>LSM Trees take some ideas from LSS. They build index structures that are managed in a log-structured way.</p>
+<p>Writes are batched in memory and flushed to disk. Shadowed data records are cleaned up during compaction.</p>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Batch writes<small>in memory</small></div><div class="arrow">→</div><div class="node n4">Flush<small>to disk tables</small></div><div class="arrow">→</div><div class="node n2">Compact<small>drop shadowed records</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The LSM cycle in three steps.</b> Writes are batched, flushed as tables, and merged later. Compaction removes the records that newer writes have shadowed.</figcaption>
+</figure>
+
+<h3 class="q">What should you remember about stacking layers?</h3>
+<p>Many software layers use LSS. It is important to remember this, and to make sure the layers are stacked optimally.</p>
+<p>Alternatively, you can skip the filesystem level altogether and access the hardware directly.</p>
+<p>The book ends the chapter with a further reading list. This study edition does not reproduce the bibliography.</p>
+
+<h2 id="part-conclusion">Part I conclusion</h2>
+<div class="tldr"><p>Part I covered storage engines. Buffering, immutability, and ordering are three properties that describe and compare the storage structures.</p></div>
+
+<h3 class="q">What did Part I cover?</h3>
+<p>Part I was about storage engines. It started from high-level database architecture and classification. Then it showed how to implement on-disk storage structures, and how they fit with the other components.</p>
+<p>It covered several storage structures, starting with B-Trees. These structures do not represent the whole field, and there are many other developments.</p>
+<p>The examples still illustrate three properties from the start of the part. They are <a data-ref="buffering">buffering</a>, <a data-ref="immutability">immutability</a>, and <a data-ref="data-ordering">ordering</a>. These properties help you describe, remember, and compare storage structures.</p>
+
+<h3 class="q">How do the storage structures compare?</h3>
+<p>Figure I-1 summarizes the storage structures discussed in Part I. It shows whether each one uses buffering, mutability, and ordering.</p>
+
+<figure class="diagram html-dg" id="fig-I-1">
+<div class="table-wrap"><table>
+<thead><tr><th>Structure</th><th>Buffered</th><th>Mutable</th><th>Ordered</th></tr></thead>
+<tbody>
+<tr><td>B+Trees</td><td>No</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>WiredTiger</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>LA-Trees</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>COW B-Trees</td><td>No</td><td>No</td><td>Yes</td></tr>
+<tr><td>2C LSM Trees</td><td>Yes</td><td>No</td><td>Yes</td></tr>
+<tr><td>MC LSM Trees</td><td>Yes</td><td>No</td><td>Yes</td></tr>
+<tr><td>FD-Trees</td><td>Yes</td><td>No</td><td>Yes</td></tr>
+<tr><td>BitCask</td><td>No</td><td>No</td><td>No</td></tr>
+<tr><td>WiscKey</td><td>Yes (1)</td><td>No</td><td>Yes (1)</td></tr>
+<tr><td>BW-Trees</td><td>No</td><td>No</td><td>No (2)</td></tr>
+</tbody>
+</table></div>
+<figcaption><span class="fig-tag book">Book figure I-1 · as a table</span><b>Buffering, immutability, and ordering.</b> (1) WiscKey uses buffering only to keep its keys sorted. (2) Only consolidated nodes in Bw-Trees hold ordered records.</figcaption>
+</figure>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Buffering<small>writes wait in memory</small></div><div class="arrow">→</div><div class="node n4">Immutability<small>files are never modified</small></div><div class="arrow">→</div><div class="node n2">Ordering<small>records sorted by key</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three properties.</b> Each storage structure in the table uses some mix of these three properties.</figcaption>
+</figure>
+
+<h3 class="q">What does buffering do to write amplification?</h3>
+<p>Adding in-memory buffers always has a positive impact on write amplification. In in-place update structures, such as WiredTiger and LA-Trees, buffering combines several writes to the same page. This amortizes their cost.</p>
+<p>In immutable structures, such as multicomponent LSM Trees and FD-Trees, buffering has a similar effect. But moving data from one immutable level to another causes rewrites later. So immutability can lead to deferred write amplification.</p>
+<p>Immutability has a positive impact on concurrency and space amplification. Most of the immutable structures discussed use fully occupied pages.</p>
+
+<h3 class="q">What happens to ordering without buffering?</h3>
+<p>Unless buffering is also used, immutable structures become unordered storage structures, such as Bitcask and WiscKey. The exception is copy-on-write B-Trees. They copy, re-sort, and relocate their pages.</p>
+<p>WiscKey stores only its keys in sorted LSM Trees. It can still retrieve records in key order through the key index.</p>
+<p>In Bw-Trees, only the consolidated nodes hold data records in key order. The other logical nodes may have their delta updates scattered across pages.</p>
+
+<h3 class="q">Why do these properties matter?</h3>
+<p>The three properties can be mixed and matched to get the characteristics you need. Storage engine design usually involves trade-offs. You increase the cost of one operation in favor of another.</p>
+<p>With this knowledge, you can start reading the code of most modern database systems. The terminology makes that code easier to follow.</p>
+<p>Many modern database systems use probabilistic data structures. Research is also bringing ideas from machine learning into database systems.</p>
+<p>Nonvolatile, byte-addressable storage is becoming more widely available, and it will bring further change. Knowing the fundamental concepts helps you understand and implement newer research. Progress is incremental.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>Use these points to check that you understood the chapter.</p></div>
+
+  <figure class="diagram html-dg">
+  <div class="flow"><div class="node n1">Mutable<small>update in place</small></div><div class="arrow">→</div><div class="node n4">Immutable<small>append, then reconcile</small></div><div class="arrow">→</div><div class="node n2">LSM Tree<small>buffer, flush, compact</small></div></div>
+  <figcaption><span class="fig-tag new">New diagram</span><b>The chapter in one line.</b> Immutable structures trade read cost for write speed. The LSM Tree keeps that trade-off manageable with buffering and compaction.</figcaption>
+  </figure>
+
+  <ul>
+    <li>Mutable structures change records in place, and immutable structures append new records.</li>
+    <li>An immutable structure reconciles several copies of a record when it is read.</li>
+    <li>B-Tree writes are mostly random, and a one-cell change rewrites a whole page.</li>
+    <li>LSM Trees use buffering and append-only storage to make writes sequential.</li>
+    <li>An SSTable stores records in key order, and it is immutable once written.</li>
+    <li>A Bloom filter can give false positives but never false negatives.</li>
+    <li>A skiplist uses random node heights and linked levels instead of rotations.</li>
+    <li>Bitcask keeps a keydir in memory, and it cannot run range scans.</li>
+    <li>WiscKey keeps keys sorted in LSM Trees and values in unordered vLogs.</li>
+    <li>A memtable flush switches the memtable, finalizes the flush, and truncates the log, in that order.</li>
+    <li>The flash translation layer batches writes, and it erases pages only as whole blocks.</li>
+    <li>Stacked logs can repeat bookkeeping and fragment data, especially when segments are misaligned.</li>
+    <li>LLAMA consolidates Bw-Tree deltas into base nodes during garbage collection.</li>
+    <li>Open-Channel SSDs let software skip the filesystem and the flash translation layer.</li>
+  </ul>
+  <h4>Key terms</h4>
+  <p><a data-ref="lsm-tree">LSM tree</a> · <a data-ref="memtable">Memtable</a> · <a data-ref="tombstone">Tombstone</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="reconciliation">Reconciliation</a> · <a data-ref="rum-conjecture">RUM conjecture</a> · <a data-ref="sstable">SSTable</a> · <a data-ref="bloom-filter">Bloom filter</a> · <a data-ref="skiplist">Skiplist</a> · <a data-ref="bitcask">Bitcask</a> · <a data-ref="wisckey">WiscKey</a> · <a data-ref="table-view">Table view</a> · <a data-ref="memtable-flush">Memtable flush</a> · <a data-ref="flash-translation-layer">Flash translation layer</a> · <a data-ref="llama">LLAMA</a> · <a data-ref="open-channel-ssd">Open-channel SSD</a></p>
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>What is the difference between a mutable and an immutable structure?</summary><div><p>A mutable structure changes a record in place on disk. An immutable structure never changes a written file, so it appends new records and reconciles them on read.</p></div></details>
+    <details class="deep"><summary>Why does a Bloom filter save disk reads?</summary><div><p>If any of the key’s bits is 0, the key is definitely absent, so the table is skipped. Only a table whose bits are all 1 must be read.</p></div></details>
+    <details class="deep"><summary>Why can an SSD erase only whole blocks?</summary><div><p>A page can be written only when it is empty. Pages are erased in groups called blocks, so live pages must first be relocated before a block is erased.</p></div></details>
+    <details class="deep"><summary>Why can Bitcask not run range scans?</summary><div><p>Its keydir and its data files are both unordered. It can find the latest value of a key, but it cannot locate a range of keys.</p></div></details>
+    <details class="deep"><summary>Why must the log not be truncated before a memtable flush completes?</summary><div><p>Until the flush completes, the data exists only in the memtable and the log. If the log segment is discarded and the node crashes, the data cannot be replayed.</p></div></details>
+    <details class="deep"><summary>What does access-method awareness let LLAMA do during garbage collection?</summary><div><p>It can merge several delta nodes of a Bw-Tree node into one base node with all deltas applied. This saves space and lowers the cost of reading the page.</p></div></details>
+  </div>
+</section>

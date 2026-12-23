@@ -1,0 +1,350 @@
+<h1>Breaking apart the monolith: extracting delivery management</h1>
+<p class="lead">FTGO is the book’s food-ordering example. Its monolith is one large application that holds all of its features. This section shows how the team pulls delivery management out into a new Delivery Service.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is delivery management hard to change inside the monolith?</li>
+<li>What does the new Delivery Service take over?</li>
+<li>Which data moves to the service, and which data stays?</li>
+<li>How do the monolith and the service exchange messages and data?</li>
+<li>How does a feature toggle make the switch safe?</li>
+</ul></div>
+
+<h2 id="overview-of-existing-delivery-management-functionality">Overview of existing delivery management functionality</h2>
+<div class="tldr"><p>Delivery management schedules the couriers who pick up and deliver orders. Today this code sits inside the monolith’s order code, so it is slow to change.</p></div>
+
+<h3 class="q" data-step="what">What is delivery management?</h3>
+<p>Delivery management schedules the couriers. A courier picks up an order at a restaurant, then delivers it to a consumer.</p>
+<p>Each courier has a <dfn>plan</dfn>. A plan is a schedule of pickup and deliver actions.</p>
+<p>A pickup action tells the courier to collect an order from a restaurant at a set time. A deliver action tells the courier to bring an order to a consumer.</p>
+<p>The plans change often. They are revised when orders are placed or cancelled, when orders are revised, and when courier location or availability changes.</p>
+<div class="example illustrative" data-title="A courier plan (made-up values)"><p>The table is illustrative. The courier, order number and times are invented for this example.</p>
+<table><thead><tr><th>Time</th><th>Action</th><th>Order</th><th>Place</th></tr></thead><tbody>
+<tr><td>12:10</td><td>Pickup</td><td>101</td><td>Restaurant R-5</td></tr>
+<tr><td>12:35</td><td>Deliver</td><td>101</td><td>The consumer’s address</td></tr>
+</tbody></table></div>
+
+<h3 class="q" data-step="why">Why does delivery management need to change?</h3>
+<p>The book uses a new routing algorithm as its example of a change the team wants. Delivery management is one of the oldest parts of FTGO.</p>
+<p>A major obstacle is that delivery management is entangled with <a data-ref="entity">order management</a>. It is part of the monolith’s code base.</p>
+<p>So developing, testing and deploying it is likely to be slow. To speed this up, the team must extract delivery management into a Delivery Service.</p>
+<p>This section has four parts. It reviews the existing design, designs the new service, describes how the two sides work together, and then changes the monolith.</p>
+
+<figure class="book-fig" id="fig-13-16"><div class="fig-frame"><img src="assets/figures/fig-13-16.png" alt="Diagram of the FTGO monolith. An API box at the top connects to OrderService, which lists delivery management methods such as scheduleDelivery(). CourierService sits to the right and leads to Courier, Plan, Action, Pickup and Dropoff. Order and Restaurant entities sit below OrderService." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-16</span>Delivery management is entangled with order management within the FTGO monolith.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the large hexagon labelled FTGO monolith. Every box inside it is part of the monolith.</li>
+<li>Look at the OrderService box. Its list includes scheduleDelivery(), rescheduleDelivery(), cancelDelivery() and reviseSchedule().</li>
+<li>Follow the arrow from CourierService into OrderService. Courier code calls into delivery management.</li>
+<li>The Plan, Action, Pickup and Dropoff boxes show the courier plan inside the monolith.</li>
+<li>At the top, the application programming interface (API) lists the order and courier operations that the monolith offers.</li>
+</ol></div></figure>
+
+<p>There is no separate Delivery class. Delivery data sits inside the Order <a data-ref="entity">entity</a>, in fields such as <code>scheduledPickupTime</code> and <code>scheduledDeliveryTime</code>.</p>
+
+<h3 class="q" data-step="how">Which monolith operations use delivery management?</h3>
+<p>Some commands in the monolith call delivery management. Some queries read the delivery data. The book names these seven calls:</p>
+<pre><code class="lang-text">acceptOrder()
+cancelOrder()
+noteCourierLocationUpdated()
+noteCourierAvailabilityChanged()
+getCourierPlan()
+getOrderStatus()
+getOrderHistory()</code></pre>
+<table><thead><tr><th>Call</th><th>Kind</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>acceptOrder()</code></td><td>Command</td><td>A restaurant accepts an order and commits to preparing it by a time. It asks delivery management to schedule a delivery.</td></tr>
+<tr><td><code>cancelOrder()</code></td><td>Command</td><td>A consumer cancels an order. If needed, the delivery is cancelled too.</td></tr>
+<tr><td><code>noteCourierLocationUpdated()</code></td><td>Command</td><td>The courier’s mobile app reports a new location. This can trigger rescheduling.</td></tr>
+<tr><td><code>noteCourierAvailabilityChanged()</code></td><td>Command</td><td>The courier’s mobile app reports a change in availability. This can trigger rescheduling.</td></tr>
+<tr><td><code>getCourierPlan()</code></td><td>Query</td><td>The courier’s app reads the courier’s plan.</td></tr>
+<tr><td><code>getOrderStatus()</code></td><td>Query</td><td>Returns the order’s status, including the assigned courier and the ETA (estimated time of arrival).</td></tr>
+<tr><td><code>getOrderHistory()</code></td><td>Query</td><td>Gives similar information to <code>getOrderStatus()</code>, but for many orders.</td></tr>
+</tbody></table>
+<div class="block note" data-label="Note on names"><p>Figure 13-16 uses other names for the courier operations: <code>updateCourierLocation()</code> and <code>updateCourierAvailability()</code>. The text uses <code>noteCourierLocationUpdated()</code> and <code>noteCourierAvailabilityChanged()</code>. This page uses the text names.</p></div>
+
+<h3 class="q" data-step="example">What happens when a restaurant accepts an order?</h3>
+<div class="example book" data-title="Scheduling a delivery"><div class="example-head"><span class="src-badge book">From the book</span>A restaurant accepts an order</div><div class="example-body">
+<ol class="steps">
+<li>The restaurant accepts the order and commits to preparing it by a set time.</li>
+<li>The monolith calls <code>acceptOrder()</code>.</li>
+<li><code>acceptOrder()</code> invokes delivery management to schedule a delivery.</li>
+<li>The scheduling updates the courier’s plan and the order’s scheduled pickup and delivery times.</li>
+</ol>
+</div></div>
+
+<h2 id="overview-of-delivery-service">Overview of Delivery Service</h2>
+<div class="tldr"><p>Delivery Service schedules, reschedules and cancels deliveries. It has its own domain model and database, and it talks to the monolith through APIs and events.</p></div>
+
+<h3 class="q" data-step="what">What is Delivery Service?</h3>
+<p>Delivery Service is the new service. It schedules, reschedules and cancels deliveries.</p>
+<p>It has its own domain model and its own database. The monolith keeps its own domain model and database too.</p>
+
+<h3 class="q" data-step="why">Why does the first version take only the core?</h3>
+<p>The team could also move the courier commands and queries. Delivery management creates the courier plans. It also uses the courier location and availability.</p>
+<p>But the team wants the smallest possible change, so the courier commands and queries stay in the monolith. Only the core of the scheduling algorithm moves.</p>
+<p>So the first version of Delivery Service has no public API. Only the monolith calls it.</p>
+<p>Often an extracted service is a whole vertical slice, from controllers down to database tables. Here the team takes a smaller slice, as <a href="ch13-2-strategies-for-refactoring-a.html#extract-business-capabilities-into-services">section 13.2.3</a> describes.</p>
+
+<h3 class="q" data-step="how">How do the monolith and Delivery Service work together?</h3>
+<p>Figure 13-17 shows the high-level design. The monolith and the service collaborate through the <a data-ref="integration-glue">integration glue</a>. The glue has APIs on both sides.</p>
+
+<figure class="book-fig" id="fig-13-17"><div class="fig-frame"><img src="assets/figures/fig-13-17.png" alt="Two hexagons side by side. The pink FTGO Monolith hexagon holds a monolith domain model and a monolith database. The blue Delivery Service hexagon holds its own domain model and database. Green adapters on each side are linked by the integration glue. Three questions label the parts." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-17</span>The FTGO application after Delivery Service is extracted. The monolith and the service collaborate through the integration glue, which has APIs on each side.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the two hexagons. The pink one is the FTGO monolith. The blue one is Delivery Service.</li>
+<li>Each side has its own domain model inside its hexagon, and its own database below it.</li>
+<li>The green adapters sit on the edges. The arrow between them is the integration glue.</li>
+<li>The question at the top asks what API Delivery Service exposes to the monolith.</li>
+<li>The question at the bottom asks what API the monolith exposes. The question at the right asks which behaviour and data move.</li>
+</ol></div></figure>
+
+<p>The team must answer three questions:</p>
+<ol>
+<li>Which behaviour and data move to Delivery Service?</li>
+<li>What API does Delivery Service expose to the monolith?</li>
+<li>What API does the monolith expose to Delivery Service?</li>
+</ol>
+<p>The answers depend on each other. The split of work shapes both APIs. For example, the service must call the monolith to read data that stays there.</p>
+
+<h3 class="q" data-step="example">What does Delivery Service do after the split?</h3>
+<div class="example illustrative" data-title="Scheduling a delivery after the split"><p>This story is built from the book’s design. It is illustrative, not a book listing.</p>
+<ol class="steps">
+<li>A restaurant accepts an order in the monolith.</li>
+<li>The monolith asks Delivery Service to schedule the delivery.</li>
+<li>Delivery Service updates the courier plan and the order’s scheduled times.</li>
+<li>The monolith still owns the order’s other fields, such as its state.</li>
+</ol></div>
+
+<h2 id="designing-the-delivery-service-domain-model">Designing the Delivery Service domain model</h2>
+<div class="tldr"><p>A domain model holds the business logic as classes. To design one, the team finds the classes, decides which data moves, and then untangles the code.</p></div>
+
+<h3 class="q" data-step="what">What is the first design step?</h3>
+<p>The first step is to find the classes and fields that implement delivery management. Some fields are inputs to the scheduling algorithm. Others are outputs.</p>
+<p>The algorithm reads, among other things, the order’s restaurant, <code>promisedDeliveryTime</code> and <code>deliveryAddress</code>. It also reads the courier’s location, availability and current plans.</p>
+<p>It then updates the courier’s plans and the order’s <code>scheduledPickupTime</code> and <code>scheduledDeliveryTime</code>.</p>
+<p>The team may need to split some classes. It must also decide which data to replicate between the service and the monolith.</p>
+<p>Delivery management and the monolith share these fields. Figure 13-18 shows which side reads or writes each field.</p>
+
+<figure class="book-fig" id="fig-13-18"><div class="fig-frame"><img src="assets/figures/fig-13-18.png" alt="Five boxes joined by arrows. Order is at the top left, Courier at the top right, Plan and Task at the bottom right, and Restaurant at the bottom left. Each box lists its fields with tags such as Monolith Read/Write and Service Read." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-18</span>The entities and fields that delivery management and other monolith features use. A field can be read, written or both.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the Order box. Its first group of fields is tagged Monolith Read/Write and Service Read.</li>
+<li>The second group, scheduledPickupTime and scheduledDeliveryTime, is tagged Service Read/Write and Monolith Read.</li>
+<li>In the Courier box, location and availability are tagged Monolith Read/Write and Service Read.</li>
+<li>The tags on the arrow from Courier to Plan say Service Read/Write and Monolith Read.</li>
+<li>The Restaurant box has one field, address, tagged Read.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why is this data hard to move?</h3>
+<p>Every field that delivery management uses is also used by the monolith. So the team cannot simply move the data and be done.</p>
+<p>The team must answer two questions:</p>
+<ol>
+<li>How does the service access the data that stays in the monolith?</li>
+<li>How does the monolith access the data that moves to the service?</li>
+</ol>
+<p>The team must also keep the data consistent between the two sides, as <a href="ch13-3-designing-how-the-service.html#maintaining-data-consistency-across-a-service-and-a-monolith">section 13.3</a> explains.</p>
+
+<h3 class="q" data-step="how">Which data moves to Delivery Service?</h3>
+<p>The service’s main job is to manage courier plans. It also sets the order’s scheduled times. So it makes sense for the service to own those fields.</p>
+<p>The team could also move the courier’s location and availability. But the team wants the smallest possible change, so those fields stay in the monolith for now.</p>
+<p>The figure below shows the result. Blue boxes stay with the monolith, green boxes belong to the service, and slate boxes are copies.</p>
+
+<figure class="diagram" id="dg-owner-split">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Two zones. The FTGO monolith owns courier data, order fields and copies of plans and times. Delivery Service owns courier plans and the two scheduled times, and keeps copies of courier data.">
+  <rect class="zone" x="20" y="20" width="280" height="300" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="36" y="34" width="26" height="26"/>
+  <text class="t-b" x="70" y="53">FTGO monolith</text>
+  <rect class="b1" x="40" y="72" width="240" height="64" rx="10"/>
+  <text class="t-b" x="56" y="96">Courier data</text><text class="t-sm t-mute" x="56" y="118">location and availability</text>
+  <rect class="b1" x="40" y="152" width="240" height="64" rx="10"/>
+  <text class="t-b" x="56" y="176">Order fields</text><text class="t-mono" x="56" y="198">state, promisedDeliveryTime</text>
+  <rect class="b7" x="40" y="232" width="240" height="60" rx="10"/>
+  <text class="t-b" x="56" y="256">Copies of plans and times</text><text class="t-sm t-mute" x="56" y="278">updated from service events</text>
+  <rect class="zone" x="420" y="20" width="280" height="300" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="436" y="34" width="26" height="26"/>
+  <text class="t-b" x="470" y="53">Delivery Service</text>
+  <rect class="b2" x="440" y="72" width="240" height="104" rx="10"/>
+  <text class="t-b" x="456" y="96">Courier plans</text><text class="t-sm t-mute" x="456" y="116">and the order’s two times</text>
+  <text class="t-mono" x="456" y="140">scheduledPickupTime</text><text class="t-mono" x="456" y="160">scheduledDeliveryTime</text>
+  <rect class="b7" x="440" y="196" width="240" height="68" rx="10"/>
+  <text class="t-b" x="456" y="220">Copies of courier data</text><text class="t-sm t-mute" x="456" y="242">location and availability</text>
+  <path class="ln1 arr1" d="M300 110 H 420"/>
+  <text class="mid t-sm" x="360" y="102">Courier events</text>
+  <path class="ln2 arr2" d="M420 290 H 300"/>
+  <text class="mid t-sm" x="360" y="262">Plan and</text><text class="mid t-sm" x="360" y="278">schedule events</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Who owns the data after the split.</b> The monolith keeps courier location and availability. Delivery Service owns the plans and the two scheduled times, and keeps copies of courier data.</figcaption>
+<div class="legend"><span><i class="l1"></i>Owned by the monolith</span><span><i class="l2"></i>Owned by Delivery Service</span><span><i class="l7"></i>Copy kept by one side</span></div>
+</figure>
+
+<h3 class="q">What does the new domain logic look like?</h3>
+<p>Figure 13-19 shows the Delivery Service domain model. Its core has the <a data-ref="entity">entities</a> Delivery and Courier, and a <a data-ref="value-object">value object</a> named Plan.</p>
+<p><code>DeliveryServiceImpl</code> is the entry point to the delivery logic. It implements the <code>DeliveryService</code> and <code>CourierService</code> interfaces.</p>
+<p>Two handler classes call those interfaces: DeliveryServiceEventsHandler and DeliveryServiceNotificationsHandlers.</p>
+
+<figure class="book-fig" id="fig-13-19"><div class="fig-frame"><img src="assets/figures/fig-13-19.png" alt="A large blue hexagon labelled Delivery Service. Two green handler boxes sit at its left edge. Inside, the DeliveryService and CourierService interfaces sit above DeliveryServiceImpl, which uses the Delivery and Courier entities and the Plan value object." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-19</span>The design of the Delivery Service domain model.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the blue hexagon labelled Delivery Service. Everything inside it belongs to the service.</li>
+<li>The two green boxes on the left are the handlers. They call the interfaces.</li>
+<li>The DeliveryService interface lists schedule(), reschedule() and cancel().</li>
+<li>The CourierService interface lists noteCourierLocationUpdated() and noteCourierAvailabilityUpdated().</li>
+<li>DeliveryServiceImpl implements both interfaces. It uses the Delivery and Courier entities and the Plan value object.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Note on the book"><p>The book calls Delivery Service “standalone” at the start of the section. Later it says the service is not standalone. It still depends on the monolith through the integration glue.</p><p>The handler names also differ. The text says DeliveryServiceEventsHandler and DeliveryServiceNotificationsHandlers. The figure shows DeliveryServiceEventsHandlers and DeliveryServiceNotificationHandlers.</p></div>
+
+<p>Most of the delivery logic is copied from the monolith. The team must still untangle it, which takes time.</p>
+<p>It means breaking many dependencies on the monolith. A statically typed language makes refactoring easier, because the compiler is your friend.</p>
+
+<h3 class="q" data-step="example">How does the copied Order code change?</h3>
+<div class="example book" data-title="Copying the Order entity"><div class="example-head"><span class="src-badge book">From the book</span>Order becomes Delivery</div><div class="example-body">
+<ol class="steps">
+<li>Copy the Order entity from the monolith into Delivery Service.</li>
+<li>Rename it to Delivery.</li>
+<li>Delete every field except the fields that delivery management uses.</li>
+<li>Copy the Courier entity, then delete most of its fields.</li>
+</ol>
+</div></div>
+
+<h2 id="the-design-of-the-delivery-service-integration-glue">The design of the Delivery Service integration glue</h2>
+<div class="tldr"><p>The integration glue links the monolith and Delivery Service. It uses asynchronous messages and domain events, which keep the two sides loosely coupled.</p></div>
+
+<h3 class="q" data-step="what">What is the integration glue in this design?</h3>
+<p>The glue is the set of APIs and events that connects the two sides. Delivery Service has a delivery management API.</p>
+<p>The two sides also exchange <a data-ref="domain-event">domain events</a>. A domain event is a message that says something important has happened, such as a change of courier location.</p>
+<p>Delivery Service publishes Delivery and Courier events. The FTGO monolith publishes Courier events.</p>
+
+<h3 class="q" data-step="why">Why use messages instead of direct calls?</h3>
+<p>The book prefers <a data-ref="messaging">asynchronous messaging</a> for this link. With asynchronous messaging, the sender does not wait for a reply before it continues.</p>
+<p>Messaging promotes <a data-ref="loose-coupling">loose coupling</a>, which means each side knows less about the other. It also increases availability, which means the system can serve requests more often.</p>
+
+<h3 class="q" data-step="how">How do the two sides connect?</h3>
+<p>Figure 13-20 shows the design. Messages and events flow in both directions. Messaging adapters connect each side to a <a data-ref="message-channel">message channel</a>.</p>
+
+<figure class="book-fig" id="fig-13-20"><div class="fig-frame"><img src="assets/figures/fig-13-20.png" alt="Two hexagons. The FTGO monolith on the left has a Delivery Service proxy that sends notifications through a channel to the Delivery Service notifications handlers. A messaging adapter sends Courier events to a Courier event subscriber in Delivery Service. Delivery Service sends Delivery and Courier events back through its messaging adapter to a Delivery event subscriber in the monolith." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-20</span>The integration glue for Delivery Service. The service has a delivery management API. The service and the monolith keep data in sync by exchanging domain events.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start in the monolith on the left. The Delivery Service proxy sends notifications through the top channel.</li>
+<li>The Delivery Service notifications handlers on the right receive those notifications.</li>
+<li>Follow the middle arrow. The monolith’s messaging adapter sends Courier events to the Courier event subscriber in the service.</li>
+<li>Follow the bottom arrow. The service’s messaging adapter sends Delivery and Courier events back to the monolith.</li>
+<li>The DeliveryService interface boxes show what the handlers and the proxy call.</li>
+</ol></div></figure>
+
+<h4 class="q">How should the Delivery Service API work?</h4>
+<p>There are two options. The book prefers the second one.</p>
+<ul class="points">
+<li><b>Option 1: subscribe to Order events</b>Delivery Service subscribes to the Order domain events from the monolith. It creates, revises or cancels a Delivery, depending on the event type. The drawback: the service must know how each Order event affects a Delivery.</li>
+<li><b>Option 2: notification API</b>The monolith tells the service what to do, by sending messages. The three message types are ScheduleDelivery, ReviseDelivery and CancelDelivery. Each message carries the Order information the service needs.</li>
+</ul>
+<p>With option 2, the service focuses only on managing deliveries. It has no knowledge of orders.</p>
+
+<h3 class="q" data-step="example">What does a ScheduleDelivery message carry?</h3>
+<div class="example book" data-title="A ScheduleDelivery notification"><div class="example-head"><span class="src-badge book">From the book</span>Pickup and delivery details</div><div class="example-body">
+<p>A ScheduleDelivery notification contains the pickup time and location. It also contains the delivery time and location.</p>
+</div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives for the service API?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Notification API</td><td>The monolith sends ScheduleDelivery, ReviseDelivery or CancelDelivery messages. The service knows nothing about orders.</td><td>The service should only manage deliveries. This is the book’s preferred approach.</td></tr>
+<tr><td>Subscribe to Order events</td><td>Delivery Service reacts to Order events that the monolith publishes.</td><td>You want the monolith to avoid direct calls. You can accept that the service must know how each Order event affects a Delivery.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="how">How does Delivery Service get courier data?</h3>
+<p>Delivery Service needs the courier’s location and availability. The monolith owns this data, and there is potentially a large amount of it. Querying it again and again is not practical.</p>
+<p>Instead, the monolith publishes <code>CourierLocationUpdated</code> and <code>CourierAvailabilityUpdated</code> events. The service’s <code>CourierEventSubscriber</code> updates its own version of the courier.</p>
+<p>The subscriber may also trigger rescheduling of deliveries.</p>
+
+<h3 class="q" data-step="how">How does the monolith get the data that moved?</h3>
+<p>The monolith still needs data that moved to the service, such as courier plans. Querying the service would need extensive changes to the monolith.</p>
+<p>So the service publishes events back. It publishes <code>CourierPlanUpdated</code> when it updates a courier’s plan. It publishes <code>DeliveryScheduleUpdate</code> when it updates a Delivery.</p>
+<p>The monolith consumes these events and updates its own database. Its domain model and schema stay unchanged.</p>
+
+<h2 id="changing-the-ftgo-monolith-to-interact-with-delivery-service">Changing the FTGO monolith to interact with Delivery Service</h2>
+<div class="tldr"><p>The monolith changes in three steps. It gets a DeliveryService interface, its callers switch to that interface, and a feature toggle chooses between the old code and the new service.</p></div>
+
+<h3 class="q" data-step="what">What must change in the monolith?</h3>
+<p>Implementing Delivery Service is the easier part of the extraction. Changing the monolith is much harder. Copying the data back to the monolith keeps that change small.</p>
+<p>The monolith still has to call Delivery Service to manage deliveries. The team takes three steps:</p>
+<ol class="steps">
+<li>Define a <code>DeliveryService</code> interface.</li>
+<li>Change the monolith’s callers to use that interface.</li>
+<li>Implement the interface with a proxy, and use a feature toggle to choose.</li>
+</ol>
+
+<h3 class="q" data-step="how">Step 1: How is the DeliveryService interface defined?</h3>
+<p>The first step wraps the delivery code in a Java interface named <code>DeliveryService</code>. The interface matches the messaging-based API from the previous topic.</p>
+<p>It has three methods: <code>schedule()</code>, <code>reschedule()</code> and <code>cancel()</code>. The book calls it a coarse-grained, remotable API.</p>
+<p>Coarse-grained means each call does a larger job. The interface suits an inter-process communication (IPC) mechanism, which lets separate programs talk to each other.</p>
+
+<figure class="book-fig" id="fig-13-21"><div class="fig-frame"><img src="assets/figures/fig-13-21.png" alt="A cloud labelled Delivery management client on the left. On the right, the DeliveryService interface lists schedule, reschedule and cancel. DeliveryServiceImpl implements the interface and connects to a cloud labelled Delivery management." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-21</span>The first step: define DeliveryService, a coarse-grained, remotable API for invoking the delivery management logic.</figcaption>
+<div class="fig-notes"><ol>
+<li>The cloud on the left is the delivery management client. It calls the interface.</li>
+<li>The DeliveryService box lists schedule(...), reschedule(...) and cancel(...).</li>
+<li>DeliveryServiceImpl implements the interface. At first, it calls the existing delivery code.</li>
+<li>The lower cloud, Delivery management, is that existing code.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Note on names"><p>The book says the three methods match the notification message types. The message types are ScheduleDelivery, ReviseDelivery and CancelDelivery. The method is <code>reschedule()</code>, not <code>revise()</code>.</p></div>
+
+<h3 class="q" data-step="how">Step 2: How do the callers switch to the interface?</h3>
+<p>Next, every place in the monolith that calls delivery management must use the DeliveryService interface. This may take time. It is one of the most challenging parts of extracting a service.</p>
+<p>A statically typed language, such as Java, makes this easier. The tools find dependencies more reliably, so the compiler is your friend.</p>
+<p>If the monolith is not statically typed, the team needs automated tests. The tests should cover the code that changes.</p>
+
+<figure class="book-fig" id="fig-13-22"><div class="fig-frame"><img src="assets/figures/fig-13-22.png" alt="A cloud labelled Delivery management client on the left connects to the DeliveryService interface, which lists schedule, reschedule and cancel. DeliveryServiceImpl implements the interface and connects to a cloud labelled Delivery management at the bottom." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-22</span>The second step: change the FTGO monolith to invoke delivery management through the DeliveryService interface.</figcaption>
+<div class="fig-notes"><ol>
+<li>The client on the left now connects to the DeliveryService interface, not to the old code.</li>
+<li>DeliveryServiceImpl implements the interface.</li>
+<li>The lower cloud, Delivery management, is the old code behind DeliveryServiceImpl.</li>
+</ol></div></figure>
+
+<h3 class="q" id="c-feature-toggle" data-step="what" data-def="A feature toggle, or feature flag, lets you deploy code without releasing it to users, and it lets you change how the application behaves by deploying new code.">What is a feature toggle?</h3>
+<p>Feature toggles, or feature flags, let you deploy code changes without necessarily releasing them to users. They also let you change how the application behaves by deploying new code.</p>
+<p>For example, the team can keep users on the old code while Delivery Service is tested. A switch in the code then decides which path runs.</p>
+<p>This article by Martin Fowler gives an overview of the topic: <a href="https://martinfowler.com/articles/feature-toggles.html">Feature toggles (feature flags)</a>.</p>
+
+<h3 class="q" data-step="how">Step 3: How does the toggle choose the implementation?</h3>
+<p>The final step adds a proxy class named <code>DeliveryServiceProxy</code>. The proxy sends notification messages to Delivery Service.</p>
+<p>The team does not discard the old code right away. A class named <code>FeatureToggleBasedDeliveryServiceImpl</code> implements the interface. It uses the feature toggle to decide which implementation to call.</p>
+
+<figure class="book-fig" id="fig-13-23"><div class="fig-frame"><img src="assets/figures/fig-13-23.png" alt="A cloud labelled Delivery management client on the left connects to the DeliveryService interface. FeatureToggleBasedDeliveryServiceImpl implements it and invokes two classes. DeliveryServiceImpl leads to the old Delivery management cloud. DeliveryServiceProxy sends messages to a Delivery notifications channel." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-23</span>The final step: implement DeliveryService with a proxy that sends messages to Delivery Service. A feature toggle controls whether the monolith uses the old implementation or Delivery Service.</figcaption>
+<div class="fig-notes"><ol>
+<li>The client on the left calls the DeliveryService interface, as before.</li>
+<li>FeatureToggleBasedDeliveryServiceImpl implements the interface. Its two arrows, both labelled Invokes, show its two choices.</li>
+<li>The left arrow goes to DeliveryServiceImpl, the old code. That code leads to the Delivery management cloud.</li>
+<li>The right arrow goes to DeliveryServiceProxy. The proxy sends a message to the Delivery notifications channel.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">How does a feature toggle reduce the risk of a rollout?</h3>
+<div class="example book" data-title="Rolling out Delivery Service with a toggle"><div class="example-head"><span class="src-badge book">From the book</span>A safe rollout</div><div class="example-body">
+<p>Using a feature toggle significantly reduces the risk of rolling out Delivery Service. The book gives these steps.</p>
+<ol class="steps">
+<li>Deploy Delivery Service and test it.</li>
+<li>When the team is sure it works, flip the toggle to route traffic to it.</li>
+<li>If Delivery Service does not work as expected, switch back to the old implementation.</li>
+<li>When the team is sure Delivery Service works, remove the delivery management code from the monolith.</li>
+</ol>
+</div></div>
+
+<h3 class="q">What comes after Delivery Service?</h3>
+<p>Delivery Service and Delayed Order Service are examples of the services the FTGO team will build. One possible next step is to extract Order History Service, which chapter 7 describes.</p>
+<p>Extracting it would partly remove the need for Delivery Service to copy data back to the monolith.</p>
+<p>After Order History Service, the team can extract the services in the order given in <a href="ch13-3-designing-how-the-service.html">section 13.3.2</a>. That order is Order Service, Consumer Service, Kitchen Service, and so on.</p>
+<p>Each extracted service makes the application easier to maintain and test. It also speeds up development.</p>
+<div class="block note" data-label="Note on the book"><p>The book uses two names for the same delayed-order feature: Delayed Order Service and Delayed Delivery Service. This page keeps the name used in each sentence.</p></div>
+
+<div class="takeaways"><ul>
+<li>Delivery management schedules courier plans. Today this code is mixed into the monolith’s order code.</li>
+<li>Delivery Service takes over scheduling, rescheduling and cancelling deliveries. It has its own domain model and database.</li>
+<li>The first version takes only the core algorithm. Courier commands and queries stay in the monolith, so there is no public API yet.</li>
+<li>Delivery Service owns the courier plans and the order’s two scheduled times. Courier location and availability stay in the monolith.</li>
+<li>The service keeps copies of courier data, and the monolith keeps copies of plans and times. Domain events keep them in sync.</li>
+<li>The preferred API is a notification API with ScheduleDelivery, ReviseDelivery and CancelDelivery messages.</li>
+<li>The monolith first gets a DeliveryService interface. Then a <a data-ref="feature-toggle">feature toggle</a> chooses between the old code and the new service.</li>
+<li>The toggle lets the team test the service, switch traffic over, and switch back if needed.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="strangler-application">Strangler application</a> · <a data-ref="integration-glue">Integration glue</a> · <a data-ref="feature-toggle">Feature toggle</a> · <a data-ref="domain-model">Domain model</a> · <a data-ref="entity">Entity</a> · <a data-ref="value-object">Value object</a> · <a data-ref="domain-event">Domain event</a> · <a data-ref="messaging">Asynchronous messaging</a> · <a data-ref="message-channel">Message channel</a> · <a data-ref="loose-coupling">Loose coupling</a></p></div>

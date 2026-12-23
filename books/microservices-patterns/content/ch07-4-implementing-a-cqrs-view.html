@@ -1,0 +1,490 @@
+<h1>Implementing a CQRS view with AWS DynamoDB</h1>
+<p class="lead">This section shows how to build a <a data-ref="cqrs">CQRS view</a> for the findOrderHistory() query. The view stores each order in AWS DynamoDB, a cloud database. It covers the service design, the table design, and the code that updates and queries the table.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is AWS DynamoDB, and how is its data organized?</li>
+<li>How is the Order History Service split into modules?</li>
+<li>How must the table and its index be designed for the queries?</li>
+<li>How does the code avoid lost updates and duplicate events?</li>
+<li>How does the code return orders one page at a time?</li>
+</ul></div>
+
+<h2 id="the-orderhistoryeventhandlers-module">The OrderHistoryEventHandlers module</h2>
+<div class="tldr"><p>The Order History Service stores each order in an AWS DynamoDB table. Its event handlers update that table each time an event arrives.</p></div>
+
+<h3 class="q" data-step="what" id="c-aws-dynamodb" data-def="AWS DynamoDB is a scalable, NoSQL database that is available as a managed service on the Amazon cloud.">What is AWS DynamoDB?</h3>
+<p><dfn>AWS DynamoDB</dfn> (Amazon Web Services DynamoDB) is a scalable database. It is a <dfn>NoSQL</dfn> database, so it stores data in a different way from a traditional database. It runs as a service on the Amazon cloud.</p>
+<p>A traditional database is a relational database management system (RDBMS). An RDBMS keeps data in tables and queries it with SQL, the standard database language.</p>
+<p>DynamoDB keeps data in tables too. Each table holds <b>items</b>.</p>
+<p>An item is a collection of name-value pairs, like a JSON object. JSON is a text format for structured data.</p>
+<p>AWS DynamoDB is a fully managed database. Amazon runs the database servers for you.</p>
+<p>You can also raise or lower a table's throughput capacity while it runs. Throughput capacity is the amount of read and write work a table can handle.</p>
+<p>For example, the order item in Figure 7.13 has a <code>consumerId</code> of <code>xyz-abc</code> and a <code>status</code> of <code>CREATED</code>.</p>
+
+<h3 class="q" data-step="how">How is the Order History Service built?</h3>
+<p>The view receives events from several services. So it runs as a standalone service, the Order History Service. Its API has two operations: <code>findOrderHistory()</code> and <code>findOrder()</code>.</p>
+<p>The book notes that <code>findOrder()</code> could use the <a data-ref="api-composition">API composition pattern</a>. This view provides it anyway, at no extra cost.</p>
+<p>The service has four modules. Each module has one responsibility. This keeps the code simple to build and to test.</p>
+<ul class="points">
+<li><b>OrderHistoryEventHandlers</b>Subscribes to events from the other services. It listens for the events they publish, then calls the OrderHistoryDAO.</li>
+<li><b>OrderHistoryQuery API module</b>Implements the <a data-ref="rest">REST</a> endpoints for the two operations. An endpoint is a web address that clients call.</li>
+<li><b>OrderHistoryDataAccess</b>Contains the OrderHistoryDAO. A data access object (DAO) is a class with simple methods that hide the database commands.</li>
+<li><b>ftgo-order-history table</b>The DynamoDB table that stores the orders.</li>
+</ul>
+
+<figure class="book-fig" id="fig-7-12"><div class="fig-frame"><img src="assets/figures/fig-7-12.png" alt="Diagram of the Order History Service. Order delivery events enter the OrderHistoryEventHandlers box from the left. The OrderHistoryQuery box receives findOrderHistory() and findOrder() calls from a circle at the top right. Both boxes use the OrderHistoryDataAccess box, which holds the OrderHistoryDAO. An arrow leads down to the ftgo-order-history DynamoDB table." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.12</span><b>The design of the Order History Service.</b> The event handlers update the database when events arrive. The query module reads the database. Both modules use the data access module.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. Order delivery events arrive from the other services.</li>
+<li>The box labelled OrderHistoryEventHandlers takes the events. Its arrow, labelled Update, leads to the data access box.</li>
+<li>At the top right, the findOrderHistory() and findOrder() operations reach the box labelled OrderHistoryQuery.</li>
+<li>The arrow labelled Query leads from that box to the same data access box.</li>
+<li>The data access box holds the OrderHistoryDAO. The arrow at the bottom leads to the ftgo-order-history table.</li>
+</ol></div>
+</figure>
+
+<div class="block note" data-label="Note on the book"><p>On page 242 the book calls the service the Order View Service. Elsewhere it is the Order History Service. This page uses Order History Service, as Figure 7.12 does.</p></div>
+
+<h3 class="q" data-step="example">What do the event handler methods look like?</h3>
+<p>The event handlers are short methods. Each one makes one call to a DAO method. The values for the call come from the event.</p>
+<p>Listing 7.1 shows the handlers.</p>
+<p class="listing-cap"><b>Listing 7.1</b> Event handlers that call the <code>OrderHistoryDao</code></p>
+<pre><code class="lang-java">public class OrderHistoryEventHandlers {
+
+  private OrderHistoryDao orderHistoryDao;
+
+  public OrderHistoryEventHandlers(OrderHistoryDao orderHistoryDao) {
+    this.orderHistoryDao = orderHistoryDao;
+  }
+
+  public void handleOrderCreated(DomainEventEnvelope&lt;OrderCreated&gt; dee) {
+    orderHistoryDao.addOrder(makeOrder(dee.getAggregateId(), dee.getEvent()),
+                             makeSourceEvent(dee));
+  }
+
+  private Order makeOrder(String orderId, OrderCreatedEvent event) {
+    ...
+  }
+
+  public void handleDeliveryPickedUp(DomainEventEnvelope&lt;DeliveryPickedUp&gt;
+                                                          dee) {
+   orderHistoryDao.notePickedUp(dee.getEvent().getOrderId(),
+           makeSourceEvent(dee));
+  }
+
+  ...</code></pre>
+<p>The steps below explain each part of Listing 7.1.</p>
+<ul class="points">
+<li><b>public class OrderHistoryEventHandlers</b>The class that holds all the event handler methods.</li>
+<li><b>private OrderHistoryDao orderHistoryDao</b>A field that stores the DAO. The handlers use it to write to the table.</li>
+<li><b>The constructor</b>Receives the DAO from the caller and saves it in the field.</li>
+<li><b>handleOrderCreated()</b>Runs for an <code>OrderCreated</code> event. It calls <code>addOrder()</code> to add the order to the table.</li>
+<li><b>makeOrder()</b>Builds an Order object from the event data. The book leaves out its body.</li>
+<li><b>handleDeliveryPickedUp()</b>Runs for a <code>DeliveryPickedUp</code> event. It calls <code>notePickedUp()</code> with the order ID from the event.</li>
+<li><b>...</b>The book leaves out the other handlers.</li>
+</ul>
+<p>Each event handler has one parameter, a <code>DomainEventEnvelope</code>. The envelope holds the event and metadata. Metadata is extra data that describes the event.</p>
+<p>Both handler methods call <code>makeSourceEvent()</code>. This helper builds a <code>SourceEvent</code>. It holds the type and ID of the <a data-ref="aggregate">aggregate</a> that emitted the event, and the event ID.</p>
+<p>The DAO uses the <code>SourceEvent</code> to ignore duplicate events. An operation is <a data-ref="idempotent-message-processing">idempotent</a> when running it twice gives the same result as running it once. Each handler sets one or more attributes of the order, so each handler is idempotent.</p>
+<div class="example illustrative" data-title="A delivery pickup for order cde-fgh"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A delivery pickup for order cde-fgh</div><div class="example-body"><p>A <code>DeliveryPickedUp</code> event arrives for order <code>cde-fgh</code>. The event handler runs <code>handleDeliveryPickedUp()</code>. That method calls <code>notePickedUp()</code> with the order ID <code>cde-fgh</code>.</p><p>The DAO then changes the order's delivery status to <code>PICKED_UP</code>. Listing 7.3, in a later part, shows this update.</p></div></div>
+
+<h2 id="data-modeling-and-query-design-with-dynamodb">Data modeling and query design with DynamoDB</h2>
+<div class="tldr"><p>DynamoDB can run fewer kinds of queries than an RDBMS. So the queries decide the table design. A primary key and a secondary index together support the findOrderHistory() query.</p></div>
+
+<h3 class="q" data-step="what">What is data modeling in DynamoDB?</h3>
+<p>Data modeling means deciding how to store data, so that the queries are simple and fast.</p>
+<p>DynamoDB has data access operations that are much less powerful than those of an RDBMS. So you must design the storage with care. The queries often decide the design of the schema, which is the layout of the tables and their keys.</p>
+<p>A DynamoDB table holds <b>items</b>. Each item has named <b>attributes</b>. An attribute value can be one of three kinds:</p>
+<ul class="points">
+<li><b>A scalar value</b>One simple value, such as a string or a number.</li>
+<li><b>A collection of strings</b>Several strings stored in one attribute.</li>
+<li><b>A collection of named attributes</b>A group of smaller attributes, like a nested object.</li>
+</ul>
+<p>An item is like a row in an RDBMS. But it is more flexible, and it can store an entire <a data-ref="aggregate">aggregate</a>.</p>
+
+<h3 class="q" data-step="why">Why does a primary key on orderId not work for findOrderHistory()?</h3>
+<p>A primary key on <code>orderId</code> works for single orders. The service can insert, update and read one order by its ID.</p>
+<p>The <code>findOrderHistory()</code> operation is different. It returns many orders for one consumer, sorted by increasing age.</p>
+<p>That operation uses the DynamoDB <code>query()</code> operation. A query needs a primary key with two parts. Both parts must be scalar attributes.</p>
+<ul class="points">
+<li><b>Partition key</b>The first part. DynamoDB uses it to choose the storage partition for each item. This is the Z-axis scaling described in chapter 1, see <a data-ref="scale-cube">the scale cube</a>.</li>
+<li><b>Sort key</b>The second part. A query returns the items in the order of this key.</li>
+</ul>
+<p>A query returns the items that match three checks. The partition key must match, and the sort key must be in the range asked for.</p>
+<p>The item must also match the optional filter expression.</p>
+<p>The orders sorted by age need <code>consumerId</code> as the partition key. They need <code>orderCreationDate</code> as the sort key. But that pair is not unique, so it cannot be the table's primary key.</p>
+
+<h3 class="q" data-step="how">How is the ftgo-order-history table designed?</h3>
+<p>The DAO stores each <code>Order</code> as one item in a table named <code>ftgo-order-history</code>. Each field of the Order class maps to one item attribute.</p>
+<ul class="points">
+<li><b>Simple fields</b>Fields such as <code>orderCreationTime</code> and <code>status</code> map to single values.</li>
+<li><b>lineItems</b>Maps to a list of maps, with one map for each line item. The list works like a JSON array of objects.</li>
+</ul>
+<div class="block note" data-label="Note on the book"><p>The book says the lineItems attribute holds "one map per time line". This is a typo for one map per line item, which matches the field name.</p></div>
+<p>The table's primary key identifies each item. The app inserts, updates and reads items by this key.</p> Using <code>orderId</code> seems logical, but the next part shows why it is not enough.</p>
+<figure class="book-fig" id="fig-7-13"><div class="fig-frame"><img src="assets/figures/fig-7-13.png" alt="Table layout of ftgo-order-history. The columns are orderId, consumerId, orderCreationTime, status, lineItems and more. A dashed box marks orderId as the primary key. One row shows xyz-abc, 22939283232 and CREATED. Its lineItems cell holds a list of objects." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.13</span><b>A first design of the table.</b> Each order is one item, and <code>orderId</code> is the primary key. This design cannot yet run findOrderHistory().</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the table name at the top: ftgo-order-history.</li>
+<li>The dashed box marks orderId as the primary key.</li>
+<li>Each column is one attribute of the order: consumerId, orderCreationTime, status and lineItems.</li>
+<li>The row with xyz-abc, 22939283232 and CREATED shows the values of one order.</li>
+<li>The lineItems cell holds a list in square brackets. Each entry is an object in braces.</li>
+</ol></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a secondary index solve the problem?</h3>
+<p>The solution is a <dfn>secondary index</dfn>. A secondary index is a second way to find the items of a table. DynamoDB keeps it updated automatically when the table changes.</p>
+<p>The index is part of the table's definition. Its name is <code>ftgo-order-history-by-consumer-id-and-creation-time</code>.</p>
+<p>This index uses <code>consumerId</code> and <code>orderCreationDate</code> as its key. The key is not unique, and an index allows that.</p>
+<p>The findOrderHistory() query runs on this index. The figure calls it a global secondary index.</p>
+<p>Unlike a typical RDBMS index, a DynamoDB index can also have non-key attributes. The query returns these attributes, so the app does not fetch them from the table. Non-key attributes can also be used for filtering.</p>
+<figure class="book-fig" id="fig-7-14"><div class="fig-frame"><img src="assets/figures/fig-7-14.png" alt="Two tables. The top table is the global secondary index ftgo-order-history-by-consumer-id-and-creation-time. Its dashed primary key covers consumerId and orderCreationTime. Its other columns are orderId and status. The bottom table is ftgo-order-history, with orderId as its primary key. An arrow leads from the bottom table up to the index." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.14</span><b>The table and its index.</b> The index is a second key layout. DynamoDB keeps it updated when the table changes.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the bottom. This is the ftgo-order-history table, with orderId as its primary key.</li>
+<li>The arrow leads up to the index. The index is kept up to date from the table.</li>
+<li>At the top is the index, named ftgo-order-history-by-consumer-id-and-creation-time.</li>
+<li>The dashed Primary key box covers consumerId and orderCreationTime. This is the key of the index.</li>
+<li>The other columns, orderId and status, are non-key attributes. The query returns them.</li>
+</ol></div>
+</figure>
+
+<div class="block note" data-label="Note on the book"><p>The book uses three names for the creation time: orderCreationTime, orderCreationDate and creationDate. It calls the status attribute status in the figures and orderStatus in the code. This page keeps each name as the book prints it.</p></div>
+
+<h3 class="q" data-step="how">How does the query find only the matching orders?</h3>
+<p>The findOrderHistory() operation takes a filter with the search criteria. The criteria use two different mechanisms.</p>
+<ul class="points">
+<li><b>Maximum age</b>The key condition sets a range on the sort key. DynamoDB supports this range directly, so it is simple to implement.</li>
+<li><b>Other criteria</b>These match non-key attributes. They use a filter expression, which is a Boolean expression. A Boolean expression is either true or false for each item.</li>
+</ul>
+<p>A query returns only the items for which the filter expression is true. For example, to find cancelled orders, the DAO uses this filter expression. <code>:orderStatus</code> is a placeholder, a name that stands for a value passed in separately.</p>
+<pre><code class="lang-text">orderStatus = :orderStatus</code></pre>
+<p>The keyword filter is harder. It selects the orders whose restaurant name or menu items match one of the keywords. The DAO splits the restaurant name and the menu items into words, called tokens.</p>
+<p>It stores the words in a set-valued attribute named <code>keywords</code>. A set-valued attribute holds a set of strings.</p>
+<p>The filter then checks this set with the <code>contains()</code> function. For two keywords, the filter looks like this:</p>
+<pre><code class="lang-text">contains(keywords, :keyword1) OR contains(keywords, :keyword2)</code></pre>
+<p><code>:keyword1</code> and <code>:keyword2</code> are placeholders for the keywords that the consumer searched for.</p>
+
+<h3 class="q" data-step="how">How does pagination work?</h3>
+<p>A consumer can have many orders. So the query returns one page at a time. The page size sets the maximum number of items for each page.</p>
+<p>If more items exist, the query result has a non-null <code>LastEvaluatedKey</code>. This key marks where the page ended.</p>
+<p>The DAO sets <code>exclusiveStartKey</code> to this key to fetch the next page. The next page starts after that item.</p>
+<p>DynamoDB does not support position-based pagination. You cannot ask for page 3 by its position.</p>
+<p>So the service returns an opaque pagination token to its client. Opaque means the client can send the token back, but cannot read it.</p>
+<figure class="diagram html-dg" id="dg-pagination-token"><div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-search"/></svg>Query runs<small>returns up to the page size</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-key"/></svg>LastEvaluatedKey<small>marks where the page ended</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-token"/></svg>Opaque token<small>sent to the client</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-api"/></svg>Next request<small>sends the token back</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Pagination with a token.</b> The service turns the last key into a token. The client sends the token back to get the next page.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How are orders written: PutItem or UpdateItem?</h3>
+<p>DynamoDB has two write operations for items. <code>PutItem()</code> creates an item, or replaces the whole item. <code>UpdateItem()</code> changes only the attributes you name. It also creates the item if it does not exist yet.</p>
+<p>With <code>PutItem()</code>, two handlers can overwrite each other. Each handler loads the item, changes it in memory, and writes the whole item back.</p>
+<p>The second write removes the first change. This is a <b>lost update</b>.</p>
+<p>The book says <a data-ref="optimistic-locking">optimistic locking</a> can prevent lost updates. But it calls <code>UpdateItem()</code> the simpler and more efficient approach.</p>
+<p>Different handlers change different attributes, so <code>UpdateItem()</code> fits well. It also does not need to load the item first.</p>
+<figure class="diagram" id="dg-putitem-vs-updateitem">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Two columns compare writes. Left, PutItem: two handlers load the same item and each writes the whole item, so one change is lost. Right, UpdateItem: each handler sets its own attribute, so both changes are kept.">
+  <text class="t-lg t-b" x="20" y="30">PutItem() writes the whole item</text>
+  <text class="t-lg t-b" x="370" y="30">UpdateItem() changes one attribute</text>
+  <rect class="b1" x="20" y="44" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i1" x="34" y="53" width="32" height="32"/><text class="t-b" x="78" y="66">Handler A</text><text class="t-sm t-mute" x="78" y="84">loads the order</text>
+  <path class="ln arr" d="M185 94 V 114"/>
+  <rect class="b1" x="20" y="114" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i1" x="34" y="123" width="32" height="32"/><text class="t-b" x="78" y="136">Handler B</text><text class="t-sm t-mute" x="78" y="154">loads the same order</text>
+  <path class="ln arr" d="M185 164 V 184"/>
+  <rect class="b3" x="20" y="184" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i3" x="34" y="193" width="32" height="32"/><text class="t-b" x="78" y="206">Handler A</text><text class="t-sm t-mute" x="78" y="224">writes the whole item</text>
+  <path class="ln arr" d="M185 234 V 254"/>
+  <rect class="b3" x="20" y="254" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i3" x="34" y="263" width="32" height="32"/><text class="t-b" x="78" y="276">Handler B</text><text class="t-sm t-mute" x="78" y="294">writes the whole item</text>
+  <path class="ln arr" d="M185 304 V 324"/>
+  <rect class="b5" x="20" y="324" width="330" height="50" rx="10"/><use href="#ic-cross" class="ic i5" x="34" y="333" width="32" height="32"/><text class="t-b" x="78" y="346">A's change is lost</text><text class="t-sm t-mute" x="78" y="364">B's write replaces it</text>
+  <rect class="b1" x="370" y="44" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i1" x="384" y="53" width="32" height="32"/><text class="t-b" x="428" y="66">Handler A</text><text class="t-sm t-mute" x="428" y="84">sends UpdateItem for deliveryStatus</text>
+  <path class="ln arr" d="M535 94 V 114"/>
+  <rect class="b1" x="370" y="114" width="330" height="50" rx="10"/><use href="#ic-gear" class="ic i1" x="384" y="123" width="32" height="32"/><text class="t-b" x="428" y="136">Handler B</text><text class="t-sm t-mute" x="428" y="154">sends UpdateItem for status</text>
+  <path class="ln arr" d="M535 164 V 184"/>
+  <rect class="b2" x="370" y="184" width="330" height="50" rx="10"/><use href="#ic-database" class="ic i2" x="384" y="193" width="32" height="32"/><text class="t-b" x="428" y="206">Table</text><text class="t-sm t-mute" x="428" y="224">applies A's attribute</text>
+  <path class="ln arr" d="M535 234 V 254"/>
+  <rect class="b2" x="370" y="254" width="330" height="50" rx="10"/><use href="#ic-database" class="ic i2" x="384" y="263" width="32" height="32"/><text class="t-b" x="428" y="276">Table</text><text class="t-sm t-mute" x="428" y="294">applies B's attribute</text>
+  <path class="ln arr" d="M535 304 V 324"/>
+  <rect class="b2" x="370" y="324" width="330" height="50" rx="10"/><use href="#ic-check" class="ic i2" x="384" y="333" width="32" height="32"/><text class="t-b" x="428" y="346">Both changes are kept</text><text class="t-sm t-mute" x="428" y="364">each handler changed its own attribute</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to write an order.</b> With PutItem, the second whole-item write removes the first change. With UpdateItem, each handler changes only its own attribute.</figcaption>
+<div class="legend"><span><i class="l1"></i>Handler step</span><span><i class="l3"></i>Whole-item write</span><span><i class="l2"></i>Saved change</span><span><i class="l5"></i>Lost change</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">How does the table handle duplicate events?</h3>
+<p>Every event handler is idempotent, because each one only sets attributes. So the service could ignore duplicate events. The downside is that a duplicate can set an attribute back to an old value.</p>
+<p>The order then stays out of date until later events arrive again. So the DAO detects duplicate events and discards them instead.</p>
+<p>The DAO records in each item the events that changed it. For each aggregate, it keeps the highest event ID received. The attribute name combines the aggregate type and ID, for example <code>Delivery3949384394-039434903</code>.</p>
+<p>An update can use a <dfn>condition expression</dfn>. This is a test that must be true for the update to run. The update runs only if the attribute does not exist, or if its value is less than the new event ID:</p>
+<pre><code class="lang-text">attribute_not_exists(«aggregateType»«aggregateId»)
+    OR «aggregateType»«aggregateId» &lt; :eventId</code></pre>
+<p>So the update runs only if the new event ID is greater than the last event ID processed.</p>
+
+<h3 class="q" data-step="example">What happens when a duplicate DeliveryPickup event arrives?</h3>
+<div class="example book" data-title="A DeliveryPickup event with ID 123323-343434"><div class="example-head"><span class="src-badge book">From the book</span>A DeliveryPickup event with ID 123323-343434</div><div class="example-body">
+<p>An event handler receives a DeliveryPickup event with the ID 123323-343434. The event comes from a Delivery aggregate with the ID 3949384394-039434903.</p>
+<p>The tracking attribute is named Delivery3949384394-039434903. The handler treats the event as a duplicate if the attribute's value is greater than or equal to 123323-343434.</p>
+<p>The update uses this condition expression:</p>
+<pre><code class="lang-text">attribute_not_exists(Delivery3949384394-039434903)
+    OR Delivery3949384394-039434903 &lt; :eventId</code></pre>
+</div></div>
+<figure class="diagram seq" id="dg-seq-duplicate-event" data-seq-why="A duplicate event is a retry. The order of the first update, the second update and the rejection is the whole point.">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: the event handler sends an update with event ID 123323-343434, and the table saves it and records the ID. The same event arrives again and the handler sends the same update. The table rejects it with ConditionalCheckFailedException, and the handler ignores the error. A newer event sends an update that the table accepts.">
+  <rect class="b1" x="40" y="20" width="220" height="50" rx="10"/><use href="#ic-gear" class="ic i1" x="54" y="29" width="32" height="32"/><text class="t-b" x="98" y="50">Event handler</text>
+  <rect class="b2" x="460" y="20" width="220" height="50" rx="10"/><use href="#ic-database" class="ic i2" x="474" y="29" width="32" height="32"/><text class="t-b" x="518" y="50">DynamoDB table</text>
+  <path class="life" d="M150 70 V 400"/><path class="life" d="M570 70 V 400"/>
+  <circle class="step" cx="22" cy="118" r="11"/><text class="step-t" x="22" y="122">1</text>
+  <path class="ln1 arr1" d="M154 118 H 566"/><text class="mid t-sm" x="360" y="110">UpdateItem with event 123323-343434</text>
+  <circle class="step" cx="22" cy="158" r="11"/><text class="step-t" x="22" y="162">2</text>
+  <path class="ln2 dash arr2" d="M566 158 H 154"/><text class="mid t-sm" x="360" y="150">Condition true: saved, ID recorded</text>
+  <rect class="b3" x="60" y="186" width="180" height="34" rx="8"/><text class="mid t-sm" x="150" y="207">Same event arrives again</text>
+  <circle class="step" cx="22" cy="256" r="11"/><text class="step-t" x="22" y="260">3</text>
+  <path class="ln1 arr1" d="M154 256 H 566"/><text class="mid t-sm" x="360" y="248">UpdateItem with the same ID</text>
+  <circle class="step" cx="22" cy="296" r="11"/><text class="step-t" x="22" y="300">4</text>
+  <path class="ln5 dash arr5" d="M566 296 H 154"/><text class="mid t-sm" x="360" y="288">ConditionalCheckFailedException</text>
+  <rect class="b5" x="60" y="318" width="180" height="34" rx="8"/><text class="mid t-sm" x="150" y="339">Error ignored</text>
+  <circle class="step" cx="22" cy="336" r="11"/><text class="step-t" x="22" y="340">5</text>
+  <circle class="step" cx="22" cy="384" r="11"/><text class="step-t" x="22" y="388">6</text>
+  <path class="ln1 arr1" d="M154 384 H 566"/><text class="mid t-sm" x="360" y="376">UpdateItem with a newer event ID</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A duplicate event is ignored.</b> The first update is saved and records its ID. The same ID fails the condition, so the handler ignores the error.</figcaption>
+<div class="legend"><span><i class="l1"></i>Update request</span><span><i class="l2"></i>Saved</span><span><i class="l5"></i>Rejected duplicate</span></div>
+</figure>
+
+<div class="block note" data-label="Note on the book"><p>On page 248 the book says a duplicate has a value less than or equal to the event ID. The condition expression and the example on page 249 show the opposite.</p><p>A duplicate has a stored value greater than or equal to the event ID. This page follows the condition expression.</p></div>
+<div class="block note" data-label="Note on the book"><p>On page 249 the book says the <code>query()</code> operation updates the Order item. An update uses <code>UpdateItem()</code>, not <code>query()</code>. The book also calls the event <code>DeliveryPickup</code>, while Listing 7.1 calls it <code>DeliveryPickedUp</code>.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>An item can store a whole aggregate, such as an entire order.</li>
+<li>The secondary index lets a query return one consumer's orders in order of age.</li>
+<li>Non-key attributes in the index are returned by the query, so the app does not fetch them from the table.</li>
+<li><code>UpdateItem()</code> changes only the attributes that need it, and it does not load the item first.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>DynamoDB has fewer operations than an RDBMS, so the design needs more care.</li>
+<li>The queries decide the schema. A new query may need a new index.</li>
+<li>Clients cannot jump to a page by its number. They must use the pagination token.</li>
+<li>Duplicate events and concurrent updates need extra code, such as condition expressions.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<p>The table design depends on the queries you need. Compare the options below.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Table with a secondary index</td><td>Keeps orderId as the primary key. Adds an index on consumerId and creation time.</td><td>You need one order by its ID, and a consumer's orders sorted by age.</td></tr>
+<tr><td>Table with only a primary key</td><td>Reads and writes one item by its key. It cannot return a sorted list of a consumer's orders.</td><td>You only read and write single orders by their ID.</td></tr>
+<tr><td>Relational database (RDBMS)</td><td>Stores data in tables and queries it with SQL. Its query options are wider than DynamoDB's.</td><td>Your queries change often, and you need flexible SQL queries.</td></tr>
+</tbody></table>
+<p>Choose the index design when a query needs one consumer's orders in a fixed order.</p>
+
+<h2 id="the-orderhistorydaodynamodb-class">The OrderHistoryDaoDynamoDb class</h2>
+<div class="tldr"><p>This class reads and writes the order table. Its update methods skip duplicate events, and its query method returns one page of orders.</p></div>
+
+<h3 class="q" data-step="what">What does the OrderHistoryDaoDynamoDb class do?</h3>
+<p>The class implements the methods that read and write items in the ftgo-order-history table. It is the DAO that the rest of the service uses.</p>
+<p>The update methods are called by OrderHistoryEventHandlers. The query methods are called by the OrderHistoryQuery API module.</p>
+
+<h3 class="q" data-step="how">How do the update and query methods work?</h3>
+<p>The two update methods share one helper, <code>idempotentUpdate()</code>. The helper runs the update and skips duplicate events.</p>
+<p>The query method runs one query on the secondary index. Then it builds an OrderHistory object from the result.</p>
+<figure class="diagram" id="dg-dao-call-map">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Call map of the DAO. Event handlers call addOrder or notePickedUp. Both call idempotentUpdate, which writes to the table. A saved update returns true, and a duplicate returns false. The query path runs findOrderHistory on the secondary index and returns one page.">
+  <rect class="zone" x="10" y="16" width="700" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="24" y="38">UPDATES</text>
+  <rect class="b1" x="20" y="96" width="150" height="54" rx="10"/><text class="t-b" x="36" y="120">Event handlers</text><text class="t-sm t-mute" x="36" y="138">one DAO call each</text>
+  <path class="ln arr" d="M170 123 H 180 V 83 H 190"/>
+  <path class="ln arr" d="M170 123 H 180 V 163 H 190"/>
+  <rect class="b4" x="190" y="56" width="180" height="54" rx="10"/><text class="t-b" x="206" y="80">addOrder()</text><text class="t-sm t-mute" x="206" y="98">adds a new order</text>
+  <rect class="b4" x="190" y="136" width="180" height="54" rx="10"/><text class="t-b" x="206" y="160">notePickedUp()</text><text class="t-sm t-mute" x="206" y="178">sets deliveryStatus</text>
+  <path class="ln arr" d="M370 83 H 380 V 123 H 390"/>
+  <path class="ln arr" d="M370 163 H 380 V 123 H 390"/>
+  <rect class="b4" x="390" y="96" width="180" height="54" rx="10"/><text class="t-b" x="406" y="120">idempotentUpdate()</text><text class="t-sm t-mute" x="406" y="138">duplicate check</text>
+  <path class="ln2 arr2" d="M570 123 H 580 V 83 H 590"/>
+  <path class="ln5 arr5" d="M570 123 H 580 V 163 H 590"/>
+  <rect class="b2" x="590" y="56" width="110" height="54" rx="10"/><text class="t-b" x="602" y="80">Saved</text><text class="t-sm t-mute" x="602" y="98">returns true</text>
+  <rect class="b5" x="590" y="136" width="110" height="54" rx="10"/><text class="t-b" x="602" y="160">Duplicate</text><text class="t-sm t-mute" x="602" y="178">returns false</text>
+  <path class="ln arr" d="M480 150 V 216"/><text class="t-sm t-mute" x="492" y="188">writes</text>
+  <rect class="b2" x="390" y="216" width="180" height="50" rx="10"/><use href="#ic-database" class="ic i2" x="404" y="227" width="28" height="28"/><text class="t-b" x="440" y="238">DynamoDB table</text><text class="t-sm t-mute" x="440" y="256">ftgo-order-history</text>
+  <rect class="zone" x="10" y="300" width="700" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="24" y="322">QUERY</text>
+  <rect class="b1" x="20" y="330" width="150" height="56" rx="10"/><text class="t-b" x="36" y="354">Query API</text><text class="t-sm t-mute" x="36" y="372">OrderHistoryQuery</text>
+  <path class="ln arr" d="M170 358 H 190"/>
+  <rect class="b4" x="190" y="330" width="180" height="56" rx="10"/><text class="t-b" x="206" y="354">findOrderHistory()</text><text class="t-sm t-mute" x="206" y="372">builds the query</text>
+  <path class="ln arr" d="M370 358 H 390"/>
+  <rect class="b2" x="390" y="330" width="180" height="56" rx="10"/><text class="t-b" x="406" y="354">Secondary index</text><text class="t-sm t-mute" x="406" y="372">sorted by time</text>
+  <path class="ln arr" d="M570 358 H 590"/>
+  <rect class="b2" x="590" y="330" width="110" height="56" rx="10"/><text class="t-b" x="602" y="354">Result</text><text class="t-sm t-mute" x="602" y="372">one page</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How the DAO methods fit together.</b> Updates pass through one helper, which adds the duplicate check. The query method reads the secondary index and returns one page.</figcaption>
+<div class="legend"><span><i class="l1"></i>Caller</span><span><i class="l4"></i>DAO method</span><span><i class="l2"></i>Storage or success</span><span><i class="l5"></i>Duplicate</span></div>
+</figure>
+
+<h4 class="q">What does addOrder() do?</h4>
+<p>The <code>addOrder()</code> method adds an order to the table. It takes two parameters. <code>order</code> is the Order to add, taken from the OrderCreated event.</p>
+<p>The second parameter holds the event ID, and the type and ID of the aggregate that sent the event. The method uses it for the conditional update.</p>
+<p class="listing-cap"><b>Listing 7.2</b> The <code>addOrder()</code> method adds or updates an Order</p>
+<pre><code class="lang-java">public class OrderHistoryDaoDynamoDb ...
+
+@Override
+public boolean addOrder(Order order, Optional&lt;SourceEvent&gt; eventSource) {
+ UpdateItemSpec spec = new UpdateItemSpec()
+         .withPrimaryKey("orderId", order.getOrderId())
+         .withUpdateExpression("SET orderStatus = :orderStatus, " +
+                 "creationDate = :cd, consumerId = :consumerId, lineItems =" +
+                 " :lineItems, keywords = :keywords, restaurantName = " +
+                 ":restaurantName")
+         .withValueMap(new Maps()
+                 .add(":orderStatus", order.getStatus().toString())
+                 .add(":cd", order.getCreationDate().getMillis())
+                 .add(":consumerId", order.getConsumerId())
+                 .add(":lineItems", mapLineItems(order.getLineItems()))
+                 .add(":keywords", mapKeywords(order))
+                 .add(":restaurantName", order.getRestaurantName())
+                 .map())
+         .withReturnValues(ReturnValue.NONE);
+ return idempotentUpdate(spec, eventSource);
+}</code></pre>
+<p>The steps below explain Listing 7.2. The book's callouts mark the first three steps.</p>
+<ol class="steps">
+<li><b>withPrimaryKey("orderId", ...)</b>Finds the Order item to update by its primary key, the order ID.</li>
+<li><b>withUpdateExpression(...)</b>Lists the attributes to set: orderStatus, creationDate, consumerId, lineItems, keywords and restaurantName.</li>
+<li><b>withValueMap(...)</b>Gives a value to each placeholder, such as <code>:orderStatus</code>.</li>
+<li><b>mapLineItems() and mapKeywords()</b>Convert the line items and the keywords into the form the table needs.</li>
+<li><b>withReturnValues(ReturnValue.NONE)</b>Asks DynamoDB not to return any values after the update.</li>
+<li><b>return idempotentUpdate(...)</b>Runs the update with the duplicate check. It returns true if the update ran, and false for a duplicate.</li>
+</ol>
+<p>The method creates an UpdateItemSpec. This object describes the update. It comes from the AWS SDK (software development kit), the code library for calling AWS.</p>
+<p>Then <code>idempotentUpdate()</code> adds the duplicate check and runs the update.</p>
+
+<h4 class="q">What does notePickedUp() do?</h4>
+<p>The <code>notePickedUp()</code> method runs for a <code>DeliveryPickedUp</code> event. It changes the <code>deliveryStatus</code> of the Order item to <code>PICKED_UP</code>.</p>
+<p class="listing-cap"><b>Listing 7.3</b> The <code>notePickedUp()</code> method changes the order status to PICKED_UP</p>
+<pre><code class="lang-java">public class OrderHistoryDaoDynamoDb ...
+
+@Override
+public void notePickedUp(String orderId, Optional&lt;SourceEvent&gt; eventSource) {
+ UpdateItemSpec spec = new UpdateItemSpec()
+         .withPrimaryKey("orderId", orderId)
+         .withUpdateExpression("SET #deliveryStatus = :deliveryStatus")
+         .withNameMap(Collections.singletonMap("#deliveryStatus",
+                 DELIVERY_STATUS_FIELD))
+         .withValueMap(Collections.singletonMap(":deliveryStatus",
+                 DeliveryStatus.PICKED_UP.toString()))
+         .withReturnValues(ReturnValue.NONE);
+ idempotentUpdate(spec, eventSource);
+}</code></pre>
+<ol class="steps">
+<li><b>notePickedUp(orderId, eventSource)</b>Receives the order ID and the event source from the handler.</li>
+<li><b>withPrimaryKey("orderId", orderId)</b>Finds the Order item by its ID.</li>
+<li><b>withUpdateExpression("SET #deliveryStatus = ...")</b>Sets one attribute. <code>#deliveryStatus</code> is a name placeholder.</li>
+<li><b>withNameMap(...)</b>Maps the placeholder to the real attribute name, <code>DELIVERY_STATUS_FIELD</code>.</li>
+<li><b>withValueMap(...)</b>Gives the new value, <code>DeliveryStatus.PICKED_UP</code>.</li>
+<li><b>idempotentUpdate(...)</b>Runs the update with the duplicate check. This method ignores the true or false result.</li>
+</ol>
+<p>This method is similar to <code>addOrder()</code>. It creates an UpdateItemSpec and calls <code>idempotentUpdate()</code>.</p>
+
+<h4 class="q">How does idempotentUpdate() skip duplicates?</h4>
+<p>The <code>idempotentUpdate()</code> method updates the item. It adds a condition expression to the spec first, if an event source is given.</p>
+<p class="listing-cap"><b>Listing 7.4</b> The <code>idempotentUpdate()</code> method ignores duplicate events</p>
+<pre><code class="lang-java">public class OrderHistoryDaoDynamoDb ...
+
+private boolean idempotentUpdate(UpdateItemSpec spec, Optional&lt;SourceEvent&gt;
+        eventSource) {
+ try {
+  table.updateItem(eventSource.map(es -&gt; es.addDuplicateDetection(spec))
+          .orElse(spec));
+  return true;
+ } catch (ConditionalCheckFailedException e) {
+  // Do nothing
+  return false;
+ }
+}</code></pre>
+<ol class="steps">
+<li><b>Optional eventSource</b>The method works with or without an event source. Only an event source adds the duplicate check.</li>
+<li><b>eventSource.map(...).orElse(spec)</b>If an event source exists, <code>addDuplicateDetection()</code> adds the condition to the spec. Otherwise the spec is used as it is.</li>
+<li><b>table.updateItem(...)</b>Runs the update on the DynamoDB table.</li>
+<li><b>return true</b>The update ran.</li>
+<li><b>catch (ConditionalCheckFailedException e)</b>DynamoDB throws this error when the condition is false. That means the event is a duplicate.</li>
+<li><b>return false</b>The code ignores the error and reports that the update did not run.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does the query method look like?</h3>
+<p>The <code>findOrderHistory()</code> method retrieves a consumer's orders. It queries the secondary index. It has two parameters: <code>consumerId</code> names the consumer, and <code>filter</code> holds the search criteria.</p>
+<p>Listing 7.5 shows the method. The book's callouts mark the key lines.</p>
+<p class="listing-cap"><b>Listing 7.5</b> The <code>findOrderHistory()</code> method retrieves a consumer's matching orders</p>
+<pre><code class="lang-java">public class OrderHistoryDaoDynamoDb ...
+
+@Override
+public OrderHistory findOrderHistory(String consumerId, OrderHistoryFilter
+        filter) {
+ QuerySpec spec = new QuerySpec()
+         .withScanIndexForward(false)
+         .withHashKey("consumerId", consumerId)
+         .withRangeKeyCondition(new RangeKeyCondition("creationDate")
+                 .gt(filter.getSince().getMillis()));
+
+ filter.getStartKeyToken().ifPresent(token -&gt;
+       spec.withExclusiveStartKey(toStartingPrimaryKey(token)));
+
+ Map&lt;String, Object&gt; valuesMap = new HashMap&lt;&gt;();
+ String filterExpression = Expressions.and(
+          keywordFilterExpression(valuesMap, filter.getKeywords()),
+         statusFilterExpression(valuesMap, filter.getStatus()));
+
+ if (!valuesMap.isEmpty())
+  spec.withValueMap(valuesMap);
+
+ if (StringUtils.isNotBlank(filterExpression)) {
+  spec.withFilterExpression(filterExpression);
+ }
+
+ filter.getPageSize().ifPresent(spec::withMaxResultSize);
+
+ ItemCollection&lt;QueryOutcome&gt; result = index.query(spec);
+
+ return new OrderHistory(
+         StreamSupport.stream(result.spliterator(), false)
+         .map(this::toOrder)
+         .collect(toList()),
+         Optional.ofNullable(result
+               .getLastLowLevelResult()
+               .getQueryResult().getLastEvaluatedKey())
+         .map(this::toStartKeyToken));
+}</code></pre>
+<ol class="steps">
+<li><b>withScanIndexForward(false)</b>Returns the orders in order of increasing age, as the book's callout says.</li>
+<li><b>withHashKey("consumerId", consumerId)</b>Selects the orders of one consumer, using the partition key.</li>
+<li><b>withRangeKeyCondition(...gt(...))</b>Keeps only the orders created after the given time. This is the maximum age filter.</li>
+<li><b>withExclusiveStartKey(...)</b>If the caller sends a start token, the query starts after that item. This fetches the next page.</li>
+<li><b>keywordFilterExpression() and statusFilterExpression()</b>Build the filter expression and its placeholder values from the filter.</li>
+<li><b>withValueMap and withFilterExpression</b>Add the values and the filter, but only when a filter exists.</li>
+<li><b>withMaxResultSize</b>Limits the number of results when the caller gives a page size.</li>
+<li><b>index.query(spec)</b>Runs the query on the secondary index.</li>
+<li><b>.map(this::toOrder)</b>Creates an Order from each item the query returns.</li>
+<li><b>getLastEvaluatedKey() and toStartKeyToken()</b>Turn the last key into a pagination token, when more items exist.</li>
+</ol>
+<p>The method returns one page of orders. It turns the last evaluated key into a JSON token.</p>
+<p>If the client sends a start token, the method turns it back into a key. It then calls <code>withExclusiveStartKey()</code>.</p>
+
+<p>As you can see, a CQRS view has several design issues. They include picking a database, designing the data model, handling concurrent updates, and dealing with duplicate events.</p>
+<p>The DAO is the only complex part of the code. It must handle concurrency correctly, and it must keep updates idempotent.</p>
+
+<div class="block note" data-label="Notes on the book"><p>The book calls the spec <code>UpdateSpec</code> in the text, but the code uses <code>UpdateItemSpec</code>. It calls the parameter <code>sourceEvent</code>, but the code uses <code>eventSource</code>. This page uses the code names.</p><p>The book says <code>findOrderHistory()</code> serializes the start token. Serializing turns a value into text, so the book probably means that the method deserializes the token into a key.</p></div>
+
+<div class="takeaways"><ul>
+<li>AWS DynamoDB is a scalable NoSQL database. Its tables hold items with named attributes.</li>
+<li>The Order History Service has four modules. The event handlers update the table, and the query module reads it.</li>
+<li>A DynamoDB query needs a partition key and a sort key. A secondary index gives the table a second key layout.</li>
+<li>The index key is not unique, so one consumer's orders can be sorted by age.</li>
+<li>Filters on non-key attributes use filter expressions. Pagination uses a token, not a page number.</li>
+<li><code>PutItem()</code> can cause lost updates. <code>UpdateItem()</code> changes only the named attributes.</li>
+<li>Duplicate events are detected with the latest event ID for each aggregate, and a condition expression.</li>
+<li>The DAO is the hardest part. It must handle concurrent updates and keep every update idempotent.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="cqrs">CQRS pattern</a> · <a data-ref="cqrs-view">CQRS view</a> · <a data-ref="api-composition">API composition pattern</a> · <a data-ref="aggregate">Aggregate</a> · <a data-ref="idempotent-message-processing">Idempotent message processing</a> · <a data-ref="optimistic-locking">Optimistic locking</a> · <a data-ref="scale-cube">Scale cube</a> · <a data-ref="rest">REST</a></p></div>

@@ -1,0 +1,1101 @@
+<h1>Inference Optimization</h1>
+<p class="lead">Inference is the work of running a trained model to get an answer. Inference optimization makes this work faster and cheaper, so users get answers sooner and pay less. This page covers model-level techniques, such as pruning and speculative decoding, and service-level techniques, such as batching and parallelism.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is pruning, and how does it differ from quantization and distillation?</li>
+<li>Why is token-by-token decoding slow, and how do speculative and parallel decoding help?</li>
+<li>What is the KV cache, and why does it grow so large?</li>
+<li>How do kernels, compilers, and FlashAttention speed up computation?</li>
+<li>How do batching, prompt caching, and parallelism cut latency (wait time) and cost?</li>
+</ul></div>
+
+<h2 id="model-optimization">Model optimization</h2>
+<div class="tldr"><p>Model-level optimization changes the model itself, so its behaviour can change too. The main ideas are making the model smaller, generating tokens faster, and making attention cheaper. A token is a small piece of text, such as a word or part of a word.</p></div>
+
+<h3 class="q" data-step="what">What is model optimization?</h3>
+<p>Model optimization changes the model itself. It can make the model smaller, make each token faster to generate, or make attention cheaper. Because the model changes, its answers can change too.</p>
+
+<figure class="diagram arch" id="dg-arch-three-traits">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Architecture: three traits make inference costly, model size, decoding and attention. Each trait links to its group of techniques: smaller model, faster decoding, cheaper attention.">
+  <text class="t-sm t-mute t-b" x="240" y="30">THREE TRAITS</text>
+  <text class="t-sm t-mute t-b" x="500" y="30">WHAT HELPS</text>
+  <rect class="b0" x="20" y="156" width="190" height="120" rx="10"/>
+  <use href="#ic-llm" class="ic i1" x="93" y="166" width="44" height="44"/>
+  <text class="mid t-b" x="115" y="234">Inference</text><text class="mid t-sm t-mute" x="115" y="252">slowed by</text><text class="mid t-sm t-mute" x="115" y="268">three traits</text>
+  <path class="ln arr" d="M210 216 H222 V88 H238"/>
+  <path class="ln arr" d="M210 216 H238"/>
+  <path class="ln arr" d="M210 216 H222 V344 H238"/>
+  <rect class="b3" x="240" y="52" width="230" height="72" rx="10"/>
+  <use href="#ic-model" class="ic i3" x="256" y="70" width="36" height="36"/>
+  <text class="t-b" x="306" y="84">Model size</text><text class="t-sm t-mute" x="306" y="104">many parameters</text>
+  <rect class="b3" x="240" y="180" width="230" height="72" rx="10"/>
+  <use href="#ic-token" class="ic i3" x="256" y="198" width="36" height="36"/>
+  <text class="t-b" x="306" y="212">Decoding</text><text class="t-sm t-mute" x="306" y="232">one token at a time</text>
+  <rect class="b3" x="240" y="308" width="230" height="72" rx="10"/>
+  <use href="#ic-memory" class="ic i3" x="256" y="326" width="36" height="36"/>
+  <text class="t-b" x="306" y="340">Attention</text><text class="t-sm t-mute" x="306" y="360">stores keys and values</text>
+  <path class="ln arr" d="M470 88 H500"/>
+  <path class="ln arr" d="M470 216 H500"/>
+  <path class="ln arr" d="M470 344 H500"/>
+  <rect class="b2" x="500" y="40" width="200" height="96" rx="10"/>
+  <use href="#ic-filter" class="ic i2" x="516" y="56" width="32" height="32"/>
+  <text class="t-b" x="558" y="76">Smaller model</text><text class="t-sm" x="558" y="96">quantization</text><text class="t-sm" x="558" y="112">distillation</text><text class="t-sm" x="558" y="128">pruning</text>
+  <rect class="b2" x="500" y="168" width="200" height="96" rx="10"/>
+  <use href="#ic-stream" class="ic i2" x="516" y="184" width="32" height="32"/>
+  <text class="t-b" x="558" y="204">Faster decoding</text><text class="t-sm" x="558" y="224">speculative decoding</text><text class="t-sm" x="558" y="240">parallel decoding</text>
+  <rect class="b2" x="500" y="296" width="200" height="96" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="516" y="312" width="32" height="32"/>
+  <text class="t-b" x="558" y="332">Cheaper attention</text><text class="t-sm" x="558" y="352">smaller KV cache</text><text class="t-sm" x="558" y="368">attention design</text><text class="t-sm" x="558" y="384">faster kernels</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three traits, three families of fixes.</b> The book names three traits that make inference resource-intensive: model size, decoding one token at a time, and attention. Each trait has its own group of techniques.</figcaption>
+<div class="legend"><span><i class="l3"></i>Trait that makes inference costly</span><span><i class="l2"></i>Technique family</span></div>
+</figure>
+
+<h3 class="q">Where can inference be optimized?</h3>
+<p><a data-ref="inference">Inference</a> can be optimized at three levels: the model, the hardware, and the service. The book uses archery to explain the difference.</p>
+<ul class="points">
+<li><b>Model level</b>Like crafting better arrows. This changes the model itself.</li>
+<li><b>Hardware level</b>Like training a stronger and better archer. This works on the chips that run the model.</li>
+<li><b>Service level</b>Like refining the whole shooting process, including the bow and the aiming conditions. This changes how the model is served. The model stays the same.</li>
+</ul>
+<p>For example, quantization works at the model level, and batching works at the service level. This page covers the model and service levels. Hardware design is outside the book’s scope, but <a href="ch09-1-understanding-inference-optimization.html">section 9.1</a> introduces <a data-ref="ai-accelerator">AI accelerators</a>, which are chips built for AI work.</p>
+<p>In real systems, teams usually combine techniques from more than one level.</p>
+
+<h3 class="q" data-step="why">Why is inference so expensive?</h3>
+<p>Most foundation models follow the <a data-ref="transformer">transformer</a> architecture. They include an <a data-ref="autoregressive-model">autoregressive language model</a> component, which writes one token at a time.</p>
+<p>Three traits make this inference resource-intensive, so it needs a lot of memory and compute (the chip’s math work). The traits are model size, autoregressive decoding, and the attention mechanism.</p>
+<ul class="points">
+<li><b>Model size</b>The model has many <a data-ref="model-parameters">parameters</a>, the numbers that store what it learned. Each request needs memory and compute to use them.</li>
+<li><b>Autoregressive decoding</b>The model writes one token at a time. Each new token waits for the one before it.</li>
+<li><b>The attention mechanism</b>Attention lets the model look back at earlier tokens. It needs key and value vectors (lists of numbers) for them. Keeping and using them costs memory and computation.</li>
+</ul>
+<p>The rest of this page covers ways to reduce each cost. Some techniques shrink the model. Others change how decoding and attention run.</p>
+
+<h3 class="q" data-step="problem">Can a faster model still give the same answers?</h3>
+<p>Ideally, speed and cost work should not change a model’s quality. In practice, many techniques cause some degradation, which means a small drop in quality. That is the main risk of changing the model itself.</p>
+<p>Figure 9-8 shows two Llama 3.1 models served by four inference providers: Fireworks, Together, Groq, and Cerebras. Their scores differ slightly.</p>
+<p class="fig-xref">See <a href="ch09-1-understanding-inference-optimization.html#fig-9-8">Book figure 9-8</a> (shown on that page with its reading guide).</p>
+
+<h3 class="q" data-step="solution">How can a smaller model run faster?</h3>
+<p>Model compression means techniques that reduce a model’s size. A smaller model can also run faster. The book has already covered two compression techniques: <a data-ref="quantization">quantization</a> (<a href="chapter-07.html">Chapter 7</a>) and <a data-ref="distillation">distillation</a> (<a href="chapter-08.html">Chapter 8</a>).</p>
+<p>Quantization reduces the precision of a model’s values, which means using fewer bits to store each number. This lowers the memory footprint, the amount of memory the model needs. It also raises throughput, the amount of work done each second.</p>
+<p>Distillation trains a small model to mimic the behaviour of a large one.</p>
+<figure class="diagram html-dg" id="dg-distillation"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-llm"/></svg>Large model<small>many parameters</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-gear"/></svg>Training<small>small model learns to mimic it</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-robot"/></svg>Small model<small>fewer parameters, faster to run</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Distillation in three steps.</b> The large model shows its behaviour. The small model learns to mimic it. The result is smaller and faster.</figcaption></figure>
+<div class="example illustrative" data-title="Illustrative: a smaller support model"><p>A model with 70 billion parameters answers customer questions well, but it is slow and costly to run. A model with 7 billion parameters is trained to copy its answers. For your app’s questions, the small model can behave much like the large one.</p></div>
+
+<h4 class="q">What is pruning?</h4>
+<p id="c-pruning" data-def="Pruning removes parts of a neural network, or sets its least useful parameters to zero, so the model becomes smaller or sparser."><b>Pruning</b> removes the parts of a neural network that matter least. It builds on an idea from distillation.</p>
+<p>Distillation suggests that a large model’s behaviour can be captured with fewer parameters. Pruning asks the same question inside the large model: could a subset of its parameters capture its whole behaviour?</p>
+<p>In neural networks, pruning has two meanings.</p>
+<div class="compare">
+<div><b>Remove whole nodes</b>The network’s architecture (its layout) changes, and it has fewer parameters.</div>
+<div><b>Set parameters to zero</b>The total count stays the same. The number of non-zero parameters drops, so the model becomes sparse (it has many zeros). This reduces storage and speeds up computation.</div>
+</div>
+
+<figure class="diagram" id="dg-pruning">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Left: a small network loses one node, so the layer shrinks from four nodes to three. Right: a grid of weights where some cells are set to zero, so the grid keeps its size but has fewer non-zero values.">
+  <rect class="b0" x="20" y="20" width="330" height="290" rx="10"/>
+  <text class="t-b" x="40" y="50">1</text>
+  <use href="#ic-model" class="ic i1" x="56" y="31" width="26" height="26"/>
+  <text class="t-b" x="92" y="50">Remove whole nodes</text>
+  <circle class="b1" cx="100" cy="100" r="14"/>
+  <circle class="b1" cx="100" cy="140" r="14"/>
+  <circle class="b1" cx="100" cy="180" r="14"/>
+  <circle class="b5" cx="100" cy="220" r="14"/>
+  <text class="mid t-sm t-mute" x="100" y="262">Before: 4 nodes</text>
+  <path class="ln arr thick" d="M140 160 H236"/>
+  <circle class="b2" cx="270" cy="120" r="14"/>
+  <circle class="b2" cx="270" cy="160" r="14"/>
+  <circle class="b2" cx="270" cy="200" r="14"/>
+  <text class="mid t-sm t-mute" x="270" y="262">After: 3 nodes</text>
+  <text class="mid t-b" x="185" y="298">Fewer parameters</text>
+
+  <rect class="b0" x="370" y="20" width="330" height="290" rx="10"/>
+  <text class="t-b" x="390" y="50">2</text>
+  <use href="#ic-table" class="ic i4" x="406" y="31" width="26" height="26"/>
+  <text class="t-b" x="442" y="50">Set weights to zero</text>
+  <rect class="b1" x="390" y="70" width="44" height="32" rx="6"/>
+  <rect class="b7" x="438" y="70" width="44" height="32" rx="6"/><text class="mid t-sm" x="460" y="91">0</text>
+  <rect class="b1" x="486" y="70" width="44" height="32" rx="6"/>
+  <rect class="b7" x="534" y="70" width="44" height="32" rx="6"/><text class="mid t-sm" x="556" y="91">0</text>
+  <rect class="b1" x="582" y="70" width="44" height="32" rx="6"/>
+  <rect class="b7" x="630" y="70" width="44" height="32" rx="6"/><text class="mid t-sm" x="652" y="91">0</text>
+  <rect class="b7" x="390" y="108" width="44" height="32" rx="6"/><text class="mid t-sm" x="412" y="129">0</text>
+  <rect class="b1" x="438" y="108" width="44" height="32" rx="6"/>
+  <rect class="b7" x="486" y="108" width="44" height="32" rx="6"/><text class="mid t-sm" x="508" y="129">0</text>
+  <rect class="b1" x="534" y="108" width="44" height="32" rx="6"/>
+  <rect class="b1" x="582" y="108" width="44" height="32" rx="6"/>
+  <rect class="b7" x="630" y="108" width="44" height="32" rx="6"/><text class="mid t-sm" x="652" y="129">0</text>
+  <rect class="b1" x="390" y="146" width="44" height="32" rx="6"/>
+  <rect class="b1" x="438" y="146" width="44" height="32" rx="6"/>
+  <rect class="b7" x="486" y="146" width="44" height="32" rx="6"/><text class="mid t-sm" x="508" y="167">0</text>
+  <rect class="b7" x="534" y="146" width="44" height="32" rx="6"/><text class="mid t-sm" x="556" y="167">0</text>
+  <rect class="b1" x="582" y="146" width="44" height="32" rx="6"/>
+  <rect class="b7" x="630" y="146" width="44" height="32" rx="6"/><text class="mid t-sm" x="652" y="167">0</text>
+  <rect class="b7" x="390" y="184" width="44" height="32" rx="6"/><text class="mid t-sm" x="412" y="205">0</text>
+  <rect class="b1" x="438" y="184" width="44" height="32" rx="6"/>
+  <rect class="b1" x="486" y="184" width="44" height="32" rx="6"/>
+  <rect class="b7" x="534" y="184" width="44" height="32" rx="6"/><text class="mid t-sm" x="556" y="205">0</text>
+  <rect class="b1" x="582" y="184" width="44" height="32" rx="6"/>
+  <rect class="b7" x="630" y="184" width="44" height="32" rx="6"/><text class="mid t-sm" x="652" y="205">0</text>
+  <text class="t-sm" x="390" y="246">Same grid size</text>
+  <text class="t-sm" x="390" y="268">Fewer non-zero values, a sparse model</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two kinds of pruning.</b> Removing a node shrinks the architecture. Zeroing weights keeps the grid the same size but leaves fewer non-zero values. The cell pattern is illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Node before pruning, or non-zero weight</span><span><i class="l2"></i>Node kept after pruning</span><span><i class="l5"></i>Removed node</span><span><i class="l7"></i>Zero weight</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: a grid of 100 weights"><p>Suppose a grid has 100 weights, and pruning sets 90 of them to zero. The grid still has 100 cells, but only 10 hold non-zero values. The model is now sparse.</p></div>
+
+<p>A pruned model can be used as it is. It can also be finetuned, which means training it a little more to adjust the remaining parameters. Finetuning can restore performance lost during pruning.</p>
+<p>Pruning can also help find promising model architectures (Liu et al., 2018). Pruned architectures are smaller than the originals. They can also be trained from scratch, meaning trained again from the start (Zhu et al., 2017).</p>
+
+<h4 class="q">How much can pruning save?</h4>
+<p>The book reports many encouraging pruning results.</p>
+<div class="example book" data-title="Frankle and Carbin (2019), from the book"><p>Frankle and Carbin (2019) showed that pruning can cut the non-zero parameters of some trained networks by over 90%. This lowers the memory footprint (the memory a model uses) and improves speed, without hurting accuracy.</p></div>
+<p>As of the book’s writing, pruning is still less common in practice. The reasons are below.</p>
+<div class="block warn" data-label="Why pruning is less common in practice"><ul>
+<li>It is harder to do. It requires understanding the original model’s architecture.</li>
+<li>The speed boost is often much smaller than the boost from other approaches.</li>
+<li>Pruning produces sparse models. Not all hardware is built to use this sparsity (the many zeros).</li>
+</ul></div>
+
+<h4 class="q">Which compression method is most popular?</h4>
+<p><b>Weight-only quantization</b> is by far the most popular approach. It lowers the precision of the model’s weights, which are its parameters. It is easy to use, works without extra setup for many models, and is extremely effective.</p>
+<p>Reducing precision from 32 bits to 16 bits halves the memory footprint. Precision is the number of bits used to store each value. A bit is a single 0 or 1.</p>
+<div class="example illustrative" data-title="Illustrative: 7 billion weights"><p>A model with 7 billion parameters stores about 28 GB of weights at 32 bits, which is 4 bytes per value. At 16 bits, which is 2 bytes per value, the same weights take about 14 GB.</p></div>
+<figure class="diagram" id="dg-precision-ladder">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Four bars show the memory for the weights of one 7-billion-parameter model: 32 bits takes 28 GB, 16 bits takes 14 GB, 8 bits takes 7 GB, and 4 bits takes 3.5 GB. Each bar is half as long as the one above it.">
+  <use href="#ic-memory" class="ic i1" x="18" y="12" width="28" height="28"/>
+  <text class="t-b" x="56" y="32">Memory for 7 billion weights</text>
+  <text class="t-b" x="20" y="72">32 bits</text>
+  <text class="t-sm t-mute" x="20" y="90">4 bytes per weight</text>
+  <rect class="b7" x="170" y="54" width="380" height="40" rx="8"/><text class="t-b" x="562" y="79">28 GB (100%)</text>
+  <text class="t-b" x="20" y="130">16 bits</text>
+  <text class="t-sm t-mute" x="20" y="148">2 bytes per weight</text>
+  <rect class="b2" x="170" y="114" width="190" height="40" rx="8"/><text class="t-b" x="372" y="139">14 GB (50%)</text>
+  <text class="t-b" x="20" y="190">8 bits (INT8)</text>
+  <text class="t-sm t-mute" x="20" y="208">1 byte per weight</text>
+  <rect class="b2" x="170" y="174" width="95" height="40" rx="8"/><text class="t-b" x="277" y="199">7 GB (25%)</text>
+  <text class="t-b" x="20" y="250">4 bits (INT4)</text>
+  <text class="t-sm t-mute" x="20" y="268">half a byte per weight</text>
+  <rect class="b2" x="170" y="234" width="48" height="40" rx="8"/><text class="t-b" x="230" y="259">3.5 GB (12.5%)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fewer bits, less memory.</b> Each step halves the memory needed for the weights. The numbers assume 7 billion parameters and are illustrative.</figcaption>
+<div class="legend"><span><i class="l7"></i>Original 32-bit weights</span><span><i class="l2"></i>Lower precision, less memory</span></div>
+</figure>
+<p>There is a limit. A value cannot use less than 1 bit, so quantization is close to its limit.</p>
+<p>Distillation is also common. A smaller distilled model can behave much like a larger one for your needs.</p>
+<table>
+<thead><tr><th>Technique</th><th>What changes</th><th>What the book notes</th></tr></thead>
+<tbody>
+<tr><td>Quantization</td><td>Lower precision for the values</td><td>Most popular. Going from 32 to 16 bits halves memory.</td></tr>
+<tr><td>Distillation</td><td>A small model learns to mimic a large one</td><td>Common. A smaller model can match a much larger one for your needs.</td></tr>
+<tr><td>Pruning</td><td>Parts are removed, or set to zero</td><td>Less common. Needs architecture knowledge and sparsity-friendly hardware.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="why">Why is token-by-token decoding so slow?</h3>
+<p>An autoregressive model generates one token after another. The book calls this process slow and expensive.</p>
+<div class="example book" data-title="Token speed (from the book)"><p>If it takes 100 ms (100 milliseconds) to generate one token, a response of 100 tokens takes 10 seconds.</p></div>
+<div class="block why" data-label="Why does each step waste hardware?"><p>Each token step moves the model’s whole set of parameters from the accelerator’s high-bandwidth memory to its compute units. An accelerator is a chip, such as a GPU, built for AI work. High-bandwidth memory is fast memory, and compute units do the math.</p><p>This makes the step <a data-ref="memory-bound">bandwidth-heavy</a>, so moving data is the main cost. Only one token is made at a time, so the step uses few FLOP/s. FLOP/s counts the arithmetic operations a chip does each second.</p></div>
+<p>Output tokens cost more than input tokens. Input tokens are the tokens in your prompt. Output tokens are the tokens the model writes back.</p>
+<p>Across model API providers (companies that let apps use their models), an output token costs about two to four times an input token. Latency, the wait time for an answer, is also affected. In one Anyscale experiment, one output token had the same latency impact as 100 input tokens (Kadous et al., 2023).</p>
+<p>A bottleneck is the slowest part of a process. Even a small speed-up in generation can noticeably improve the user experience.</p>
+<p>The book says future architectures may not have this bottleneck at all. The techniques below show what solutions may look like, and they are still evolving.</p>
+
+<h3 class="q" data-step="solution">How do speculative and parallel decoding speed this up?</h3>
+<p>Three ideas try to make decoding faster.</p>
+<ul class="points">
+<li><b>Speculative decoding</b>A small draft model proposes several tokens.</li>
+<li><b>Inference with reference</b>Tokens are copied from the input.</li>
+<li><b>Parallel decoding</b>Several future tokens are guessed at once.</li>
+</ul>
+
+<h4 class="q">What is speculative decoding?</h4>
+<p id="c-speculative-decoding" data-def="Speculative decoding uses a small, fast draft model to propose several tokens, and the large target model checks them in one parallel pass, keeping the ones it agrees with.">Speculative decoding (also called speculative sampling) uses a faster but less powerful model to propose several tokens. The target model then checks these tokens. The target model is the model you want to use.</p>
+<p>The faster model is called the draft model, or the proposal model.</p>
+<p>Imagine the input tokens are x<sub>1</sub>, x<sub>2</sub>, … x<sub>t</sub>, where x<sub>t</sub> is the last one. The loop has four steps. In Figure 9-9, K is 3.</p>
+<ol class="steps">
+<li><b>Draft.</b> The draft model generates K tokens: x<sub>t+1</sub> to x<sub>t+K</sub>.</li>
+<li><b>Verify.</b> The target model checks all K tokens at the same time (in parallel).</li>
+<li><b>Accept.</b> Starting from the left, the target model accepts draft tokens for as long as it agrees with them.</li>
+<li><b>Add one.</b> If it accepts j draft tokens, the target model writes one extra token, x<sub>t+j+1</sub>.</li>
+</ol>
+<p>The loop then starts again at step 1. The draft model generates K tokens again, this time from everything accepted so far.</p>
+<figure class="book-fig" id="fig-9-9"><div class="fig-frame"><img src="assets/figures/fig-9-9.png" alt="Three stages from top to bottom. Predict: the draft model proposes in, the and bus after the words I saw a dog ride. Verify: three rows run side by side. The first two get check marks and the third gets a cross. Accept: the kept text is I saw a dog ride in the." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-9</span><b>Draft, check, keep.</b> The draft model proposes three words. The target model checks all three at once, keeps “in” and “the”, and rejects “bus”. The target’s own word, “car”, comes next.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top row, Predict: the draft model guesses three next words after “I saw a dog ride”: “in”, “the”, and “bus”.</li>
+<li>Middle rows, Verify: the target model checks all three at once. The brace marks them as executed in parallel.</li>
+<li>Rows 1 and 2 have check marks, so “in” and “the” are kept.</li>
+<li>Row 3 has a cross, so “bus” is rejected. The target writes its own word, “car”, in that place.</li>
+<li>Bottom row, Accept: the agreed text is “I saw a dog ride in the”.</li>
+</ol></div></figure>
+<p>The sequence below shows the same round as messages between the two models.</p>
+<figure class="diagram seq" id="dg-seq-speculative-round" data-seq-why="The two models take turns over several rounds, so the order of messages is the idea.">
+<svg class="dg" viewBox="0 0 720 412" role="img" aria-label="Sequence: the draft model proposes K tokens. The target model checks them in one parallel pass, keeps the agreed tokens, and adds one token. The accepted text then goes back to the draft model for the next round.">
+  <use href="#ic-robot" class="ic i3" x="130" y="10" width="40" height="40"/>
+  <text class="mid t-b" x="150" y="72">Draft model</text><text class="mid t-sm t-mute" x="150" y="90">small and fast</text>
+  <use href="#ic-llm" class="ic i4" x="340" y="10" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="72">Target model</text><text class="mid t-sm t-mute" x="360" y="90">the model you want</text>
+  <use href="#ic-file" class="ic i2" x="550" y="10" width="40" height="40"/>
+  <text class="mid t-b" x="570" y="72">Accepted text</text><text class="mid t-sm t-mute" x="570" y="90">tokens kept so far</text>
+  <path class="life" d="M150 104 V344"/><path class="life" d="M360 104 V344"/><path class="life" d="M570 104 V344"/>
+  <rect class="act" x="354" y="128" width="12" height="150" rx="3"/>
+
+  <circle class="step" cx="34" cy="136" r="11"/><text class="step-t" x="34" y="140">1</text>
+  <path class="ln3 arr3" d="M156 136 H348"/><text class="mid t-sm" x="252" y="128">propose K tokens</text>
+
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <rect class="b4" x="384" y="166" width="162" height="40" rx="8"/><text class="mid t-sm" x="465" y="183">verify all K at once</text><text class="mid t-sm" x="465" y="199">in one parallel pass</text>
+
+  <circle class="step" cx="34" cy="236" r="11"/><text class="step-t" x="34" y="240">3</text>
+  <path class="ln4 arr4" d="M366 236 H562"/><text class="mid t-sm" x="465" y="228">keep the agreed tokens</text>
+
+  <circle class="step" cx="34" cy="284" r="11"/><text class="step-t" x="34" y="288">4</text>
+  <path class="ln4 arr4" d="M366 284 H562"/><text class="mid t-sm" x="465" y="276">add one new token</text>
+
+  <circle class="step" cx="34" cy="332" r="11"/><text class="step-t" x="34" y="336">5</text>
+  <path class="ln2 dash arr2" d="M564 332 H156"/><text class="mid t-sm" x="360" y="324">draft again from here</text>
+
+  <rect class="b0" x="230" y="352" width="260" height="44" rx="8"/><text class="mid t-sm" x="360" y="370">Each round adds</text><text class="mid t-sm" x="360" y="388">1 to K + 1 tokens</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One speculative decoding round.</b> The draft model proposes K tokens. The target model checks them in one parallel pass, keeps the agreed ones, and adds one token of its own. In Figure 9-9, the target keeps “in” and “the”, rejects “bus”, and writes “car”.</figcaption>
+<div class="legend"><span><i class="l3"></i>Draft proposal</span><span><i class="l4"></i>Target model</span><span><i class="l2"></i>Accepted text</span></div>
+</figure>
+<div class="block note" data-label="Best and worst cases"><ul>
+<li>If no draft token is accepted, the loop produces only one token, from the target model.</li>
+<li>If all draft tokens are accepted, the loop produces K + 1 tokens: K from the draft and one from the target.</li>
+<li>If every draft sequence is rejected, the target model must also generate the whole response. That can increase latency, but the three insights below explain why the method usually helps.</li>
+</ul></div>
+
+<h4 class="q">Why does speculative decoding usually save time?</h4>
+<p>The book gives three insights that explain why the loop usually saves time.</p>
+<ol class="steps">
+<li><b>Checking is faster than writing.</b> The target model can verify a sequence in parallel. It can only generate tokens one at a time. Speculative decoding makes the decoding work look more like <a data-ref="prefill">prefilling</a>, the step that reads the whole prompt at once.</li>
+<li><b>Some tokens are easy to predict.</b> A weaker draft model can get these easy tokens right. For example, after “New York”, the word “City” is easy to guess. This gives the draft tokens a high acceptance rate, which means most of them are kept.</li>
+<li><b>Decoding leaves hardware idle.</b> Decoding is memory-bandwidth-bound. So some of the chip’s compute (its math operations, or FLOPs) sits idle during generation. That idle compute can be used for verification at little extra cost.</li>
+</ol>
+<div class="block note" data-label="When it helps less"><p>If your <a data-ref="mfu">MFU</a> (the share of the chip’s compute that is in use) is already maxed out, speculative decoding makes less sense. The idle compute it relies on is no longer there.</p></div>
+
+<h4 class="q">How do the draft model and K affect speed?</h4>
+<ul class="points">
+<li><b>Acceptance rate</b>It depends on the domain, meaning the type of text. Structured text, such as code, usually has a higher acceptance rate.</li>
+<li><b>The value of K</b>A larger K means fewer checks by the target model. But the draft tokens then have a lower acceptance rate.</li>
+<li><b>Draft architecture</b>The draft model can have any architecture. Ideally it shares the target model’s vocabulary and <a data-ref="tokenization">tokenizer</a>, which means the same token list and the same way of splitting text.</li>
+<li><b>Where the draft comes from</b>You can train a custom draft model, or use an existing weaker model.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative: choosing K"><p>With K = 3, each check covers 3 draft tokens. With K = 10, each check covers 10 draft tokens, but more of them may be rejected.</p></div>
+<div class="example book" data-title="Speeding up Chinchilla-70B (from the book)"><p>DeepMind trained a 4B-parameter draft model with the same architecture as Chinchilla-70B (Chen et al., 2023). The draft model generates a token eight times faster than the target model: 1.8 ms per token, compared with 14.1 ms per token.</p><p>This cuts the overall response latency by more than half, without compromising response quality. The book reports a similar speed-up for T5-XXL in 2022.</p><p>The approach is relatively easy to adopt. The book says it can be done in about 50 lines of PyTorch. It is now built into popular inference frameworks (software for running models), such as vLLM, TensorRT-LLM, and llama.cpp.</p></div>
+
+<h4 class="q">What is inference with reference?</h4>
+<p>A response often repeats tokens from its input. A model asked about an attached document may quote a chunk of it word for word. A model asked to fix a bug may reuse most of the original code.</p>
+<p>Instead of generating these repeated tokens, the system can copy them from the input. This is the core idea behind <b>inference with reference</b>.</p>
+<p>It is similar to speculative decoding, but the draft tokens come from the input, not from a model. The key challenge is an algorithm that finds the most relevant span of text in the context at each step.</p>
+<p>The context is the input the model can see. The simplest option is to find a span that matches the current tokens.</p>
+<p>Inference with reference needs no extra model. It helps only when the input and the output overlap a lot. This happens in retrieval systems, coding, and multi-turn conversations (back-and-forth chats).</p>
+<div class="example illustrative" data-title="Illustrative: copying from a manual"><p>A user pastes a long product manual and asks, “What is the warranty period?” The answer quotes the warranty sentence from the manual. The system copies those words instead of generating them one by one.</p></div>
+<div class="example book" data-title="Speedup (from the book)"><p>Yang et al. (2023) report that this technique achieves about a two-times generation speedup in such use cases.</p></div>
+<figure class="book-fig" id="fig-9-10"><div class="fig-frame"><img src="assets/figures/fig-9-10.png" alt="Two examples. The top example is a prompt with two documents about insulin and a question, and the answer copies spans from the documents, shown in red and green. The bottom example shows two chat turns about LaTeX code, where code from the first turn is reused in the second turn, with copied lines in red and green." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-10</span>Text copied from the input is shown in red and green. Copying avoids generating those tokens one at a time.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top box is a prompt. It holds two documents and a question about where real insulin comes from.</li>
+<li>The red and green spans are copied from the documents into the answer.</li>
+<li>The bottom box shows two chat turns about LaTeX code. The second answer reuses most of the first turn’s code.</li>
+<li>One copy replaces many separate generation steps.</li>
+</ol></div></figure>
+
+<h4 class="q">What is parallel decoding?</h4>
+<p id="c-parallel-decoding" data-def="Parallel decoding generates several future tokens at the same time and then verifies them, instead of producing one token at a time.">Parallel decoding tries to break the sequential dependency, which means each token waits for the one before it. Given tokens x<sub>1</sub> to x<sub>t</sub>, it tries to generate x<sub>t+1</sub> to x<sub>t+k</sub> at the same time. So the model may produce x<sub>t+2</sub> before it knows x<sub>t+1</sub>.</p>
+<figure class="diagram" id="dg-parallel-vs-sequential">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two rows. Sequential decoding takes three steps for three tokens, one token per step. Parallel decoding drafts three tokens in one step, then checks them in a second step.">
+  <use href="#ic-clock" class="ic i1" x="18" y="14" width="26" height="26"/>
+  <text class="t-b" x="54" y="34">Sequential decoding: one token per step</text>
+  <rect class="b1" x="20" y="50" width="160" height="44" rx="10"/><text class="mid t-b" x="100" y="68">Step 1</text><text class="mid" x="100" y="86">“on”</text>
+  <path class="ln arr" d="M182 72 H226"/>
+  <rect class="b1" x="230" y="50" width="160" height="44" rx="10"/><text class="mid t-b" x="310" y="68">Step 2</text><text class="mid" x="310" y="86">“the”</text>
+  <path class="ln arr" d="M392 72 H436"/>
+  <rect class="b1" x="440" y="50" width="160" height="44" rx="10"/><text class="mid t-b" x="520" y="68">Step 3</text><text class="mid" x="520" y="86">“mat”</text>
+  <text class="t-sm t-mute" x="20" y="124">3 steps for 3 tokens</text>
+
+  <path class="ln dash" d="M20 146 H700"/>
+
+  <use href="#ic-clock" class="ic i4" x="18" y="160" width="26" height="26"/>
+  <text class="t-b" x="54" y="180">Parallel decoding: several tokens per step</text>
+  <rect class="b4" x="20" y="196" width="260" height="44" rx="10"/><text class="mid t-b" x="150" y="214">Step 1</text><text class="mid" x="150" y="232">“on”, “the”, “mat” at once</text>
+  <path class="ln arr" d="M282 218 H326"/>
+  <rect class="b2" x="330" y="196" width="200" height="44" rx="10"/><use href="#ic-check" class="ic i2" x="338" y="203" width="24" height="24"/><text class="mid t-b" x="430" y="214">Step 2</text><text class="mid" x="430" y="232">check and keep</text>
+  <text class="t-sm t-mute" x="20" y="270">2 steps for 3 tokens (illustrative)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One token per step, or several at once.</b> Sequential decoding needs one step for each token. Parallel decoding drafts several tokens in one step, then checks them. The step counts are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>One token per step</span><span><i class="l4"></i>Several tokens drafted together</span><span><i class="l2"></i>Check and keep</span></div>
+</figure>
+<p>This can work because the tokens so far often predict the next few tokens well.</p>
+<div class="example book" data-title="Predicting a few words ahead (from the book)"><p>Given “the cat sits”, you may not know whether the next word is “on”, “under”, or “behind”. You might still predict that the word after it is “the”.</p></div>
+<p>Parallel tokens can come from the same decoder, which is the part of the model that writes tokens. Lookahead decoding works this way (Fu et al., 2024). Parallel tokens can also come from different decoding heads, as in Medusa (Cai et al., 2024).</p>
+<p>Medusa extends the original model with several decoding heads. Each head is a small neural network layer trained to predict a future token at a specific position. If the original model predicts x<sub>t+1</sub>, the kth head predicts x<sub>t+k+1</sub>.</p>
+<p>The heads are trained together with the original model. The original model is frozen, so its weights do not change. NVIDIA claimed that Medusa boosted Llama 3.1 token generation by up to 1.9 times on its HGX H200 GPUs (Eassa et al., 2024).</p>
+<figure class="book-fig" id="fig-9-11" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-11.png" alt="Diagram of Medusa. An input passes through the embedding and transformer layers of the original model. The original LM head and three Medusa heads read the last hidden state. Their top options form candidate sequences, and the most promising candidate, It is difficult, is selected as the single-step prediction." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-11</span>Each Medusa head predicts several options for a token position. The most promising combination of options is selected.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the bottom. The input passes through the embedding and the transformer layers of the original model.</li>
+<li>The original LM head predicts the next token. Medusa heads 1 to 3 predict tokens further ahead from the same hidden state.</li>
+<li>Each head gives several options. Together they form candidate sequences.</li>
+<li>The most promising candidate, “It is difficult”, becomes the single-step prediction. The snowflake icon marks the frozen original model, and the flame icon marks the trained parts.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Medusa candidates (from Figure 9-11)"><p>In Figure 9-11, each head suggests several options for a position. The most promising candidate, “It is difficult”, is chosen as the single-step prediction.</p></div>
+<p>Parallel tokens are not generated in order, so they must be verified before they become output. Verification (checking) and integration (adding the tokens to the output) are essential parts of parallel decoding.</p>
+<p>Lookahead decoding checks tokens with the <b>Jacobi method</b>. This is an iterative algorithm, which means it repeats steps. In it, several parts of a solution can be updated at the same time, independently.</p>
+<ol class="steps">
+<li>K future tokens are generated in parallel.</li>
+<li>These K tokens are checked to see if they fit together and match the context.</li>
+<li>If one or more tokens fail, the model regenerates or adjusts only those failed tokens.</li>
+</ol>
+<figure class="diagram" id="dg-jacobi-loop">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A loop with four steps. Guess K tokens all at once. Check whether they fit the context. Fix only the failed tokens, then check again. When all tokens pass, add them to the output.">
+  <rect class="b1" x="20" y="64" width="140" height="92" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="72" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="90" y="130">Guess K tokens</text><text class="mid t-sm t-mute" x="90" y="146">all at once</text>
+  <rect class="b4" x="200" y="64" width="140" height="92" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="252" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="270" y="130">Check them</text><text class="mid t-sm t-mute" x="270" y="146">fit the context?</text>
+  <rect class="b5" x="380" y="64" width="140" height="92" rx="10"/>
+  <use href="#ic-tool" class="ic i5" x="432" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="450" y="130">Fix failed</text><text class="mid t-sm t-mute" x="450" y="146">redo only those</text>
+  <rect class="b2" x="560" y="64" width="140" height="92" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="612" y="72" width="36" height="36"/>
+  <text class="mid t-b" x="630" y="130">Add to output</text><text class="mid t-sm t-mute" x="630" y="146">all tokens pass</text>
+  <path class="ln arr" d="M160 110 H196"/>
+  <path class="ln arr" d="M340 110 H376"/>
+  <path class="ln2 dash arr2" d="M450 64 V30 H270 V62"/>
+  <text class="mid t-sm t-mute" x="360" y="22">check again</text>
+  <path class="ln arr" d="M270 156 V206 H630 V158"/>
+  <text class="mid t-sm t-mute" x="450" y="226">all pass</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The Jacobi loop.</b> Guess, check, and fix only the failed tokens. Repeat until every token passes, then add them to the output.</figcaption></figure>
+<div class="example illustrative" data-title="Illustrative: fixing one token"><p>The model guesses three future tokens at once. The check finds that the second token does not fit. The model regenerates only that token, then checks again.</p></div>
+<p>The model keeps refining tokens until all of them pass. Then they are added to the output. This family of parallel decoding algorithms is also called Jacobi decoding.</p>
+<p>Medusa verifies and integrates tokens with tree-based attention. Each head produces several options for each position. The options form a tree-like structure, and the most promising combination is selected.</p>
+<div class="block warn" data-label="Parallel decoding is hard to build"><p>Parallel decoding is appealing because it avoids the sequential dependency. But it is not intuitive, and techniques such as Medusa are challenging to implement.</p></div>
+
+<h3 class="q" data-step="why">Why does attention make decoding costly?</h3>
+<p>Recall from <a href="chapter-02.html">Chapter 2</a> that generating the next token requires the key and value vectors of all previous tokens. Generating x<sub>t</sub> needs the vectors for x<sub>1</sub> to x<sub>t-1</sub>. Generating x<sub>t+1</sub> needs the vectors for x<sub>1</sub> to x<sub>t</sub>.</p>
+
+<h4 class="q">What is the KV cache?</h4>
+<p id="c-kv-cache" data-def="The KV cache stores the key and value vectors of earlier tokens so the model can reuse them at each decoding step instead of recomputing them.">Recomputing the key and value vectors at every step wastes work. Instead, the model reuses them from the previous step. Only the most recent token needs new key and value vectors.</p>
+<p>The cache that stores these vectors for reuse is called the <b>KV cache</b> (key-value cache). The new vectors are added to it after each step.</p>
+<div class="example illustrative" data-title="Illustrative: token 5 joins the cache"><p>Suppose the cache holds the keys and values for tokens 1 to 4. A new token arrives.</p><p>The model computes only that token’s key and value, and adds them to the cache. Then it looks at tokens 1 to 5 using the cached vectors.</p></div>
+<figure class="book-fig" id="fig-9-12" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-12.png" alt="One attention step. On the left, the KV cache holds a row of value vectors in green and a row of key vectors in orange. The input tokens How, are, you, question mark and inverted question mark produce new vectors, and the newest key and value are highlighted in orange. The query for the current token is multiplied with the keys, then with the values, to give the output token Como." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-12</span><b>Reuse, then add one.</b> The KV cache stores key (K) and value (V) vectors from earlier tokens. Only the newest pair, shown in orange, is added at this step.</figcaption>
+<div class="fig-notes"><ol>
+<li>The box on the left is the KV cache. It holds a row of value vectors (V, green) and a row of key vectors (K, orange).</li>
+<li>The dashed arrows from the cache lead into the value and key rows used at this step.</li>
+<li>The newest key and value, at the end of each row in orange, are the ones added now.</li>
+<li>The query for the current token, Q<sub>t</sub>, is multiplied with the keys. The result is then multiplied with the values (red crosses).</li>
+<li>The output is the next token, “Como”.</li>
+</ol></div></figure>
+<div class="block note" data-label="Only for inference"><p>The KV cache is used only during inference, not training. In training, all tokens in a sequence are known in advance. Next-token predictions can then be computed all at once, so no cache is needed.</p></div>
+
+<p>The diagram below compares one decoding step with and without the cache.</p>
+<figure class="diagram" id="dg-kv-reuse">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Two rows of five token cells. Without a cache, all five key-value pairs are computed again at this step. With a cache, four pairs are reused and only the newest one is computed.">
+  <use href="#ic-cross" class="ic i5" x="20" y="26" width="32" height="32"/>
+  <text class="t-b" x="20" y="84">Without a cache</text>
+  <text class="t-sm t-mute" x="20" y="102">recomputes everything</text>
+  <rect class="b1" x="210" y="30" width="76" height="44" rx="8"/><text class="mid t-b" x="248" y="57">t1</text>
+  <rect class="b1" x="296" y="30" width="76" height="44" rx="8"/><text class="mid t-b" x="334" y="57">t2</text>
+  <rect class="b1" x="382" y="30" width="76" height="44" rx="8"/><text class="mid t-b" x="420" y="57">t3</text>
+  <rect class="b1" x="468" y="30" width="76" height="44" rx="8"/><text class="mid t-b" x="506" y="57">t4</text>
+  <rect class="b1" x="554" y="30" width="76" height="44" rx="8"/><text class="mid t-b" x="592" y="57">t5</text>
+  <text class="mid t-sm" x="420" y="100">5 pairs computed at this step</text>
+
+  <path class="ln dash" d="M20 136 H700"/>
+
+  <use href="#ic-cache" class="ic i2" x="20" y="160" width="32" height="32"/>
+  <text class="t-b" x="20" y="214">With a KV cache</text>
+  <text class="t-sm t-mute" x="20" y="232">reuses, then adds one</text>
+  <rect class="b2" x="210" y="160" width="76" height="44" rx="8"/><text class="mid t-b" x="248" y="187">t1</text>
+  <rect class="b2" x="296" y="160" width="76" height="44" rx="8"/><text class="mid t-b" x="334" y="187">t2</text>
+  <rect class="b2" x="382" y="160" width="76" height="44" rx="8"/><text class="mid t-b" x="420" y="187">t3</text>
+  <rect class="b2" x="468" y="160" width="76" height="44" rx="8"/><text class="mid t-b" x="506" y="187">t4</text>
+  <rect class="b1" x="554" y="160" width="76" height="44" rx="8"/><text class="mid t-b" x="592" y="187">t5</text>
+  <text class="mid t-sm" x="377" y="230">4 pairs reused from cache</text>
+  <text class="mid t-sm" x="592" y="230">1 pair computed</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>With and without a cache.</b> Without a cache, each step recomputes the keys and values of every earlier token. With a KV cache, earlier pairs are reused. Only the newest pair is computed.</figcaption>
+<div class="legend"><span><i class="l1"></i>Computed at this step</span><span><i class="l2"></i>Reused from cache</span></div>
+</figure>
+
+<h4 class="q">How large does the KV cache get?</h4>
+<p>Each new token needs attention scores with all earlier tokens. An attention score shows how much one token should look at another. So the attention work grows with the square of the sequence length, written O(n²), where n is the number of tokens.</p>
+<p>The KV cache grows in a straight line as the sequence gets longer. It also grows with batch size, which is the number of requests handled together.</p>
+<div class="block note" data-label="A note on the book’s wording"><p>The book’s main text says the number of attention computations grows “exponentially”. Its footnote gives O(n²), which means quadratic growth, or growth with the square of n. This page uses the footnote’s term.</p></div>
+<p>A Google paper (Pope et al., 2022) calculated the KV cache for a 500B+ (500 billion or more) parameter model with multi-head attention. With a batch size of 512 (512 requests at once) and a context length of 2,048 tokens, the cache totals 3 TB. That is three times the size of the model’s weights.</p>
+<p>The cache size is limited by the storage on the hardware. A large cache also takes time to load into memory, which can break strict latency targets (time limits for each response). This is one reason why long context is hard to support.</p>
+
+<h4 class="q">How do you calculate the KV cache size?</h4>
+<p>Without any optimization, the memory needed for the KV cache is calculated like this. The leading 2 covers both the key and the value vectors.</p>
+<pre><code class="lang-text">KV cache memory = 2 × B × S × L × H × M</code></pre>
+<ul class="points">
+<li><b>B</b>The batch size.</li>
+<li><b>S</b>The sequence length.</li>
+<li><b>L</b>The number of transformer layers.</li>
+<li><b>H</b>The model dimension, which is the size of each token’s vector.</li>
+<li><b>M</b>The memory used for each value in the cache, such as FP16 (16 bits) or FP32 (32 bits).</li>
+</ul>
+<div class="example book" data-title="KV cache for Llama 2 13B (from the book)"><p>Llama 2 13B has 40 layers and a model dimension of 5,120. Here, B = 32 (batch size), S = 2,048 (sequence length), and M = 2 bytes per value.</p><p>The cache needs 2 × 32 × 2,048 × 40 × 5,120 × 2 = 54 GB, without any optimization.</p></div>
+
+<h3 class="q" data-step="solution">How can attention become cheaper?</h3>
+<p>The book groups attention optimizations into three buckets.</p>
+<ul class="points">
+<li><b>Redesign the attention mechanism</b>This changes how attention works. Because it changes the architecture (the model’s design), it can be applied only during training or finetuning (extra training of an existing model).</li>
+<li><b>Optimize the KV cache</b>This changes how the cache is stored and managed.</li>
+<li><b>Write kernels for attention</b>This changes how attention scores are computed. It is most effective when it takes the target hardware into account.</li>
+</ul>
+
+<h4 class="q">How does local windowed attention work?</h4>
+<p>Local windowed attention looks only at a fixed-size window of nearby tokens (Beltagy et al., 2020). So the working length becomes the window size, not the full length. Both the KV cache and the attention computation shrink.</p>
+<figure class="diagram" id="dg-local-window">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two rows of ten tokens. In the top row, the new token x10 attends to all nine earlier tokens. In the bottom row, x10 attends only to a window of three earlier tokens, and the rest are skipped.">
+  <text class="t-b" x="40" y="50">Full attention: every earlier token</text>
+  <rect class="b1" x="40" y="64" width="52" height="44" rx="8"/><text class="mid" x="66" y="91">x1</text>
+  <rect class="b1" x="102" y="64" width="52" height="44" rx="8"/><text class="mid" x="128" y="91">x2</text>
+  <rect class="b1" x="164" y="64" width="52" height="44" rx="8"/><text class="mid" x="190" y="91">x3</text>
+  <rect class="b1" x="226" y="64" width="52" height="44" rx="8"/><text class="mid" x="252" y="91">x4</text>
+  <rect class="b1" x="288" y="64" width="52" height="44" rx="8"/><text class="mid" x="314" y="91">x5</text>
+  <rect class="b1" x="350" y="64" width="52" height="44" rx="8"/><text class="mid" x="376" y="91">x6</text>
+  <rect class="b1" x="412" y="64" width="52" height="44" rx="8"/><text class="mid" x="438" y="91">x7</text>
+  <rect class="b1" x="474" y="64" width="52" height="44" rx="8"/><text class="mid" x="500" y="91">x8</text>
+  <rect class="b1" x="536" y="64" width="52" height="44" rx="8"/><text class="mid" x="562" y="91">x9</text>
+  <rect class="b4" x="598" y="64" width="52" height="44" rx="8"/><text class="mid" x="624" y="91">x10</text>
+
+  <text class="t-b" x="40" y="170">Local windowed attention (3-token window)</text>
+  <rect class="b7" x="40" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="66" y="211">x1</text>
+  <rect class="b7" x="102" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="128" y="211">x2</text>
+  <rect class="b7" x="164" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="190" y="211">x3</text>
+  <rect class="b7" x="226" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="252" y="211">x4</text>
+  <rect class="b7" x="288" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="314" y="211">x5</text>
+  <rect class="b7" x="350" y="184" width="52" height="44" rx="8"/><text class="mid t-mute" x="376" y="211">x6</text>
+  <rect class="b1" x="412" y="184" width="52" height="44" rx="8"/><text class="mid" x="438" y="211">x7</text>
+  <rect class="b1" x="474" y="184" width="52" height="44" rx="8"/><text class="mid" x="500" y="211">x8</text>
+  <rect class="b1" x="536" y="184" width="52" height="44" rx="8"/><text class="mid" x="562" y="211">x9</text>
+  <rect class="b4" x="598" y="184" width="52" height="44" rx="8"/><text class="mid" x="624" y="211">x10</text>
+  <path class="ln thick" d="M412 240 V250 H588 V240"/>
+  <text class="mid t-sm t-mute" x="500" y="272">window of 3 earlier tokens (illustrative)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Local windowed attention.</b> The newest token looks back at every earlier token in the top row. In the bottom row it looks back only at a fixed window. Tokens outside the window are skipped, so less of the cache is needed.</figcaption>
+<div class="legend"><span><i class="l1"></i>Attended token</span><span><i class="l4"></i>Token being generated</span><span><i class="l7"></i>Not attended</span></div>
+</figure>
+<div class="example book" data-title="A cache ten times smaller (from the book)"><p>If the average sequence length is 10,000 tokens, a window of 1,000 tokens makes the KV cache 10 times smaller.</p></div>
+<p>Local windowed attention can also be interleaved (alternated) with global attention. Local attention captures nearby context. Global attention captures task-specific information across the whole document.</p>
+
+<h4 class="q">How do cross-layer and multi-query attention shrink the cache?</h4>
+<p>Both designs cut the memory footprint of the KV cache by storing fewer key-value pairs. A key-value pair is one key vector and one value vector.</p>
+<figure class="diagram" id="dg-kv-sharing">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Three designs with four query heads. Standard attention stores four key-value sets, multi-query attention stores one shared set, and grouped-query attention with two groups stores two sets.">
+  <text class="t-b" x="20" y="40">Standard multi-head</text>
+  <text class="t-sm t-mute" x="20" y="60">one key-value set per head</text>
+  <rect class="b1" x="290" y="20" width="56" height="40" rx="8"/><text class="mid t-b" x="318" y="45">Q1</text>
+  <rect class="b1" x="356" y="20" width="56" height="40" rx="8"/><text class="mid t-b" x="384" y="45">Q2</text>
+  <rect class="b1" x="422" y="20" width="56" height="40" rx="8"/><text class="mid t-b" x="450" y="45">Q3</text>
+  <rect class="b1" x="488" y="20" width="56" height="40" rx="8"/><text class="mid t-b" x="516" y="45">Q4</text>
+  <path class="ln arr" d="M318 60 V86"/><path class="ln arr" d="M384 60 V86"/><path class="ln arr" d="M450 60 V86"/><path class="ln arr" d="M516 60 V86"/>
+  <rect class="b2" x="290" y="88" width="56" height="40" rx="8"/><text class="mid t-sm" x="318" y="113">KV1</text>
+  <rect class="b2" x="356" y="88" width="56" height="40" rx="8"/><text class="mid t-sm" x="384" y="113">KV2</text>
+  <rect class="b2" x="422" y="88" width="56" height="40" rx="8"/><text class="mid t-sm" x="450" y="113">KV3</text>
+  <rect class="b2" x="488" y="88" width="56" height="40" rx="8"/><text class="mid t-sm" x="516" y="113">KV4</text>
+  <text class="t-b" x="580" y="113">4 KV sets</text>
+
+  <text class="t-b" x="20" y="170">Multi-query attention</text>
+  <text class="t-sm t-mute" x="20" y="190">all heads share one set</text>
+  <rect class="b1" x="290" y="150" width="56" height="40" rx="8"/><text class="mid t-b" x="318" y="175">Q1</text>
+  <rect class="b1" x="356" y="150" width="56" height="40" rx="8"/><text class="mid t-b" x="384" y="175">Q2</text>
+  <rect class="b1" x="422" y="150" width="56" height="40" rx="8"/><text class="mid t-b" x="450" y="175">Q3</text>
+  <rect class="b1" x="488" y="150" width="56" height="40" rx="8"/><text class="mid t-b" x="516" y="175">Q4</text>
+  <path class="ln arr" d="M318 190 V216"/><path class="ln arr" d="M384 190 V216"/><path class="ln arr" d="M450 190 V216"/><path class="ln arr" d="M516 190 V216"/>
+  <rect class="b2" x="290" y="218" width="254" height="40" rx="8"/><text class="mid t-b" x="417" y="243">Shared KV set</text>
+  <text class="t-b" x="580" y="243">1 KV set</text>
+
+  <text class="t-b" x="20" y="300">Grouped-query attention</text>
+  <text class="t-sm t-mute" x="20" y="320">2 groups, each shares one set</text>
+  <rect class="b1" x="290" y="280" width="56" height="40" rx="8"/><text class="mid t-b" x="318" y="305">Q1</text>
+  <rect class="b1" x="356" y="280" width="56" height="40" rx="8"/><text class="mid t-b" x="384" y="305">Q2</text>
+  <rect class="b1" x="422" y="280" width="56" height="40" rx="8"/><text class="mid t-b" x="450" y="305">Q3</text>
+  <rect class="b1" x="488" y="280" width="56" height="40" rx="8"/><text class="mid t-b" x="516" y="305">Q4</text>
+  <path class="ln arr" d="M318 320 V346"/><path class="ln arr" d="M384 320 V346"/><path class="ln arr" d="M450 320 V346"/><path class="ln arr" d="M516 320 V346"/>
+  <rect class="b2" x="290" y="348" width="122" height="40" rx="8"/><text class="mid t-b" x="351" y="373">KV group A</text>
+  <rect class="b2" x="422" y="348" width="122" height="40" rx="8"/><text class="mid t-b" x="483" y="373">KV group B</text>
+  <text class="t-b" x="580" y="373">2 KV sets</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How query heads share key-value sets.</b> Each blue box is a query head. Each green box is a key-value set kept in the cache. Sharing means fewer sets to store.</figcaption>
+<div class="legend"><span><i class="l1"></i>Query head</span><span><i class="l2"></i>Key-value set in the cache</span></div>
+</figure>
+<div class="example illustrative" data-title="Illustrative: counting the sets"><p>Take 4 query heads. Standard attention stores 4 key-value sets.</p><p>Multi-query attention stores 1 set. Grouped-query attention with 2 groups stores 2 sets.</p></div>
+<ul class="points">
+<li><b>Cross-layer attention</b>Brandon et al. (2024) share key and value vectors across adjacent layers, meaning layers next to each other. If three layers share the same vectors, the KV cache shrinks three times.</li>
+<li><b>Multi-query attention</b>Shazeer (2019) shares key and value vectors across the query heads. A query head is one of several parallel parts of attention, and each one has its own query vectors.</li>
+<li><b>Grouped-query attention</b>Ainslie et al. (2023) extend multi-query attention. The query heads form smaller groups, and each group shares one set of key-value pairs. This gives a flexible balance between query heads and key-value pairs.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative: cross-layer sharing"><p>A model has 30 layers, and every 3 adjacent layers share one set of vectors. The model stores 10 sets instead of 30, so the cache is three times smaller.</p></div>
+<table>
+<thead><tr><th>Design</th><th>What is shared or changed</th><th>Effect on the KV cache</th></tr></thead>
+<tbody>
+<tr><td>Local windowed attention</td><td>A fixed window of nearby tokens</td><td>The cache depends on the window, not the full length</td></tr>
+<tr><td>Local plus global attention</td><td>Local and global attention are interleaved</td><td>Helps reduce the cache, and global layers keep task-wide context</td></tr>
+<tr><td>Cross-layer attention</td><td>Key and value vectors shared across adjacent layers</td><td>Three layers sharing vectors means three times less cache</td></tr>
+<tr><td>Multi-query attention</td><td>Key and value vectors shared across query heads</td><td>Fewer key-value pairs to store</td></tr>
+<tr><td>Grouped-query attention</td><td>Key-value pairs shared within each group of query heads</td><td>Balances query heads against key-value pairs</td></tr>
+</tbody>
+</table>
+<div class="example book" data-title="Character.AI’s cache reduction (from the book)"><p>Character.AI, an AI chatbot app, reported that its average conversation has a history of 180 messages (2024). With sequences this long, the KV cache size is the main bottleneck for inference throughput. Three designs, multi-query attention, interleaved local and global attention, and cross-layer attention, cut the KV cache by over 20 times.</p><p>This means memory is no longer the bottleneck for serving large batch sizes.</p></div>
+
+<h4 class="q">How does PagedAttention manage KV cache memory?</h4>
+<p>vLLM is one of the fastest-growing inference frameworks, which are software tools for running models. It introduced PagedAttention. PagedAttention divides the KV cache into small blocks that do not need to sit next to each other.</p>
+<p>This reduces fragmentation, which means memory wasted in small unused gaps. It also allows flexible memory sharing (Kwon et al., 2023).</p>
+<figure class="diagram" id="dg-paged-kv">
+<svg class="dg" viewBox="0 0 720 256" role="img" aria-label="KV cache memory split into fixed-size blocks. Blocks for request A and request B are scattered across the grid, with free blocks between them.">
+  <use href="#ic-memory" class="ic i1" x="36" y="20" width="26" height="26"/>
+  <text class="t-b" x="72" y="40">KV cache memory, split into blocks</text>
+  <rect class="b1" x="36" y="60" width="76" height="52" rx="8"/><text class="mid t-b" x="74" y="91">A1</text>
+  <rect class="b7" x="120" y="60" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="158" y="91">free</text>
+  <rect class="b2" x="204" y="60" width="76" height="52" rx="8"/><text class="mid t-b" x="242" y="91">B1</text>
+  <rect class="b7" x="288" y="60" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="326" y="91">free</text>
+  <rect class="b1" x="372" y="60" width="76" height="52" rx="8"/><text class="mid t-b" x="410" y="91">A2</text>
+  <rect class="b2" x="456" y="60" width="76" height="52" rx="8"/><text class="mid t-b" x="494" y="91">B2</text>
+  <rect class="b7" x="540" y="60" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="578" y="91">free</text>
+  <rect class="b7" x="624" y="60" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="662" y="91">free</text>
+
+  <rect class="b7" x="36" y="124" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="74" y="155">free</text>
+  <rect class="b1" x="120" y="124" width="76" height="52" rx="8"/><text class="mid t-b" x="158" y="155">A3</text>
+  <rect class="b7" x="204" y="124" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="242" y="155">free</text>
+  <rect class="b2" x="288" y="124" width="76" height="52" rx="8"/><text class="mid t-b" x="326" y="155">B3</text>
+  <rect class="b7" x="372" y="124" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="410" y="155">free</text>
+  <rect class="b1" x="456" y="124" width="76" height="52" rx="8"/><text class="mid t-b" x="494" y="155">A4</text>
+  <rect class="b2" x="540" y="124" width="76" height="52" rx="8"/><text class="mid t-b" x="578" y="155">B4</text>
+  <rect class="b7" x="624" y="124" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="662" y="155">free</text>
+
+  <rect class="b1" x="36" y="188" width="76" height="52" rx="8"/><text class="mid t-b" x="74" y="219">A5</text>
+  <rect class="b7" x="120" y="188" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="158" y="219">free</text>
+  <rect class="b7" x="204" y="188" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="242" y="219">free</text>
+  <rect class="b7" x="288" y="188" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="326" y="219">free</text>
+  <rect class="b2" x="372" y="188" width="76" height="52" rx="8"/><text class="mid t-b" x="410" y="219">B5</text>
+  <rect class="b7" x="456" y="188" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="494" y="219">free</text>
+  <rect class="b1" x="540" y="188" width="76" height="52" rx="8"/><text class="mid t-b" x="578" y="219">A6</text>
+  <rect class="b7" x="624" y="188" width="76" height="52" rx="8"/><text class="mid t-sm t-mute" x="662" y="219">free</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Blocks instead of one long strip.</b> A request’s KV blocks can sit anywhere in memory. Blocks of one request do not need to sit next to each other.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request A blocks</span><span><i class="l2"></i>Request B blocks</span><span><i class="l7"></i>Free block</span></div>
+</figure>
+<div class="example illustrative" data-title="Illustrative: two requests in the blocks"><p>In the diagram, request A uses six blocks (A1 to A6), and request B uses five blocks (B1 to B5). The blocks are spread across memory, with free blocks in between.</p></div>
+<p>Other techniques include KV cache quantization, which stores cache values with fewer bits (Hooper et al., 2024; Kang et al., 2024). They also include adaptive KV cache compression (Ge et al., 2023) and selective KV cache (Liu et al., 2024).</p>
+
+<h4 class="q">What is FlashAttention?</h4>
+<p id="c-flashattention" data-def="FlashAttention is a kernel for attention that fuses several common transformer operations into one faster routine.">One of the best-known kernels for attention is <b>FlashAttention</b> (Dao et al., 2022). A kernel is specialized code for one chip, as explained below. FlashAttention fuses (combines) many operations that transformer models commonly use, so they run faster.</p>
+<p>Figure 9-13 shows the effect on attention in GPT-2.</p>
+<div class="example book" data-title="Five steps become one (from Figure 9-13)"><p>In the book’s chart, standard PyTorch runs five separate steps: a matrix multiplication (matmul), a mask, a softmax, a dropout, and another matmul. FlashAttention runs them as one fused kernel.</p></div>
+<figure class="book-fig" id="fig-9-13"><div class="fig-frame"><img src="assets/figures/fig-9-13.png" alt="Bar chart titled Attention on GPT-2, with time in milliseconds on the vertical axis. The PyTorch bar is tall and made of five stacked steps: Matmul, Mask, Softmax, Dropout, and Matmul. The FlashAttention bar is short and labelled Fused kernel." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-13</span>FlashAttention fuses steps that PyTorch runs one after another. The total time drops sharply.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left bar is the standard PyTorch version. Its height is the total time in milliseconds.</li>
+<li>Its stacked pieces are separate steps: a matmul, a mask, a softmax, a dropout, and another matmul.</li>
+<li>The right bar is FlashAttention. All of those steps run as one fused kernel.</li>
+<li>Read from the chart, the total is roughly 17 ms for PyTorch and about 2 ms for the fused kernel. These values are approximate.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what">What are kernels, and why do they matter?</h3>
+<p id="c-kernel" data-def="A kernel is code optimized for a specific hardware accelerator, such as a GPU or TPU, to run a computationally intensive routine quickly and often in parallel.">A <b>kernel</b> is specialized code for one hardware accelerator, such as a GPU or TPU (Google’s AI chip). Kernels are written for routines (sets of steps) that run again and again, often in parallel. Matrix multiplication, attention computation, and convolution all have specialized kernels.</p>
+<p>Convolution (a math operation that slides a filter over data) is used in image generation models such as Stable Diffusion.</p>
+
+<h4 class="q">Why are kernels hard to write?</h4>
+<p>Writing a kernel requires a deep understanding of the hardware. This includes the memory hierarchy (the levels of memory, from small and fast to large and slow).</p>
+<p>The levels include caches, global memory, shared memory, and registers. Writing a kernel also means knowing how data is accessed and moved between these levels.</p>
+<p>Kernels are written in low-level languages. These give fine control over threads (small units of parallel work) and memory access. But they are harder to learn than Python.</p>
+<ul class="points">
+<li><b>CUDA</b>For NVIDIA GPUs.</li>
+<li><b>Triton</b>A language developed by OpenAI for writing custom kernels.</li>
+<li><b>ROCm</b>For AMD GPUs.</li>
+</ul>
+<p>For a long time, only a few experts knew how to write kernels. Chip makers such as NVIDIA and AMD hire optimization engineers. Frameworks such as PyTorch and TensorFlow hire kernel engineers.</p>
+<p>As demand grows, more AI engineers are writing kernels.</p>
+<div class="block note" data-label="Kernels as trade secrets"><p>Many companies keep their kernels as trade secrets (private know-how they do not share). Kernels that run models faster and cheaper than competitors give a competitive advantage.</p></div>
+
+<h4 class="q">Which four techniques speed up kernels?</h4>
+<p>The book covers four common techniques for speeding up computation. It notes that many good online tutorials cover kernel writing.</p>
+<ul class="points">
+<li><b>Vectorization</b>Instead of one data element at a time, process several contiguous (side-by-side) elements together. This reduces latency by minimizing data input and output operations. For example, instead of adding 1,000 numbers one at a time, a vectorized loop might add 8 at a time.</li>
+<li><b>Parallelization</b>Divide an input array into independent chunks. Process the chunks at the same time on different cores or threads. For example, split 1 million numbers into four chunks of 250,000. Then process them on four CPU cores at the same time.</li>
+<li><b>Loop tiling</b>Change the order of data access in a loop so it matches the hardware’s memory layout and cache. This is hardware-dependent. A good CPU pattern may not work well on GPUs. For example, a loop can process a big matrix in small square blocks that fit in the fast cache.</li>
+<li><b>Operator fusion</b>Combine several operators (single math steps) into one pass, to avoid extra trips to memory. If two loops work over the same array, they can be fused into one.</li>
+</ul>
+<figure class="diagram" id="dg-fusion">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Top: two separate loops with four memory trips: read the data, write a temporary result, read it again, and write the output. Bottom: one fused loop with two memory trips: read the data and write the output.">
+  <text class="t-b" x="20" y="24">Two separate loops: four memory trips</text>
+  <rect class="b7" x="20" y="46" width="96" height="84" rx="10"/><use href="#ic-memory" class="ic i7" x="55" y="54" width="26" height="26"/><text class="mid" x="68" y="122">Data array</text>
+  <rect class="b1" x="164" y="46" width="96" height="84" rx="10"/><use href="#ic-gear" class="ic i1" x="199" y="54" width="26" height="26"/><text class="mid" x="212" y="122">Loop 1</text>
+  <rect class="b7" x="308" y="46" width="96" height="84" rx="10"/><use href="#ic-memory" class="ic i7" x="343" y="54" width="26" height="26"/><text class="mid" x="356" y="122">Temp result</text>
+  <rect class="b1" x="452" y="46" width="96" height="84" rx="10"/><use href="#ic-gear" class="ic i1" x="487" y="54" width="26" height="26"/><text class="mid" x="500" y="122">Loop 2</text>
+  <rect class="b7" x="596" y="46" width="96" height="84" rx="10"/><use href="#ic-memory" class="ic i7" x="631" y="54" width="26" height="26"/><text class="mid" x="644" y="122">Output</text>
+  <path class="ln arr" d="M116 88 H162"/><circle class="step" cx="138" cy="64" r="11"/><text class="step-t" x="138" y="68">1</text>
+  <path class="ln arr" d="M260 88 H306"/><circle class="step" cx="282" cy="64" r="11"/><text class="step-t" x="282" y="68">2</text>
+  <path class="ln arr" d="M404 88 H450"/><circle class="step" cx="426" cy="64" r="11"/><text class="step-t" x="426" y="68">3</text>
+  <path class="ln arr" d="M548 88 H594"/><circle class="step" cx="570" cy="64" r="11"/><text class="step-t" x="570" y="68">4</text>
+
+  <text class="t-b" x="20" y="166">Fused into one loop: two memory trips</text>
+  <rect class="b7" x="20" y="184" width="120" height="84" rx="10"/><use href="#ic-memory" class="ic i7" x="67" y="192" width="26" height="26"/><text class="mid" x="80" y="260">Data array</text>
+  <rect class="b2" x="250" y="184" width="220" height="84" rx="10"/><use href="#ic-gear" class="ic i2" x="347" y="192" width="26" height="26"/><text class="mid" x="360" y="260">Loops 1 and 2 in one pass</text>
+  <rect class="b7" x="580" y="184" width="120" height="84" rx="10"/><use href="#ic-memory" class="ic i7" x="627" y="192" width="26" height="26"/><text class="mid" x="640" y="260">Output</text>
+  <path class="ln arr" d="M142 226 H248"/><circle class="step" cx="196" cy="204" r="11"/><text class="step-t" x="196" y="208">1</text>
+  <path class="ln arr" d="M472 226 H578"/><circle class="step" cx="526" cy="204" r="11"/><text class="step-t" x="526" y="208">2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Operator fusion saves memory trips.</b> Two separate loops make four trips to memory: read the data, write a temporary result, read it again, and write the output. The fused loop makes two: read the data and write the output.</figcaption>
+<div class="legend"><span><i class="l1"></i>Loop</span><span><i class="l2"></i>Fused loop</span><span><i class="l7"></i>Memory (data or result)</span></div>
+</figure>
+<p>Vectorization, parallelization, and loop tiling apply broadly across models. Operator fusion needs a deeper understanding of the model’s specific operators and architecture. That is why it needs more work from optimization engineers.</p>
+<div class="example book" data-title="FlashAttention on new chips (from the book)"><p>Kernels are tied to hardware, so each new architecture needs new kernels. FlashAttention was first developed mainly for NVIDIA A100 GPUs. FlashAttention-3 was later introduced for H100 GPUs (Shah et al., 2024).</p></div>
+
+<h3 class="q" data-step="how">What is a compiler, and what is lowering?</h3>
+<p id="c-compiler" data-def="A compiler converts a model’s code into the form a specific chip can run, and where possible swaps common operations for specialized kernels.">A model script lists the operations that run the model. To run on hardware such as a GPU, the script must be converted into a language the hardware understands. This process is called <b>lowering</b>, and a tool that does it for one chip is a <b>compiler</b>.</p>
+<figure class="diagram html-dg" id="dg-lowering"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-code"/></svg>Model script<small>a list of operations</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-gear"/></svg>Compiler<small>lowers code for one chip</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-tool"/></svg>Specialized kernels<small>fast code for the target</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-gpu"/></svg>GPU or TPU<small>runs the model</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>From model code to hardware.</b> The compiler lowers the script, and converts operations into specialized kernels whenever possible.</figcaption></figure>
+<p>Whenever possible, a compiler swaps operations for specialized kernels that run faster on the target chip.</p>
+<div class="example illustrative" data-title="Illustrative: lowering a small script"><p>A script says “multiply, then add”. The compiler can lower these two operations for one GPU. Where possible, it uses a specialized kernel that does both in one pass.</p></div>
+<p>Compilers can be standalone tools, such as Apache TVM and MLIR (Multi-Level Intermediate Representation). They can also be built into machine learning (ML) and inference frameworks.</p>
+<p>Examples include torch.compile in PyTorch and the compiler built into TensorRT for NVIDIA GPUs. XLA (Accelerated Linear Algebra) was originally developed by TensorFlow. Its open-source version is called OpenXLA.</p>
+<p>AI companies may have their own compilers. Their private, proprietary kernels speed up their own workloads (the jobs they run).</p>
+
+<h3 class="q" data-step="example">Example: what does the PyTorch case study show?</h3>
+<h4 class="q">How much can these steps speed up a model?</h4>
+<p>The PyTorch team applied four steps to Llama-7B, a model with 7 billion parameters (PyTorch, 2023). Figure 9-14 shows the throughput (tokens per second per user) after each step.</p>
+<ol class="steps">
+<li>Call <code>torch.compile</code> to compile the model into more efficient kernels.</li>
+<li>Quantize the model weights to INT8, which means 8-bit numbers.</li>
+<li>Further quantize the model weights to INT4, which means 4-bit numbers.</li>
+<li>Add speculative decoding.</li>
+</ol>
+<figure class="book-fig" id="fig-9-14"><div class="fig-frame"><img src="assets/figures/fig-9-14.png" alt="Bar chart titled Llama-7B, with tokens per second per user on the vertical axis. Bars: eager 25.5, compile 107.0, int8 157.4, int4 202.1, and int4 plus speculative decoding 244.7, labelled plus 21 percent. A dashed line marks state-of-the-art 4-bit open-source inference, between the int8 and int4 bars." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-14</span>Each step raises throughput for Llama-7B. The last step adds about 21% on top of INT4.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the bars from left to right. Each bar adds one more optimization.</li>
+<li>The vertical axis is tokens per second per user. Higher is faster.</li>
+<li>The dashed line marks state-of-the-art 4-bit open-source inference.</li>
+<li>The last bar, int4 plus speculative decoding, is labelled +21% over the int4 bar.</li>
+</ol></div></figure>
+<table>
+<thead><tr><th>Setup (Llama-7B)</th><th>Tokens per second per user</th><th>Change from the step before</th></tr></thead>
+<tbody>
+<tr><td>Eager (baseline)</td><td>25.5</td><td>Not applicable</td></tr>
+<tr><td>Compile</td><td>107.0</td><td>About 4.2 times</td></tr>
+<tr><td>INT8</td><td>157.4</td><td>About 1.5 times</td></tr>
+<tr><td>INT4</td><td>202.1</td><td>About 1.3 times</td></tr>
+<tr><td>INT4 plus speculative decoding</td><td>244.7</td><td>+21%</td></tr>
+</tbody>
+</table>
+<div class="example book" data-title="Reading the PyTorch results (from the book, ratios calculated)"><p>The bars come from one experiment on an A100 GPU (a common AI chip) with 80 GB of memory. The ratios in the table are calculated from the chart values.</p><p>Eager (the normal, unoptimized run) is the baseline. Together, the four steps give about 9.6 times the eager baseline. The book notes that it is unclear how these steps affect the model’s output quality.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of model-level optimization?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It can cut memory use and cost. Quantization halves memory when going from 32 to 16 bits.</li>
+<li>It speeds up token generation, for example with speculative decoding.</li>
+<li>Cheaper attention, such as a smaller KV cache, reduces memory use during long conversations.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Quality can drop, so the model must be checked after each change.</li>
+<li>Some techniques are hard to build, such as pruning and parallel decoding.</li>
+<li>Some attention redesigns apply only during training or finetuning.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to model-level optimization?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Model-level optimization</td><td>Changes the model, such as its size, decoding, or attention.</td><td>The model is too costly or slow, and a small quality change is acceptable.</td></tr>
+<tr><td>Service-level optimization</td><td>Keeps the model. Changes how requests are batched and served.</td><td>Quality must stay the same, and serving cost is the problem.</td></tr>
+<tr><td>Hardware-level optimization</td><td>Uses faster chips, or kernels tuned for them.</td><td>You can use or buy better accelerators.</td></tr>
+</tbody></table>
+<p>Choose model-level changes when cost or speed is the main problem. Test the quality after each change.</p>
+
+<h2 id="inference-service-optimization">Inference service optimization</h2>
+<div class="tldr"><p>Service-level optimization manages compute (the chip’s math work) and memory across many requests. It does not change the model, so the output quality should stay the same. The main tools are batching, separating prefill (reading the prompt) from decode (writing the answer), prompt caching, and parallelism.</p></div>
+
+<h3 class="q" data-step="what">What is service-level optimization?</h3>
+<p>Service-level optimization changes how the model is served. Its goal is to share compute and memory well, to cut latency and cost. Most of its techniques focus on resource management.</p>
+<p>Unlike model-level techniques, service-level techniques do not change the model. So they should not change its output quality.</p>
+
+<h3 class="q" data-step="why">Why is sharing resources hard?</h3>
+<p>The compute and memory are fixed. But the workload, the incoming requests, keeps changing. User requests can involve different models.</p>
+<p>The diagram below shows the idea. Service-level techniques share a fixed pool of compute and memory among changing requests.</p>
+<figure class="diagram arch" id="dg-arch-service-level">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Architecture: inference requests and fixed resources (compute and memory) feed a service layer. The service layer allocates resources through four technique families: batching, prefill and decode split, prompt caching, and parallelism.">
+  <rect class="b1" x="20" y="50" width="170" height="100" rx="10"/>
+  <use href="#ic-users" class="ic i1" x="87" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="105" y="120">Inference requests</text><text class="mid t-sm t-mute" x="105" y="138">may use different models</text>
+  <rect class="b7" x="20" y="210" width="170" height="100" rx="10"/>
+  <use href="#ic-gpu" class="ic i7" x="87" y="220" width="36" height="36"/>
+  <text class="mid t-b" x="105" y="280">Fixed resources</text><text class="mid t-sm t-mute" x="105" y="298">compute and memory</text>
+  <path class="ln1 arr1" d="M190 100 H208 V180 H226"/>
+  <path class="ln arr" d="M190 260 H208 V230 H226"/>
+  <rect class="b4" x="226" y="120" width="140" height="170" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="276" y="136" width="40" height="40"/>
+  <text class="mid t-b" x="296" y="206">Service layer</text><text class="mid t-sm" x="296" y="226">allocates resources</text><text class="mid t-sm" x="296" y="244">for latency and cost</text>
+  <path class="ln" d="M366 205 H396"/>
+  <path class="ln" d="M396 92 V332"/>
+  <path class="ln arr" d="M396 92 H424"/>
+  <path class="ln arr" d="M396 172 H424"/>
+  <path class="ln arr" d="M396 252 H424"/>
+  <path class="ln arr" d="M396 332 H424"/>
+  <rect class="b2" x="424" y="60" width="276" height="64" rx="10"/>
+  <use href="#ic-batch" class="ic i2" x="440" y="76" width="32" height="32"/>
+  <text class="t-b" x="484" y="90">Batching</text><text class="t-sm t-mute" x="484" y="110">group requests together</text>
+  <rect class="b2" x="424" y="140" width="276" height="64" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="440" y="156" width="32" height="32"/>
+  <text class="t-b" x="484" y="170">Prefill/decode split</text><text class="t-sm t-mute" x="484" y="190">separate instances</text>
+  <rect class="b2" x="424" y="220" width="276" height="64" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="440" y="236" width="32" height="32"/>
+  <text class="t-b" x="484" y="250">Prompt caching</text><text class="t-sm t-mute" x="484" y="270">reuse shared prompt text</text>
+  <rect class="b2" x="424" y="300" width="276" height="64" rx="10"/>
+  <use href="#ic-cluster" class="ic i2" x="440" y="316" width="32" height="32"/>
+  <text class="t-b" x="484" y="330">Parallelism</text><text class="t-sm t-mute" x="484" y="350">replicas, tensor, pipeline</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Service-level optimization.</b> Requests vary over time, but compute and memory are fixed. The service layer allocates them to optimize latency and cost. The model itself is not changed, so its output quality should stay the same.</figcaption>
+<div class="legend"><span><i class="l1"></i>Requests</span><span><i class="l7"></i>Fixed resources</span><span><i class="l4"></i>Service layer</span><span><i class="l2"></i>Technique families</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How does batching lower cost?</h3>
+<p>Batching is one of the easiest ways to reduce cost. A service may receive several requests at the same time. Instead of processing each request separately, it groups the requests that arrive around the same time into one batch.</p>
+<p>Batching can significantly raise throughput, and higher throughput lowers the cost of each request.</p>
+<div class="analogy"><p>Book analogy: if processing each request separately is like everyone driving their own car, batching is like a bus. A bus moves more people, but each journey can take longer. If it is planned well, the added delay can be small.</p></div>
+<p>The book describes three main batching techniques: static batching, dynamic batching, and continuous batching.</p>
+
+<h4 class="q">How does static batching work?</h4>
+<p>Static batching is the simplest technique. The service groups a fixed number of inputs into one batch. It is like a bus that waits until every seat is filled before it leaves.</p>
+<p>The drawback is that every request waits until the batch is full. The first request is delayed until the last request in the batch arrives, however late that is.</p>
+<div class="example illustrative" data-title="Illustrative: static batching wait"><p>The batch size is 4. Four requests arrive at 0.0 s, 0.2 s, 0.5 s, and 3.0 s. The batch runs at 3.0 s, so the first request waited 3 seconds.</p></div>
+
+<h4 class="q">How does dynamic batching limit the wait?</h4>
+<p>Dynamic batching sets a maximum waiting time for each batch, called a time window. The server processes a batch when it is full, or when the window ends, whichever comes first.</p>
+<div class="example book" data-title="Batch size four, 100 ms window (from the book)"><p>The batch size is four, and the window is 100 ms (0.1 seconds).</p><p>The server processes the batch when it has four requests. It also processes the batch when 100 ms has passed. It is like a bus that leaves on a fixed schedule or when it is full.</p></div>
+<figure class="book-fig" id="fig-9-15"><div class="fig-frame"><img src="assets/figures/fig-9-15.png" alt="Three rows along a time arrow. The top row shows requests arriving at uneven times. The middle row shows static batches in green, each filled to four requests, so early requests wait. The bottom row shows dynamic batches in orange, which close when full or when the time window ends, so some hold fewer than four requests." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-15</span>Dynamic batching keeps latency manageable, but its batches may be less full, so they use compute less efficiently.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top row shows requests arriving at uneven times along the time arrow.</li>
+<li>Green static batches wait until they reach four requests. The first request in each batch waits the longest.</li>
+<li>Orange dynamic batches close when they are full, or when the window ends.</li>
+<li>Some orange batches hold only two or three requests. That keeps waits short but can waste compute.</li>
+</ol></div></figure>
+<p>The downside of dynamic batching is that a batch may not be full when it is processed. That can waste compute, which is the chip’s work capacity. In return, earlier requests are not held up by later ones.</p>
+
+<h4 class="q">Why does naive batching slow down short responses?</h4>
+<p>In naive batching (the simplest form), all requests in a batch must finish before any response is returned. Requests to a large language model (LLM) vary a lot in length.</p>
+<div class="example book" data-title="A short answer waits for a long one (from the book)"><p>One request might generate 10 response tokens, while another generates 1,000. The short response must wait until the long response is complete. This adds unnecessary latency for the short request.</p></div>
+
+<h4 class="q">How does continuous batching return answers early?</h4>
+<p id="c-continuous-batching" data-def="Continuous batching returns each finished response right away and adds a new request to the batch in its place, so the batch stays full.">Continuous batching returns each response as soon as it is complete. It batches only the operations that do not make one response wait for another. The idea was introduced in the Orca paper (Yu et al., 2022).</p>
+<p>After a request finishes, the service adds another request in its place. The bus analogy fits here too: the bus drops off one passenger and picks up another right away. Continuous batching is also called in-flight batching, because new requests join while others are still running.</p>
+<div class="example illustrative" data-title="Illustrative: a slot is refilled"><p>Request A needs 10 tokens, and request B needs 1,000. With continuous batching, A returns after its 10 tokens. A new request takes A’s slot while B keeps running.</p></div>
+<figure class="book-fig" id="fig-9-16"><div class="fig-frame"><img src="assets/figures/fig-9-16.png" alt="Top: normal batching with two batches. Batch 1 holds requests R1 to R4 and batch 2 holds R5 to R8, and a new batch starts only after the first one ends. Bottom: continuous batching with four rows, where new requests such as R7, R8, R5, and R6 start as soon as earlier requests finish in the same row." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-16</span>With continuous batching, completed responses can be returned immediately, and new requests are processed in their place.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top: in normal batching, the whole batch must finish before the next batch starts.</li>
+<li>Bottom: each row is a slot in the batch. When R1 finishes, R7 starts in the same row.</li>
+<li>R3 finishes early, and R5 takes its slot.</li>
+<li>The ellipses show that the service keeps taking new requests.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why separate prefill from decode?</h3>
+<p>LLM inference has two steps: prefill and decode. Prefill reads the whole prompt at once. Decode writes the output one token at a time.</p>
+<p>Prefill is <a data-ref="compute-bound">compute-bound</a>, which means its speed depends on the chip’s math power. Decode is memory-bandwidth-bound, which means its speed depends on how fast data moves from memory. Running both on the same machine makes them compete for resources.</p>
+<p>This competition can slow down both <a data-ref="ttft">TTFT</a> (time to first token) and <a data-ref="tpot">TPOT</a> (time per output token).</p>
+<p>Imagine a GPU already running prefill and decode near its peak compute (its maximum math capacity). Adding one new query adds a prefill job. That job takes compute away from the decode jobs already running, which slows their TPOT.</p>
+<figure class="diagram" id="dg-ttft-tpot">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Timeline. The user sends a prompt. Prefill reads the prompt, then the first token appears. TTFT is the wait before the first token. After that, each new token takes one TPOT.">
+  <use href="#ic-user" class="ic i1" x="40" y="50" width="40" height="40"/>
+  <path class="ln4" d="M60 100 V106 H296 V100"/>
+  <text class="mid t-sm t-b t-c4" x="190" y="96">TTFT: wait for first token</text>
+  <rect class="b3" x="110" y="124" width="170" height="40" rx="8"/>
+  <text class="mid t-sm" x="195" y="149">Prefill: reads prompt</text>
+  <text class="mid t-b" x="450" y="152">Decode: one token at a time</text>
+  <path class="ln arr" d="M40 186 H700"/>
+  <text class="end t-sm t-mute" x="700" y="206">time</text>
+  <use href="#ic-token" class="ic i2" x="278" y="168" width="36" height="36"/>
+  <text class="mid t-sm" x="296" y="226">first token</text>
+  <use href="#ic-token" class="ic i1" x="342" y="168" width="36" height="36"/>
+  <use href="#ic-token" class="ic i1" x="406" y="168" width="36" height="36"/>
+  <use href="#ic-token" class="ic i1" x="470" y="168" width="36" height="36"/>
+  <use href="#ic-token" class="ic i1" x="534" y="168" width="36" height="36"/>
+  <path class="ln" d="M360 214 V220 H424 V214"/>
+  <text class="mid t-b" x="392" y="240">TPOT</text>
+  <text class="mid t-sm t-mute" x="450" y="266">one TPOT for each token after the first</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where TTFT and TPOT happen.</b> TTFT is the wait until the first token appears. TPOT is the time for each output token after that.</figcaption>
+<div class="legend"><span><i class="l3"></i>Prefill (reads the prompt)</span><span><i class="l1"></i>Decode (one token at a time)</span></div>
+</figure>
+<div class="example illustrative" data-title="Illustrative: a TTFT of 0.5 seconds"><p>If prefill takes 0.5 seconds and the first token is ready right after it, the TTFT is about 0.5 seconds.</p></div>
+
+<h3 class="q" data-step="solution">How does disaggregation help?</h3>
+<p>A common optimization is to disaggregate (split apart) prefill and decode. This means running them on different instances, such as different GPUs. An instance is one running copy of the model on its own hardware.</p>
+<p>DistServe (Zhong et al., 2024) and “Inference Without Interference” (Hu et al., 2024) show that this approach works well. Splitting the work can greatly increase the number of processed requests. The requests still meet their latency requirements.</p>
+<p>Disaggregation must move intermediate states (the data built during prefill) from prefill instances to decode instances.</p>
+<p>The papers show this extra cost, called overhead, is small on modern GPU clusters (groups of connected GPUs) with fast links. One example is NVLink, a fast link between GPUs in the same machine.</p>
+<figure class="diagram arch" id="dg-decoupling">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Architecture: a request goes to a prefill instance, which is compute-bound. Intermediate state moves to a decode instance, which is memory-bound. The decode instance then returns the response.">
+  <rect class="b7" x="20" y="70" width="110" height="120" rx="10"/>
+  <use href="#ic-message" class="ic i7" x="57" y="80" width="36" height="36"/>
+  <text class="mid t-b" x="75" y="140">Request</text><text class="mid t-sm t-mute" x="75" y="160">a prompt</text>
+  <path class="ln arr" d="M130 130 H166"/>
+  <rect class="b3" x="166" y="70" width="150" height="120" rx="10"/>
+  <use href="#ic-gpu" class="ic i3" x="223" y="80" width="36" height="36"/>
+  <text class="mid t-b" x="241" y="140">Prefill instance</text><text class="mid t-sm" x="241" y="160">compute-bound</text>
+  <path class="ln arr thick" d="M316 130 H404"/>
+  <text class="mid t-sm" x="360" y="108">intermediate</text><text class="mid t-sm" x="360" y="122">state</text>
+  <rect class="b1" x="406" y="70" width="150" height="120" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="463" y="80" width="36" height="36"/>
+  <text class="mid t-b" x="481" y="140">Decode instance</text><text class="mid t-sm" x="481" y="160">memory-bound</text>
+  <path class="ln arr" d="M556 130 H594"/>
+  <rect class="b2" x="596" y="70" width="104" height="120" rx="10"/>
+  <use href="#ic-chat" class="ic i2" x="630" y="80" width="36" height="36"/>
+  <text class="mid t-b" x="648" y="140">Response</text><text class="mid t-sm" x="648" y="160">to the user</text>
+  <text class="mid t-sm t-mute" x="241" y="218">Influences TTFT</text>
+  <text class="mid t-sm t-mute" x="481" y="218">Influences TPOT</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two instances, one request.</b> Prefill and decode run on separate instances. The intermediate state moves from prefill to decode. The labels below show which latency each step mainly influences.</figcaption>
+<div class="legend"><span><i class="l7"></i>Request</span><span><i class="l3"></i>Prefill (compute-bound)</span><span><i class="l1"></i>Decode (memory-bound)</span><span><i class="l2"></i>Response returned</span></div>
+</figure>
+<div class="block note" data-label="Choosing the ratio of prefill to decode instances"><p>The ratio compares the number of prefill instances to the number of decode instances. The right ratio depends on the workload and the latency goal. Longer inputs need more prefill compute.</p><p>The book cites talks from Meta (2024) for these rough ranges.</p></div>
+<table>
+<thead><tr><th>Situation</th><th>Prefill to decode ratio</th></tr></thead>
+<tbody>
+<tr><td>Long inputs, and you want to focus on TTFT</td><td>2:1 to 4:1</td></tr>
+<tr><td>Short inputs, and you want to focus on TPOT</td><td>1:2 to 1:1.25</td></tr>
+</tbody>
+</table>
+
+<div class="example illustrative" data-title="Illustrative: reading a ratio"><p>A 2:1 ratio means two prefill instances for every decode instance. A 1:2 ratio means one prefill instance for every two decode instances.</p></div>
+
+<h3 class="q" data-step="what">What is prompt caching?</h3>
+<p id="c-prompt-caching" data-def="Prompt caching stores a repeated text segment, such as a system prompt or a long document, so later requests can reuse it instead of processing it again.">Many prompts in an application share some of the same text. A <b>prompt cache</b> stores this shared text, called a segment, so it is processed only once. The most common shared segment is the system prompt, the instructions that tell the model how to behave.</p>
+<p>Without a prompt cache, the model processes the system prompt for every query. With a prompt cache, the system prompt is processed once, for the first query.</p>
+<figure class="book-fig" id="fig-9-17" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-17.png" alt="A prompt in one box. The top part holds a system prompt, which says the task is to identify entities in a text, and an example text with its entities. The bottom part, labelled The task, holds the new text to process. A bracket on the left marks the top part as cached and reused between queries." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-17</span><b>Cache the shared part.</b> The system prompt and the example stay the same for every query, so they can be cached. Only the task changes.</figcaption>
+<div class="fig-notes"><ol>
+<li>The arrow on the left marks the top part of the prompt as cached and reused between queries.</li>
+<li>The system prompt tells the model its job: identify entities in a text.</li>
+<li>The example shows one input text and the entities found in it.</li>
+<li>“The task” at the bottom holds the new text for each query. Only this part changes.</li>
+</ol></div></figure>
+<h3 class="q" data-step="how">How does a prompt cache work?</h3>
+<ol class="steps">
+<li>The first query is processed in full, including the system prompt.</li>
+<li>The cache stores the shared text, such as the system prompt.</li>
+<li>The next query finds the same text in the cache.</li>
+<li>The model reuses the cached text and processes only the new task.</li>
+</ol>
+<p>The picture below compares the two cases.</p>
+
+<figure class="diagram" id="dg-prompt-cache-compare">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Two rows of two queries each. Without a prompt cache, the system prompt is processed for both queries. With a prompt cache, the first query processes and stores the system prompt, and the second query reuses it. The new task is processed in every query.">
+  <use href="#ic-cross" class="ic i5" x="20" y="40" width="30" height="30"/>
+  <text class="t-b" x="20" y="100">Without a</text><text class="t-b" x="20" y="118">prompt cache</text>
+  <text class="t-sm t-mute" x="200" y="30">Query 1</text><text class="t-sm t-mute" x="460" y="30">Query 2</text>
+  <rect class="b3" x="200" y="40" width="240" height="56" rx="8"/><text class="mid t-b" x="320" y="63">System prompt</text><text class="mid t-sm" x="320" y="83">processed</text>
+  <rect class="b3" x="460" y="40" width="240" height="56" rx="8"/><text class="mid t-b" x="580" y="63">System prompt</text><text class="mid t-sm" x="580" y="83">processed again</text>
+  <rect class="b1" x="200" y="104" width="240" height="56" rx="8"/><text class="mid t-b" x="320" y="127">New task</text><text class="mid t-sm" x="320" y="147">processed</text>
+  <rect class="b1" x="460" y="104" width="240" height="56" rx="8"/><text class="mid t-b" x="580" y="127">New task</text><text class="mid t-sm" x="580" y="147">processed</text>
+
+  <path class="ln dash" d="M20 184 H700"/>
+
+  <use href="#ic-cache" class="ic i2" x="20" y="208" width="30" height="30"/>
+  <text class="t-b" x="20" y="262">With a</text><text class="t-b" x="20" y="280">prompt cache</text>
+  <text class="t-sm t-mute" x="200" y="202">Query 1</text><text class="t-sm t-mute" x="460" y="202">Query 2</text>
+  <rect class="b3" x="200" y="212" width="240" height="56" rx="8"/><text class="mid t-b" x="320" y="235">System prompt</text><text class="mid t-sm" x="320" y="255">processed, then stored</text>
+  <rect class="b2" x="460" y="212" width="240" height="56" rx="8"/><text class="mid t-b" x="580" y="235">System prompt</text><text class="mid t-sm" x="580" y="255">reused from cache</text>
+  <rect class="b1" x="200" y="276" width="240" height="56" rx="8"/><text class="mid t-b" x="320" y="299">New task</text><text class="mid t-sm" x="320" y="319">processed</text>
+  <rect class="b1" x="460" y="276" width="240" height="56" rx="8"/><text class="mid t-b" x="580" y="299">New task</text><text class="mid t-sm" x="580" y="319">processed</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Processed once, reused later.</b> Without a cache, the system prompt is processed for every query. With a cache, the first query stores it, and later queries reuse it. The new task is processed each time.</figcaption>
+<div class="legend"><span><i class="l3"></i>System prompt processed</span><span><i class="l2"></i>Reused from cache</span><span><i class="l1"></i>New task processed</span></div>
+</figure>
+<p>Prompt caching also helps with long documents and long conversations. A long document, such as a book or a codebase (a large set of program code), can be cached and reused across queries about it.</p>
+<p>In a long conversation, the processing of earlier messages can be cached and reused when predicting later messages. A prompt cache is also called a context cache or prefix cache.</p>
+
+<h3 class="q" data-step="example">Example: how much can prompt caching save?</h3>
+<div class="example book" data-title="A 1,000-token system prompt at scale (from the book)"><p>Suppose your system prompt is 1,000 tokens. Your application makes one million model API calls a day. A prompt cache saves you from processing about one billion repeated input tokens a day.</p></div>
+<p>The book notes that this is not free. Like the KV cache, a prompt cache can be large and take up memory. Unless the model API provides it, adding prompt caching takes significant engineering effort.</p>
+<p>Prompt caching was introduced in November 2023 by Gim et al. It has since been added to many model APIs. As of the book’s writing:</p>
+<ul class="points">
+<li><b>Google Gemini</b>Cached input tokens get a 75% discount compared with regular input tokens. You pay extra for cache storage, at $1.00 per million tokens per hour.</li>
+<li><b>Anthropic</b>Prompt caching promises up to 90% cost savings. The longer the cached context, the higher the savings. It also promises up to 75% lower latency.</li>
+</ul>
+<p><b>Table 9-3.</b> Cost and latency reduced by prompt caching. Information from Anthropic (2024).</p>
+<table>
+<thead><tr><th>Use case</th><th>Time to first token, without caching</th><th>Time to first token, with caching</th><th>Cost reduction</th></tr></thead>
+<tbody>
+<tr><td>Chat with a book (100,000-token cached prompt)</td><td>11.5 s</td><td>2.4 s (−79%)</td><td>−90%</td></tr>
+<tr><td>Many-shot prompting (10,000-token prompt)</td><td>1.6 s</td><td>1.1 s (−31%)</td><td>−86%</td></tr>
+<tr><td>Multi-turn conversation (10-turn convo with a long system prompt)</td><td>About 10 s</td><td>About 2.5 s (−75%)</td><td>−53%</td></tr>
+</tbody>
+</table>
+<p>In all three cases, caching cut both latency and cost.</p>
+<details class="deep"><summary>Deep dive: how llama.cpp caches prompts</summary><div><p>The book notes that llama.cpp also has prompt caching. As of the book’s writing, it seems to cache only whole prompts, for queries in the same chat session. The book’s guess, from reading the code, is that in a long conversation it caches earlier messages and processes only the newest message.</p></div></details>
+
+<h3 class="q" data-step="how">How does parallelism spread the work?</h3>
+<p>Accelerators are built for parallel processing, and parallelism strategies are the core of high-performance computing. Many new strategies are being developed, and this section covers only a few.</p>
+<p>Two families of strategies apply to all models: data parallelism and model parallelism. A family that applies specifically to LLMs is context and sequence parallelism. An optimization technique may combine several strategies.</p>
+
+<h4 class="q">What is replica parallelism?</h4>
+<p>Replica parallelism is the most straightforward strategy to implement. It creates multiple replicas (copies) of the model you want to serve.</p>
+<p>More replicas let you handle more requests at the same time. But they may use more chips. During training, the same technique is called data parallelism.</p>
+<figure class="diagram arch" id="dg-replica">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: incoming requests branch to three identical model replicas, each a full copy of the model. Side boxes show that more replicas handle more requests at once and use more chips.">
+  <rect class="b7" x="20" y="100" width="150" height="90" rx="10"/>
+  <use href="#ic-users" class="ic i7" x="77" y="108" width="36" height="36"/>
+  <text class="mid t-b" x="95" y="162">Incoming</text><text class="mid t-b" x="95" y="180">requests</text>
+  <path class="ln" d="M170 145 H200"/>
+  <path class="ln" d="M200 70 V220"/>
+  <path class="ln arr" d="M200 70 H278"/>
+  <path class="ln arr" d="M200 145 H278"/>
+  <path class="ln arr" d="M200 220 H278"/>
+  <rect class="b1" x="280" y="40" width="230" height="60" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="292" y="52" width="36" height="36"/>
+  <text class="t-b" x="340" y="66">Model replica 1</text><text class="t-sm t-mute" x="340" y="86">full copy of the model</text>
+  <rect class="b1" x="280" y="115" width="230" height="60" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="292" y="127" width="36" height="36"/>
+  <text class="t-b" x="340" y="141">Model replica 2</text><text class="t-sm t-mute" x="340" y="161">full copy of the model</text>
+  <rect class="b1" x="280" y="190" width="230" height="60" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="292" y="202" width="36" height="36"/>
+  <text class="t-b" x="340" y="216">Model replica 3</text><text class="t-sm t-mute" x="340" y="236">full copy of the model</text>
+  <rect class="b2" x="550" y="30" width="150" height="80" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="609" y="36" width="32" height="32"/>
+  <text class="mid t-b" x="625" y="88">More requests</text><text class="mid t-sm" x="625" y="104">at the same time</text>
+  <rect class="b3" x="550" y="180" width="150" height="80" rx="10"/>
+  <use href="#ic-gpu" class="ic i3" x="609" y="186" width="32" height="32"/>
+  <text class="mid t-b" x="625" y="238">Cost</text><text class="mid t-sm" x="625" y="254">may need more chips</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Replicas add capacity.</b> Each replica holds a full copy of the model. More replicas let more requests run at once, at the cost of more chips. The way requests are routed is illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Model replica</span><span><i class="l2"></i>Benefit</span><span><i class="l3"></i>Cost</span></div>
+</figure>
+<p>Fitting models of different sizes onto chips is a bin-packing problem, which means fitting items into fixed-size containers. Here, the models are the items and the chips are the containers.</p>
+<p>This gets harder with more models, more replicas, and more chips.</p>
+<div class="example book" data-title="Fitting models onto GPUs (from the book)"><p>Suppose you have models with 8B, 13B, 34B, and 70B parameters (B means billion). You also have GPUs with 24 GB, 40 GB, 48 GB, and 80 GB of memory. Assume all the models use 8-bit precision.</p><ul><li>With a fixed number of chips, decide how many replicas each model gets, and which GPU each replica uses. For example, should three 13B models share a 40 GB GPU, or should that GPU serve one 34B model?</li><li>With a fixed number of replicas, decide which chips to buy to minimize cost. The book says this situation rarely occurs.</li></ul></div>
+<div class="example illustrative" data-title="Illustrative: why 8 bits matters for sizing"><p>At 8 bits, each parameter takes one byte. So a 13B-parameter model needs about 13 GB for its weights, before any extra overhead. This is simple arithmetic added for clarity, not a figure from the book.</p></div>
+
+<h4 class="q">How does model parallelism split one model?</h4>
+<p id="c-model-parallelism" data-def="Model parallelism splits one model across several machines or chips when the model is too large to fit on one.">Sometimes a model is too big for one machine. <b>Model parallelism</b> is the practice of splitting the same model across several machines.</p>
+<div class="example illustrative" data-title="Illustrative: a model too big for one GPU"><p>A model with 70 billion parameters, stored as 16-bit numbers (2 bytes each), needs about 140 GB for its weights. One 80 GB GPU is not enough, so the model is split across two GPUs.</p></div>
+<p>Fitting models onto chips becomes even more complicated. There are several ways to split a model.</p>
+<p id="c-tensor-parallelism" data-def="Tensor parallelism splits one operation, such as a matrix multiplication, across several devices so the pieces run in parallel.">The most common approach for inference is <b>tensor parallelism</b>, also called intra-operator parallelism. Inference runs a series of operators, such as matrix multiplication, on tensors (grids of numbers). Tensor parallelism splits the tensors of one operator across devices, so the operator runs as smaller pieces in parallel.</p>
+<p>For example, when multiplying two matrices, you can split one of them column-wise, as in Figure 9-18.</p>
+<figure class="book-fig" id="fig-9-18"><div class="fig-frame"><img src="assets/figures/fig-9-18.png" alt="Matrix multiplication shown three ways. Top: a full 4 by 3 matrix multiplied by a 3 by 2 matrix, with the result in blue and orange columns. Middle and bottom: the second matrix is split column-wise. Device 1 multiplies the full left matrix by the blue column, and Device 2 multiplies it by the orange column. A gather step joins the two results." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-18</span>The second matrix is split column by column. Each device computes one part, and the results are gathered into one matrix.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top: the whole multiplication runs on one device.</li>
+<li>Middle: Device 1 multiplies the full left matrix by the blue column.</li>
+<li>Bottom: Device 2 multiplies the same left matrix by the orange column. Both devices run at the same time.</li>
+<li>Gather: the two partial results are joined into the final matrix.</li>
+</ol></div></figure>
+<p>Tensor parallelism has two benefits. It makes it possible to serve large models that do not fit on a single machine. It also reduces latency (the wait time for a response).</p>
+<p>The latency benefit can be smaller, because the machines spend extra time sending data to each other (communication overhead).</p>
+
+<h4 class="q">How does pipeline parallelism work?</h4>
+<p>Pipeline parallelism divides a model’s computation into distinct stages. Each stage is assigned to a different device.</p>
+<p>As data flows through, each stage processes one part while the others process the next parts. This overlaps the work, so the devices run at the same time.</p>
+<figure class="book-fig" id="fig-9-19"><div class="fig-frame"><img src="assets/figures/fig-9-19.png" alt="Pipeline across four devices. Four micro-batches, MB1 to MB4, enter the pipeline. Layer 1 on Device 1 processes each micro-batch in turn, while Layer 2 on Device 2, Layer 3 on Device 3, and Layer 4 on Device 4 work on earlier micro-batches. Outputs MB1 to MB4 leave at the end, in order." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-19</span>Pipeline parallelism lets the stages of a model run in parallel on different devices.</figcaption>
+<div class="fig-notes"><ol>
+<li>The inputs MB1 to MB4 are micro-batches, which are smaller parts of one batch.</li>
+<li>Each device runs one stage of the model: Layer 1 on Device 1, through Layer 4 on Device 4.</li>
+<li>The dotted arrows show each micro-batch’s output passing to the next device.</li>
+<li>The stages overlap in time. While Device 2 works on MB1, Device 1 can already work on MB2.</li>
+</ol></div></figure>
+<p>A batch can be split into smaller micro-batches (small parts of one batch). After a micro-batch is processed on one machine, its output is passed to the next machine in the pipeline.</p>
+<div class="example book" data-title="Four devices, four stages (from Figure 9-19)"><p>With four devices, Device 1 runs Layer 1 and Device 4 runs Layer 4. While Device 2 works on micro-batch 1, Device 1 can already start micro-batch 2.</p></div>
+<div class="block warn" data-label="The latency trade-off"><p>Pipeline parallelism lets a model run on several machines, but it increases the total latency of each request. The extra communication between stages adds time.</p>
+<p>For strict latency requirements, replica parallelism is usually preferred. Pipeline parallelism is commonly used in training (building the model from data), because it can increase throughput.</p></div>
+
+<h4 class="q">What are context and sequence parallelism?</h4>
+<p>These two strategies are less common. Both were developed to make the processing of long input sequences more efficient.</p>
+<ul class="points">
+<li><b>Context parallelism</b>The input sequence itself is split across devices. For example, the first half of the input is processed on machine 1, and the second half on machine 2.</li>
+<li><b>Sequence parallelism</b>The operators needed for the whole input are split across machines. If the input needs both attention and feedforward computation, attention can run on machine 1. Feedforward (another math step in each layer) can run on machine 2 at the same time.</li>
+</ul>
+<figure class="diagram arch" id="dg-context-seq">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: top, context parallelism splits the input sequence, with the first half on machine 1 and the second half on machine 2. Bottom, sequence parallelism keeps the whole input and splits the operators, with attention on machine 1 and feedforward on machine 2.">
+  <text class="t-b" x="20" y="26">Context parallelism: split the input</text>
+  <rect class="b7" x="20" y="54" width="160" height="110" rx="10"/>
+  <use href="#ic-file" class="ic i7" x="82" y="62" width="36" height="36"/>
+  <text class="mid t-b" x="100" y="124">Input</text><text class="mid t-sm" x="100" y="144">sequence</text>
+  <path class="ln" d="M180 109 H240"/>
+  <path class="ln" d="M240 74 V144"/>
+  <path class="ln arr" d="M240 74 H298"/>
+  <path class="ln arr" d="M240 144 H298"/>
+  <rect class="b1" x="300" y="44" width="260" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="314" y="54" width="36" height="36"/>
+  <text class="t-b" x="362" y="68">Machine 1</text><text class="t-sm" x="362" y="90">first half of the input</text>
+  <rect class="b2" x="300" y="114" width="260" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="314" y="124" width="36" height="36"/>
+  <text class="t-b" x="362" y="138">Machine 2</text><text class="t-sm" x="362" y="160">second half of the input</text>
+
+  <text class="t-b" x="20" y="222">Sequence parallelism: split the operators</text>
+  <rect class="b7" x="20" y="240" width="130" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i7" x="34" y="252" width="30" height="30"/>
+  <text class="t-b" x="72" y="276">Input</text>
+  <path class="ln arr" d="M152 270 H218"/>
+  <rect class="b1" x="220" y="240" width="180" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="234" y="252" width="30" height="30"/>
+  <text class="mid t-b" x="332" y="266">Attention</text><text class="mid t-sm" x="332" y="286">machine 1</text>
+  <path class="ln arr" d="M402 270 H498"/>
+  <rect class="b2" x="500" y="240" width="200" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="514" y="252" width="30" height="30"/>
+  <text class="mid t-b" x="620" y="266">Feedforward</text><text class="mid t-sm" x="620" y="286">machine 2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two ways to handle long inputs.</b> Context parallelism splits the data. Sequence parallelism splits the operators, so each machine runs a different part of the work on the whole input.</figcaption>
+<div class="legend"><span><i class="l1"></i>Machine 1</span><span><i class="l2"></i>Machine 2</span></div>
+</figure>
+
+<h3 class="q">Which parallelism strategy fits which goal?</h3>
+<table>
+<thead><tr><th>Strategy</th><th>What is split or copied</th><th>Main benefit (from the book)</th><th>Main cost (from the book)</th></tr></thead>
+<tbody>
+<tr><td>Replica (data) parallelism</td><td>Whole copies of the model</td><td>Handles more requests at the same time</td><td>May need more chips</td></tr>
+<tr><td>Tensor parallelism</td><td>One operator, such as a matrix multiplication</td><td>Serves models too big for one machine, and reduces latency</td><td>Communication overhead reduces the latency gain</td></tr>
+<tr><td>Pipeline parallelism</td><td>The model’s stages, across machines</td><td>Serves large models on several machines. Often used in training to raise throughput</td><td>Increases the latency of each request</td></tr>
+<tr><td>Context parallelism</td><td>The input sequence</td><td>Makes long input processing more efficient</td><td>The book does not detail this cost</td></tr>
+<tr><td>Sequence parallelism</td><td>The operators for the whole input</td><td>Makes long input processing more efficient</td><td>The book does not detail this cost</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of service-level optimization?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The model does not change, so its output quality should stay the same.</li>
+<li>Batching raises throughput, which lowers the cost of each request.</li>
+<li>Prompt caching cuts latency and cost for prompts that repeat.</li>
+<li>Replicas let more requests run at the same time.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Batching can make a request wait for its batch to fill.</li>
+<li>Splitting prefill and decode moves data between instances, so it needs fast links.</li>
+<li>Replicas and parallelism can need more chips.</li>
+<li>A prompt cache takes memory, like the KV cache.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to service-level optimization?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Service-level optimization</td><td>Keeps the model. Shares compute and memory better.</td><td>Quality must not change, and serving cost or latency is the problem.</td></tr>
+<tr><td>Model-level optimization</td><td>Makes the model smaller or faster to run.</td><td>The model itself is too costly, and you can test quality after each change.</td></tr>
+<tr><td>Hardware-level optimization</td><td>Adds faster chips or better kernels.</td><td>You can pay for better accelerators.</td></tr>
+</tbody></table>
+<p>In real systems, teams combine these levels. For example, they may batch requests to a quantized model.</p>
+
+<div class="takeaways"><ul>
+<li>Model-level techniques change the model, so check its quality after each change. Service-level techniques keep the model and change how it is served.</li>
+<li>Quantization is the most popular compression method. Distillation is also common. Pruning is less common in practice.</li>
+<li>Speculative decoding lets a draft model propose tokens that the target model checks in parallel. Parallel decoding generates several future tokens and then verifies them.</li>
+<li>The KV cache avoids recomputing keys and values. Its size grows with sequence length and batch size.</li>
+<li>Local windows, multi-query, grouped-query, and cross-layer attention reduce the cache. PagedAttention manages it in blocks.</li>
+<li>Kernels, compilers, and operator fusion speed up computation on specific hardware.</li>
+<li>Continuous batching keeps batches full by returning finished responses right away.</li>
+<li>Separating prefill from decode, and caching shared prompts, cut latency and cost for long prompts.</li>
+<li>Replica parallelism adds capacity. Tensor parallelism cuts latency and serves large models. Pipeline parallelism raises throughput but adds latency per request.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="inference">Inference</a> · <a data-ref="latency">Latency</a> · <a data-ref="throughput">Throughput</a> · <a data-ref="speculative-decoding">Speculative decoding</a> · <a data-ref="parallel-decoding">Parallel decoding</a> · <a data-ref="kv-cache">KV cache</a> · <a data-ref="flashattention">FlashAttention</a> · <a data-ref="kernel">Kernel</a> · <a data-ref="compiler">Compiler</a> · <a data-ref="pruning">Pruning</a> · <a data-ref="quantization">Quantization</a> · <a data-ref="distillation">Distillation</a> · <a data-ref="continuous-batching">Continuous batching</a> · <a data-ref="prompt-caching">Prompt caching</a> · <a data-ref="model-parallelism">Model parallelism</a> · <a data-ref="tensor-parallelism">Tensor parallelism</a></p></div>
+

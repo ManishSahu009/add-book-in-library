@@ -1,0 +1,393 @@
+<h1>Making Operations Appear Atomic</h1>
+<p class="lead">A money transfer changes two accounts, and both changes must happen, or neither may. This section explains why a database hides half-finished work. It also explains how atomicity is kept when data lives on several nodes (machines).</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does a simple transfer need atomicity?</li>
+<li>What is a transaction, and what does “atomic” mean for one?</li>
+<li>What happens when a transaction cannot finish?</li>
+<li>Why is atomicity harder when data lives on several nodes?</li>
+<li>What is atomic commitment, and which algorithms solve it?</li>
+</ul></div>
+
+<h2 id="why-changes-must-look-atomic">Why changes must look atomic</h2>
+<div class="tldr"><p>A transaction is a group of operations that must all take effect, or none of them. The database must never show other readers a half-finished result.</p></div>
+
+<h3 class="q" data-step="what">What is a transaction?</h3>
+<p id="c-atomicity" data-def="Atomicity means that all results of a transaction become visible, or none of them do.">A transaction is a set of operations, treated as one unit of work. The word atomic means it cannot be split into smaller parts. <b>Atomicity</b> means that all of its results become visible, or none of them do.</p>
+<p>For example, a transaction may change several rows, or even several tables. Either all of the changes apply, or none of them do.</p>
+
+<figure class="diagram arch" id="dg-arch-transaction-parts">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: an application starts a transfer. Inside the database node, one transaction changes account A and account B on disk. Other readers see results only after commit.">
+  <rect class="zone" x="20" y="20" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">CLIENTS</text>
+  <rect class="b1" x="60" y="52" width="260" height="66" rx="10"/>
+  <use href="#ic-phone" class="ic i1" x="80" y="63" width="40" height="40"/>
+  <text class="t-b" x="134" y="81">Application</text>
+  <text class="t-sm" x="134" y="101">starts a transfer</text>
+  <rect class="b1" x="400" y="52" width="260" height="66" rx="10"/>
+  <use href="#ic-users" class="ic i1" x="420" y="63" width="40" height="40"/>
+  <text class="t-b" x="474" y="81">Other readers</text>
+  <text class="t-sm" x="474" y="101">see finished results</text>
+  <rect class="zone" x="20" y="150" width="680" height="170" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="172">DATABASE NODE</text>
+  <use href="#ic-server" class="ic i7" x="150" y="156" width="22" height="22"/>
+  <rect class="b4" x="60" y="190" width="260" height="126" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="168" y="200" width="44" height="44"/>
+  <text class="mid t-b" x="190" y="268">Transaction</text>
+  <text class="mid t-sm" x="190" y="288">debit A, credit B</text>
+  <text class="mid t-sm t-mute" x="190" y="306">all or nothing</text>
+  <rect class="b2" x="400" y="190" width="260" height="126" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="508" y="200" width="44" height="44"/>
+  <text class="mid t-b" x="530" y="268">Disk</text>
+  <text class="mid t-sm t-mute" x="530" y="288">stores the balances</text>
+  <path class="ln1 arr1" d="M190 118 V 188"/>
+  <circle class="step" cx="208" cy="152" r="11"/><text class="step-t" x="208" y="156">1</text>
+  <path class="ln3 arr3" d="M320 253 H 398"/><text class="mid t-sm" x="359" y="245">writes</text>
+  <circle class="step" cx="359" cy="278" r="11"/><text class="step-t" x="359" y="282">2</text>
+  <path class="ln2 arr2" d="M530 188 V 121"/><text class="t-sm" x="542" y="172">only after commit</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a transfer lives.</b> (1) The application sends the transfer to the database node. (2) The transaction writes its changes to disk. Other readers see the results only after the transaction commits.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client / app</span><span><i class="l4"></i>Transaction (process)</span><span><i class="l2"></i>Storage / visible</span><span><i class="l3"></i>Writes in flight</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is a simple transfer not one step?</h3>
+<p>Moving money from one account to another needs two changes. One account is debited (money leaves it), and the other is credited (money arrives). Both changes must happen at the same time.</p>
+<p>Even a single debit is not one step. The database reads the old balance, adds or subtracts the amount, and saves the result.</p>
+<p>Each of these steps has smaller steps inside it. The node receives the request, reads (parses) it, finds the data on disk, makes the write, and confirms it. To execute a simple write, the database performs hundreds of small steps.</p>
+
+<h3 class="q" data-step="problem">What goes wrong if a transfer is only half saved?</h3>
+<p>If the debit is saved but the credit is not, 100 is lost from the system. Suppose the debit becomes visible first. Other readers would see money that has left one account but has not arrived in the other.</p>
+
+<figure class="diagram" id="dg-half-transfer">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two account balances after a partly saved transfer. Account A goes from 500 to 400 and the debit is saved. Account B stays at 200 because its credit was never saved, so 100 is missing.">
+  <use href="#ic-money" class="ic i7" x="24" y="34" width="40" height="40"/>
+  <text class="t-b" x="76" y="59">Account A</text>
+  <rect class="b0" x="180" y="34" width="170" height="56" rx="10"/>
+  <text class="mid t-b" x="265" y="57">Balance 500</text>
+  <text class="mid t-sm" x="265" y="76">before the transfer</text>
+  <path class="ln arr" d="M350 62 H 428"/>
+  <text class="mid t-sm" x="389" y="54">debit 100</text>
+  <rect class="b2" x="430" y="34" width="170" height="56" rx="10"/>
+  <text class="mid t-b" x="515" y="57">Balance 400</text>
+  <text class="mid t-sm" x="515" y="76">debit saved</text>
+  <use href="#ic-money" class="ic i7" x="24" y="154" width="40" height="40"/>
+  <text class="t-b" x="76" y="179">Account B</text>
+  <rect class="b0" x="180" y="154" width="170" height="56" rx="10"/>
+  <text class="mid t-b" x="265" y="177">Balance 200</text>
+  <text class="mid t-sm" x="265" y="196">before the transfer</text>
+  <path class="ln5 dash arr5" d="M350 182 H 428"/>
+  <text class="mid t-sm" x="389" y="174">credit 100</text>
+  <rect class="b5" x="430" y="154" width="170" height="56" rx="10"/>
+  <text class="mid t-b" x="515" y="177">Balance 200</text>
+  <text class="mid t-sm" x="515" y="196">credit never saved</text>
+  <rect class="b5" x="180" y="236" width="420" height="40" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="196" y="240" width="32" height="32"/>
+  <text class="mid t-b" x="420" y="261">Result: 100 is missing from the system</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>A transfer saved only halfway.</b> The numbers are invented for this example. The debit reached the disk, but the credit did not, so the money is lost.</figcaption>
+<div class="legend"><span><i class="l2"></i>Saved</span><span><i class="l5"></i>Lost</span><span><i class="l7"></i>Before the transfer</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What happens when a transaction cannot finish?</h3>
+<p>A transaction may not finish. It can be aborted, which means it is stopped on purpose. It can also time out, which means it runs too long and is stopped.</p>
+<p>To keep atomicity, a transaction must be recoverable. Recoverable means the database can undo it. If the transaction cannot finish, the database must roll back all of its results, which means undoing every change.</p>
+<p>A half-done transaction that cannot be undone can leave the data in an inconsistent state. Inconsistent means the data is wrong or no longer adds up.</p>
+
+<h3 class="q" data-step="problem">Why do several nodes make atomicity harder?</h3>
+<p id="c-distributed-transaction" data-def="A distributed transaction is a transaction whose operations run on several nodes. All of those nodes must commit or abort it together.">When one transaction works on data held by several nodes, it is a <b>distributed transaction</b>. Its operations run on more than one machine.</p>
+
+<figure class="diagram arch" id="dg-arch-distributed-transfer">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: one transaction spans two nodes. Node 1 holds account A and node 2 holds account B. Both nodes must commit or abort together.">
+  <rect class="b4" x="170" y="20" width="380" height="64" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="188" y="34" width="36" height="36"/>
+  <text class="mid t-b" x="387" y="50">One distributed transaction</text>
+  <text class="mid t-sm" x="387" y="70">debit A, credit B</text>
+  <path class="ln arr" d="M260 84 V 104 H 160 V 126"/>
+  <path class="ln arr" d="M520 84 V 104 H 560 V 126"/>
+  <rect class="zone" x="40" y="126" width="240" height="120" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="56" y="140" width="28" height="28"/>
+  <text class="t-sm t-mute t-b" x="92" y="159">NODE 1</text>
+  <rect class="b2" x="70" y="180" width="180" height="56" rx="8"/>
+  <text class="mid t-b" x="160" y="203">Account A</text>
+  <text class="mid t-sm" x="160" y="223">debit 100</text>
+  <rect class="zone" x="440" y="126" width="240" height="120" rx="12"/>
+  <use href="#ic-server" class="ic i7" x="456" y="140" width="28" height="28"/>
+  <text class="t-sm t-mute t-b" x="492" y="159">NODE 2</text>
+  <rect class="b2" x="470" y="180" width="180" height="56" rx="8"/>
+  <text class="mid t-b" x="560" y="203">Account B</text>
+  <text class="mid t-sm" x="560" y="223">credit 100</text>
+  <rect class="b3" x="170" y="270" width="380" height="36" rx="8"/>
+  <text class="mid t-sm" x="360" y="293">Both nodes commit, or both abort</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>One transaction, two nodes.</b> Account A is on node 1, and account B is on node 2. The same transaction changes both accounts, so both nodes must agree on the result.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction</span><span><i class="l2"></i>Node and its data</span><span><i class="l3"></i>Commit rule</span></div>
+</figure>
+
+<p>Each node can fail and recover on its own. Even so, the nodes must keep their data consistent with each other.</p>
+<p>So atomicity must hold for operations on other nodes too. A change must spread to, and be saved on, every node in the transaction. Or it must reach none of them.</p>
+
+<ul class="points">
+<li><b>Node failures.</b> A node can crash and come back later. When it returns, it must reach the same outcome as the other nodes.</li>
+<li><b>Network partitions.</b> A <a data-ref="network-partition">network partition</a> is a break in the network. It splits the nodes into groups that cannot reach each other. The nodes still need one agreed outcome for the transaction.</li>
+</ul>
+
+<div class="example illustrative" data-title="Illustrative: a transfer across two nodes">
+<p>Account A is stored on node 1, and account B is stored on node 2. A transfer that debits A and credits B changes data on both nodes, so it is a distributed transaction. Both nodes must commit it, or both must abort it.</p>
+</div>
+
+<h3 class="q" data-step="solution">How does the database keep a transfer all-or-nothing?</h3>
+<p>The database must first execute the whole transaction. Only then can it make the results visible to other users.</p>
+<p>If the transaction cannot finish, the database rolls back every change. The data then looks as if the transaction never ran.</p>
+
+<h3 class="q" data-step="how">What happens step by step when a transaction fails?</h3>
+<ol class="steps">
+<li>The transaction starts, and its operations change the data.</li>
+<li>The transaction cannot complete, is aborted, or times out.</li>
+<li>The database rolls back every change the transaction made.</li>
+<li>The database is back in its previous state, as if the transaction was never tried.</li>
+</ol>
+
+<figure class="diagram" id="dg-state-rollback">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="A transaction moves the database from state A to state B when it completes. If it aborts or times out, its changes are rolled back and the database is back in state A.">
+  <rect class="b0" x="24" y="92" width="190" height="104" rx="10"/>
+  <use href="#ic-database" class="ic i7" x="101" y="102" width="36" height="36"/>
+  <text class="mid t-b" x="119" y="154">State A</text>
+  <text class="mid t-sm t-mute" x="119" y="174">before it runs</text>
+  <path class="ln arr" d="M214 144 H 260"/>
+  <rect class="b4" x="262" y="92" width="220" height="104" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="354" y="102" width="36" height="36"/>
+  <text class="mid t-b" x="372" y="154">Transaction runs</text>
+  <text class="mid t-sm" x="372" y="174">changes the data</text>
+  <path class="ln2 arr2" d="M372 92 V 72 H 514"/>
+  <text class="mid t-sm" x="444" y="66">completes</text>
+  <rect class="b2" x="516" y="20" width="180" height="104" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="590" y="30" width="36" height="36"/>
+  <text class="mid t-b" x="606" y="82">State B</text>
+  <text class="mid t-sm" x="606" y="102">all changes visible</text>
+  <path class="ln5 arr5" d="M372 196 V 248 H 514"/>
+  <text class="mid t-sm" x="444" y="242">aborts or times out</text>
+  <rect class="b5" x="516" y="196" width="180" height="104" rx="10"/>
+  <use href="#ic-sync" class="ic i5" x="590" y="206" width="36" height="36"/>
+  <text class="mid t-b" x="606" y="258">Rolled back</text>
+  <text class="mid t-sm" x="606" y="278">as if never tried</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Commit or roll back.</b> A transaction that completes moves the data from state A to state B. One that aborts or times out returns the data to state A.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction</span><span><i class="l2"></i>Completes</span><span><i class="l5"></i>Rolled back</span><span><i class="l7"></i>Starting state</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a transfer as one transaction, and one that is rolled back</h3>
+<div class="example illustrative" data-title="Illustrative: a transfer as one transaction">
+<p>Debit account A by 100 and credit account B by 100 in one transaction. If both steps succeed, both balances change. If either step fails, neither balance changes.</p>
+</div>
+<div class="example illustrative" data-title="Illustrative: a transfer that is rolled back">
+<p>Account A starts at 500. The transaction saves a debit of 100 to A. Then the credit to B times out, so the database rolls back the debit and A is back at 500.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of atomic transactions?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Other readers never see a half-finished result.</li>
+<li>A failed transaction is undone, as if it never ran.</li>
+<li>The data stays consistent, so the balances add up.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The database must keep enough information to undo every change.</li>
+<li>Other work can wait until the whole transaction finishes.</li>
+<li>Across several nodes, one slow or failed node can hold up the whole transaction.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to atomic transactions?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Atomic transaction</td><td>All changes apply, or none do</td><td>Results must never be half visible</td></tr>
+<tr><td>Compensating actions</td><td>Each step commits. A later undo step reverses earlier steps if needed.</td><td>The application can undo each step safely</td></tr>
+<tr><td><a data-ref="eventual-consistency">Eventual consistency</a></td><td>Nodes may disagree for a short time, then repair their data</td><td>Short gaps in agreement are acceptable</td></tr>
+<tr><td>Single-node transaction</td><td>All the data sits on one node, so one local commit covers it</td><td>The data can live on one node</td></tr>
+</tbody></table>
+<p>Choose atomic transactions when partial results would break the data, such as money.</p>
+
+<h2 id="atomic-commitment">Atomic commitment: agree before anyone commits</h2>
+<div class="tldr"><p>Atomic commitment is a group of algorithms. All participants must agree before the transaction commits. One no vote stops it.</p></div>
+
+<h3 class="q" id="c-atomic-commitment" data-label="Atomic commitment" data-def="Atomic commitment is a class of algorithms in which participants agree on whether a transaction commits. A transaction does not commit if even one participant votes against it." data-step="what">What is atomic commitment?</h3>
+<p>To make several operations look atomic, especially remote ones, the database uses a group of algorithms. These are called <b>atomic commitment</b> algorithms.</p>
+<p>Atomic commitment does not allow disagreement. A participant is one node that takes part in the transaction. A transaction does not commit if even one participant votes against it.</p>
+
+<h3 class="q" data-step="why">Why do remote operations need agreement?</h3>
+<p>Operations on remote nodes can fail one at a time. Without agreement, one node could commit while another aborts.</p>
+<p>For example, if the debit node commits and the credit node aborts, the transfer is only half done.</p>
+
+<h3 class="q" data-step="how">How do the votes decide the outcome?</h3>
+<p>Each participant sends a yes or no vote. The decision waits until all votes are in.</p>
+<p>If every vote is yes, the transaction commits. One no vote aborts it, so nothing commits.</p>
+
+<figure class="diagram arch" id="dg-vote-commit">
+<svg class="dg" viewBox="0 0 720 384" role="img" aria-label="Three participants vote. Participants 1 and 2 vote yes and participant 3 votes no. Because not every vote is yes, the transaction is aborted and nothing commits.">
+  <rect class="b2" x="30" y="24" width="190" height="122" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="105" y="36" width="40" height="40"/>
+  <use href="#ic-check" class="ic i2" x="186" y="34" width="22" height="22"/>
+  <text class="mid t-b" x="125" y="98">Participant 1</text>
+  <text class="mid t-sm" x="125" y="118">Vote: yes</text>
+  <rect class="b2" x="265" y="24" width="190" height="122" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="340" y="36" width="40" height="40"/>
+  <use href="#ic-check" class="ic i2" x="421" y="34" width="22" height="22"/>
+  <text class="mid t-b" x="360" y="98">Participant 2</text>
+  <text class="mid t-sm" x="360" y="118">Vote: yes</text>
+  <rect class="b5" x="500" y="24" width="190" height="122" rx="10"/>
+  <use href="#ic-node" class="ic i5" x="575" y="36" width="40" height="40"/>
+  <use href="#ic-cross" class="ic i5" x="656" y="34" width="22" height="22"/>
+  <text class="mid t-b" x="595" y="98">Participant 3</text>
+  <text class="mid t-sm" x="595" y="118">Vote: no</text>
+  <path class="ln" d="M125 146 V 166 H 360"/>
+  <path class="ln" d="M595 146 V 166 H 360"/>
+  <path class="ln arr" d="M360 146 V 186"/>
+  <rect class="b4" x="250" y="186" width="220" height="60" rx="10"/>
+  <use href="#ic-judge" class="ic i4" x="264" y="198" width="36" height="36"/>
+  <text class="mid t-b" x="368" y="212">All votes yes?</text>
+  <text class="mid t-sm" x="368" y="232">Decision point</text>
+  <path class="ln" d="M360 246 V 266"/>
+  <path class="ln2 arr2" d="M360 266 H 185 V 300"/>
+  <text class="mid t-sm" x="272" y="260">all yes</text>
+  <path class="ln5 arr5" d="M360 266 H 535 V 300"/>
+  <text class="mid t-sm" x="448" y="260">one no</text>
+  <rect class="b2" x="60" y="300" width="250" height="60" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="78" y="312" width="36" height="36"/>
+  <text class="t-b" x="128" y="330">Commit</text>
+  <text class="t-sm" x="128" y="348">every participant agreed</text>
+  <rect class="b5" x="410" y="300" width="250" height="60" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="428" y="312" width="36" height="36"/>
+  <text class="t-b" x="478" y="330">Abort</text>
+  <text class="t-sm" x="478" y="348">nothing commits</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One no vote stops the transaction.</b> The example has three participants. Two vote yes and one votes no, so the transaction does not commit.</figcaption>
+<div class="legend"><span><i class="l2"></i>Yes vote, commit</span><span><i class="l5"></i>No vote, abort</span><span><i class="l4"></i>Decision</span></div>
+</figure>
+
+<div class="analogy"><p>Picture a group of friends who must all agree before they book a trip. If one friend says no, nobody books. This is an illustrative comparison, not from the book.</p></div>
+
+<h3 class="q" data-step="problem">What problem does atomic commitment solve?</h3>
+<p>The problem is reaching agreement on whether or not to execute the proposed transaction. Cohorts cannot choose, influence, or change the proposed transaction, or propose an alternative.</p>
+<p>They can only vote on whether they are willing to execute it.</p>
+
+<h3 class="q" data-step="problem">What must a failed process do?</h3>
+<p>A failed process must still reach the same conclusion as the rest of the cohort. Atomic commitment algorithms do not work with Byzantine failures.</p>
+<p>A Byzantine failure happens when a process lies about its state, or chooses a value without any rule. Unanimity means every participant agrees, so a lying process breaks it.</p>
+
+<div class="example illustrative" data-title="Illustrative: a Byzantine process">
+<p>Cohort 3 tells cohort 1 that it voted yes. It tells cohort 2 that it voted no. The cohorts now hold different answers, so they cannot agree on one outcome.</p>
+</div>
+
+<h3 class="q" data-step="how">What must database implementers decide?</h3>
+<p>Atomic commitment algorithms do not set strict rules for the prepare, commit, or rollback steps. Prepare gets the data ready. Commit makes the results visible, and rollback undoes the changes.</p>
+<p>Each database must decide three things.</p>
+<ul class="points">
+<li><b>When the data is ready to commit.</b> The data is ready when the database is one quick pointer swap away from making the changes public. A pointer swap changes one reference, such as an address, so it points to new data.</li>
+<li><b>How to commit.</b> The commit should make the results visible in the shortest possible time.</li>
+<li><b>How to roll back.</b> If the algorithm decides not to commit, the changes made by the transaction must be undone.</li>
+</ul>
+<p>Chapter 5 covered these processes on a single node (node-local). This chapter adds the distributed part, which means several nodes working together.</p>
+
+<h3 class="q" data-step="example">Example: which systems use atomic commitment?</h3>
+<p>Many distributed systems use atomic commitment. The book gives two examples.</p>
+<ul class="points">
+<li><b>MySQL</b>, a database, uses it for distributed transactions.</li>
+<li><b>Kafka</b>, a messaging system, uses it for interaction between producers (which send messages) and consumers (which read them).</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of atomic commitment?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>All participants agree, so no part of a transaction commits alone.</li>
+<li>One no vote keeps a bad transaction from committing.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>One no vote, or one failed node, stops the whole transaction.</li>
+<li>Byzantine (lying) processes break the agreement.</li>
+<li>A failed process must recover and reach the same result as the rest.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to atomic commitment?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Atomic commitment</td><td>All participants vote. One no vote aborts everything.</td><td>Results must be all-or-nothing across nodes</td></tr>
+<tr><td>Commit each part on its own</td><td>Each node commits when it is ready. No shared vote.</td><td>Readers can tolerate seeing half-finished results</td></tr>
+<tr><td>Compensating actions</td><td>Each step commits. Undo steps reverse earlier steps if a later one fails.</td><td>The application can undo each step safely</td></tr>
+<tr><td>Single-node transaction</td><td>All the data sits on one node, so one local commit is enough.</td><td>The data can live on one node</td></tr>
+</tbody></table>
+<p>Atomic commitment is the right choice when partial results would break the data, such as money.</p>
+
+<h2 id="transaction-manager-and-algorithms">The transaction manager and two algorithms</h2>
+<div class="tldr"><p>A transaction manager runs distributed transactions. The book covers two atomic commitment algorithms: two-phase commit and three-phase commit.</p></div>
+
+<h3 class="q" id="c-transaction-manager" data-def="The transaction manager is the database subsystem that schedules, coordinates, executes, and tracks transactions." data-step="what">Which part of the database runs distributed transactions?</h3>
+<p>The <b>transaction manager</b> is a part (subsystem) of the database. It schedules, coordinates, executes, and tracks transactions.</p>
+<ul class="points">
+<li><b>Schedule</b> decides when each transaction runs.</li>
+<li><b>Coordinate</b> leads the work across nodes.</li>
+<li><b>Execute</b> runs the transaction's operations.</li>
+<li><b>Track</b> keeps watch on the status of each transaction.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does the transaction manager keep commits consistent?</h3>
+<p>In a distributed system, it makes sure that what each node shows agrees with the whole atomic operation. Transactions must commit in all partitions and for all replicas.</p>
+<p>A partition is one part of the data, and a replica is a copy of a partition. For example, account 17 may sit in partition 1 and account 42 in partition 2.</p>
+
+<figure class="diagram arch" id="dg-tm-scope">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="A transaction manager at the top coordinates a transaction. Two partitions below each hold two replicas, and the transaction must commit in every partition and every replica.">
+  <rect class="b4" x="130" y="24" width="460" height="82" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="150" y="44" width="40" height="40"/>
+  <text class="t-b" x="206" y="58">Transaction manager</text>
+  <text class="t-sm" x="206" y="80">schedules · coordinates · executes · tracks</text>
+  <path class="ln arr" d="M280 106 V 136 H 185 V 166"/>
+  <path class="ln arr" d="M440 106 V 136 H 535 V 166"/>
+  <rect class="b2" x="30" y="166" width="310" height="150" rx="12"/>
+  <use href="#ic-shard" class="ic i2" x="170" y="174" width="30" height="30"/>
+  <text class="mid t-b" x="185" y="222">Partition 1</text>
+  <rect class="b0" x="50" y="240" width="125" height="64" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="62" y="260" width="24" height="24"/>
+  <text class="t-b" x="94" y="272">Replica</text>
+  <text class="t-sm t-mute" x="94" y="292">copy 1</text>
+  <rect class="b0" x="195" y="240" width="125" height="64" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="207" y="260" width="24" height="24"/>
+  <text class="t-b" x="239" y="272">Replica</text>
+  <text class="t-sm t-mute" x="239" y="292">copy 2</text>
+  <rect class="b2" x="380" y="166" width="310" height="150" rx="12"/>
+  <use href="#ic-shard" class="ic i2" x="520" y="174" width="30" height="30"/>
+  <text class="mid t-b" x="535" y="222">Partition 2</text>
+  <rect class="b0" x="400" y="240" width="125" height="64" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="412" y="260" width="24" height="24"/>
+  <text class="t-b" x="444" y="272">Replica</text>
+  <text class="t-sm t-mute" x="444" y="292">copy 1</text>
+  <rect class="b0" x="545" y="240" width="125" height="64" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="557" y="260" width="24" height="24"/>
+  <text class="t-b" x="589" y="272">Replica</text>
+  <text class="t-sm t-mute" x="589" y="292">copy 2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Commit everywhere.</b> The transaction manager coordinates the transaction across partitions. The transaction must commit in every partition and for every replica.</figcaption>
+<div class="legend"><span><i class="l4"></i>Transaction manager</span><span><i class="l2"></i>Partition (storage)</span><span><i class="l7"></i>Replica copy</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: one transfer across two partitions</h3>
+<div class="example illustrative" data-title="Illustrative: one transfer, two partitions">
+<p>Account 17 is in partition 1, and account 42 is in partition 2. The transaction manager runs the debit in partition 1 and the credit in partition 2. Both partitions must commit, or neither commits.</p>
+</div>
+
+<h3 class="q">Which two algorithms does the book cover?</h3>
+<p>The book covers two atomic commitment algorithms. They differ in how they handle a failed coordinator. The coordinator is the process that leads the commit.</p>
+
+<div class="compare">
+<div class="c1"><h4>Two-phase commit (2PC)</h4><p>Solves an atomic commitment problem. It cannot handle a failure of the coordinator process.</p></div>
+<div class="c2"><h4>Three-phase commit (3PC)</h4><p>Solves a nonblocking atomic commitment problem. Nonblocking means participants do not wait forever. They can proceed even when the coordinator fails.</p></div>
+</div>
+
+<p>The book adds a footnote about 3PC. Its guarantees assume a highly reliable network. A network that rules out partitions cannot split into separate groups.</p>
+<p>The next section covers <a data-ref="two-phase-commit">two-phase commit</a>. The section after it covers <a data-ref="three-phase-commit">three-phase commit</a>.</p>
+
+<div class="takeaways"><ul>
+<li>A transaction is a set of operations that must act as one atomic unit.</li>
+<li>Atomicity means that all results become visible, or none of them do.</li>
+<li>A transaction that cannot complete must be rolled back completely, as if it never ran.</li>
+<li>Nodes fail independently, so atomicity must hold across every node involved.</li>
+<li>Atomic commitment lets a transaction commit only when every participant agrees.</li>
+<li>Cohorts only vote. They cannot change or replace the proposed transaction.</li>
+<li>Atomic commitment algorithms do not work with Byzantine failures.</li>
+<li>The transaction manager keeps commits consistent across all partitions and replicas.</li>
+<li>Two-phase commit cannot handle coordinator failures. Three-phase commit tries to, but assumes a highly reliable network.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="atomicity">Atomicity</a> · <a data-ref="distributed-transaction">Distributed transaction</a> · <a data-ref="atomic-commitment">Atomic commitment</a> · <a data-ref="transaction-manager">Transaction manager</a> · <a data-ref="cohort">Cohort</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="three-phase-commit">Three-phase commit</a> · <a data-ref="network-partition">Network partition</a> · <a data-ref="byzantine-fault">Byzantine fault</a></p></div>

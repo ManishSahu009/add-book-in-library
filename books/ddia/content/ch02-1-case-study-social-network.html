@@ -1,0 +1,432 @@
+<h1>Case Study: Social Network Home Timelines</h1>
+<p class="lead">This case study designs a simple social network in the style of X (formerly Twitter). It shows the speed and scale problems that appear in large systems. We start with a simple design, see why it slows down, and then move work from reads to writes.</p>
+<div class="block key" data-label="What you will learn"><ul>
+  <li>What rough numbers shape the design?</li>
+  <li>How are users, posts and follows stored?</li>
+  <li>Why is building the home timeline on every read too slow?</li>
+  <li>What is a materialized timeline, and what is fan-out?</li>
+  <li>How do celebrity accounts change the design?</li>
+</ul></div>
+
+<h2 id="the-workload">The workload we are designing for</h2>
+<div class="tldr"><p>Before choosing a design, we estimate the load: the amount of work the system must handle. Averages help, but the most popular accounts can break a design that works on average.</p></div>
+
+<h3 class="q" data-step="what">What is the workload?</h3>
+<p>The workload is the amount of work a system must handle, such as posts or reads per second. We estimate it with rough numbers before we choose a design.</p>
+
+<h3 class="q" data-step="why">Why use a case study?</h3>
+<p>Abstract definitions can be dry. A concrete example makes the terms easier to understand.</p>
+<p>Imagine we must build a social network in the style of X. Users post messages and follow other users. This is a huge simplification of the real service, but it shows many issues that appear in large systems.</p>
+
+<h3 class="q" data-step="example">Example: what numbers do we assume?</h3>
+<p>The book assumes these rough numbers for the social network. We use them for the rest of this case study.</p>
+<div class="example book" data-title="Assumed numbers for the social network">
+<table>
+  <thead><tr><th>Quantity</th><th>Assumed value</th></tr></thead>
+  <tbody>
+    <tr><td>Posts per day</td><td>500 million</td></tr>
+    <tr><td>Average posts per second</td><td>5,800</td></tr>
+    <tr><td>Occasional peak rate</td><td>150,000 posts per second</td></tr>
+    <tr><td>Accounts followed by the average user</td><td>200</td></tr>
+    <tr><td>Followers of the average user</td><td>200</td></tr>
+    <tr><td>Users online and logged in at the same time</td><td>10 million</td></tr>
+  </tbody>
+</table>
+</div>
+<figure class="diagram html-dg" id="dg-workload-flow">
+  <div class="flow">
+    <div class="node n1"><svg class="ni"><use href="#ic-message"/></svg>500 million<small>posts per day</small></div>
+    <div class="arrow">→</div>
+    <div class="node n2"><svg class="ni"><use href="#ic-clock"/></svg>5,800<small>posts per second, average</small></div>
+    <div class="arrow">→</div>
+    <div class="node n3"><svg class="ni"><use href="#ic-warning"/></svg>150,000<small>posts per second, peak</small></div>
+  </div>
+  <figcaption><span class="fig-tag new">New diagram</span><b>From daily posts to peak load.</b> 500 million posts a day is about 5,800 posts a second on average. Rare spikes reach 150,000 posts a second.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How do writes and reads share the database?</h3>
+<p>Writes and reads go to the same database. A write saves new data. A read asks for data and does not change it.</p>
+<figure class="diagram arch" id="dg-arch-workload-load">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Authors write about 5,800 posts per second into one database with three tables. Online readers send about 2 million timeline queries per second to the same database.">
+  <rect class="zone" x="230" y="20" width="260" height="300" rx="12"/>
+  <use href="#ic-database" class="ic i2" x="246" y="30" width="30" height="30"/>
+  <text class="t-b" x="284" y="50">Database</text>
+  <rect class="b2" x="250" y="70" width="220" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="262" y="82" width="36" height="36"/>
+  <text class="t-b" x="310" y="99">posts table</text><text class="t-sm t-mute" x="310" y="117">500 million new per day</text>
+  <rect class="b2" x="250" y="150" width="220" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="262" y="162" width="36" height="36"/>
+  <text class="t-b" x="310" y="179">follows table</text><text class="t-sm t-mute" x="310" y="197">200 follows per user</text>
+  <rect class="b2" x="250" y="230" width="220" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="262" y="242" width="36" height="36"/>
+  <text class="t-b" x="310" y="259">users table</text><text class="t-sm t-mute" x="310" y="277">one row per account</text>
+  <rect class="b1" x="30" y="110" width="170" height="120" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="95" y="120" width="40" height="40"/>
+  <text class="mid t-b" x="115" y="184">Authors</text><text class="mid t-sm t-mute" x="115" y="202">5,800 posts/s avg</text><text class="mid t-sm t-mute" x="115" y="220">150,000/s at peak</text>
+  <rect class="b1" x="520" y="110" width="170" height="120" rx="10"/>
+  <use href="#ic-users" class="ic i1" x="585" y="120" width="40" height="40"/>
+  <text class="mid t-b" x="605" y="184">Online readers</text><text class="mid t-sm t-mute" x="605" y="202">10 million users</text><text class="mid t-sm t-mute" x="605" y="220">2 million queries/s</text>
+  <path class="ln1 arr1" d="M202 170 H226"/>
+  <path class="ln4 arr4" d="M518 170 H494"/>
+  <circle class="step" cx="214" cy="150" r="11"/><text class="step-t" x="214" y="154">1</text>
+  <circle class="step" cx="506" cy="150" r="11"/><text class="step-t" x="506" y="154">2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two kinds of load on one database.</b> (1) Authors write about 5,800 posts per second on average, with peaks near 150,000. (2) Online readers run timeline queries, about 2 million per second. Both loads hit the same tables.</figcaption>
+<div class="legend"><span><i class="l1"></i>Clients</span><span><i class="l2"></i>Storage tables</span><span><i class="l4"></i>Read queries</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Why do the averages hide a wide range?</h3>
+<p>Most people have only a handful of followers. A few celebrities, such as Barack Obama, have over 100 million followers.</p>
+<p>A design that works for the average account may fail completely for the most popular one. We must keep both ends of this range in mind.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of rough numbers?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+  <li>Rough numbers give a fast size estimate before any code is written.</li>
+  <li>They show which part of the system will carry the most work.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+  <li>Averages hide extremes, such as accounts with millions of followers.</li>
+  <li>The numbers are assumptions, so the real load may differ.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to designing from these numbers?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Design for the average</td><td>Sizes the system for a typical account.</td><td>Load is steady, and no account is far above average.</td></tr>
+<tr><td>Design for the peak</td><td>Sizes the system for the highest rate, such as 150,000 posts per second.</td><td>Failure is very costly, and extra capacity is affordable.</td></tr>
+<tr class="this"><td>Design for both ends</td><td>Plans for the average, and gives extreme accounts special handling.</td><td>A few accounts are far larger than the rest, as here.</td></tr>
+</tbody></table>
+<p>The book keeps both ends in mind, so this case study does too.</p>
+
+<h2 id="representing-users-posts-and-follows">Representing Users, Posts, and Follows</h2>
+<div class="tldr"><p>The simplest design uses three relational tables: users, posts and follows. One SQL query can join them to build a home timeline.</p></div>
+
+<h3 class="q" data-step="what">What are the three tables?</h3>
+<p>We keep all the data in a relational database. A relational database stores data in tables made of rows and columns. Each row is one item, such as one post.</p>
+<p>We use one table for users, one for posts, and one for follow relationships. Each follow row links a follower to a followee, the account being followed.</p>
+<figure class="book-fig" id="fig-2-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-2-1.png" alt="Three linked tables. The follows table has a row with follower 17055506 and followee 12. The posts table has post 20 with sender 12, the text just setting up my twttr, and a timestamp. The users table has the row for id 12, with screen name jack and profile image 1234567.jpg. Arrows link the person icon to the follower, followee 12 to sender 12, and sender 12 to user 12." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 2-1</span><b>Three linked tables.</b> The follows table says who follows whom. A post records its sender, and the users table holds the sender's display details. The values are the book's example.</figcaption>
+<div class="fig-notes"><ol>
+  <li>Top left: a person icon marks the logged-in user, 17055506.</li>
+  <li>In the follows table (bottom left), the arrow from the person lands on follower_id 17055506.</li>
+  <li>The curved arrow from followee_id 12 lands on sender_id 12 in the posts table (top right).</li>
+  <li>Post 20, "just setting up my twttr", was sent by account 12.</li>
+  <li>The arrow from sender_id 12 drops to the users table, where id 12 is jack.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why split the data into three tables?</h3>
+<p>Each kind of data gets its own place. A user's name is stored once, in the users table, not in every post.</p>
+<p>A follow is also a separate row. So a user can follow or unfollow someone by changing one row.</p>
+
+<h3 class="q" data-step="how">How do the three tables connect?</h3>
+<ol class="steps">
+  <li>Start with the logged-in user, id 17055506. This id is the <code>follower_id</code> in the follows table.</li>
+  <li>The follows row maps that follower to <code>followee_id</code> 12. This user follows account 12.</li>
+  <li>In the posts table, post 20 has <code>sender_id</code> 12. So account 12 wrote post 20.</li>
+  <li>In the users table, the row with id 12 gives the author's screen name (jack) and profile image.</li>
+</ol>
+
+<h3 class="q">What is the main read: the home timeline?</h3>
+<p>The main read is the <dfn>home timeline</dfn>. It shows the recent posts written by the people a user follows.</p>
+<p>For simplicity, we ignore ads, suggested posts from accounts the user does not follow, and other extra features.</p>
+
+<h4 class="q" data-step="example">What SQL query builds the home timeline?</h4>
+<p>SQL is the language for asking a relational database for data. Such a request is called a query. A JOIN combines rows from two tables when their values match.</p>
+<pre><code class="lang-sql">SELECT posts.*, users.* FROM posts
+  JOIN follows ON posts.sender_id = follows.followee_id
+  JOIN users   ON posts.sender_id = users.id
+  WHERE follows.follower_id = current_user
+  ORDER BY posts.timestamp DESC
+  LIMIT 1000</code></pre>
+<p>The first JOIN matches each post to a followed account, and the second adds the author's details. WHERE keeps only the current user's follows. ORDER BY and LIMIT sort the posts newest first and keep 1,000.</p>
+
+<h4 class="q" data-step="how">What does the database do, step by step?</h4>
+<ol class="steps">
+  <li>Use the follows table to find everyone the current user follows.</li>
+  <li>Look up the recent posts written by those accounts.</li>
+  <li>Sort the posts by timestamp (the time each post was made), newest first.</li>
+  <li>Return the most recent 1,000 posts.</li>
+</ol>
+<figure class="diagram" id="dg-query-pipeline">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Four stages of the home timeline query: read the posts table, keep posts from followed accounts, sort by time, keep the newest 1,000">
+  <rect class="b2" x="16" y="70" width="142" height="130" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="69" y="84" width="36" height="36"/>
+  <text class="mid t-b" x="87" y="146">Read posts</text><text class="mid t-sm t-mute" x="87" y="166">from posts table</text>
+  <rect class="b2" x="198" y="70" width="142" height="130" rx="10"/>
+  <use href="#ic-filter" class="ic i2" x="251" y="84" width="36" height="36"/>
+  <text class="mid t-b" x="269" y="146">Keep followed</text><text class="mid t-sm t-mute" x="269" y="166">accounts only</text>
+  <rect class="b2" x="380" y="70" width="142" height="130" rx="10"/>
+  <use href="#ic-clock" class="ic i2" x="433" y="84" width="36" height="36"/>
+  <text class="mid t-b" x="451" y="146">Sort by time</text><text class="mid t-sm t-mute" x="451" y="166">newest first</text>
+  <rect class="b2" x="562" y="70" width="142" height="130" rx="10"/>
+  <use href="#ic-batch" class="ic i2" x="615" y="84" width="36" height="36"/>
+  <text class="mid t-b" x="633" y="146">Keep 1,000</text><text class="mid t-sm t-mute" x="633" y="166">posts to show</text>
+  <path class="ln arr" d="M160 135 H196"/>
+  <path class="ln arr" d="M340 135 H378"/>
+  <path class="ln arr" d="M522 135 H560"/>
+  <circle class="step" cx="87" cy="52" r="11"/><text class="step-t" x="87" y="56">1</text>
+  <circle class="step" cx="269" cy="52" r="11"/><text class="step-t" x="269" y="56">2</text>
+  <circle class="step" cx="451" cy="52" r="11"/><text class="step-t" x="451" y="56">3</text>
+  <circle class="step" cx="633" cy="52" r="11"/><text class="step-t" x="633" y="56">4</text>
+  <text class="mid t-sm t-mute" x="360" y="236">One SQL query runs all four steps</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The timeline query as a pipeline.</b> Posts go in one end. Each stage keeps fewer posts, and the output is the newest 1,000.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="Reading one home timeline (illustrative)">
+<p>Suppose user 17055506 follows accounts 12 and 40, and both have written recent posts. Account 40 is our own addition, to show two follows.</p>
+<div class="io"><div><b>Input</b>current_user = 17055506. The follows table has two rows for this user: followee_id 12 and followee_id 40.</div><div><b>Output</b>Every recent post by account 12 or account 40, with the author's screen name and profile image, newest first. Only the first 1,000 rows are returned.</div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+  <li>Each fact is stored once, so a changed name needs one update.</li>
+  <li>One SQL query returns the whole home timeline.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+  <li>Each read joins three tables and sorts many rows.</li>
+  <li>With 200 followed accounts, every read repeats that work.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Joined relational tables</td><td>Each fact is stored once. The timeline is built by a query at read time.</td><td>Data has clear rows, and you need flexible questions.</td></tr>
+<tr><td>Materialized timeline (next topic)</td><td>Each user's timeline is precomputed and stored in a cache.</td><td>Reads must be fast at scale, and the work moves to writes.</td></tr>
+<tr><td>Graph database</td><td>Stores follows as links between user nodes.</td><td>Most questions are about who connects to whom.</td></tr>
+</tbody></table>
+<p>Keep the joined tables for clear data and flexible questions. Move to a precomputed timeline when reads must be fast.</p>
+
+<h2 id="materializing-and-updating-timelines">Materializing and Updating Timelines</h2>
+<div class="tldr"><p>Building the timeline on every read repeats the same work again and again. Instead, we push new posts to followers and store a ready-made timeline for each user.</p></div>
+
+<h3 id="c-materialized-timeline" data-step="what" data-label="Materialized timelines" data-def="A materialized timeline is a precomputed, stored home timeline for one user. New posts are written into it as they arrive, so reading the timeline becomes a cache lookup.">What is a materialized timeline?</h3>
+<p>A materialized timeline is a stored, precomputed home timeline for one user. Precomputed means it is worked out before anyone asks for it. It holds the recent posts by the people that user follows.</p>
+<p>When a user makes a post, the system finds all of their followers. It inserts the post into each follower's timeline, like delivering a message to a mailbox.</p>
+<div class="example illustrative" data-title="One post in a materialized timeline (illustrative)">
+<p>Suppose user 17055506 follows account 12. At 9:00, account 12 posts "hello".</p>
+<p>The system inserts that post into user 17055506's timeline. At 9:05, user 17055506 opens the app.</p>
+<div class="io"><div><b>Input</b>A new post by account 12. Account 12 is followed by user 17055506.</div><div><b>Output</b>The post is already in user 17055506's timeline. The app reads the list from the cache, and "hello" is there at once.</div></div>
+</div>
+
+<h3 class="q" data-step="why">Why is building the timeline on every read too slow?</h3>
+<p>Posts should appear quickly. We want followers to see a new post within five seconds of it being made.</p>
+<p>One approach is <dfn>polling</dfn>. The client repeats the timeline query every five seconds while the user is online. The client is the app on the user's phone or in a web browser.</p>
+<p>For example, the client asks at 10:00:00, 10:00:05, 10:00:10, and so on. Each time, the whole query runs again, even if nothing is new.</p>
+<figure class="diagram" id="dg-polling-clock">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Polling: a phone asks the database for the full timeline query every 5 seconds, at 10:00:00, 10:00:05, 10:00:10 and 10:00:15">
+  <use href="#ic-phone" class="ic i1" x="36" y="50" width="44" height="44"/>
+  <text class="mid t-sm" x="58" y="116">Client</text>
+  <rect class="b2" x="168" y="50" width="104" height="50" rx="10"/><text class="mid t-b" x="220" y="72">query</text><text class="mid t-sm t-mute" x="220" y="90">all posts</text>
+  <rect class="b2" x="288" y="50" width="104" height="50" rx="10"/><text class="mid t-b" x="340" y="72">query</text><text class="mid t-sm t-mute" x="340" y="90">all posts</text>
+  <rect class="b2" x="408" y="50" width="104" height="50" rx="10"/><text class="mid t-b" x="460" y="72">query</text><text class="mid t-sm t-mute" x="460" y="90">all posts</text>
+  <rect class="b2" x="528" y="50" width="104" height="50" rx="10"/><text class="mid t-b" x="580" y="72">query</text><text class="mid t-sm t-mute" x="580" y="90">all posts</text>
+  <path class="ln arr" d="M220 102 V150"/><path class="ln arr" d="M340 102 V150"/><path class="ln arr" d="M460 102 V150"/><path class="ln arr" d="M580 102 V150"/>
+  <path class="ln arr" d="M60 170 H690"/>
+  <path class="ln thick" d="M220 162 V178"/><path class="ln thick" d="M340 162 V178"/><path class="ln thick" d="M460 162 V178"/><path class="ln thick" d="M580 162 V178"/>
+  <text class="mid t-sm" x="220" y="200">10:00:00</text><text class="mid t-sm" x="340" y="200">10:00:05</text><text class="mid t-sm" x="460" y="200">10:00:10</text><text class="mid t-sm" x="580" y="200">10:00:15</text>
+  <use href="#ic-database" class="ic i2" x="648" y="50" width="44" height="44"/>
+  <text class="mid t-sm" x="670" y="116">Database</text>
+  <rect class="b3" x="200" y="222" width="320" height="32" rx="8"/>
+  <text class="mid t-sm" x="360" y="243">Each run repeats the full query</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Polling repeats the full query.</b> The phone asks every five seconds, even when nothing is new. With 10 million users online, that is 2 million queries per second.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Full query run</span></div>
+</figure>
+<p>With 10 million users online, polling every five seconds means 2 million queries per second. Polling less often would still be a lot of work.</p>
+
+<h4 class="q">How much work does each query do?</h4>
+<p>A user who follows 200 people needs recent posts from each of those 200 accounts. Each fetch is a lookup, which means finding rows in the database. The database must then merge all of those lists into one.</p>
+<p>Two million queries per second times 200 accounts is 400 million lookups per second. That is only the average case.</p>
+<p>Some users follow tens of thousands of accounts. For them, the query is very expensive and hard to make fast.</p>
+
+<h3 class="q" data-step="solution">What are the two better ideas?</h3>
+<ul class="points">
+  <li><b>Push instead of poll.</b> The server sends new posts to followers who are online, without waiting for them to ask.</li>
+  <li><b>Precompute instead of recompute.</b> Precompute means work out the result ahead of time. Store each home timeline in a cache, a fast store for data that is read often. A read is then a quick lookup.</li>
+</ul>
+<figure class="diagram" id="dg-pull-vs-push">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Pull on read versus push on write for home timelines">
+  <text class="mid t-b" x="180" y="26">Pull on read</text>
+  <text class="mid t-b" x="540" y="26">Push on write (fan-out)</text>
+  <rect class="b5" x="20" y="40" width="320" height="56" rx="10"/>
+  <use href="#ic-users" class="ic i5" x="34" y="51" width="34" height="34"/>
+  <text class="t-b" x="82" y="64">Every viewer polls</text><text class="t-sm" x="82" y="84">10 million users, every 5 s</text>
+  <path class="ln5 arr5" d="M180 98 V118"/>
+  <rect class="b5" x="20" y="122" width="320" height="56" rx="10"/>
+  <use href="#ic-search" class="ic i5" x="34" y="133" width="34" height="34"/>
+  <text class="t-b" x="82" y="146">Query 200 followed accounts</text><text class="t-sm" x="82" y="166">fetch, merge and sort posts</text>
+  <path class="ln5 arr5" d="M180 180 V200"/>
+  <rect class="b5" x="20" y="204" width="320" height="56" rx="10"/>
+  <use href="#ic-chart" class="ic i5" x="34" y="215" width="34" height="34"/>
+  <text class="t-b" x="82" y="228">About 400 million lookups/s</text><text class="t-sm" x="82" y="248">2 million queries/s times 200</text>
+  <rect class="b1" x="380" y="40" width="320" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="394" y="51" width="34" height="34"/>
+  <text class="t-b" x="442" y="64">Author publishes a post</text><text class="t-sm" x="442" y="84">5,800 posts per second on average</text>
+  <path class="ln1 arr1" d="M540 98 V118"/>
+  <rect class="b1" x="380" y="122" width="320" height="56" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="394" y="133" width="34" height="34"/>
+  <text class="t-b" x="442" y="146">Fan out to 200 followers</text><text class="t-sm" x="442" y="166">just over 1 million writes/s</text>
+  <path class="ln1 arr1" d="M540 180 V200"/>
+  <rect class="b2" x="380" y="204" width="320" height="56" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="394" y="215" width="34" height="34"/>
+  <text class="t-b" x="442" y="228">Timeline is precomputed</text><text class="t-sm" x="442" y="248">each read is one cache lookup</text>
+  <text class="mid t-sm t-mute" x="360" y="300">The cost moves from reads to writes.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Pull versus push.</b> The same timeline can be built when it is read (left) or as posts are written (right). The left column is the cost the book wants to avoid at scale.</figcaption>
+<div class="legend"><span><i class="l5"></i>Expensive on read</span><span><i class="l1"></i>Work done on write</span><span><i class="l2"></i>Cheap read</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a post reach the timelines, step by step?</h3>
+<p>The timeline is ready when the user logs in. The system hands over the timeline that is already built.</p>
+<p>An online client can subscribe, which means it asks to be told about each new post. Those new posts form a stream, a list that keeps growing.</p>
+<ol class="steps">
+  <li>The author submits a post. It is stored in the posts table.</li>
+  <li>The system looks up every follower of the author.</li>
+  <li>For each follower, the post is inserted into that follower's materialized timeline.</li>
+  <li>A follower whose client is subscribed receives the new post at once.</li>
+  <li>When a follower opens the app, the timeline is read from the cache, not computed.</li>
+</ol>
+
+<p>The sequence below shows these steps in time order. Fan-out does one insert for each follower.</p>
+<figure class="diagram seq" id="dg-seq-post-fanout" data-seq-why="Order matters here: the post is stored, copied to followers, and only then read.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: the author submits a post and it is stored. Fan-out looks up the followers and inserts the post into each follower's timeline. A subscribed client gets the post at once. Later, the client reads its timeline from the cache.">
+  <rect class="b1" x="52" y="20" width="108" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="88" y="26" width="36" height="36"/>
+  <text class="mid t-b" x="106" y="84">Author</text>
+  <rect class="b2" x="187" y="20" width="108" height="80" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="223" y="26" width="36" height="36"/>
+  <text class="mid t-b" x="241" y="84">Posts table</text>
+  <rect class="b4" x="322" y="20" width="108" height="80" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="358" y="26" width="36" height="36"/>
+  <text class="mid t-b" x="376" y="84">Fan-out</text>
+  <rect class="b2" x="457" y="20" width="108" height="80" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="493" y="26" width="36" height="36"/>
+  <text class="mid t-b" x="511" y="84">Timelines</text>
+  <rect class="b1" x="592" y="20" width="108" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="628" y="26" width="36" height="36"/>
+  <text class="mid t-b" x="646" y="84">Follower</text>
+  <path class="life" d="M106 100 V450"/><path class="life" d="M241 100 V450"/><path class="life" d="M376 100 V450"/><path class="life" d="M511 100 V450"/><path class="life" d="M646 100 V450"/>
+  <rect class="act" x="370" y="218" width="12" height="76" rx="3"/>
+  <path class="ln1 arr1" d="M106 150 H237"/><text class="mid t-sm" x="173" y="142">submit a post</text>
+  <path class="ln arr" d="M241 190 H372"/><text class="mid t-sm" x="308" y="182">post stored</text>
+  <path class="ln4 arr4" d="M376 232 H402 V254 H382"/><text class="t-sm end" x="364" y="228">look up followers</text>
+  <path class="ln3 arr3" d="M388 282 H507"/><text class="mid t-sm" x="443" y="274">insert the post</text>
+  <path class="ln6 dash arr6" d="M511 324 H642"/><text class="mid t-sm" x="578" y="316">push new post</text>
+  <path class="ln1 arr1" d="M646 372 H515"/><text class="mid t-sm" x="578" y="364">read timeline</text>
+  <path class="ln2 dash arr2" d="M511 412 H642"/><text class="mid t-sm" x="578" y="404">served from cache</text>
+  <rect class="b3" x="276" y="462" width="200" height="34" rx="8"/><text class="mid t-sm" x="376" y="484">one insert per follower</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="232" r="11"/><text class="step-t" x="34" y="236">3</text>
+  <circle class="step" cx="34" cy="282" r="11"/><text class="step-t" x="34" y="286">4</text>
+  <circle class="step" cx="34" cy="324" r="11"/><text class="step-t" x="34" y="328">5</text>
+  <circle class="step" cx="34" cy="372" r="11"/><text class="step-t" x="34" y="376">6</text>
+  <circle class="step" cx="34" cy="412" r="11"/><text class="step-t" x="34" y="416">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>What happens to one post, in order.</b> The post is stored. Fan-out looks up the followers and inserts the post into each timeline. A subscribed client gets the post at once. Later, the client reads its timeline from the cache.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Fan-out process</span><span><i class="l2"></i>Storage</span><span><i class="l6"></i>Push (subscribed)</span></div>
+</figure>
+
+<h3 id="c-fan-out" data-label="Fan-out" data-def="Fan-out is the factor by which one initial request multiplies into several downstream requests, such as one post being delivered to every follower's timeline.">What is fan-out?</h3>
+<p><strong>Fan-out</strong> is the factor by which one request multiplies into several downstream requests. Downstream requests are the follow-up requests that one request sets off.</p>
+<p>Here, one post fans out into one timeline write for each follower. For example, a post from an author with 200 followers causes 200 timeline writes.</p>
+<figure class="book-fig" id="fig-2-2"><div class="fig-frame"><img src="assets/figures/fig-2-2.png" alt="A user makes a post that is added to the all-posts list. Fan-out delivers the post to the posts list of each of three recipients. Each recipient then reads a home timeline that already contains the posts from the people they follow." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 2-2</span><b>Fan-out.</b> A new post goes into the all-posts list. Fan-out copies it into each follower's list. Each recipient then reads a list that is already built. The labels T1 to T8 are the book's post labels.</figcaption>
+<div class="fig-notes"><ol>
+  <li>On the left, a user makes a post. It is added to the "All posts" list, which holds labels T1 to T8.</li>
+  <li>The arrows fan out from the end of that list to three recipients, each with their own list.</li>
+  <li>Recipient 1's list holds T7, T5, T3 and T1. Recipient 2's holds T8, T6 and T5. Recipient 3's holds T8, T7, T5, T4 and T3.</li>
+  <li>On the right, each recipient gets their home timeline. The list is already built, so reading it is just a lookup.</li>
+</ol></div></figure>
+
+<h4 class="q">What does fan-out cost in numbers?</h4>
+<p>At 5,800 posts per second, with an average fan-out of 200, the system does just over 1 million timeline writes per second.</p>
+<p>That is a lot of work. It is still a big saving compared with the 400 million lookups per second that building timelines on read would need.</p>
+
+<h3 class="q">What happens when posts spike?</h3>
+<p>A spike is a sudden jump in traffic, for example during a special event. The system does not have to deliver every update at once.</p>
+<p>It can place the deliveries in a queue, which is a waiting line of work that is handled later.</p>
+<p>Followers then see new posts a little later. Timelines still load quickly, because they are served from the cache, even during the spike.</p>
+
+<h3 class="q">What is materialization?</h3>
+<p>Precomputing and updating the result of a query is called <dfn>materialization</dfn>. It means the result is worked out ahead of time and kept up to date.</p>
+<p>A <a data-ref="materialized-view">materialized view</a> is a saved copy of a query's result. For example, the timeline cache is a materialized view: each user's saved timeline is the result of their timeline query. The book returns to this idea in later chapters.</p>
+<p>A materialized view makes reads faster. In return, we must do more work on writes.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of materialized timelines?</h3>
+<p>The cost moves from the read side to the write side. Each post now does more work when it is made.</p>
+<p>The timelines are <a data-ref="derived-data">derived data</a>, which means data built from other data. Here, the timelines are built from the posts and follows. So they must be updated whenever those change.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+  <li>Timeline reads are fast, because they are served from a cache.</li>
+  <li>The read load no longer grows with the number of accounts each user follows.</li>
+  <li>Real-time delivery (new posts arrive right away) is natural, since clients can subscribe to a stream of new posts.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+  <li>Every post triggers many writes, so the write load is multiplied by the fan-out factor.</li>
+  <li>Derived timelines must match the posts and follows they come from.</li>
+  <li>Accounts with very large followings or followers need special handling.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to materialized timelines?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Build on read (pull)</td><td>Query each followed account when the user opens the app.</td><td>Users follow few accounts, or writes must stay cheap.</td></tr>
+<tr class="this"><td>Fan-out on write (this design)</td><td>Copy each post into every follower's timeline when it is made.</td><td>Reads must be fast, and most accounts have modest follower counts.</td></tr>
+<tr><td>Hybrid: celebrity posts merged on read</td><td>Store celebrity posts once, and merge them in when the timeline is read.</td><td>A few accounts have millions of followers.</td></tr>
+<tr><td>Drop some writes for heavy followers</td><td>Show a sample of posts to users who follow very many busy accounts.</td><td>A user cannot read every post anyway.</td></tr>
+</tbody></table>
+<p>Choose fan-out on write for fast reads. Add the celebrity hybrid when a few accounts have huge follower counts.</p>
+
+<h4 class="q">What about extreme accounts?</h4>
+<p>For most users, the cost of writes is modest. A social network must still handle two extreme cases, and they pull in opposite directions.</p>
+<div class="block what">
+<p><strong>Case 1: a user who follows a very large number of busy accounts.</strong> Such a user has a high rate of writes to their timeline. But they are not likely to read every post, so the system can drop some writes and show only a sample.</p>
+</div>
+<div class="block warn">
+<p><strong>Case 2: a celebrity with a very large number of followers.</strong> Each post must be inserted into millions of timelines. Here, dropping writes is not acceptable, because followers expect to see the post.</p>
+</div>
+
+<h4 class="q">How can we handle celebrity posts?</h4>
+<p>One solution is to handle celebrity posts separately. We store each celebrity post once, in a separate place, instead of copying it into millions of timelines.</p>
+<p>When a timeline is read, the system merges those celebrity posts into the materialized timeline. The diagram below shows this hybrid design.</p>
+<figure class="diagram arch" id="dg-celebrity-hybrid">
+<svg class="dg" viewBox="0 0 720 316" role="img" aria-label="Hybrid timeline design: ordinary posts fan out on write, celebrity posts are stored once and merged on read">
+  <text class="t-b" x="20" y="30">Ordinary account</text>
+  <rect class="b1" x="20" y="40" width="180" height="92" rx="10"/>
+  <use href="#ic-message" class="ic i1" x="92" y="48" width="36" height="36"/>
+  <text class="mid t-b" x="110" y="106">Ordinary post</text><text class="mid t-sm" x="110" y="124">about 200 followers</text>
+  <path class="ln1 arr1" d="M200 86 H236"/>
+  <rect class="b4" x="240" y="40" width="180" height="92" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="312" y="48" width="36" height="36"/>
+  <text class="mid t-b" x="330" y="106">Fan out on write</text><text class="mid t-sm" x="330" y="124">insert into each timeline</text>
+  <path class="ln1 arr1" d="M420 86 H456"/>
+  <rect class="b2" x="460" y="40" width="240" height="92" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="562" y="48" width="36" height="36"/>
+  <text class="mid t-b" x="580" y="106">Read from cache</text><text class="mid t-sm" x="580" y="124">timeline is already built</text>
+  <text class="t-b" x="20" y="180">Celebrity account</text>
+  <rect class="b5" x="20" y="190" width="180" height="92" rx="10"/>
+  <use href="#ic-user" class="ic i5" x="92" y="198" width="36" height="36"/>
+  <text class="mid t-b" x="110" y="256">Celebrity post</text><text class="mid t-sm" x="110" y="274">millions of followers</text>
+  <path class="ln5 arr5" d="M200 236 H236"/>
+  <rect class="b5" x="240" y="190" width="180" height="92" rx="10"/>
+  <use href="#ic-database" class="ic i5" x="312" y="198" width="36" height="36"/>
+  <text class="mid t-b" x="330" y="256">Store once</text><text class="mid t-sm" x="330" y="274">in a separate table</text>
+  <path class="ln5 arr5" d="M420 236 H456"/>
+  <rect class="b5" x="460" y="190" width="240" height="92" rx="10"/>
+  <use href="#ic-gear" class="ic i5" x="562" y="198" width="36" height="36"/>
+  <text class="mid t-b" x="580" y="256">Merge on read</text><text class="mid t-sm" x="580" y="274">into the cached timeline</text>
+  <text class="mid t-sm t-mute" x="360" y="306">Stored once: one write, not one per follower.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Hybrid timelines.</b> Ordinary posts are pushed into follower timelines. Celebrity posts are kept apart and merged in when the timeline is read.</figcaption>
+<div class="legend"><span><i class="l1"></i>Ordinary path (write-time fan-out)</span><span><i class="l5"></i>Celebrity path (read-time merge)</span></div>
+</figure>
+<p>Even with these optimizations, handling celebrities can need a lot of infrastructure. Infrastructure means the servers and software that run the service.</p>
+
+<div class="takeaways"><ul>
+  <li>Polling a read-time query is expensive: 2 million polls per second times 200 accounts is 400 million lookups per second.</li>
+  <li>A materialized timeline moves the work to writes. Each post is delivered into every follower's precomputed timeline.</li>
+  <li>Fan-out is the number of downstream writes that one request causes. At 5,800 posts per second and 200 followers each, that is just over 1 million writes per second.</li>
+  <li>A queue handles load spikes, but posts may appear a little later.</li>
+  <li>Users who follow very many busy accounts can have some timeline writes dropped, so they see a sample. Celebrity posts must not be dropped, so they are stored once and merged on read.</li>
+  <li>A materialized view speeds up reads and costs extra work on writes.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="fan-out">Fan-out</a> · <a data-ref="materialized-timeline">Materialized timelines</a> · <a data-ref="materialized-view">Materialized view</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="throughput">Throughput</a></p></div>

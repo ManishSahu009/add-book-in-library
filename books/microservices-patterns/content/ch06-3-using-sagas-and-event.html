@@ -1,0 +1,570 @@
+<h1>Using sagas and event sourcing together</h1>
+<p class="lead">Sagas and event sourcing fit together well. But an event store has a limited transaction model, so some saga steps need extra design. This page shows how to handle those steps.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is it hard to combine sagas with an event store?</li>
+<li>How does a choreography-based saga work with event sourcing?</li>
+<li>How can a service create a saga orchestrator safely?</li>
+<li>How does a saga participant ignore duplicates and send replies?</li>
+<li>How can a saga orchestrator store its own state as events?</li>
+</ul></div>
+
+<h2 id="why-combining-sagas-and-event-sourcing-needs-care">Why combining sagas and event sourcing needs care</h2>
+<div class="tldr"><p>Each saga step must run atomically. Some event stores cannot share one transaction with the saga framework, so the design must change.</p></div>
+
+<h3 class="q" data-step="what">What is a saga, and why does it meet event sourcing?</h3>
+<p>A <a data-ref="saga">saga</a> is a sequence of local transactions. Each local transaction changes data in one service. Together, they keep data consistent across services.</p>
+<p>Services built with event sourcing often start a saga or join one. For example, Order Service uses a saga to validate an Order. Kitchen Service, Consumer Service and Accounting Service take part in that saga.</p>
+<p>So sagas and event-sourced business logic must work together.</p>
+
+<h3 class="q" data-step="why">Why is combining them hard?</h3>
+<p>Event sourcing makes choreography easy. <a data-ref="orchestration">Orchestration</a> is harder, because the event store’s transaction model may be limited.</p>
+<p>With some event stores, an application can create or update only one aggregate. It then publishes the resulting events.</p>
+<p>Each saga step has several actions. These actions must run <dfn>atomically</dfn>. Atomically means that all of them happen, or none of them happen.</p>
+<ul class="points">
+<li><b>Saga creation</b>A service that starts a saga must create or update an aggregate and create a <a data-ref="saga-orchestrator">saga orchestrator</a>. Both must happen atomically.</li>
+<li><b>Saga orchestration</b>The orchestrator must receive replies, update its state and send command messages, atomically.</li>
+<li><b>Saga participants</b>A participant, such as Kitchen Service or Order Service, must do four things atomically. It must receive messages, detect and discard duplicates, create or update aggregates, and send replies.</li>
+</ul>
+<p>Because the event store cannot always do this, the design must change. The type of database under the event store decides how.</p>
+
+<h3 class="q" data-step="how">Which type of database does the event store use?</h3>
+<p>The key factor is the database type. A relational database (RDBMS, for relational database management system) supports <a data-ref="acid">ACID transactions</a>. An ACID transaction is a group of changes that succeeds or fails as one unit.</p>
+<p id="c-rdbms-event-store" data-label="RDBMS-based event store" data-def="An RDBMS-based event store keeps its events in a relational database, so its events can share one ACID transaction with other database changes.">An <dfn>RDBMS-based event store</dfn> keeps its events in a relational database. For example, Eventuate Local is an RDBMS-based event store.</p>
+<p id="c-nosql-event-store" data-label="NoSQL-based event store" data-def="A NoSQL-based event store keeps its events in a NoSQL database, which has a limited transaction model.">A <dfn>NoSQL-based event store</dfn> keeps its events in a NoSQL database. A NoSQL database is not a relational database, and its transaction model is limited. For example, Eventuate SaaS is a NoSQL-based event store.</p>
+<p>The <a data-ref="eventuate-tram-saga">Eventuate Tram saga framework</a> from chapter 4 and the <a data-ref="eventuate-tram">Eventuate Tram messaging framework</a> from chapter 3 use the ACID transactions of an RDBMS. Their orchestrators and participants use these transactions to update the database and exchange messages.</p>
+<p>An RDBMS-based event store can share that transaction. The service can update the event store and call the saga framework inside one ACID transaction. The book says it can “cheat” in this way, which means it can take a shortcut.</p>
+<p>A NoSQL-based event store cannot join that transaction. The service needs a different approach, which the next topics explain.</p>
+
+<figure class="diagram" id="dg-rdbms-vs-nosql-event-store">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Comparison. An RDBMS-based event store and the saga framework share one ACID transaction. A NoSQL-based event store and the saga framework cannot share one transaction.">
+  <rect class="zone" x="20" y="20" width="330" height="320" rx="12"/>
+  <text class="t-b" x="36" y="50">RDBMS-based event store</text>
+  <text class="t-sm t-mute" x="36" y="68">for example, Eventuate Local</text>
+  <rect class="b2" x="44" y="88" width="282" height="200" rx="10"/>
+  <text class="t-b" x="60" y="112">One transaction</text>
+  <use href="#ic-log" class="ic i2" x="60" y="124" width="34" height="34"/>
+  <text class="t-b" x="106" y="140">Event store</text><text class="t-sm t-mute" x="106" y="158">saves the events</text>
+  <use href="#ic-sync" class="ic i4" x="60" y="182" width="34" height="34"/>
+  <text class="t-b" x="106" y="198">Saga framework</text><text class="t-sm t-mute" x="106" y="216">creates sagas, sends messages</text>
+  <use href="#ic-check" class="ic i2" x="60" y="240" width="28" height="28"/>
+  <text class="t-sm" x="98" y="258">Both succeed, or neither does</text>
+  <rect class="zone" x="370" y="20" width="330" height="320" rx="12"/>
+  <text class="t-b" x="386" y="50">NoSQL-based event store</text>
+  <text class="t-sm t-mute" x="386" y="68">for example, Eventuate SaaS</text>
+  <rect class="b2" x="394" y="88" width="282" height="64" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="408" y="104" width="30" height="30"/>
+  <text class="t-b" x="450" y="117">Event store</text><text class="t-sm t-mute" x="450" y="135">NoSQL database</text>
+  <use href="#ic-cross" class="ic i5" x="523" y="158" width="24" height="24"/>
+  <rect class="b4" x="394" y="196" width="282" height="66" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="408" y="212" width="30" height="30"/>
+  <text class="t-b" x="450" y="225">Saga framework</text><text class="t-sm t-mute" x="450" y="243">a different database</text>
+  <rect class="b5" x="394" y="290" width="282" height="30" rx="8"/>
+  <text class="mid t-sm" x="535" y="310">No shared transaction</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same transaction or not?</b> An RDBMS-based event store can share one ACID transaction with the saga framework. A NoSQL-based event store cannot, so it needs another design.</figcaption>
+<div class="legend"><span><i class="l2"></i>One transaction works</span><span><i class="l5"></i>Cannot share a transaction</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: why createOrder() needs both steps</h3>
+<div class="example book" data-title="createOrder() must do two things"><div class="example-head"><span class="src-badge book">From the book</span>createOrder() must do two things</div><div class="example-body"><p>Order Service’s <code>createOrder()</code> method must create an Order aggregate and a CreateOrderSaga. The service must make sure that if it creates the Order, the saga is also created, eventually.</p></div></div>
+<!-- steps-skip: proscons,alternatives: This part sets the problem. Its trade-offs are the approaches in the topics below. -->
+
+<h2 id="implementing-choreography-based-sagas-using-event-sourcing">Implementing choreography-based sagas using event sourcing</h2>
+<div class="tldr"><p>Event sourcing makes choreography simple. Each service reacts to events from other services, and each reaction creates new events. But these events then have two jobs, which causes trouble.</p></div>
+
+<h3 class="q" data-step="what">What is a choreography-based saga here?</h3>
+<p>In <a data-ref="choreography">choreography</a>, no central coordinator runs the saga. Each service reacts to the events of other services. Each <a data-ref="aggregate">aggregate</a> emits a <a data-ref="domain-event">domain event</a> when it changes.</p>
+<p>An event handler in another service reads that event. The handler updates its own aggregate. That aggregate then emits another event.</p>
+<p>To build this, you write the aggregates and the event handler classes that update them.</p>
+
+<h3 class="q" data-step="why">Why does event sourcing suit choreography?</h3>
+<p>Event sourcing already gives a saga what it needs. These mechanisms include messaging between services, message de-duplication and atomic updates of state and messages.</p>
+<p>Message de-duplication means spotting and dropping repeated copies of a message. The event sourcing framework also makes each event handler <a data-ref="idempotent-message-processing">idempotent</a> automatically.</p>
+
+<h3 class="q" data-step="how">How does a choreography-based saga flow?</h3>
+<ol class="steps">
+<li>An aggregate changes and emits an event. The event store saves that event.</li>
+<li>The event store delivers the event to an event handler in another service.</li>
+<li>The handler updates its own aggregate.</li>
+<li>That aggregate emits another event, and the flow continues.</li>
+</ol>
+<figure class="diagram" id="dg-choreography-loop">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Choreography loop. Order Service emits an event to the event store. The event store delivers it to Kitchen Service, whose handler updates its aggregate. That aggregate emits another event to the store.">
+  <rect class="b1" x="30" y="40" width="220" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="212" y="48" width="26" height="26"/>
+  <text class="t-b" x="46" y="66">Order Service</text>
+  <rect class="b0" x="46" y="80" width="110" height="34" rx="8"/>
+  <text class="mid t-sm" x="101" y="101">aggregate</text>
+  <text class="t-sm t-mute" x="46" y="156">aggregate emits an event</text>
+  <rect class="b1" x="470" y="40" width="220" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="652" y="48" width="26" height="26"/>
+  <text class="t-b" x="486" y="66">Kitchen Service</text>
+  <rect class="b0" x="486" y="80" width="92" height="34" rx="8"/>
+  <text class="mid t-sm" x="532" y="101">handler</text>
+  <rect class="b0" x="600" y="80" width="80" height="34" rx="8"/>
+  <text class="mid t-sm" x="640" y="101">aggregate</text>
+  <path class="ln arr" d="M578 97 H 600"/>
+  <text class="t-sm t-mute" x="486" y="156">handler updates aggregate</text>
+  <rect class="b2" x="260" y="190" width="200" height="84" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="276" y="204" width="32" height="32"/>
+  <text class="t-b" x="318" y="222">Event store</text>
+  <text class="t-sm t-mute" x="318" y="242">keeps every event</text>
+  <path class="ln arr" d="M140 170 V 232 H 260"/>
+  <path class="ln arr" d="M400 190 V 180 H 560 V 170"/>
+  <path class="ln arr" d="M640 170 V 232 H 460"/>
+  <circle class="step" cx="116" cy="200" r="11"/><text class="step-t" x="116" y="204">1</text>
+  <circle class="step" cx="430" cy="164" r="11"/><text class="step-t" x="430" y="168">2</text>
+  <circle class="step" cx="578" cy="132" r="11"/><text class="step-t" x="578" y="136">3</text>
+  <circle class="step" cx="540" cy="252" r="11"/><text class="step-t" x="540" y="256">4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A choreography loop.</b> Each service reacts to an event and then emits another one. Services can subscribe to each other, so the loop can also run in the other direction.</figcaption>
+<div class="legend"><span><i class="l1"></i>Service</span><span><i class="l2"></i>Event store</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: how does Create Order Saga use choreography?</h3>
+<div class="example book" data-title="Create Order Saga with choreography"><div class="example-head"><span class="src-badge book">From the book</span>Create Order Saga with choreography</div><div class="example-body"><p>Chapter 4 shows how to implement Create Order Saga with choreography. ConsumerService, KitchenService and AccountingService subscribe to the events of OrderService, and OrderService subscribes to theirs.</p><p>Each service has an event handler similar to the one in listing 6.5. The handler updates its aggregate, and that aggregate emits another event.</p></div></div>
+
+<h3 class="q" data-step="problem">What is the problem with choreography and event sourcing?</h3>
+<p>Event sourcing uses events to record state changes. Choreography also uses events to tell other services what happened. So the events now have a dual purpose.</p>
+<p>An aggregate sometimes must emit an event with no state change. For example, a business rule may block an update. The aggregate must still emit an event that reports the error.</p>
+<figure class="diagram" id="dg-choreography-two-jobs">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="One domain event has two jobs. Job 1 records a state change in the event store. Job 2 signals the saga to other services. Two problem cases: no state change but an event is still needed, and no aggregate exists to emit an error event.">
+  <rect class="b0" x="250" y="14" width="220" height="62" rx="10"/>
+  <use href="#ic-event" class="ic i7" x="266" y="28" width="34" height="34"/>
+  <text class="t-b" x="312" y="44">One domain event</text>
+  <text class="t-sm t-mute" x="312" y="62">has two jobs</text>
+  <path class="ln arr" d="M360 76 V 100 H 185 V 120"/>
+  <path class="ln arr" d="M360 100 H 535 V 120"/>
+  <rect class="b2" x="40" y="120" width="290" height="66" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="56" y="136" width="32" height="32"/>
+  <text class="t-b" x="100" y="152">Job 1: record a change</text>
+  <text class="t-sm t-mute" x="100" y="172">event store keeps the history</text>
+  <rect class="b4" x="390" y="120" width="290" height="66" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="406" y="136" width="32" height="32"/>
+  <text class="t-b" x="450" y="152">Job 2: signal the saga</text>
+  <text class="t-sm t-mute" x="450" y="172">other services react to it</text>
+  <text class="t-sm t-mute t-b" x="40" y="214">Problem cases</text>
+  <rect class="b5" x="40" y="228" width="290" height="66" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="56" y="244" width="32" height="32"/>
+  <text class="t-b" x="100" y="260">No state change</text>
+  <text class="t-sm" x="100" y="280">the saga still needs an event</text>
+  <rect class="b5" x="390" y="228" width="290" height="66" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="406" y="244" width="32" height="32"/>
+  <text class="t-b" x="450" y="260">Aggregate not created</text>
+  <text class="t-sm" x="450" y="280">no aggregate to emit an error</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One event, two jobs.</b> Event sourcing needs the event to record a change. Choreography also needs it to signal the saga. The two clash in the two problem cases.</figcaption>
+<div class="legend"><span><i class="l2"></i>Job 1: state history</span><span><i class="l4"></i>Job 2: saga signal</span><span><i class="l5"></i>Problem cases</span></div>
+</figure>
+<p>An even worse problem happens when a saga participant cannot create its aggregate. Then no aggregate exists that can emit an error event.</p>
+<div class="example illustrative" data-title="An account rule blocks a request"><div class="example-head"><span class="src-badge ill">Illustrative example</span>An account rule blocks a request</div><div class="example-body"><p>Suppose an Account aggregate receives a request to withdraw more money than it holds. The rule blocks the request, so the balance does not change. The aggregate must still emit an event that tells the saga about the failure.</p></div></div>
+
+<h3 class="q" data-step="solution">What does the book recommend instead?</h3>
+<p>Because of these issues, the book says it is best to use orchestration for more complex sagas. Choreography is simple, but its events have two jobs. The next topics show how orchestration works with event sourcing.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of choreography with event sourcing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It is simple to build when the services already use event sourcing.</li>
+<li>The event store provides messaging, message de-duplication, and atomic updates of state and messages.</li>
+<li>Each event handler is idempotent, so a repeated event is safe.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Events must do two jobs: record changes and drive the saga.</li>
+<li>An aggregate must emit an event even when its state does not change.</li>
+<li>If a participant cannot create its aggregate, no event can report the error.</li>
+<li>Choreography also has the other drawbacks described in chapter 4.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to choreography with event sourcing?</h3>
+<p>Choreography fits simple sagas. The other approaches fit more complex sagas.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Choreography with event sourcing</td><td>Services react to each other’s events. No central coordinator runs the saga.</td><td>The saga is simple.</td></tr>
+<tr><td>Orchestration with event sourcing</td><td>A saga orchestrator sends commands and receives replies. Its state is also stored as events.</td><td>The saga is complex. The book recommends this for complex sagas.</td></tr>
+<tr><td>Orchestration with an RDBMS</td><td>The orchestrator state and its messages share one ACID transaction (chapter 4).</td><td>The data is kept in a relational database, not as events.</td></tr>
+</tbody></table>
+
+<h2 id="creating-an-orchestration-based-saga">Creating an orchestration-based saga</h2>
+<div class="tldr"><p>Some service methods create an aggregate and a saga orchestrator. Both steps must happen safely. The safe method depends on the type of event store.</p></div>
+
+<h3 class="q" data-step="what">What must a service do to start an orchestration-based saga?</h3>
+<p>Some service methods do two things. They create or update an aggregate, and they create a <a data-ref="saga-orchestrator">saga orchestrator</a>. For example, <code>OrderService.createOrder()</code> does both.</p>
+<p>If the first action happens, the second action must also happen, eventually. The kind of event store decides how the service ensures this.</p>
+
+<h3 class="q" data-step="why">Why can some event stores not do both steps safely?</h3>
+<p>The saga orchestration framework might use an entirely different database from the event store. Even with the same NoSQL database, two objects cannot be created or updated atomically.</p>
+<p>The reason is the NoSQL database’s limited transaction model. An RDBMS-based event store does not have this limit.</p>
+
+<h3 class="q" data-step="how">How does each type of event store create the orchestrator?</h3>
+<h4 class="q">How does an RDBMS-based event store do both steps?</h4>
+<p>Imagine that OrderService uses Eventuate Local and the <a data-ref="eventuate-tram-saga">Eventuate Tram saga framework</a>. Eventuate Local uses an RDBMS, so both can share one ACID transaction. The code below combines OrderService from <a href="ch06-2-implementing-an-event-store.html#the-eventuate-client-framework-for-java">listing 6.4</a> with the OrderService from chapter 4.</p>
+<pre><code class="lang-java">class OrderService
+
+  @Autowired
+  private SagaManager&lt;CreateOrderSagaState&gt; createOrderSagaManager;
+
+  @Transactional
+   public EntityWithIdAndVersion&lt;Order&gt; createOrder(OrderDetails orderDetails) {
+    EntityWithIdAndVersion&lt;Order&gt; order =
+        orderRepository.save(new CreateOrder(orderDetails));
+
+    CreateOrderSagaState data =
+        new CreateOrderSagaState(order.getId(), orderDetails);
+
+    createOrderSagaManager.create(data, Order.class, order.getId());
+
+    return order;
+  }
+...</code></pre>
+<p>Here is what each part of the code does.</p>
+<ul>
+<li><code>@Transactional</code> makes the whole method run inside one database transaction. The book’s callout says it ensures that createOrder() executes within a database transaction.</li>
+<li><code>@Autowired</code> and <code>createOrderSagaManager</code> give the service a saga manager. The saga manager creates saga orchestrators.</li>
+<li><code>orderRepository.save(...)</code> passes a CreateOrder command to the repository. The repository creates and saves the new Order aggregate from that command. The book’s callout reads “Create the Order aggregate.”</li>
+<li><code>new CreateOrderSagaState(...)</code> builds the data that the saga needs. The book’s callout reads “Create the CreateOrderSaga.”</li>
+<li><code>createOrderSagaManager.create(...)</code> creates the saga orchestrator for the new order.</li>
+<li><code>return order;</code> returns the saved order to the caller.</li>
+</ul>
+<div class="block note" data-label="Note on the book’s code"><p>The printed code has no opening brace after <code>class OrderService</code>. It is shown as printed.</p></div>
+
+<h4 class="q">How does a NoSQL-based event store do it?</h4>
+<p>A service with a NoSQL-based event store most likely cannot update the event store and create the orchestrator atomically. So it uses an event handler instead. The handler creates the saga when the aggregate emits a <a data-ref="domain-event">domain event</a>.</p>
+<p>Figure 6.11 shows this design. Order Service creates a CreateOrderSaga from an OrderCreated event. The steps are:</p>
+<ol class="steps">
+<li>Order Service creates an Order aggregate and saves it in the event store.</li>
+<li>The event store publishes the OrderCreated event.</li>
+<li>The OrderCreated event handler receives the event.</li>
+<li>The handler uses the Eventuate Tram saga framework to create a CreateOrderSaga.</li>
+</ol>
+<figure class="book-fig" id="fig-6-11"><div class="fig-frame"><img src="assets/figures/fig-6-11.png" alt="Inside Order Service, an Order box and an OrderCreated EventHandler box. The handler points to a CreateOrderSaga box. An arrow from the Order goes down to an Event store that holds an OrderCreated event. Step 1 says persist an OrderCreated event. Step 2 says create a CreateOrderSaga in response." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-11</span>Using an event handler to reliably create a saga after a service creates an event sourcing-based aggregate. The Order is saved as an OrderCreated event, and the handler then creates the saga.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. Order Service holds an Order and an OrderCreated EventHandler.</li>
+<li>Step 1, on the left: the Order is persisted as an OrderCreated event in the event store.</li>
+<li>The event store publishes the OrderCreated event. The purple triangle marks it.</li>
+<li>Step 2, on the right: the handler creates the CreateOrderSaga in response to that event.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="problem">What if the same event arrives twice?</h3>
+<p>At-least-once delivery means that each message arrives one or more times. So the event handler that creates the saga can run several times for one event.</p>
+<p>Only one saga instance must be created. A duplicate event must not create a second saga.</p>
+
+<h3 class="q" data-step="solution">How can the handler create only one saga?</h3>
+<p>A simple way is to derive the saga ID from a unique value in the event. The book gives two options.</p>
+<ul class="points">
+<li><b>Use the aggregate ID</b>The ID of the aggregate that emits the event becomes the saga ID. This works well for sagas created when an aggregate is created.</li>
+<li><b>Use the event ID</b>Event IDs are unique. A duplicate event then tries to create a saga with an ID that already exists, so the creation fails. This option is useful when several instances of the same saga can exist for one aggregate.</li>
+</ul>
+<figure class="diagram" id="dg-saga-id-options">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Two options for the saga ID. Option 1 uses the aggregate ID as the saga ID. Option 2 uses the event ID. In both, a duplicate event tries to create a saga with an existing ID, and the creation fails.">
+  <text class="t-b" x="20" y="40">Option 1: aggregate ID</text>
+  <rect class="b1" x="20" y="56" width="330" height="54" rx="10"/>
+  <text class="t-b" x="36" y="80">Aggregate ID</text>
+  <text class="t-sm t-mute" x="36" y="98">for example, the Order’s ID</text>
+  <path class="ln arr" d="M185 110 V 134"/>
+  <rect class="b2" x="20" y="134" width="330" height="54" rx="10"/>
+  <text class="t-b" x="36" y="158">Saga ID</text>
+  <text class="t-sm t-mute" x="36" y="176">same value as the aggregate ID</text>
+  <path class="ln arr" d="M185 188 V 212"/>
+  <rect class="b5" x="20" y="212" width="330" height="54" rx="10"/>
+  <text class="t-b" x="36" y="236">Duplicate event</text>
+  <text class="t-sm" x="36" y="254">same saga ID exists, creation fails</text>
+  <text class="t-sm t-mute" x="20" y="296">Best for sagas made with the aggregate</text>
+  <text class="t-b" x="370" y="40">Option 2: event ID</text>
+  <rect class="b1" x="370" y="56" width="330" height="54" rx="10"/>
+  <text class="t-b" x="386" y="80">Event ID</text>
+  <text class="t-sm t-mute" x="386" y="98">unique for every event</text>
+  <path class="ln arr" d="M535 110 V 134"/>
+  <rect class="b2" x="370" y="134" width="330" height="54" rx="10"/>
+  <text class="t-b" x="386" y="158">Saga ID</text>
+  <text class="t-sm t-mute" x="386" y="176">same value as the event ID</text>
+  <path class="ln arr" d="M535 188 V 212"/>
+  <rect class="b5" x="370" y="212" width="330" height="54" rx="10"/>
+  <text class="t-b" x="386" y="236">Duplicate event</text>
+  <text class="t-sm" x="386" y="254">same saga ID exists, creation fails</text>
+  <text class="t-sm t-mute" x="370" y="296">Best for many sagas per aggregate</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing the saga ID.</b> Both options stop a duplicate from creating a second saga. They differ in which unique value becomes the saga ID.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input value</span><span><i class="l2"></i>Saga ID</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: an OrderCreated event delivered twice</h3>
+<div class="example illustrative" data-title="One event, two deliveries"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One event, two deliveries</div><div class="example-body"><p>Suppose the OrderCreated event for Order 17 is delivered twice. The first delivery creates a saga, and its ID comes from the aggregate ID, 17.</p><p>The second delivery tries to create a saga with ID 17 again. That saga already exists, so the second creation fails.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of creating the saga from an event?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>With an RDBMS-based event store, the order and the saga are saved in one ACID transaction.</li>
+<li>With a NoSQL-based event store, the handler still creates the saga reliably after the event is saved.</li>
+<li>Services such as OrderService no longer create sagas themselves. This makes them more loosely coupled.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The handler must cope with duplicate events, because delivery is at least once.</li>
+<li>The saga ID must come from a unique value, and the choice of value matters.</li>
+<li>With a NoSQL-based event store, the saga is created in a second step, after the event is saved.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this approach?</h3>
+<p>The choice depends on the event store. An RDBMS-based event store can also use the event handler approach.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Create the saga in the same transaction</td><td>The service creates the aggregate and the saga in one ACID transaction, using the Eventuate Tram saga framework.</td><td>The event store is RDBMS-based, such as Eventuate Local.</td></tr>
+<tr class="this"><td>Create the saga from an event handler</td><td>The aggregate emits an event. A handler creates the saga, so the service does not create it directly.</td><td>The event store cannot share a transaction with the saga framework, as with a NoSQL store.</td></tr>
+</tbody></table>
+
+<h2 id="implementing-an-event-sourcing-based-saga-participant">Implementing an event sourcing-based saga participant</h2>
+<div class="tldr"><p>A participant must ignore repeated command messages and send its reply reliably. With an event store, it saves a reply request as an extra event, and the reply is sent from that event.</p></div>
+
+<h3 class="q" data-step="what">What is a saga participant?</h3>
+<p id="c-saga-participant" data-label="Saga participant" data-def="A saga participant is a service that does one local step of a saga when it receives a command message, and then replies to the saga orchestrator.">A <dfn>saga participant</dfn> is a service that does one local step of a saga. It receives a command message and sends a reply to the saga orchestrator. For example, Accounting Service is a participant in Create Order Saga.</p>
+
+<h3 class="q" data-step="why">Why does an event-sourced participant need extra design?</h3>
+<p>If the service uses an RDBMS-based event store such as Eventuate Local, the work is simple. The event store updates run inside the ACID transaction that the Eventuate Tram framework starts.</p>
+<p>In that case, the service can process saga command messages and send replies atomically. An event store that cannot join that transaction needs a different approach. Two problems must be solved:</p>
+<ul class="points">
+<li><b>Idempotent command handling</b>Ignore a command message that was already processed.</li>
+<li><b>Atomic reply sending</b>Send the reply as part of the same atomic change.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does a participant ignore duplicate commands?</h3>
+<p>The first problem is easy to solve. The book’s <a data-ref="idempotent-message-processing">idempotent message handling</a> mechanism does the job. The participant follows these steps:</p>
+<ol class="steps">
+<li>The participant records the message ID in each event it creates while it handles the message.</li>
+<li>Before it updates an aggregate, it looks for that message ID in the stored events.</li>
+<li>If the ID is already there, the message was handled before. The participant discards the duplicate.</li>
+</ol>
+<figure class="diagram" id="dg-participant-dedupe">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Duplicate check in a saga participant. A command message carries a message ID. If the ID is already in the stored events, the duplicate is discarded. If not, the participant processes the message once and stores the ID.">
+  <rect class="b1" x="230" y="14" width="260" height="64" rx="10"/>
+  <use href="#ic-message" class="ic i1" x="246" y="28" width="34" height="34"/>
+  <text class="t-b" x="292" y="44">Command message</text>
+  <text class="t-sm t-mute" x="292" y="63">carries a message ID</text>
+  <path class="ln arr" d="M360 78 V 118"/>
+  <rect class="b7" x="220" y="118" width="280" height="64" rx="10"/>
+  <use href="#ic-filter" class="ic i7" x="236" y="132" width="34" height="34"/>
+  <text class="t-b" x="282" y="148">Seen this ID before?</text>
+  <text class="t-sm t-mute" x="282" y="168">looks in the stored events</text>
+  <path class="ln arr" d="M220 150 H 160 V 226"/>
+  <text class="t-sm t-b" x="134" y="200">No</text>
+  <path class="ln arr" d="M500 150 H 560 V 226"/>
+  <text class="t-sm t-b" x="566" y="200">Yes</text>
+  <rect class="b2" x="20" y="226" width="280" height="66" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="36" y="242" width="30" height="30"/>
+  <text class="t-b" x="78" y="258">Process it once</text>
+  <text class="t-sm t-mute" x="78" y="278">update aggregate, store the ID</text>
+  <rect class="b5" x="420" y="226" width="280" height="66" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="436" y="242" width="30" height="30"/>
+  <text class="t-b" x="478" y="258">Discard the duplicate</text>
+  <text class="t-sm" x="478" y="278">it is not processed again</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Ignoring a repeated command.</b> The participant checks the stored events for the message ID before it changes anything.</figcaption>
+<div class="legend"><span><i class="l1"></i>Incoming message</span><span><i class="l7"></i>Check</span><span><i class="l2"></i>Processed once</span><span><i class="l5"></i>Discarded</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Why not let the orchestrator read the aggregate’s events?</h3>
+<p>The orchestrator could subscribe to the events of the aggregate. But this approach has two problems.</p>
+<ul class="points">
+<li><b>No event, no reply</b>A saga command might not change the aggregate. Then the aggregate emits no event, so no reply is sent.</li>
+<li><b>Different treatment</b>The orchestrator would treat event-sourced participants differently. It would need the aggregate’s event channel as well as its own <a data-ref="message-channel">reply channel</a>.</li>
+</ul>
+
+<h3 class="q" data-step="solution">What is the two-step reply process?</h3>
+<p>A better approach keeps the reply on the orchestrator’s reply channel. The participant does not send the reply directly. It uses two steps.</p>
+<p id="c-saga-reply-requested-event" data-label="SagaReplyRequested pseudo event" data-def="A SagaReplyRequested pseudo event is an extra event saved with the real events. It is not a business change. Its job is to trigger the reply message.">A <dfn>SagaReplyRequested pseudo event</dfn> is an extra event saved with the real events. It is not a business change. Its only job is to trigger the reply.</p>
+<p>For example, Accounting Service saves one together with its AccountAuthorized event.</p>
+<ol class="steps">
+<li>When a saga command handler creates or updates an aggregate, it arranges for a SagaReplyRequested pseudo event to be saved with the real events.</li>
+<li>An event handler reads that pseudo event. It builds the reply message from the data inside, and writes the reply to the orchestrator’s reply channel.</li>
+</ol>
+
+<h3 class="q" data-step="example">Example: Accounting Service authorizes an account</h3>
+<p>Figure 6.12 shows Accounting Service as a participant in Create Order Saga. The service is built with the Eventuate Saga framework. This is an open source framework for writing sagas that use event sourcing.</p>
+<p>The Eventuate Saga framework is built on the <a data-ref="eventuate">Eventuate client framework</a>. The book describes the sequence of events in four steps:</p>
+<ol class="steps">
+<li>Create Order Saga sends an AuthorizeAccount command to Accounting Service through a messaging channel. The Eventuate Saga framework’s SagaCommandDispatcher invokes AccountingServiceCommandHandler to handle the command message.</li>
+<li>AccountingServiceCommandHandler sends the command to the specified Account aggregate.</li>
+<li>The aggregate emits two events, AccountAuthorized and SagaReplyRequestedEvent.</li>
+<li>SagaReplyRequestedEventHandler handles SagaReplyRequestedEvent by sending a reply message to CreateOrderSaga.</li>
+</ol>
+<figure class="book-fig" id="fig-6-12"><div class="fig-frame"><img src="assets/figures/fig-6-12.png" alt="Left: Order Service holds a Create order saga box. An Account command channel and a Create order saga reply channel sit between the two services. Right: Accounting Service holds an Authorize account command handler, an Account box, a Saga command dispatcher and a SagaReplyRequested EventHandler, inside the Eventuate framework. Below it, an Event store lists AccountCreated and AccountAuthorized events." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-12</span>How the event sourcing-based Accounting Service participates in Create Order Saga.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The Create order saga sends an Authorize command to the Account command channel. This is step 1.</li>
+<li>Inside Accounting Service, the Saga command dispatcher passes the command to the Authorize account command handler, which calls authorize() on the Account. This is step 2.</li>
+<li>The Account emits AccountAuthorized and SagaReplyRequested events. They are saved in the event store. This is step 3.</li>
+<li>The SagaReplyRequested EventHandler reads the pseudo event and sends the Authorize reply to the Create order saga reply channel. This is step 4.</li>
+</ol></div></figure>
+<div class="block note" data-label="Notes on the book’s figure"><p>The figure labels the command “Authorize command” and the event “SagaReplyRequested”. The text calls them AuthorizeAccount and SagaReplyRequestedEvent, and the code calls the command AuthorizeCommand. This page uses the text and code names.</p></div>
+
+<h4 class="q">How does the command handler update the aggregate?</h4>
+<p>The command handler sends the command to the Account aggregate. Listing 6.6 shows the handler method.</p>
+<p class="listing-cap"><b>Listing 6.6</b> Handles command messages sent by sagas</p>
+<pre><code class="lang-java">public class AccountingServiceCommandHandler {
+
+  @Autowired
+  private AggregateRepository&lt;Account, AccountCommand&gt; accountRepository;
+
+  public void authorize(CommandMessage&lt;AuthorizeCommand&gt; cm) {
+    AuthorizeCommand command = cm.getCommand();
+    accountRepository.update(command.getOrderId(),
+            command,
+            replyingTo(cm)
+                .catching(AccountDisabledException.class,
+                          () -&gt; withFailure(new AccountDisabledReply()))
+                .build());
+  }
+
+  ...</code></pre>
+<p>Here is what the handler does.</p>
+<ul>
+<li><code>authorize()</code> receives the AuthorizeCommand message and reads the command with <code>cm.getCommand()</code>.</li>
+<li><code>accountRepository.update(...)</code> updates the Account aggregate. Its first argument is <code>command.getOrderId()</code>.</li>
+<li>The third argument is the UpdateOptions. The book builds it with the <code>replyingTo(cm)</code> expression below.</li>
+</ul>
+<p>The UpdateOptions argument is built by this expression:</p>
+<pre><code class="lang-java">replyingTo(cm)
+    .catching(AccountDisabledException.class,
+              () -&gt; withFailure(new AccountDisabledReply()))
+    .build()</code></pre>
+<p>These UpdateOptions make <code>update()</code> do three things.</p>
+<ol class="steps">
+<li>It uses the message ID as an idempotency key. An idempotency key is a unique value that marks one request, so repeats can be spotted. This makes sure the message is processed exactly once. Eventuate stores the key in all the events it generates, so it can detect and ignore duplicate attempts to update the aggregate.</li>
+<li>It adds a SagaReplyRequestedEvent pseudo event to the list of events saved in the event store. When SagaReplyRequestedEventHandler receives it, it sends a reply to the CreateOrderSaga’s reply channel.</li>
+<li>It sends an AccountDisabledReply instead of the default error reply when the aggregate throws an AccountDisabledException.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this participant design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Duplicate commands are ignored, using the message IDs stored in the events.</li>
+<li>The orchestrator treats all participants the same. Every reply comes on its own reply channel.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The design adds an extra pseudo event to the event store.</li>
+<li>The service needs an event handler that sends each reply.</li>
+<li>The participant must record the message ID in every event it creates.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this participant design?</h3>
+<p>The participant can save a pseudo event, or the orchestrator can read the aggregate’s events. An RDBMS-based participant can also use one ACID transaction.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>SagaReplyRequested pseudo event</td><td>The reply request is saved with the events. A handler sends the reply to the reply channel.</td><td>The event store cannot share an ACID transaction with the saga framework.</td></tr>
+<tr><td>Orchestrator reads the aggregate’s events</td><td>The orchestrator also subscribes to the aggregate’s event channel.</td><td>Rarely. The book prefers the pseudo event approach.</td></tr>
+<tr><td>RDBMS-based participant</td><td>The event store and the Eventuate Tram framework share one ACID transaction, so replies are sent atomically.</td><td>The event store is RDBMS-based, such as Eventuate Local.</td></tr>
+</tbody></table>
+
+<h2 id="implementing-saga-orchestrators-using-event-sourcing">Implementing saga orchestrators using event sourcing</h2>
+<div class="tldr"><p>A saga orchestrator can store its state as events too. It saves each command as an event before sending it, so an application can use only an event store.</p></div>
+
+<h3 class="q" data-step="what">What is an event-sourced saga orchestrator?</h3>
+<p>A <a data-ref="saga-orchestrator">saga orchestrator</a> is the part that tells each participant what to do next. With event sourcing, the orchestrator saves its own state as events.</p>
+<p>The book says this lets you build applications that are entirely based on an event store.</p>
+
+<h3 class="q" data-step="why">Why is this design harder?</h3>
+<p>Three design problems must be solved:</p>
+<ol>
+<li>How can you persist a saga orchestrator?</li>
+<li>How can you change the orchestrator’s state and send command messages atomically?</li>
+<li>How can you make sure the orchestrator processes each reply exactly once?</li>
+</ol>
+<p>Chapter 4 explains an RDBMS-based orchestrator. The next parts explain how event sourcing solves each problem.</p>
+
+<h3 class="q" data-step="how">How does the orchestrator save and send its work?</h3>
+<h4 class="q">How is the orchestrator’s state persisted?</h4>
+<p>The orchestrator has a simple life. It is created first. Then it is updated each time a participant replies.</p>
+<p>So its state can be stored as two kinds of events:</p>
+<ul class="points">
+<li><b>SagaOrchestratorCreated</b>The saga orchestrator has been created.</li>
+<li><b>SagaOrchestratorUpdated</b>The saga orchestrator has been updated.</li>
+</ul>
+<p>Each event holds the data needed to rebuild the orchestrator’s state. For example, the events for CreateOrderSaga would hold its CreateOrderSagaState in a serialized form, such as JSON, a text format for data.</p>
+<figure class="diagram" id="dg-orchestrator-events">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Illustrative. A saga orchestrator stores its events as rows in an event store, and new rows go at the bottom. Replaying the rows rebuilds the current saga state.">
+  <rect class="zone" x="30" y="30" width="400" height="280" rx="12"/>
+  <use href="#ic-log" class="ic i7" x="48" y="44" width="30" height="30"/>
+  <text class="t-b" x="88" y="64">Orchestrator events in the log</text>
+  <text class="t-sm t-mute" x="48" y="92">new rows are added at the bottom</text>
+  <rect class="b2" x="48" y="106" width="364" height="48" rx="8"/>
+  <text class="t-b" x="64" y="126">SagaOrchestratorCreated</text>
+  <text class="t-sm" x="64" y="144">saga data saved as JSON</text>
+  <rect class="b3" x="48" y="162" width="364" height="48" rx="8"/>
+  <text class="t-b" x="64" y="182">SagaCommandEvent</text>
+  <text class="t-sm" x="64" y="200">one command to send</text>
+  <rect class="b2" x="48" y="218" width="364" height="48" rx="8"/>
+  <text class="t-b" x="64" y="238">SagaOrchestratorUpdated</text>
+  <text class="t-sm" x="64" y="256">state after a reply arrives</text>
+  <path class="ln arr" d="M430 190 H 480"/>
+  <text class="t-sm t-mute" x="436" y="182">replay</text>
+  <rect class="b4" x="480" y="150" width="210" height="84" rx="10"/>
+  <use href="#ic-memory" class="ic i4" x="496" y="164" width="30" height="30"/>
+  <text class="t-b" x="536" y="184">Current state</text>
+  <text class="t-sm t-mute" x="496" y="210">rebuilt by replaying</text>
+  <text class="t-sm t-mute" x="496" y="226">all events in order</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Illustrative: orchestrator events as a log.</b> The rows are an example, not from the book. The current state is rebuilt by replaying the events in order.</figcaption>
+<div class="legend"><span><i class="l2"></i>Saved state</span><span><i class="l3"></i>Command event</span><span><i class="l4"></i>Rebuilt state</span></div>
+</figure>
+
+<h4 class="q">How are command messages sent reliably?</h4>
+<p>The orchestrator must change its state and send commands together. In chapter 4, the Eventuate Tram implementation updates the orchestrator and inserts the command into a message table, in the same transaction. This is the <a data-ref="transactional-outbox">transactional outbox</a> idea from chapter 3.</p>
+<p>An RDBMS-based event store, such as Eventuate Local, can use the same approach. A NoSQL-based event store, such as Eventuate SaaS, has a very limited transaction model. It can still use an analogous approach.</p>
+<p>The trick is to save each command as an event. The book calls this a <code>SagaCommandEvent</code>, and it is defined below.</p>
+<p id="c-saga-command-event" data-label="SagaCommandEvent" data-def="A SagaCommandEvent is an event that records one command the orchestrator wants to send. It holds the destination channel and the command, so the command can be sent later.">A <dfn>SagaCommandEvent</dfn> records one command to send. It holds all the data needed to send the command, such as the destination channel and the command object. For example, CreateOrderSaga can save a SagaCommandEvent for an AuthorizeAccount command to Accounting Service.</p>
+<ol class="steps">
+<li>The orchestrator saves a SagaCommandEvent for each command it wants to send. These events are saved in the event store.</li>
+<li>An event handler reads the SagaCommandEvents. It sends each command message to the destination channel.</li>
+</ol>
+<p>This two-step approach sends each command at least once.</p>
+<figure class="book-fig" id="fig-6-13"><div class="fig-frame"><img src="assets/figures/fig-6-13.png" alt="A Service box holds a CreateOrderSaga box and a SagaCommandEvent handler. An Event store below lists SagaCreatedEvent, SagaCommandEvent, SagaUpdatedEvent and SagaCommandEvent. A Message broker box holds the Service Command Channel. Callout 1 says emit a SagaCommandEvent for each command. Callout 2 says handle the SagaCommandEvent by sending a command." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-13</span>How an event sourcing-based saga orchestrator sends commands to saga participants. The orchestrator first saves a command event, and then a handler sends the command.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The «saga» CreateOrderSaga emits events, and the SagaCommandEvent handler sits beside it.</li>
+<li>Step 1, on the left: the saga emits a SagaCommandEvent for each command. These events are persisted in the event store.</li>
+<li>In the event store, the rows run from SagaCreatedEvent to SagaCommandEvent, SagaUpdatedEvent and another SagaCommandEvent.</li>
+<li>The purple triangle shows a SagaCommandEvent passed to the handler. Step 2, on the right: the handler sends the command to the Service Command Channel.</li>
+</ol></div></figure>
+<div class="block note" data-label="Notes on the book’s figure"><p>The figure labels the events SagaCreatedEvent and SagaUpdatedEvent. The text names them SagaOrchestratorCreated and SagaOrchestratorUpdated. This page uses the text’s names.</p></div>
+
+<h4 class="q">How are replies processed exactly once?</h4>
+<p>The orchestrator must also ignore duplicate replies. It stores each reply message’s ID in the events it emits while it handles that reply. It can then easily tell whether a reply is a duplicate.</p>
+
+<h3 class="q" data-step="problem">What happens when a command is sent twice?</h3>
+<p>The event store gives at-least-once delivery. So the handler may run more than once for the same SagaCommandEvent. Then it sends duplicate command messages.</p>
+
+<h3 class="q" data-step="solution">How does a participant discard a duplicate command?</h3>
+<p>The ID of a SagaCommandEvent is guaranteed to be unique. The command message uses that same ID. So duplicate messages have the same ID, and the participant discards them as described in the participant section above.</p>
+
+<h3 class="q" data-step="example">Example: CreateOrderSaga stored as events</h3>
+<div class="example illustrative" data-title="CreateOrderSaga stored as events"><div class="example-head"><span class="src-badge ill">Illustrative example</span>CreateOrderSaga stored as events</div><div class="example-body"><p>The orchestrator creates a SagaOrchestratorCreated event, and it holds the CreateOrderSagaState as JSON. When Accounting Service replies, the orchestrator saves a SagaOrchestratorUpdated event with the new state.</p><p>If the service restarts, it reads these events and replays them. The rebuilt state lets the saga continue.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of event sourcing for sagas?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The whole application can use only an event store.</li>
+<li>Event sourcing is a good foundation for sagas, because it provides the mechanisms that sagas need.</li>
+<li>Events are generated reliably whenever data changes.</li>
+<li>The event history gives a reliable audit log. It also supports temporal queries, which ask what data was like at an earlier time.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Commands are sent at least once, so participants must discard duplicates by the SagaCommandEvent ID.</li>
+<li>An extra event handler is needed to send the commands.</li>
+<li>Event sourcing does not solve every problem, and it has a significant learning curve.</li>
+<li>Changing the shape of events over time is not always straightforward.</li>
+</ul></div></div>
+<p>Event sourcing has a major role in a microservice architecture, despite these drawbacks. The next chapter covers queries that read data spread across several services.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an event-sourced orchestrator?</h3>
+<p>An orchestrator can store its state in an RDBMS, as chapter 4 describes. The choice depends on whether the application uses an event store.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Event-sourced orchestrator</td><td>The orchestrator state and its commands are saved as events. A handler sends the commands.</td><td>The whole application is based on an event store.</td></tr>
+<tr><td>RDBMS-based orchestrator</td><td>The orchestrator state and the command message table share one ACID transaction.</td><td>The application stores its data in a relational database.</td></tr>
+<tr><td>Choreography with event sourcing</td><td>There is no orchestrator. Services react to each other’s events.</td><td>The saga is simple.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Each saga step needs atomic actions. An event store with a limited transaction model needs a different design.</li>
+<li>Choreography is simple with event sourcing. But events then have two jobs, and the two can clash.</li>
+<li>An RDBMS-based event store can share one ACID transaction with the saga framework. A NoSQL-based store uses an event handler to create the saga.</li>
+<li>Events can arrive more than once. Derive the saga ID from a unique value, so only one saga is created.</li>
+<li><a data-ref="saga-participant">Saga participants</a> save the message ID in their events, so they can discard duplicate commands.</li>
+<li>A <a data-ref="saga-reply-requested-event">SagaReplyRequested pseudo event</a> triggers the reply. A handler then sends the reply to the orchestrator.</li>
+<li>An orchestrator saves its state as events. It saves each command as a <a data-ref="saga-command-event">SagaCommandEvent</a> before sending it.</li>
+<li>Event sourcing is a good way to implement saga orchestrators, so an application can use only an event store.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="saga">Saga</a> · <a data-ref="choreography">Choreography-based saga</a> · <a data-ref="orchestration">Orchestration-based saga</a> · <a data-ref="saga-orchestrator">Saga orchestrator</a> · <a data-ref="saga-participant">Saga participant</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="event-store">Event store</a> · <a data-ref="idempotent-message-processing">Idempotent message processing</a> · <a data-ref="transactional-outbox">Transactional outbox</a> · <a data-ref="acid">ACID transactions</a> · <a data-ref="domain-event">Domain event</a></p></div>

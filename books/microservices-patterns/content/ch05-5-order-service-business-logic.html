@@ -1,0 +1,484 @@
+<h1>Order Service business logic</h1>
+<p class="lead">Order Service creates, updates and cancels orders for consumers. This section explains its two main parts: the Order aggregate and the OrderService class. It also shows how sagas keep orders correct across services.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What are the main parts of Order Service?</li>
+<li>How do adapters connect Order Service to the outside?</li>
+<li>How is the Order aggregate built, and how does its state machine work?</li>
+<li>How does OrderService create and revise an order?</li>
+<li>Why do most OrderService methods start a saga?</li>
+</ul></div>
+
+<h2 id="order-service-at-a-glance">Order Service at a glance</h2>
+<div class="tldr"><p>Order Service has a central Order aggregate. Adapters connect the service to consumers, its database and other services.</p></div>
+<!-- steps-skip: proscons,alternatives: this part shows the service layout, not a design choice with trade-offs -->
+
+<h3 class="q" data-step="what">What does Order Service do?</h3>
+<p>Order Service provides an application programming interface (API) for creating, updating and canceling orders. A consumer, the customer who places an order, usually calls this API.</p>
+<p>The service also exchanges messages and events with other services. These include Restaurant Service, Consumer Service, Kitchen Service and Accounting Service.</p>
+
+<h3 class="q" data-step="what">What are the main building blocks?</h3>
+<ul class="points">
+<li><b>Order aggregate</b>The central <a data-ref="aggregate">aggregate</a>. It is one order placed by a consumer.</li>
+<li><b>Restaurant aggregate</b>A partial copy of data that Restaurant Service owns. It lets Order Service check and price an order’s line items.</li>
+<li><b>OrderService</b>The main entry point into the business logic. It has methods to create and update orders and restaurants.</li>
+<li><b>Repositories</b>Save Orders and Restaurants in the database. A <a data-ref="repository">repository</a> saves and loads domain objects.</li>
+<li><b>Sagas</b>Such as the CreateOrderSaga, described in chapter 4. A <a data-ref="saga">saga</a> is a series of steps across several services.</li>
+</ul>
+
+<figure class="book-fig" id="fig-5-12"><div class="fig-frame"><img src="assets/figures/fig-5-12.png" alt="Diagram of Order Service. A consumer calls the REST API at the top. Green adapters connect the yellow business logic to orange message channels on the right and to the Order Service database at the bottom." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-12</span><b>Order Service design.</b> A REST API and several message channels surround the business logic. The service exchanges messages and events with other services.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The Consumer calls the REST API with createOrder(), cancelOrder() and reviseOrder().</li>
+<li>The blue shape is a hexagon. This layout is called <a data-ref="hexagonal-architecture">hexagonal architecture</a>.</li>
+<li>Green boxes are adapters. Yellow boxes are business logic: OrderService, the Restaurant and Order aggregates, and the OrderSaga.</li>
+<li>Pale boxes are the repositories, the domain event publisher and the command producer.</li>
+<li>Orange cylinders are message channels. At the bottom, the Database adapter links to the Order Service database.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why does Order Service need adapters?</h3>
+<p>Adapters keep outside technology out of the business logic. Each adapter handles one outside system, such as web calls, messages or a database.</p>
+
+<h3 class="q" data-step="how">How does Order Service connect to the outside?</h3>
+<p>An adapter is code that connects the business logic to something outside it. Inbound adapters call into the service. Outbound adapters carry data and messages out.</p>
+<p>The book lists four inbound adapters:</p>
+<table><thead><tr><th>Inbound adapter</th><th>What it does</th></tr></thead><tbody>
+<tr><td><b>REST API</b></td><td>The web API that the consumer’s user interface uses. <a data-ref="rest">REST</a> (Representational State Transfer) is a style of web API. It calls OrderService to create and update orders.</td></tr>
+<tr><td><b>OrderEventConsumer</b></td><td>Listens for events from Restaurant Service. It calls OrderService to create and update the Restaurant copy.</td></tr>
+<tr><td><b>OrderCommandHandlers</b></td><td>An asynchronous request/response API that sagas call. Asynchronous means the sender does not wait. The reply comes later, as a message. It calls OrderService to update orders.</td></tr>
+<tr><td><b>SagaReplyAdapter</b></td><td>Listens on the saga reply channels. It calls the sagas.</td></tr>
+</tbody></table>
+<p>An interface is a list of method names. An adapter that implements one provides the real code. The book lists three outbound adapters:</p>
+<table><thead><tr><th>Outbound adapter</th><th>What it does</th></tr></thead><tbody>
+<tr><td><b>DB adapter</b></td><td>Short for database adapter. It implements the OrderRepository interface and reads and writes the Order Service database.</td></tr>
+<tr><td><b>DomainEventPublishingAdapter</b></td><td>Implements the DomainEventPublisher interface. It publishes Order domain events.</td></tr>
+<tr><td><b>OutboundCommandMessageAdapter</b></td><td>Implements the CommandPublisher interface. It sends <a data-ref="command-message">command messages</a>, which ask another service to do one step, to saga participants.</td></tr>
+</tbody></table>
+
+<div class="example illustrative" data-title="A restaurant changes its name"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A restaurant changes its name</div><div class="example-body">
+<p>Restaurant Service publishes an event after a restaurant changes its name. The OrderEventConsumer receives the event.</p>
+<p>It then updates the Restaurant copy inside Order Service. Later, when a consumer orders from that restaurant, Order Service checks the line items with the updated copy.</p>
+</div></div>
+
+<h2 id="the-order-aggregate">The Order Aggregate</h2>
+<div class="tldr"><p>The Order aggregate holds one order and its details. Its state machine decides which changes the order may take next.</p></div>
+
+<h3 class="q" data-step="what">What is the Order aggregate?</h3>
+<p>The Order aggregate is one order placed by a consumer. An <a data-ref="aggregate">aggregate</a> is a group of related objects.</p>
+<p>One root object controls the group. The <code>Order</code> class is that root.</p>
+<p>The aggregate also has <a data-ref="value-object">value objects</a>, such as OrderLineItem, DeliveryInfo and PaymentInfo. A value object is a small object that holds details, such as a money amount or an address.</p>
+<p>DeliveryInfo stores the delivery address and the desired delivery time. PaymentInfo stores the payment info.</p>
+<p>Because the Consumer and Restaurant are other aggregates, the Order does not hold them as objects. It stores their primary keys instead, which are unique identifiers (IDs).</p>
+
+<figure class="book-fig" id="fig-5-13"><div class="fig-frame"><img src="assets/figures/fig-5-13.png" alt="Diagram of the Order aggregate. The Order box links to DeliveryInfo, which links to Address. It also links to PaymentInfo and to Money for the order minimum. OrderLineItem links to Money through its price." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-13</span><b>Structure of the Order aggregate.</b> The Order is the root. Value objects such as DeliveryInfo, PaymentInfo and Money hold its details.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the Order box on the left. Its fields include state, consumerId and restaurantId.</li>
+<li>The arrows to the right lead to the value objects DeliveryInfo, PaymentInfo and Money.</li>
+<li>DeliveryInfo links to Address. Address holds street1, street2, city, state and zip.</li>
+<li>The arrow labelled Order minimum goes from Order to Money.</li>
+<li>OrderLineItem sits below Order. Its arrow labelled Price also leads to Money.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How is the Order class built?</h3>
+<p>The Order class stores its data in fields. Listing 5.14 shows the class and its fields.</p>
+<p class="listing-cap"><b>Listing 5.14</b> The Order class and its fields</p>
+<pre><code class="lang-java">@Entity
+@Table(name="orders")
+@Access(AccessType.FIELD)
+public class Order {
+
+  @Id
+  @GeneratedValue
+  private Long id;
+
+  @Version
+  private Long version;
+
+  private OrderState state;
+  private Long consumerId;
+  private Long restaurantId;
+
+  @Embedded
+  private OrderLineItems orderLineItems;
+
+  @Embedded
+  private DeliveryInformation deliveryInformation;
+
+  @Embedded
+  private PaymentInformation paymentInformation;
+
+  @Embedded
+  private Money orderMinimum;</code></pre>
+
+<h4 class="q">What does each part of Listing 5.14 do?</h4>
+<table><thead><tr><th>Code</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>@Entity</code></td><td>An annotation is a label that gives extra instructions. This one marks the class as a Java Persistence API (JPA) entity, saved in a table.</td></tr>
+<tr><td><code>@Table(name="orders")</code></td><td>Sets the table name to orders.</td></tr>
+<tr><td><code>@Access(AccessType.FIELD)</code></td><td>Tells JPA to read and write the fields directly. It does not use getter methods.</td></tr>
+<tr><td><code>@Id</code> and <code>@GeneratedValue</code></td><td>The id field is the primary key. The database generates its value.</td></tr>
+<tr><td><code>@Version</code></td><td>A version number for <a data-ref="optimistic-locking">optimistic locking</a>. It changes on each update, so a conflict can be detected.</td></tr>
+<tr><td><code>OrderState state</code></td><td>The current state. It is one value from OrderState, a fixed list of named values.</td></tr>
+<tr><td><code>Long consumerId</code> and <code>restaurantId</code></td><td>The IDs of the consumer and the restaurant. They are IDs, not objects.</td></tr>
+<tr><td><code>@Embedded</code> fields</td><td>The fields of an embedded object are stored as columns of the ORDERS table. The listing uses this for four fields, including DeliveryInformation.</td></tr>
+<tr><td><code>Money orderMinimum</code></td><td>The order minimum, stored as a Money value.</td></tr>
+</tbody></table>
+<p>This class is saved with JPA. It is mapped to the ORDERS table. The listing stops after the orderMinimum field, so the methods are not shown.</p>
+
+<div class="block note" data-label="Note on the book"><p>The text and Figure 5.13 call the classes DeliveryInfo and PaymentInfo. Listing 5.14 uses the names DeliveryInformation and PaymentInformation. This page uses the listing names when it quotes code.</p></div>
+
+<p>The Order aggregate does more than hold fields. It also has business logic, and a state machine describes that logic.</p>
+
+<h3 class="q" data-step="how">How does the order state machine work?</h3>
+<p>A state machine lists the states an object can be in. It also lists the events that move it from one state to another.</p>
+<p id="c-pending-state" data-label="Pending state" data-def="A pending state is a temporary order state, such as APPROVAL_PENDING, that marks the order as busy while a saga finishes.">To create or update an order, Order Service uses sagas across several services. Either OrderService or the first saga step calls an Order method. That method checks the operation and moves the order to a pending state, which marks the order as busy.</p>
+<p>A pending state is an example of a <a data-ref="semantic-lock">semantic lock</a>. It helps keep sagas isolated from one another. Other requests can see that the order is busy.</p>
+<p>Once the saga has called the other services, it updates the order with the outcome.</p>
+
+<figure class="book-fig" id="fig-5-14"><div class="fig-frame"><img src="assets/figures/fig-5-14.png" alt="State diagram of the Order aggregate. It starts at APPROVAL_PENDING and moves to APPROVED or REJECTED. APPROVED can move to CANCEL_PENDING, to REVISION_PENDING, or to other states marked with dots. Arrow labels name the events." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-14</span><b>State machine of the Order aggregate.</b> The book shows part of the model. Each arrow is labelled with the event or method that causes the move.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the Initial state arrow. It points to APPROVAL_PENDING.</li>
+<li>From APPROVAL_PENDING, authorized moves the order to APPROVED. rejected moves it to REJECTED, which ends the flow.</li>
+<li>From APPROVED, cancel moves the order to CANCEL_PENDING. Then cancelConfirmed leads to CANCELLED, and cancelRejected leads back to APPROVED.</li>
+<li>From APPROVED, revise moves the order to REVISION_PENDING. reviseConfirmed or reviseRejected returns it to APPROVED.</li>
+<li>The box marked ... stands for more states that the figure leaves out.</li>
+</ol></div></figure>
+
+<h4 class="q">How does a new order move through the states?</h4>
+<ol class="steps">
+<li>OrderService creates the Order in the APPROVAL_PENDING state.</li>
+<li>The Create Order Saga calls its participants, including Consumer Service, Accounting Service and Kitchen Service.</li>
+<li>When the consumer’s credit card is authorized, the saga calls noteApproved(). The order moves to APPROVED.</li>
+<li>When a service rejects the order, or authorization fails, the saga calls noteRejected(). The order moves to REJECTED.</li>
+</ol>
+
+<h4 class="q">How do revise and cancel use pending states?</h4>
+<p>Revise and cancel also start with a pending state. A saga then checks that the operation is allowed.</p>
+<p>When a check fails, the order goes back to its previous state.</p>
+<ul class="points">
+<li><b>Revise</b>revise() moves the order to REVISION_PENDING. The Revise Order Saga then calls confirmRevision(), and the order moves to APPROVED.</li>
+<li><b>Cancel</b>cancel() moves the order to CANCEL_PENDING. If the Cancel Order Saga succeeds, the order moves to CANCELLED.</li>
+<li><b>Refused cancel</b>If the cancel is refused, for example because it is too late, the order returns to APPROVED.</li>
+</ul>
+
+<h3 class="q" data-step="how">How do the create methods change the Order?</h3>
+<p>The Order class has one group of methods for each saga. One method starts the saga. The others finish it.</p>
+<p>Listing 5.15 shows the methods that run during order creation.</p>
+<p class="listing-cap"><b>Listing 5.15</b> The methods that are invoked during order creation</p>
+<pre><code class="lang-java">public class Order { ...
+
+  public static ResultWithDomainEvents&lt;Order, OrderDomainEvent&gt;
+    createOrder(long consumerId, Restaurant restaurant,
+                                                  List&lt;OrderLineItem&gt; orderLineItems) {
+    Order order = new Order(consumerId, restaurant.getId(), orderLineItems);
+    List&lt;OrderDomainEvent&gt; events = singletonList(new OrderCreatedEvent(
+            new OrderDetails(consumerId, restaurant.getId(), orderLineItems,
+                        order.getOrderTotal()),
+            restaurant.getName()));
+    return new ResultWithDomainEvents&lt;&gt;(order, events);
+  }
+
+  public Order(OrderDetails orderDetails) {
+    this.orderLineItems = new OrderLineItems(orderDetails.getLineItems());
+    this.orderMinimum = orderDetails.getOrderMinimum();
+    this.state = APPROVAL_PENDING;
+  }
+  ...
+
+  public List&lt;DomainEvent&gt; noteApproved() {
+    switch (state) {
+      case APPROVAL_PENDING:
+        this.state = APPROVED;
+        return singletonList(new OrderAuthorized());
+      ...
+      default:
+        throw new UnsupportedStateTransitionException(state);
+    }
+  }
+
+  public List&lt;DomainEvent&gt; noteRejected() {
+    switch (state) {
+      case APPROVAL_PENDING:
+        this.state = REJECTED;
+        return singletonList(new OrderRejected());
+        ...
+      default:
+        throw new UnsupportedStateTransitionException(state);
+    }
+
+  }</code></pre>
+
+<h4 class="q">What does each part of Listing 5.15 do?</h4>
+<table><thead><tr><th>Code</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>createOrder()</code></td><td>A static <a data-ref="factory">factory method</a> makes an object for the caller. This one creates the Order and returns it with an OrderCreatedEvent. It does not save the order.</td></tr>
+<tr><td><code>ResultWithDomainEvents&lt;Order, OrderDomainEvent&gt;</code></td><td>The return type. It holds a result, here the Order, and a list of domain events.</td></tr>
+<tr><td><code>OrderCreatedEvent</code></td><td>The order is <a data-ref="event-enrichment">enriched</a> with its details: the line items, the total, the restaurant ID and the restaurant name. Chapter 7 shows how Order History Service uses it to keep an easy-to-query copy of orders.</td></tr>
+<tr><td><code>order.getOrderTotal()</code></td><td>Returns the total amount of the order. The event carries this amount.</td></tr>
+<tr><td><code>singletonList(...)</code></td><td>Wraps one item in a list. Here the list holds one event.</td></tr>
+<tr><td><code>Order(OrderDetails)</code></td><td>The constructor copies the line items and the order minimum. It sets the state to APPROVAL_PENDING.</td></tr>
+<tr><td><code>switch (state)</code> and <code>case</code></td><td>Chooses the code to run by the current state. Each case handles one state.</td></tr>
+<tr><td><code>noteApproved()</code></td><td>If the order is APPROVAL_PENDING, it moves to APPROVED. It returns an OrderAuthorized event.</td></tr>
+<tr><td><code>noteRejected()</code></td><td>If the order is APPROVAL_PENDING, it moves to REJECTED. It returns an OrderRejected event.</td></tr>
+<tr><td><code>default</code></td><td>Any other state throws UnsupportedStateTransitionException. This error means the change is not allowed now.</td></tr>
+<tr><td><code>...</code></td><td>Code that the book leaves out of the listing.</td></tr>
+<tr><td><code>new ResultWithDomainEvents&lt;&gt;(order, events)</code></td><td>Returns the order and its events together.</td></tr>
+</tbody></table>
+<p>The current state decides what most of these methods may do. Like the Ticket aggregate, the Order also emits events.</p>
+<p>The book says createOrder() publishes the event. In the code, the method returns it. Listing 5.17 shows OrderService publishing it.</p>
+
+<h3 class="q" data-step="how">How is an order revised?</h3>
+<p>Revising an order has two steps. First, revise() checks the change and starts the revision. Then confirmRevision() applies it.</p>
+<p>Listing 5.16 shows both methods.</p>
+<p class="listing-cap"><b>Listing 5.16</b> The Order method for revising an Order</p>
+<pre><code class="lang-java">class Order ...
+
+  public List&lt;OrderDomainEvent&gt; revise(OrderRevision orderRevision) {
+    switch (state) {
+
+      case APPROVED:
+        LineItemQuantityChange change =
+                orderLineItems.lineItemQuantityChange(orderRevision);
+        if (change.newOrderTotal.isGreaterThanOrEqual(orderMinimum)) {
+          throw new OrderMinimumNotMetException();
+        }
+        this.state = REVISION_PENDING;
+        return singletonList(new OrderRevisionProposed(orderRevision,
+                        change.currentOrderTotal, change.newOrderTotal));
+
+      default:
+        throw new UnsupportedStateTransitionException(state);
+    }
+  }
+
+  public List&lt;OrderDomainEvent&gt; confirmRevision(OrderRevision orderRevision) {
+    switch (state) {
+      case REVISION_PENDING:
+        LineItemQuantityChange licd =
+          orderLineItems.lineItemQuantityChange(orderRevision);
+
+        orderRevision
+              .getDeliveryInformation()
+              .ifPresent(newDi -&gt; this.deliveryInformation = newDi);
+
+        if (!orderRevision.getRevisedLineItemQuantities().isEmpty()) {
+          orderLineItems.updateLineItems(orderRevision);
+        }
+        this.state = APPROVED;
+        return singletonList(new OrderRevised(orderRevision,
+                        licd.currentOrderTotal, licd.newOrderTotal));
+      default:
+        throw new UnsupportedStateTransitionException(state);
+    }
+  }
+}</code></pre>
+
+<h4 class="q">What does each part of Listing 5.16 do?</h4>
+<table><thead><tr><th>Code</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>revise()</code></td><td>Works only in the APPROVED state. It calculates the new total and checks the order minimum. It then moves the order to REVISION_PENDING and returns an OrderRevisionProposed event.</td></tr>
+<tr><td><code>orderLineItems.lineItemQuantityChange(...)</code></td><td>Works out how the quantities change. It returns the totals before and after the change.</td></tr>
+<tr><td><code>change.newOrderTotal</code> and <code>change.currentOrderTotal</code></td><td>The order total after the change, and the order total before it.</td></tr>
+<tr><td><code>confirmRevision()</code></td><td>Works only in the REVISION_PENDING state. It applies the new delivery details, if there are any. It updates the line items when the quantities change. Then it moves the order to APPROVED and returns an OrderRevised event.</td></tr>
+<tr><td><code>getDeliveryInformation().ifPresent(...)</code></td><td>Gets the new delivery information, if the revision has any. The code after the arrow runs only when a value is present.</td></tr>
+<tr><td><code>getRevisedLineItemQuantities().isEmpty()</code></td><td>Returns true when no quantities are revised. The update runs only when some quantities changed.</td></tr>
+<tr><td><code>updateLineItems(...)</code></td><td>Applies the new quantities to the line items.</td></tr>
+<tr><td><code>default</code></td><td>Each method throws UnsupportedStateTransitionException in any other state.</td></tr>
+</tbody></table>
+<p>The Revise Order Saga calls revise() first. After it updates Kitchen Service and Accounting Service, it calls confirmRevision() to finish.</p>
+<p>The book says OrderService invokes these Order methods.</p>
+
+<div class="block note" data-label="Notes on the book"><ul>
+<li>The text on page 179 calls the method confirmRevised(). The listing names it confirmRevision(). This page uses the listing name.</li>
+<li>In revise(), the check throws OrderMinimumNotMetException. It throws when the new total is at or above the order minimum.</li>
+<li>That condition looks reversed. The text says the check stops revisions that break the minimum, so read the text as the intent.</li>
+</ul></div>
+
+<h3 class="q" data-step="example">What does the life of one order look like?</h3>
+<div class="example book" data-title="Creating and cancelling an order"><div class="example-head"><span class="src-badge book">From the book</span>Creating and cancelling an order</div><div class="example-body">
+<p>A consumer creates an order. OrderService creates it in APPROVAL_PENDING. When the Create Order Saga finishes, the order moves to APPROVED or REJECTED.</p>
+<p>Later, the consumer asks to cancel. The order moves to CANCEL_PENDING. If the Cancel Order Saga allows it, the order moves to CANCELLED.</p>
+<p>If the cancel is refused, the order returns to APPROVED.</p>
+</div></div>
+
+<div class="example illustrative" data-title="An approval that comes too late"><div class="example-head"><span class="src-badge ill">Illustrative example</span>An approval that comes too late</div><div class="example-body">
+<p>Suppose an order is already APPROVED. A second noteApproved() call arrives by mistake.</p>
+<p>The switch in noteApproved() has no case for APPROVED. It runs default and throws UnsupportedStateTransitionException. The order stays APPROVED.</p>
+</div></div>
+
+<h2 id="the-orderservice-class">The OrderService class</h2>
+<div class="tldr"><p>OrderService is the entry point into the business logic. It changes Order aggregates, and most of its methods start a saga.</p></div>
+
+<h3 class="q" data-step="what">What is OrderService?</h3>
+<p>OrderService defines the methods that create and update orders and restaurants. Inbound adapters, such as the REST API, call these methods.</p>
+<p>The framework supplies its helper objects. This is called dependency injection.</p>
+<p>The fields are marked @Autowired. They include the order repository, the event publisher and two saga managers.</p>
+<p>A saga manager starts sagas. The book says OrderService is more complex than KitchenService. Most of its methods start a saga.</p>
+
+<h3 class="q" data-step="why">Why do most methods start a saga?</h3>
+<p>Services often use sagas to keep data consistent across services. Kitchen Service only joins sagas that other services start. Order Service uses sagas far more.</p>
+<p>An order must agree with data that other services own. So most OrderService methods create a saga. They do not update the Order directly.</p>
+
+<h4 class="q">How is a microservice’s business logic different from a monolith’s?</h4>
+<p>Business logic in microservices looks much like logic in a monolith. It uses services, JPA entities and repositories.</p>
+<p>Four differences matter most:</p>
+<ul class="points">
+<li><b>Aggregates</b>The domain model is a set of <a data-ref="domain-driven-design">DDD</a> aggregates. DDD means domain-driven design. These aggregates impose design rules.</li>
+<li><b>Primary keys</b>Aggregates refer to each other by primary key values, not object references.</li>
+<li><b>One aggregate per transaction</b>A transaction can create or update only one aggregate.</li>
+<li><b>Domain events</b>An aggregate should publish <a data-ref="domain-event">domain events</a> when its state changes. A domain event records a business change, such as an order being created.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does createOrder() work, step by step?</h3>
+<ol class="steps">
+<li>Look up the restaurant. If it does not exist, throw RestaurantNotFoundException.</li>
+<li>Build the order line items, and create the Order aggregate with Order.createOrder().</li>
+<li>Save the Order in the database with orderRepository.save().</li>
+<li>Publish the domain events that the new Order produced.</li>
+<li>Create the Create Order Saga with the order ID and details, and start it.</li>
+<li>Return the order.</li>
+</ol>
+
+<figure class="diagram" id="dg-order-create-flow">
+<svg class="dg" viewBox="0 0 720 268" role="img" aria-label="Four steps inside OrderService.createOrder: create the Order, save it to the database, publish its domain events, and start the Create Order Saga. The order is returned at the end.">
+  <rect class="zone" x="20" y="16" width="680" height="168" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">OrderService.createOrder()</text>
+  <rect class="b1" x="36" y="62" width="144" height="100" rx="10"/>
+  <circle class="step" cx="48" cy="70" r="11"/><text class="step-t" x="48" y="74">1</text>
+  <use href="#ic-model" class="ic i1" x="92" y="72" width="32" height="32"/>
+  <text class="mid t-b" x="108" y="126">Create Order</text>
+  <text class="mid t-sm t-mute" x="108" y="146">new aggregate</text>
+  <path class="ln arr" d="M180 112 H 204"/>
+  <rect class="b2" x="204" y="62" width="144" height="100" rx="10"/>
+  <circle class="step" cx="216" cy="70" r="11"/><text class="step-t" x="216" y="74">2</text>
+  <use href="#ic-database" class="ic i2" x="260" y="72" width="32" height="32"/>
+  <text class="mid t-b" x="276" y="126">Save Order</text>
+  <text class="mid t-sm t-mute" x="276" y="146">to the database</text>
+  <path class="ln arr" d="M348 112 H 372"/>
+  <rect class="b6" x="372" y="62" width="144" height="100" rx="10"/>
+  <circle class="step" cx="384" cy="70" r="11"/><text class="step-t" x="384" y="74">3</text>
+  <use href="#ic-event" class="ic i6" x="428" y="72" width="32" height="32"/>
+  <text class="mid t-b" x="444" y="126">Publish events</text>
+  <text class="mid t-sm t-mute" x="444" y="146">domain events</text>
+  <path class="ln arr" d="M516 112 H 540"/>
+  <rect class="b4" x="540" y="62" width="144" height="100" rx="10"/>
+  <circle class="step" cx="552" cy="70" r="11"/><text class="step-t" x="552" y="74">4</text>
+  <use href="#ic-sync" class="ic i4" x="596" y="72" width="32" height="32"/>
+  <text class="mid t-b" x="612" y="126">Start saga</text>
+  <text class="mid t-sm t-mute" x="612" y="146">Create Order Saga</text>
+  <path class="ln arr" d="M360 184 V 204"/>
+  <rect class="b7" x="236" y="204" width="248" height="40" rx="20"/>
+  <use href="#ic-check" class="ic i7" x="250" y="212" width="24" height="24"/>
+  <text class="t-b" x="282" y="230">Return the order</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Steps inside createOrder().</b> The steps run in the order of the lines in Listing 5.17. The order is saved before its events are published.</figcaption>
+<div class="legend"><span><i class="l1"></i>Business logic</span><span><i class="l2"></i>Database</span><span><i class="l6"></i>Domain events</span><span><i class="l4"></i>Saga</span><span><i class="l7"></i>Reply to caller</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does reviseOrder() work, step by step?</h3>
+<ol class="steps">
+<li>Find the Order with orderRepository.findById(). If it does not exist, throw OrderNotFoundException.</li>
+<li>Build the ReviseOrderSagaData with the consumer ID, the order ID and the revision.</li>
+<li>Create the Revise Order Saga with reviseOrderSagaManager.create().</li>
+<li>Return the order. Later steps of the Revise Order Saga call revise() and then confirmRevision().</li>
+</ol>
+
+<h3 class="q" data-step="example">What does the OrderService code look like?</h3>
+<p>Listing 5.17 shows an excerpt of the class.</p>
+<p>The book adds six callouts. Four mark steps in createOrder(). Two mark steps in reviseOrder().</p>
+<p class="listing-cap"><b>Listing 5.17</b> The OrderService class has methods for creating and managing orders</p>
+<pre><code class="lang-java">@Transactional
+public class OrderService {
+
+  @Autowired
+  private OrderRepository orderRepository;
+
+  @Autowired
+  private SagaManager&lt;CreateOrderSagaState, CreateOrderSagaState&gt;
+    createOrderSagaManager;
+
+  @Autowired
+  private SagaManager&lt;ReviseOrderSagaState, ReviseOrderSagaData&gt;
+    reviseOrderSagaManagement;
+
+  @Autowired
+  private OrderDomainEventPublisher orderAggregateEventPublisher;
+
+  public Order createOrder(OrderDetails orderDetails) {
+
+    Restaurant restaurant = restaurantRepository.findById(restaurantId)
+            .orElseThrow(() -
+     &gt; new RestaurantNotFoundException(restaurantId));
+
+    List&lt;OrderLineItem&gt; orderLineItems =
+       makeOrderLineItems(lineItems, restaurant);
+
+    ResultWithDomainEvents&lt;Order, OrderDomainEvent&gt; orderAndEvents =
+            Order.createOrder(consumerId, restaurant, orderLineItems);
+
+    Order order = orderAndEvents.result;
+
+    orderRepository.save(order);
+
+    orderAggregateEventPublisher.publish(order, orderAndEvents.events);
+
+    OrderDetails orderDetails =
+      new OrderDetails(consumerId, restaurantId, orderLineItems,
+                       order.getOrderTotal());
+    CreateOrderSagaState data = new CreateOrderSagaState(order.getId(),
+            orderDetails);
+
+    createOrderSagaManager.create(data, Order.class, order.getId());
+
+    return order;
+  }
+
+  public Order reviseOrder(Long orderId, Long expectedVersion,
+                           OrderRevision orderRevision)  {
+  public Order reviseOrder(long orderId, OrderRevision orderRevision) {
+    Order order = orderRepository.findById(orderId)
+            .orElseThrow(() -&gt; new OrderNotFoundException(orderId));
+    ReviseOrderSagaData sagaData =
+      new ReviseOrderSagaData(order.getConsumerId(), orderId,
+              null, orderRevision);
+
+    reviseOrderSagaManager.create(sagaData);
+    return order;
+  }
+}</code></pre>
+
+<h4 class="q">What does each part of Listing 5.17 do?</h4>
+<table><thead><tr><th>Code</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>@Transactional</code></td><td>Marks the class so its methods run inside a database transaction.</td></tr>
+<tr><td><code>@Autowired</code> fields</td><td>Four helpers: the order repository, two saga managers and the event publisher. The framework supplies each one.</td></tr>
+<tr><td><code>createOrder()</code></td><td>Looks up the restaurant, builds the line items and calls Order.createOrder(). It then saves the order, publishes its events, and starts the Create Order Saga.</td></tr>
+<tr><td><code>findById(restaurantId).orElseThrow(...)</code></td><td>Finds the restaurant by its ID. If none is found, orElseThrow throws the error that is given.</td></tr>
+<tr><td><code>makeOrderLineItems(lineItems, restaurant)</code></td><td>Builds the order line items from the requested items and the restaurant.</td></tr>
+<tr><td><code>orderAndEvents.result</code> and <code>orderAndEvents.events</code></td><td>The order from the result, and the events that the order produced.</td></tr>
+<tr><td><code>orderRepository.save(order)</code></td><td>Saves the new order in the database.</td></tr>
+<tr><td><code>new OrderDetails(...)</code></td><td>Groups the order’s details into one object for the saga.</td></tr>
+<tr><td><code>new CreateOrderSagaState(...)</code></td><td>The starting data for the saga: the order ID and the order details.</td></tr>
+<tr><td><code>createOrderSagaManager.create(...)</code></td><td>Starts the Create Order Saga. It passes the saga data, the aggregate type (Order.class) and the order ID.</td></tr>
+<tr><td><code>reviseOrder()</code></td><td>Finds the order, builds the saga data, and starts the Revise Order Saga. It then returns the order.</td></tr>
+<tr><td><code>new ReviseOrderSagaData(...)</code></td><td>Groups the revise saga’s data: the consumer ID, the order ID, a null value and the revision. The book does not explain the null value.</td></tr>
+</tbody></table>
+
+<div class="block note" data-label="Notes on the book"><ul>
+<li>The listing has two reviseOrder() signatures one after the other. The first one, with expectedVersion, has no body. The body belongs to the second signature.</li>
+<li>The excerpt uses names it never declares, such as restaurantRepository and lineItems. The book does not show where they come from.</li>
+<li>One field is named reviseOrderSagaManagement. The call uses reviseOrderSagaManager instead.</li>
+<li>The book splits the arrow in orElseThrow(() -&gt; ...) over two lines. In Java it is one arrow.</li>
+<li>reviseOrder() passes null as the third value of ReviseOrderSagaData. The book does not explain this value.</li>
+<li>Page 173 says OrderService defines methods for “creating and updated Orders.” The word should be “updating.”</li>
+</ul></div>
+
+<div class="takeaways"><ul>
+<li>Order Service has two main parts: the Order aggregate and the OrderService class.</li>
+<li>Adapters connect the business logic to the REST API, to message channels and to the database.</li>
+<li>The Order class is the root of its aggregate. It refers to the Consumer and Restaurant by primary key.</li>
+<li>A pending state marks an order as busy. It keeps sagas isolated from one another.</li>
+<li>The order state machine refuses changes that are not allowed in the current state.</li>
+<li>Most OrderService methods start a saga, because orders must stay consistent with data owned by other services.</li>
+<li>An aggregate should publish domain events when its state changes.</li>
+<li>The traditional approach mixes event publishing with business logic. Chapter 6 introduces event sourcing, where event generation is part of that logic.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="aggregate">Aggregate</a> · <a data-ref="domain-model">Domain model</a> · <a data-ref="transaction-script">Transaction script</a> · <a data-ref="value-object">Value object</a> · <a data-ref="repository">Repository</a> · <a data-ref="factory">Factory</a> · <a data-ref="domain-event">Domain event</a> · <a data-ref="saga">Saga</a> · <a data-ref="semantic-lock">Semantic lock</a> · <a data-ref="optimistic-locking">Optimistic locking</a> · <a data-ref="hexagonal-architecture">Hexagonal architecture</a> · <a data-ref="event-sourcing">Event sourcing</a></p></div>

@@ -1,0 +1,275 @@
+<h1>Lazy B-Trees</h1>
+<p class="lead">Lazy B-trees save write work by holding changes in memory for a while. They buffer inserts, updates, and deletes, and apply them to the tree later. This part covers the lazy idea, WiredTiger, and the lazy-adaptive tree.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does "lazy" mean for a B-tree update?</li>
+<li>How does WiredTiger keep updates in memory until a flush?</li>
+<li>Why does a read have to merge buffered changes with the disk page?</li>
+<li>How does the lazy-adaptive tree group buffers into subtrees?</li>
+<li>What costs do lazy approaches still have?</li>
+</ul></div>
+
+<h2 id="buffering-updates-in-lazy-b-trees">What a lazy B-tree does</h2>
+<div class="tldr"><p>A lazy B-tree buffers updates in fast, in-memory structures. The buffered changes reach the tree later, so fewer disk requests are needed.</p></div>
+
+<h3 class="q" data-step="what">What is a lazy B-tree?</h3>
+<p>Some algorithms reduce the cost of updating a B-tree. The book calls them lazy B-trees.<sup>2</sup> They use small, simple in-memory structures that work well when many tasks run at once.</p>
+<p id="c-lazy-b-tree" data-def="A lazy B-tree buffers updates in lightweight in-memory structures and propagates them to the tree later, with a delay.">A <b>lazy B-tree</b> stores updates in a buffer first. Later, it passes them on to the tree. The tree gets the changes with a delay.</p>
+<p>For example, an insert of key 11 waits in the buffer. The tree itself is updated later, in a batch.</p>
+<div class="block note" data-label="Footnote"><p>The book's footnote 2 says "lazy" is not a common name. But all B-tree variants here share one property: they buffer updates in temporary structures instead of applying them to the tree directly. So "lazy" describes them well.</p></div>
+
+<h3 class="q" data-step="why">Why is buffering cheaper than an eager update?</h3>
+<p>An eager update changes the node right away. Each change may need its own disk request, even for the same node.</p>
+<p>A lazy update only adds the change to a buffer. Lazy means the work waits. Many buffered changes can later be applied together.</p>
+
+<figure class="diagram" id="dg-lazy-vs-eager">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. The eager panel shows three changes, each written to disk at once, so three separate disk writes. The lazy panel shows the same three changes collected in a buffer, then applied in one run with one disk write.">
+  <rect class="zone" x="20" y="20" width="330" height="290" rx="12"/>
+  <rect class="zone" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="mid t-b" x="185" y="48">Eager: each change written at once</text>
+  <text class="mid t-b" x="535" y="48">Lazy: buffer, then one run</text>
+  <rect class="b0" x="40" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="83" y="90">change 1</text>
+  <rect class="b0" x="136" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="179" y="90">change 2</text>
+  <rect class="b0" x="232" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="275" y="90">change 3</text>
+  <path class="ln arr" d="M83 106 V178"/>
+  <path class="ln arr" d="M179 106 V178"/>
+  <path class="ln arr" d="M275 106 V178"/>
+  <use href="#ic-disk" class="ic i2" x="61" y="180" width="44" height="44"/>
+  <use href="#ic-disk" class="ic i2" x="157" y="180" width="44" height="44"/>
+  <use href="#ic-disk" class="ic i2" x="253" y="180" width="44" height="44"/>
+  <text class="mid t-sm" x="83" y="244">write</text>
+  <text class="mid t-sm" x="179" y="244">write</text>
+  <text class="mid t-sm" x="275" y="244">write</text>
+  <text class="mid t-b" x="185" y="284">3 separate disk writes</text>
+  <rect class="b0" x="390" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="433" y="90">change 1</text>
+  <rect class="b0" x="486" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="529" y="90">change 2</text>
+  <rect class="b0" x="582" y="66" width="86" height="40" rx="8"/><text class="mid t-sm" x="625" y="90">change 3</text>
+  <path class="ln arr" d="M433 106 V148"/>
+  <path class="ln arr" d="M529 106 V148"/>
+  <path class="ln arr" d="M625 106 V148"/>
+  <rect class="b3" x="390" y="148" width="290" height="44" rx="8"/>
+  <use href="#ic-batch" class="ic i3" x="402" y="154" width="32" height="32"/>
+  <text class="t-b" x="444" y="175">Buffer in memory</text>
+  <path class="ln arr" d="M535 192 V214"/>
+  <use href="#ic-disk" class="ic i2" x="513" y="216" width="44" height="44"/>
+  <text class="t-sm" x="566" y="240">one write</text>
+  <text class="mid t-b" x="535" y="284">Applied in one run</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Eager versus lazy updates.</b> The eager path may write to disk for every change. The lazy path waits in a buffer, then applies the changes together in one run.</figcaption>
+<div class="legend"><span><i class="l3"></i>Pending in buffer</span><span><i class="l2"></i>Disk</span><span>Boxes: single changes</span></div>
+</figure>
+
+<p>The book gives a hardware reason as well. Random writes go to many different places on disk. They are slow on an <a data-ref="hdd">HDD</a>, because the disk head must move to each new position.</p>
+<p>An <a data-ref="ssd">SSD</a> has no moving parts. Its extra writes still add work, because it must clean up old blocks before it can reuse them. Buffering avoids many small random writes.</p>
+
+<h3 class="q" data-step="how">How does a lazy B-tree work?</h3>
+<ol class="steps">
+<li><b>Write to the buffer.</b> An insert, update, or delete goes into the update buffer in memory first.</li>
+<li><b>Merge on read.</b> A read combines the buffer with the page on disk, so it sees the latest data.</li>
+<li><b>Flush later.</b> The buffered changes are applied to the B-tree nodes later, in one run.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-lazy-buffer">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Architecture: the application writes into an update buffer in memory. Reads merge the buffer with the B-tree nodes on disk. Buffered changes are flushed to the nodes later.">
+  <rect class="b1" x="230" y="24" width="260" height="56" rx="10"/><use href="#ic-user" class="ic i1" x="246" y="34" width="36" height="36"/><text class="t-b" x="292" y="50">Application</text><text class="t-sm t-mute" x="292" y="68">writes and reads</text>
+  <rect class="zone" x="20" y="112" width="680" height="124" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="134">MEMORY</text>
+  <rect class="b3" x="60" y="150" width="270" height="72" rx="10"/><use href="#ic-batch" class="ic i3" x="76" y="166" width="40" height="40"/><text class="t-b" x="126" y="186">Update buffer</text><text class="t-sm t-mute" x="126" y="204">pending changes</text>
+  <rect class="b4" x="390" y="150" width="270" height="72" rx="10"/><use href="#ic-sync" class="ic i4" x="406" y="166" width="40" height="40"/><text class="t-b" x="456" y="186">Read merge</text><text class="t-sm t-mute" x="456" y="204">buffer plus disk page</text>
+  <rect class="zone" x="20" y="262" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="284">DISK</text>
+  <rect class="b2" x="60" y="298" width="270" height="56" rx="10"/><use href="#ic-tree" class="ic i2" x="76" y="308" width="36" height="36"/><text class="t-b" x="122" y="328">B-tree nodes</text><text class="t-sm t-mute" x="122" y="346">pages on disk</text>
+  <path class="ln1 arr1" d="M290 80 V148"/><text class="t-sm" x="300" y="122">writes</text>
+  <path class="ln1 arr1" d="M430 80 V148"/><text class="t-sm" x="440" y="122">reads</text>
+  <path class="ln3 dash arr3" d="M190 224 V296"/><text class="t-sm" x="200" y="266">flush later</text>
+  <path class="ln4 arr4" d="M332 186 H386"/><text class="mid t-sm" x="359" y="178">merge</text>
+  <path class="ln4 arr4" d="M525 224 V330 H334"/><text class="t-sm" x="538" y="284">read page</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a lazy B-tree keeps changes.</b> Writes stop at the in-memory buffer. A read merges the buffer with the page on disk. The buffer is flushed to the B-tree nodes later.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l3"></i>Pending in memory</span><span><i class="l4"></i>Read merge</span><span><i class="l2"></i>Disk</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: an insert waits in the buffer</h3>
+<div class="example illustrative" data-title="Illustrative: an insert waits in the buffer"><p>A leaf page on disk holds keys 1 to 10. An application inserts key 11.</p><p>A lazy B-tree adds key 11 to the buffer. The page on disk does not change yet. Later, a flush applies key 11 to the page.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of lazy B-trees?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Fewer disk requests for repeated writes to the same node.</li>
+<li>Many changes are applied together, in one run.</li>
+<li>The buffers are light in-memory structures that suit many tasks at once.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each read must check the buffers and merge them with stale data on disk. Stale data is old data that the buffer has changed.</li>
+<li>Changes wait in memory, so they are not on disk yet. A crash before the flush would lose them, unless the database also keeps a log.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a lazy B-tree?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lazy B-tree</td><td>Buffers changes and applies them later. Reads merge the buffer.</td><td>Many small writes hit the same nodes.</td></tr>
+<tr><td>Eager B-tree</td><td>Changes each node at once. Reads need no merge.</td><td>Reads matter most, or writes are rare.</td></tr>
+<tr><td>LSM tree (<a data-ref="lsm-tree">log-structured merge tree</a>)</td><td>Writes go to memory first, then to sorted files that are merged later.</td><td>Write load is very high, and some extra read cost is acceptable.</td></tr>
+</tbody></table>
+<p>Lazy B-trees suit write-heavy work where the same nodes change often.</p>
+
+<h2 id="wiredtiger">WiredTiger</h2>
+<div class="tldr"><p>WiredTiger keeps an update buffer for each page in memory. Reads merge the buffer with the page, and a background thread handles splits and merges.</p></div>
+
+<h3 class="q" data-step="what">What is WiredTiger?</h3>
+<p>WiredTiger is a storage engine for MongoDB. A storage engine is the part of a database that stores and reads data. It is now the default storage engine in MongoDB.</p>
+<p>WiredTiger's row store keeps data row by row. Its B-tree uses one format for pages in memory and another format for pages on disk.</p>
+
+<h3 class="q" data-step="how">How does WiredTiger keep pages in memory?</h3>
+<p>The idea is to materialize B-tree nodes in memory as soon as they are paged in. Paged in means loaded from disk into memory. Updates are then stored until they are ready to be flushed.</p>
+<ol class="steps">
+<li><b>Page in.</b> A page is loaded from disk and turned into an in-memory page.</li>
+<li><b>Buffer updates.</b> New updates are saved first into the page's update buffer.</li>
+<li><b>Merge on read.</b> A read merges the update buffer with the page image on disk.</li>
+<li><b>Reconcile and write.</b> Before the page is saved, the buffer is merged into the page. The result is written to disk.</li>
+</ol>
+<p>Reconciliation merges the buffered changes into the page. It has to run before an in-memory page is saved.</p>
+
+<h3 class="q">What is inside a WiredTiger page?</h3>
+<p>A clean page has only an index. The index is first built from the page image on disk. A page image is the saved copy of the page's bytes.</p>
+<p>New updates are first saved into the update buffer. Figure 6-2 shows the page, its buffer, and its child pages.</p>
+
+<figure class="book-fig" id="fig-6-2" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-2.png" alt="Book figure 6-2: a page at the top, with a row of update cells beside it and three arrows down to three child pages. Each child page has its own row of update cells beside it." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-2</span><b>WiredTiger overview.</b> Reads merge the page's update buffer with the page. Each child page has its own buffer of pending changes.</figcaption>
+<div class="fig-notes"><ol>
+<li>The big block at the top is the page. Its bottom row has three dots, which are pointers to child pages.</li>
+<li>The row of cells beside the page is its update buffer. The shaded cells are filled with updates.</li>
+<li>Lines from the pointers lead down to three child pages.</li>
+<li>Each child page has its own update buffer, shown beside it.</li>
+<li>A read checks these buffers and merges them with the page, so the newest value wins.</li>
+</ol></div></figure>
+
+<h3 class="q">How does a read return the latest data?</h3>
+<p>Reads check the update buffers. Their contents are merged with the original page on disk. So the reader gets the most recent data.</p>
+<p>When the page is flushed (written to disk), the update buffer is <a data-ref="reconciliation">reconciled</a> with the page contents. The result is written to disk over the original page.</p>
+
+<h3 class="q">What happens when a page gets too large?</h3>
+<p>If the reconciled page is larger than the maximum size, the page is split into several pages. This works like a regular <a data-ref="node-split">node split</a>, where one page becomes two or more pages.</p>
+
+<h3 class="q">What structure holds the update buffer?</h3>
+<p>Update buffers are implemented with <a data-ref="skiplist">skiplists</a>. A skiplist is a sorted list with extra shortcut links between its items.</p>
+<p>Its search cost is similar to that of search trees. It also handles concurrent access (many tasks at once) better.</p>
+
+<h3 class="q">Which pages are clean, and which are dirty?</h3>
+<p>A clean page has no pending updates. A dirty page has an update buffer that holds pending updates.</p>
+<p>Clean and dirty pages both have in-memory versions. Both also point to a base image on disk. The base image is the saved page on disk.</p>
+
+<figure class="book-fig" id="fig-6-3" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-3.png" alt="Book figure 6-3: on the left, a clean page with only an index. On the right, a dirty page with a row of update cells above its index. Dashed lines from both pages lead down to a stack of page images." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-3</span><b>Clean and dirty pages.</b> A clean page is only an index. A dirty page also holds pending updates. Both point to the base page image on disk.</figcaption>
+<div class="fig-notes"><ol>
+<li>The box on the left is a clean page. It has only an index, with three pointers.</li>
+<li>The box on the right is a dirty page. Its row of update cells sits above its index.</li>
+<li>The dashed lines from each index lead down to the stack of page images.</li>
+<li>The stack at the bottom holds the page images saved on disk.</li>
+<li>Both kinds of page keep a link to a page image, even when they hold pending updates.</li>
+</ol></div></figure>
+
+<h3 class="q">Who does the expensive work?</h3>
+<p>A background thread does the page updates and the structural changes. Structural changes are changes to the shape of the tree, such as splits and merges.</p>
+<p>A background thread is a helper task that runs apart from the main requests. The main advantage is that reads and writes do not wait for this work.</p>
+
+<h3 class="q" data-step="example">Example: a page that grows too large</h3>
+<div class="example illustrative" data-title="Illustrative: a page that grows too large"><p>Suppose the maximum page size is 4 KB. A page grows to 6 KB after its updates are reconciled.</p><p>The page is split into two pages. Each new page is then under the maximum size.</p></div>
+
+<h2 id="lazy-adaptive-tree">Lazy-Adaptive Tree</h2>
+<div class="tldr"><p>The lazy-adaptive tree (LA-tree) puts an update buffer on each group of nodes, not on each node. Buffered changes move down level by level until they reach the leaves.</p></div>
+
+<h3 class="q" data-step="what">What is a lazy-adaptive tree?</h3>
+<p>Rather than buffering single nodes, the LA-tree groups nodes into subtrees. A subtree is a top node and all the nodes below it.</p>
+<p id="c-lazy-adaptive-tree" data-def="A lazy-adaptive tree groups nodes into subtrees and gives each subtree an update buffer that batches operations for the subtree.">The <b>lazy-adaptive tree (LA-Tree)</b> is this algorithm. Agrawal and colleagues published it in 2009.</p>
+<p>Each subtree gets an update buffer. The buffer batches operations. This means it collects many operations and applies them together.</p>
+<p>A subtree buffer tracks all operations on its top node and that node's descendants. For example, one buffer covers the top node and every node below it.</p>
+
+<h3 class="q" data-step="why">Why are batched changes cheaper?</h3>
+<p>Changes are applied to the leaves in one run. They are not applied page by page. This needs fewer disk accesses and fewer structural changes.</p>
+<p>Splits and merges also move up to the higher levels in batches.</p>
+
+<h3 class="q" data-step="how">How do the buffers pass changes down?</h3>
+<p>When inserting a data record, a new entry is first added to the root node's update buffer. When that buffer is full, its entries are copied down to the buffers in the lower levels.</p>
+<ol class="steps">
+<li><b>Add to the root buffer.</b> A new record is first added to the root node's update buffer.</li>
+<li><b>Push down.</b> When that buffer is full, its entries are copied down to the buffers in the lower levels.</li>
+<li><b>Repeat.</b> If the lower levels fill up too, the same step repeats, level by level.</li>
+<li><b>Apply at the leaves.</b> The changes reach the leaf nodes. There, the batched inserts, updates, and deletes are applied at once.</li>
+</ol>
+
+<figure class="diagram" id="dg-la-cascade">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="A new record enters the root buffer, which is full. Its entries are pushed down into two subtree buffers. When those fill up, they push down again to the leaf nodes, which apply the whole batch in one run.">
+  <use href="#ic-user" class="ic i1" x="30" y="58" width="44" height="44"/>
+  <text class="mid t-sm" x="52" y="118">New record</text>
+  <path class="ln1 arr1" d="M84 80 H128"/>
+  <circle class="step" cx="106" cy="60" r="11"/><text class="step-t" x="106" y="64">1</text>
+  <rect class="b3" x="130" y="34" width="420" height="72" rx="10"/>
+  <text class="t-b" x="150" y="60">Root buffer</text>
+  <text class="t-sm t-mute" x="150" y="80">top node</text>
+  <rect class="f3" x="300" y="54" width="28" height="28" rx="3"/>
+  <rect class="f3" x="334" y="54" width="28" height="28" rx="3"/>
+  <rect class="f3" x="368" y="54" width="28" height="28" rx="3"/>
+  <rect class="f3" x="402" y="54" width="28" height="28" rx="3"/>
+  <rect class="f3" x="436" y="54" width="28" height="28" rx="3"/>
+  <rect class="f3" x="470" y="54" width="28" height="28" rx="3"/>
+  <text class="t-sm t-mute" x="300" y="98">full</text>
+  <path class="ln4 arr4" d="M215 106 V146"/>
+  <path class="ln4 arr4" d="M465 106 V146"/>
+  <circle class="step" cx="290" cy="126" r="11"/><text class="step-t" x="290" y="130">2</text>
+  <text class="t-sm" x="305" y="130">push down when full</text>
+  <rect class="b3" x="100" y="148" width="230" height="76" rx="10"/>
+  <text class="t-b" x="120" y="172">Subtree buffer A</text>
+  <rect class="f3" x="120" y="190" width="24" height="24" rx="3"/>
+  <rect class="f3" x="150" y="190" width="24" height="24" rx="3"/>
+  <rect class="f3" x="180" y="190" width="24" height="24" rx="3"/>
+  <rect class="f3" x="210" y="190" width="24" height="24" rx="3"/>
+  <rect class="b0" x="240" y="190" width="24" height="24" rx="3"/>
+  <rect class="b0" x="270" y="190" width="24" height="24" rx="3"/>
+  <rect class="b3" x="390" y="148" width="230" height="76" rx="10"/>
+  <text class="t-b" x="410" y="172">Subtree buffer B</text>
+  <rect class="f3" x="410" y="190" width="24" height="24" rx="3"/>
+  <rect class="f3" x="440" y="190" width="24" height="24" rx="3"/>
+  <rect class="f3" x="470" y="190" width="24" height="24" rx="3"/>
+  <rect class="b0" x="500" y="190" width="24" height="24" rx="3"/>
+  <rect class="b0" x="530" y="190" width="24" height="24" rx="3"/>
+  <rect class="b0" x="560" y="190" width="24" height="24" rx="3"/>
+  <path class="ln4 arr4" d="M215 224 V266"/>
+  <path class="ln4 arr4" d="M505 224 V266"/>
+  <circle class="step" cx="290" cy="246" r="11"/><text class="step-t" x="290" y="250">3</text>
+  <text class="t-sm" x="305" y="250">push down again</text>
+  <rect class="b2" x="100" y="266" width="520" height="66" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="130" y="279" width="40" height="40"/>
+  <use href="#ic-table" class="ic i2" x="220" y="279" width="40" height="40"/>
+  <use href="#ic-table" class="ic i2" x="310" y="279" width="40" height="40"/>
+  <text class="t-b" x="390" y="296">Leaf nodes</text>
+  <text class="t-sm t-mute" x="390" y="316">apply the batch in one run</text>
+  <circle class="step" cx="84" cy="299" r="11"/><text class="step-t" x="84" y="303">4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One record moves down the levels.</b> Each full buffer pushes its entries to the buffers below. The leaves apply the whole batch at once. The book figure below shows the layout of these buffers.</figcaption>
+<div class="legend"><span><i class="l3"></i>Filled buffer cell</span><span>Empty cell: free space</span><span><i class="l4"></i>Push down</span><span><i class="l2"></i>Leaf nodes</span></div>
+</figure>
+
+<p>Figure 6-4 shows an LA-tree with cascaded buffers. Cascaded means the buffers pass changes down, one level after another.</p>
+
+<figure class="book-fig" id="fig-6-4" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-4.png" alt="Book figure 6-4: an LA-tree. A root subtree at the top has a root buffer beside it. Two lower dashed subtrees each have their own subtree buffer beside them." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-4</span><b>LA-tree with cascaded buffers.</b> Changes collect in the root buffer, then move into the buffers of the subtrees below.</figcaption>
+<div class="fig-notes"><ol>
+<li>The dashed box at the top is the root subtree. It holds the top node and the nodes below it.</li>
+<li>The buffer to the right of the root subtree collects new changes first.</li>
+<li>The two lower dashed boxes are subtrees. Each one has its own buffer beside it.</li>
+<li>The shaded cells in the lower buffers are changes that came down from the root buffer, as the book explains.</li>
+<li>The boxes at the bottom of each subtree are the leaves, where the batch is finally applied.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: one subtree buffer</h3>
+<div class="example illustrative" data-title="Illustrative: one subtree buffer"><p>A subtree has the top node N, with three child nodes below it. The subtree buffer for N records every insert, update, and delete that touches N or any node below it.</p></div>
+
+<div class="takeaways"><ul>
+<li>A lazy B-tree stores updates in in-memory buffers and applies them to the tree later.</li>
+<li>Buffering reduces the number of I/O requests (reads and writes to disk) for repeated writes to the same node.</li>
+<li>WiredTiger materializes nodes in memory and keeps an update buffer for each page.</li>
+<li>Reads merge the update buffer with the on-disk page contents.</li>
+<li>WiredTiger reconciles dirty pages on flush, and splits pages that grow too large.</li>
+<li>The lazy-adaptive tree puts a buffer on each subtree and pushes changes down level by level.</li>
+<li>Batched changes need fewer disk accesses, but reads must check buffers and merge stale data.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="lazy-b-tree">Lazy B-tree</a> · <a data-ref="lazy-adaptive-tree">Lazy-adaptive tree</a> · <a data-ref="materialization">Materialization</a> · <a data-ref="reconciliation">Reconciliation</a> · <a data-ref="skiplist">Skiplist</a> · <a data-ref="write-amplification">Write amplification</a></p></div>

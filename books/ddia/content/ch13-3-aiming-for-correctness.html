@@ -1,0 +1,1167 @@
+<h1>Aiming for Correctness</h1>
+<p class="lead">Stateful systems remember things for a long time, so their mistakes last just as long. This section shows how to build applications that behave well when faults happen. It covers request IDs that stop duplicates, constraints enforced with logs, and audits that check data end to end.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is correctness harder for stateful systems than for stateless ones?</li>
+<li>Why can a retry cause a double effect, and how do request IDs stop it?</li>
+<li>How can a uniqueness rule work without distributed transactions?</li>
+<li>How can a payment across several shards stay correct?</li>
+<li>What is the difference between timeliness and integrity?</li>
+<li>How do audits and end-to-end checks find corrupted data?</li>
+</ul></div>
+
+<h2 id="why-correctness-is-hard">Why correctness is hard</h2>
+<div class="tldr"><p>Stateful systems keep their mistakes for a long time, so they need careful design from the start.</p></div>
+
+<h3 class="q" data-step="what">What is the difference between a stateless and a stateful service?</h3>
+<p>A stateless service only reads data and does not keep it. If it has a bug, you fix the code and restart the service. Everything then returns to normal.</p>
+<p>A stateful system, such as a database, is designed to remember things for a very long time. If it saves a wrong value, that mistake can last just as long.</p>
+<div class="example illustrative" data-title="A bug that leaves a bad value behind"><p>A banking app has a bug. It saves a balance of 0 for one customer, when the correct balance is 500.</p><p>The engineer fixes the code and restarts the app. The app now works, but the database still says 0. Someone must repair that stored value.</p></div>
+
+<figure class="diagram arch" id="dg-stateless-vs-stateful">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: a stateless service keeps no data, so a fix and restart returns to normal. A stateful database keeps every write, so a bad value stays after a restart.">
+  <rect class="zone" x="20" y="20" width="330" height="250" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">STATELESS SERVICE</text>
+  <rect class="b1" x="50" y="60" width="290" height="60" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="64" y="68" width="44" height="44"/>
+  <text class="t-b" x="124" y="86">Service code</text>
+  <text class="t-sm t-mute" x="124" y="106">reads data, keeps none</text>
+  <path class="ln arr" d="M195 122 V 152"/>
+  <text class="t-sm" x="208" y="142">fix and restart</text>
+  <rect class="b2" x="50" y="154" width="290" height="60" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="64" y="162" width="44" height="44"/>
+  <text class="t-b" x="124" y="180">Back to normal</text>
+  <text class="t-sm t-mute" x="124" y="200">no stored damage to undo</text>
+
+  <rect class="zone" x="370" y="20" width="330" height="250" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="42">STATEFUL DATABASE</text>
+  <rect class="b2" x="400" y="60" width="290" height="60" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="414" y="68" width="44" height="44"/>
+  <text class="t-b" x="474" y="86">Database</text>
+  <text class="t-sm t-mute" x="474" y="106">keeps every write</text>
+  <path class="ln arr" d="M545 122 V 152"/>
+  <text class="t-sm" x="558" y="142">saved to disk</text>
+  <rect class="b5" x="400" y="154" width="290" height="60" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="414" y="162" width="44" height="44"/>
+  <text class="t-b" x="474" y="180">Bad value still there</text>
+  <text class="t-sm t-mute" x="474" y="200">a restart does not remove it</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the state lives.</b> A stateless service keeps no data, so a fix and restart is enough. A database keeps its writes, so a bad value stays until someone repairs it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application code</span><span><i class="l2"></i>Storage or safe state</span><span><i class="l5"></i>Mistake that persists</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need correct applications?</h3>
+<p>We want applications that are reliable and correct. A correct program has well-defined semantics. That means its results are clear and predictable, even when faults happen.</p>
+<p>For about four decades, atomicity, isolation and durability were the main tools for this. A transaction is a group of reads and writes that the database treats as one unit.</p>
+<p>Atomicity means a transaction is all or nothing. For example, a transfer that subtracts 11 from one account and adds 11 to another either does both steps or neither. Durability means committed data is kept.</p>
+<p>Those tools are weaker than they seem. The confusion around weak isolation levels is one example (see <a data-ref="isolation">isolation</a>).</p>
+<p>Isolation means that transactions running at the same time do not interfere with each other. A weak isolation level allows some interference, which can cause bugs.</p>
+
+<h3 class="q" data-step="how">How does a bad value stay in the system?</h3>
+<p>Follow one bad write from start to end. The database still holds the wrong value after the restart.</p>
+<ol class="steps">
+<li>A client sends a write with a wrong value.</li>
+<li>The service passes the wrong value to the database.</li>
+<li>The database saves it to disk.</li>
+<li>The engineer fixes the code and restarts the service.</li>
+<li>A later read asks the database for the value.</li>
+<li>The database returns the same wrong value.</li>
+</ol>
+<p>The code is fixed, but the stored data is unchanged. Someone must repair the stored data.</p>
+
+<h3 class="q">Why do some teams drop transactions?</h3>
+<p>In some areas, transactions were dropped entirely. Teams replaced them with models that scale better but have messier rules. Scale means handling more users and more data.</p>
+<p>“Consistency” is often talked about but poorly defined. Some people say we should “embrace weak consistency” for better availability. Availability means the system keeps answering requests.</p>
+<p>They often lack a clear idea of what that means in practice.</p>
+<div class="example illustrative" data-title="Weak consistency in a like counter"><p>A video site shows 10,482 likes on one phone and 10,470 on another. Both numbers come from copies that have not caught up yet.</p><p>The gap closes within seconds. Most viewers never notice it.</p></div>
+
+<h3 class="q">Can we trust our tools and our methods?</h3>
+<p>For such an important topic, our understanding and engineering methods are surprisingly weak. It is very hard to know whether an application is safe with a given isolation level or replication setup. Replication means keeping copies of the same data on several machines.</p>
+<p>Simple solutions often work when concurrency is low, and nothing fails. Concurrency means many things happening at the same time. These solutions can hide subtle bugs when load and failures increase.</p>
+<p>Kyle Kingsbury’s Jepsen experiments show this. Jepsen creates network problems and crashes on purpose. It then checks whether the product kept its safety claims.</p>
+<p>The results showed stark gaps between some products’ claims and their real behavior.</p>
+
+<h3 class="q">Is a perfect database enough?</h3>
+<p>Even if the database had no problems, application code must still use its features correctly. Code is easy to get wrong when the settings are hard to understand.</p>
+<p>Weak isolation levels and quorum configurations are examples of such settings. A quorum setting says how many copies must reply before a read or write counts as done.</p>
+<div class="example illustrative" data-title="A quorum setting"><p>Suppose the data has three copies, and a write needs two replies. The write succeeds once two copies confirm it. A small mistake in such a setting can silently break correctness.</p></div>
+
+<h3 class="q" data-step="how">How can we get strong guarantees?</h3>
+<ul class="points">
+<li><b>Accept some risk.</b> If your application can tolerate occasional lost or corrupted data, life is simpler. For example, a view counter can be a little wrong. You might get away with hoping for the best.</li>
+<li><b>Use serializability and atomic commit.</b> Serializability means the result is the same as if transactions ran one after another. Atomic commit means all parts of a transaction commit, or all abort. These are established, strong approaches.</li>
+</ul>
+<p>They usually work in only one datacenter, a single building full of servers. That rules out designs spread across distant locations.</p>
+<p>They also limit the scale and fault tolerance you can reach. Fault tolerance means the system keeps working when parts fail.</p>
+<div class="example illustrative" data-title="Serializability for the last seat"><p>Two people try to book the last seat on a flight at the same moment. With serializability, the result matches one booking happening first. One person gets the seat, and the other is told it is sold out.</p></div>
+<p>The traditional transaction approach is not going away. It is not, however, the last word on correctness.</p>
+<p>This section explores other ways to think about correctness in dataflow architectures. A dataflow architecture is a design where data moves through steps, and each step reacts to new data.</p>
+
+<h2 id="the-end-to-end-argument-for-databases">The End-to-End Argument for Databases</h2>
+<div class="tldr"><p>A strong database does not make the whole application safe. The application must add its own checks from start to finish, such as duplicate suppression (ignoring repeated copies of one request).</p></div>
+
+<h3 id="c-end-to-end-argument" class="q" data-step="what" data-label="End-to-end argument" data-def="The end-to-end argument says that a feature such as duplicate suppression works fully only when the applications at both ends help. Lower-level features can only make failure less likely.">What is the end-to-end argument?</h3>
+<p>Saltzer, Reed and Clark described a general rule in 1984. They called it the end-to-end argument.</p>
+<div class="block quote">
+<p>“The function in question can completely and correctly be implemented only with the knowledge and help of the application standing at the endpoints of the communication system. Therefore, providing that questioned function as a feature of the communication system itself is not possible. (Sometimes an incomplete version of the function provided by the communication system may be useful as a performance enhancement.)”</p><!-- plain-ok: direct quotation of Saltzer, Reed and Clark (1984), a quoted definition -->
+<p>—J. H. Saltzer, D. P. Reed and D. D. Clark (1984)</p>
+</div>
+<p>In plain words, the two ends of a connection must do the final check. Lower-level features, such as TCP, can only make a failure less likely.</p>
+<p>Duplicate suppression is one example. TCP removes duplicate packets, and some stream processors give exactly-once results. But neither stops a user from resubmitting after a timeout (a wait that runs out).</p>
+<p>Only an end-to-end solution works. It passes a transaction identifier from the end-user client all the way to the database.</p>
+
+<h3 class="q" data-step="why">Can serializable transactions prevent all data loss?</h3>
+<p>Not always. An application can have a bug that writes wrong data or deletes good data. Serializable transactions, which give the strongest isolation, cannot stop that.</p>
+<div class="example illustrative" data-title="A bug that deletes good data"><p>A bug runs a delete on the orders table with the condition missing, so it deletes every order. The database runs the delete correctly, because the code asked for it.</p></div>
+<p>This is why immutable, append-only data helps. Immutable data never changes after it is written. Append-only data only gets new records added at the end.</p>
+<p>If faulty code cannot destroy old data, mistakes are easier to recover from. For example, a bank ledger that only adds entries keeps the old entries safe.</p>
+<p>Immutability helps, but it is not a complete cure. Let us look at a more subtle way that data gets corrupted.</p>
+
+<h3 id="exactly-once-execution-of-an-operation" class="q" data-step="problem">How do we make an operation run exactly once?</h3>
+<p>Earlier, we met <a data-ref="exactly-once">exactly-once (or effectively-once) semantics</a> for message processing. A message is a small piece of data sent from one program to another. When processing fails, you can give up or try again.</p>
+<ul class="points">
+<li><b>Give up.</b> Drop the message. The result is data loss.</li>
+<li><b>Try again.</b> The first attempt may have worked, and only the confirmation was lost. The message is then processed twice.</li>
+</ul>
+<p>Processing twice is a form of data corruption. Charging a customer twice is wrong. So is adding to a counter twice, which overstates a metric.</p>
+<div class="example illustrative" data-title="A retry after a lost reply"><p>A worker charges a card $20 for order 77. The bank records the charge, but the reply to the worker is lost.</p><p>The worker times out and sends the charge again. Without protection, the customer pays $40. With exactly-once handling, the second attempt changes nothing, and the customer pays $20.</p></div>
+<p>Exactly once means the final effect is the same as if no fault had happened. This holds even when the operation is retried.</p>
+
+<h3 class="q" data-step="solution">How can we make a retry safe?</h3>
+<p>One of the most effective approaches is to make the operation <a data-ref="idempotence">idempotent</a>. An idempotent operation has the same effect whether it runs once or many times.</p>
+<div class="example illustrative" data-title="Idempotent or not"><p>Setting a balance to 50 is idempotent. Running it twice still leaves 50.</p><p>Adding 11 to a balance is not idempotent. Running it twice adds 22 in total.</p></div>
+
+<figure class="diagram" id="dg-idempotent-compare">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Two rows. Setting a balance to 50 leaves 50 after each run. Adding 11 to a balance of 50 gives 61 after one run and 72 after two runs.">
+  <text class="mid t-sm t-b" x="115" y="30">Operation</text>
+  <text class="mid t-sm t-b" x="360" y="30">After run 1</text>
+  <text class="mid t-sm t-b" x="605" y="30">After run 2</text>
+
+  <rect class="b1" x="20" y="44" width="190" height="60" rx="10"/>
+  <text class="mid t-b" x="115" y="70">Set balance to 50</text>
+  <text class="mid t-sm t-mute" x="115" y="90">a fixed value</text>
+  <path class="ln arr" d="M212 74 H 288"/>
+  <text class="mid t-sm" x="250" y="66">run once</text>
+  <rect class="b2" x="290" y="44" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="80">Balance 50</text>
+  <path class="ln arr" d="M432 74 H 518"/>
+  <text class="mid t-sm" x="475" y="66">run again</text>
+  <rect class="b2" x="520" y="44" width="170" height="60" rx="10"/>
+  <text class="mid t-b" x="605" y="80">Balance 50</text>
+  <text class="mid t-sm t-b" x="360" y="130">Idempotent: same result every run</text>
+
+  <rect class="b1" x="20" y="160" width="190" height="60" rx="10"/>
+  <text class="mid t-b" x="115" y="186">Add 11 to balance</text>
+  <text class="mid t-sm t-mute" x="115" y="206">a change each time</text>
+  <path class="ln arr" d="M212 190 H 288"/>
+  <text class="mid t-sm" x="250" y="182">run once</text>
+  <rect class="b3" x="290" y="160" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="196">Balance 61</text>
+  <path class="ln arr" d="M432 190 H 518"/>
+  <text class="mid t-sm" x="475" y="182">run again</text>
+  <rect class="b5" x="520" y="160" width="170" height="60" rx="10"/>
+  <text class="mid t-b" x="605" y="196">Balance 72</text>
+  <text class="mid t-sm t-b" x="360" y="246">Not idempotent: each run adds 11</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same retry, two results.</b> Both rows start with a balance of 50. A set operation gives the same result on every run. An add operation changes the balance on every run.</figcaption>
+<div class="legend"><span><i class="l1"></i>Operation</span><span><i class="l2"></i>Same result each run</span><span><i class="l3"></i>Changed after run 1</span><span><i class="l5"></i>Changed again on retry</span></div>
+</figure>
+
+<p>Making an operation idempotent takes effort if it is not naturally so. You may need extra metadata, such as the set of operation IDs that have updated a value.</p>
+<p>You must also ensure fencing when failing over from one node to another. Failing over means switching work to a backup node. Fencing stops an old node from acting after another node has taken over (see <a data-ref="fencing-token">fencing tokens</a>).</p>
+<div class="example illustrative" data-title="A fencing token in action"><p>Client A gets a lock with fencing token 33, then pauses. Client B gets the lock with token 34 and writes first.</p><p>When A wakes up and writes with token 33, storage refuses it, because it has already seen token 34.</p></div>
+
+<h3 id="duplicate-suppression" class="q">Where else do we need to suppress duplicates?</h3>
+<p>Duplicate suppression means ignoring copies of the same message or packet. It is needed in many places besides stream processing. Stream processing means handling a continuous flow of events as they arrive.</p>
+<p>TCP (Transmission Control Protocol) is one example. It uses sequence numbers on packets, which are small pieces of data sent over a network. The numbers put packets in order and spot lost or duplicated packets.</p>
+<p>Lost packets are sent again. Duplicates are removed by the TCP stack, which is the TCP software inside the computer, before the data reaches the application.</p>
+<div class="example illustrative" data-title="Sequence numbers at work"><p>A sender sends packets 1, 2 and 3. They arrive in the order 1, 3, 2, and the receiver puts them back in order.</p><p>If packet 2 arrives a second time, TCP drops the copy.</p></div>
+<p>But this works only inside a single TCP connection.</p>
+
+<h3 class="q">What goes wrong when a connection breaks during COMMIT?</h3>
+<p>Imagine the TCP connection links a client to a database. In many databases, a transaction belongs to one client connection. So the database knows which queries form one transaction.</p>
+<p>COMMIT tells the database to make the transaction’s changes permanent. Suppose the client sends COMMIT, then loses the connection before the reply arrives.</p>
+<p>The client does not know whether the transaction was committed or aborted. Aborted means the database cancelled it and undid its changes. (Figure 9-1 in Chapter 9 shows this problem.)</p>
+
+<div class="example book" data-title="Example 13-1: a nonidempotent transfer of money">
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+UPDATE accounts SET balance = balance + 11.00 WHERE account_id = 1234;
+UPDATE accounts SET balance = balance - 11.00 WHERE account_id = 4321;
+COMMIT;</code></pre>
+</div>
+
+<p>The client can reconnect and retry the transaction. But the retry is now outside TCP’s duplicate suppression. The retry runs on a new connection, so TCP cannot spot the repeat.</p>
+<p>The first run may already have moved $11. The retry moves $11 again. This transaction is not idempotent, so running it twice changes the result.</p>
+<p>In total, $22 could be transferred instead of $11. Code like this is a standard example of atomicity, yet it is not correct. Real banks do not work this way.</p>
+
+<h3 class="q">Does two-phase commit solve the retry problem?</h3>
+<p>In two-phase commit (2PC), a coordinator first asks each database whether it is ready to commit. Then it tells all of them to commit, or all of them to abort.</p>
+<p>2PC breaks the one-to-one link between a TCP connection and a transaction. The coordinator must be able to reconnect after a network fault.</p>
+<p>It then tells the database to commit or abort an <i>in-doubt</i> transaction. An in-doubt transaction is one whose outcome is not yet known.</p>
+<div class="example illustrative" data-title="An in-doubt transaction"><p>Database A answers yes when asked to prepare. Then the coordinator loses its connection before it sends the final decision.</p><p>Database A must keep the transaction in doubt. It cannot decide on its own until the coordinator returns and says commit or abort.</p></div>
+<p>Does this ensure the transaction runs only once? Unfortunately not.</p>
+
+<h3 class="q">What about retries from a web browser?</h3>
+<p>The network between the user and the application server causes problems too. A browser usually sends a form with an HTTP (HyperText Transfer Protocol) POST request. A POST request sends data to the server.</p>
+<p>On a weak cellular connection, the POST may arrive, but the signal may drop before the reply. The user sees an error and may retry.</p>
+<p>The browser asks, “Are you sure you want to submit this form again?” The user says yes, because they want the action to happen.</p>
+<p>The Post/Redirect/Get pattern avoids that warning in normal use. The server answers the POST with a redirect to a normal page, so refreshing that page does not send the form again.</p>
+<p>But the pattern does not help if the POST request times out.</p>
+<p>From the web server’s point of view, the retry is a separate request. From the database’s point of view, it is a separate transaction. The usual ways of ignoring duplicates do not help.</p>
+
+<h3 id="uniquely-identifying-requests" class="q" data-step="how">How do we identify a request across every network hop?</h3>
+<p>A database transaction alone is not enough to make a request idempotent across several network hops. A hop is one step a request takes between two machines. You must look at the whole end-to-end flow of the request.</p>
+<p>One option is a unique ID for each request. A UUID (universally unique identifier) is a long random ID, such as the one in Example 13-2. It is sent as a hidden form field, which the user cannot see.</p>
+<p>Another option is a hash of all the relevant form fields. A hash is a short fingerprint computed from the data. Either way, a double-submitted POST carries the same request ID both times.</p>
+<p>Pass that request ID all the way to the database. Then check that only one request with that ID is ever executed.</p>
+
+<figure class="diagram arch" id="dg-arch-request-id-hops">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Architecture: the browser, the app server and the database all carry request ID X. The browser and app server each see a retry as a new request. Only the database, with a unique request ID, rejects the second insert.">
+  <rect class="b4" x="20" y="16" width="680" height="40" rx="10"/>
+  <text class="mid t-b" x="360" y="41">Request ID X: the same value at every hop</text>
+
+  <rect class="b1" x="20" y="86" width="170" height="60" rx="10"/>
+  <use href="#ic-browser" class="ic i1" x="30" y="96" width="40" height="40"/>
+  <text class="t-b" x="80" y="110">Browser</text>
+  <text class="t-sm t-mute" x="80" y="130">makes ID X</text>
+  <rect class="b1" x="275" y="86" width="170" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="285" y="96" width="40" height="40"/>
+  <text class="t-b" x="335" y="110">App server</text>
+  <text class="t-sm t-mute" x="335" y="130">passes ID X on</text>
+  <rect class="b2" x="530" y="86" width="170" height="60" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="540" y="96" width="40" height="40"/>
+  <text class="t-b" x="590" y="110">Database</text>
+  <text class="t-sm t-mute" x="590" y="130">requests table</text>
+
+  <path class="ln1 arr1" d="M192 116 H 273"/>
+  <text class="mid t-sm" x="232" y="106">HTTP POST</text>
+  <path class="ln arr" d="M447 116 H 528"/>
+  <text class="mid t-sm" x="487" y="106">TCP link</text>
+
+  <rect class="b0" x="20" y="170" width="170" height="50" rx="10"/>
+  <text class="mid t-sm" x="105" y="200">Sends same ID again</text>
+  <rect class="b5" x="275" y="170" width="170" height="50" rx="10"/>
+  <text class="mid t-sm" x="360" y="200">Sees a new request</text>
+  <rect class="b2" x="530" y="170" width="170" height="50" rx="10"/>
+  <text class="mid t-sm" x="615" y="190">Second INSERT fails</text>
+  <text class="mid t-sm" x="615" y="208">on UNIQUE request_id</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One ID, three hops.</b> The browser and app server each see a retry as a new request. Only the database check on the request ID stops the second insert.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client or app</span><span><i class="l2"></i>Catches the retry</span><span><i class="l5"></i>Cannot catch the retry</span></div>
+</figure>
+
+<div class="example book" data-title="Example 13-2: suppressing duplicate requests by using a unique ID">
+<pre><code class="lang-sql">ALTER TABLE requests ADD UNIQUE (request_id);
+BEGIN TRANSACTION;
+INSERT INTO requests
+  (request_id, from_account, to_account, amount)
+  VALUES('0286FDB8-D7E1-423F-B40B-792B3608036C', 4321, 1234, 11.00);
+UPDATE accounts SET balance = balance + 11.00 WHERE account_id = 1234;
+UPDATE accounts SET balance = balance - 11.00 WHERE account_id = 4321;
+COMMIT;</code></pre>
+</div>
+
+<h4 class="q">What does each line of Example 13-2 do?</h4>
+<ol class="steps">
+<li><code>ALTER TABLE</code> adds a uniqueness rule on <code>request_id</code>.</li>
+<li><code>INSERT INTO requests</code> records the request ID, the two accounts and the amount.</li>
+<li>The two <code>UPDATE</code> statements change the two balances.</li>
+<li><code>COMMIT</code> makes all three changes happen together, or none of them.</li>
+</ol>
+<p>If the ID already exists, the INSERT fails. The transaction aborts, so the transfer cannot take effect twice.</p>
+
+<figure class="diagram seq" id="dg-duplicate-suppression-retry" data-seq-why="A lost reply and a retry form one failure story, and the order in time is the point.">
+<svg class="dg" viewBox="0 0 720 445" role="img" aria-label="Sequence of a retried request. The browser sends request ID X, the database commits it, and the reply is lost. The browser retries with the same ID, and the database rejects the duplicate insert, so the transfer happens once.">
+  <rect class="b1" x="50" y="20" width="160" height="44" rx="10"/><use href="#ic-browser" class="ic i1" x="62" y="31" width="22" height="22"/><text class="mid t-b" x="130" y="47">Browser</text>
+  <rect class="b1" x="280" y="20" width="160" height="44" rx="10"/><use href="#ic-server" class="ic i1" x="292" y="31" width="22" height="22"/><text class="mid t-b" x="360" y="47">App server</text>
+  <rect class="b2" x="510" y="20" width="160" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="522" y="31" width="22" height="22"/><text class="mid t-b" x="590" y="47">Database</text>
+  <path class="life" d="M130 64 V 380"/><path class="life" d="M360 64 V 380"/><path class="life" d="M590 64 V 380"/>
+
+  <path class="ln1 arr1" d="M132 100 H 358"/><text class="mid t-sm" x="245" y="92">POST with request ID X</text>
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <path class="ln1 arr1" d="M362 150 H 588"/><text class="mid t-sm" x="475" y="142">INSERT X, updates, COMMIT</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <path class="ln2 dash arr2" d="M588 190 H 362"/><text class="mid t-sm" x="475" y="182">committed</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <path class="ln5 dash arr5" d="M358 230 H 132"/><text class="mid t-sm" x="245" y="222">reply lost on the way back</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">4</text>
+
+  <path class="ln3 arr3" d="M132 280 H 358"/><text class="mid t-sm" x="245" y="272">retry POST, same ID</text>
+  <circle class="step" cx="34" cy="280" r="11"/><text class="step-t" x="34" y="284">5</text>
+  <path class="ln3 arr3" d="M362 320 H 588"/><text class="mid t-sm" x="475" y="312">INSERT X again</text>
+  <circle class="step" cx="34" cy="320" r="11"/><text class="step-t" x="34" y="324">6</text>
+  <path class="ln5 dash arr5" d="M588 360 H 362"/><text class="mid t-sm" x="475" y="352">duplicate ID: abort</text>
+  <circle class="step" cx="34" cy="360" r="11"/><text class="step-t" x="34" y="364">7</text>
+
+  <rect class="b2" x="130" y="392" width="460" height="36" rx="10"/>
+  <text class="mid t-b" x="360" y="415">Transfer happens exactly once</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A retry that cannot happen twice.</b> The first attempt commits, but its reply is lost. The browser retries with the same request ID, so the second insert hits the uniqueness constraint and aborts. The transfer takes effect exactly once.</figcaption>
+<div class="legend"><span><i class="l1"></i>First attempt</span><span><i class="l3"></i>Retry</span><span><i class="l5"></i>Lost or rejected</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<p>A relational database stores data in tables. It can usually keep a uniqueness constraint correct, even at weak isolation levels. A uniqueness constraint is a rule that no two rows may share the same value.</p>
+<p>An application-level check-then-insert is different. The application first checks whether the ID exists, and then inserts it. Under nonserializable isolation, this can fail (see write skew and phantoms in Chapter 8).</p>
+<div class="example illustrative" data-title="Two requests that race"><p>Request 1 and request 2 both carry transfer ID X. They check at the same moment, and both see that X is free.</p><p>Both then insert X, so the database holds two rows with the same ID. A uniqueness constraint would reject the second insert.</p></div>
+
+<figure class="diagram seq" id="dg-seq-check-then-insert" data-seq-why="The race only shows in time order: both checks finish before either insert.">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: two requests check for ID X at the same time and both find it free. Both then insert X, so the database holds two rows and the transfer happens twice.">
+  <rect class="b1" x="60" y="20" width="160" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="68" y="31" width="22" height="22"/><text class="t-b" x="100" y="39">Request 1</text><text class="t-sm t-mute" x="100" y="56">check, then insert</text>
+  <rect class="b4" x="280" y="20" width="160" height="44" rx="10"/><use href="#ic-database" class="ic i4" x="288" y="31" width="22" height="22"/><text class="t-b" x="320" y="39">Database</text><text class="t-sm t-mute" x="320" y="56">no uniqueness</text>
+  <rect class="b1" x="500" y="20" width="160" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="508" y="31" width="22" height="22"/><text class="t-b" x="540" y="39">Request 2</text><text class="t-sm t-mute" x="540" y="56">check, then insert</text>
+  <path class="life" d="M140 64 V 376"/><path class="life" d="M360 64 V 376"/><path class="life" d="M580 64 V 376"/>
+
+  <path class="ln1 arr1" d="M142 100 H 358"/><text class="mid t-sm" x="250" y="92">check: is X taken?</text>
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <path class="ln1 arr1" d="M578 140 H 362"/><text class="mid t-sm" x="470" y="132">check: is X taken?</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">2</text>
+  <path class="ln2 dash arr2" d="M358 180 H 142"/><text class="mid t-sm" x="250" y="172">no, not taken</text>
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">3</text>
+  <path class="ln2 dash arr2" d="M362 220 H 578"/><text class="mid t-sm" x="470" y="212">no, not taken</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">4</text>
+
+  <rect class="b3" x="170" y="244" width="380" height="36" rx="10"/>
+  <text class="mid t-sm t-b" x="360" y="267">Both checks ran before either insert</text>
+
+  <path class="ln1 arr1" d="M142 316 H 358"/><text class="mid t-sm" x="250" y="308">insert X</text>
+  <circle class="step" cx="34" cy="316" r="11"/><text class="step-t" x="34" y="320">5</text>
+  <path class="ln1 arr1" d="M578 356 H 362"/><text class="mid t-sm" x="470" y="348">insert X</text>
+  <circle class="step" cx="34" cy="356" r="11"/><text class="step-t" x="34" y="360">6</text>
+
+  <rect class="b5" x="130" y="376" width="460" height="36" rx="10"/>
+  <text class="mid t-b" x="360" y="399">Two rows with ID X: the transfer runs twice</text>
+  <circle class="step" cx="34" cy="394" r="11"/><text class="step-t" x="34" y="398">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Check, then insert, can race.</b> Both requests check for ID X before either one inserts. Both inserts then succeed, so the transfer happens twice. A uniqueness rule would reject the second insert.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l3"></i>Race window</span><span><i class="l5"></i>Duplicate</span></div>
+</figure>
+
+<p>Besides suppressing duplicates, the <code>requests</code> table acts as an event log. An event log is a list of events, where each event records one thing that happened.</p>
+<p>That is useful for <a data-ref="event-sourcing">event sourcing</a>, which saves each change as an event. It is also useful for <a data-ref="change-data-capture">change data capture</a>, which sends a database’s changes to other systems.</p>
+<p>The account balance updates do not need to be in the same transaction as the event insert. A later step can calculate them from the request event. This works if each event is handled exactly once, and the request ID can enforce that.</p>
+<div class="example illustrative" data-title="One row as an event"><p>The requests table gets one row for a transfer of 11.00 from account 4321 to account 1234. That row is an event.</p><p>A later service reads the row and updates a report of transfers. It does not run the transfer again.</p></div>
+
+<div class="example illustrative" data-title="ShopNow: a double-clicked Place order button">
+<p>A shopper clicks Place order, and the page stalls. They click again.</p>
+<p>The checkout form has a hidden <code>request_id</code>, made once when the page loaded. Both submissions send the same ID, and the <code>orders</code> table has a unique constraint on that column.</p>
+<div class="io">
+<div><b>Input</b>Two POST requests with request ID r-1f9c. The second arrives after the first has committed.</div>
+<div><b>Output</b>One order and one payment. The second insert fails on the unique constraint, and the shopper sees the confirmation for the first order.</div>
+</div>
+</div>
+
+<h3 id="layers-that-catch-a-retry" class="q" data-step="how">Which layers can catch a retry?</h3>
+<p>Each layer works inside its own scope. A retry is a new request to every layer that is not end to end.</p>
+
+<figure class="diagram" id="dg-duplicate-layers">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Four layers that can handle a retry. TCP, the database transaction and the stream processor each treat a retry as new, so they cannot stop it. Only an end-to-end request ID catches it.">
+  <text class="t-sm t-b" x="30" y="24">Layer</text>
+  <text class="t-sm t-b" x="290" y="24">What it removes</text>
+  <text class="t-sm t-b" x="570" y="24">Catches a retry?</text>
+
+  <rect class="b6" x="20" y="34" width="250" height="50" rx="10"/>
+  <use href="#ic-network" class="ic i6" x="32" y="41" width="36" height="36"/>
+  <text class="t-b" x="78" y="55">TCP connection</text>
+  <text class="t-sm" x="78" y="73">one network connection</text>
+  <rect class="b0" x="280" y="34" width="260" height="50" rx="10"/>
+  <text class="mid" x="410" y="55">Duplicate packets</text>
+  <text class="mid t-sm" x="410" y="73">on that one connection</text>
+  <rect class="b5" x="550" y="34" width="150" height="50" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="560" y="45" width="28" height="28"/>
+  <text class="t-b" x="596" y="55">No</text>
+  <text class="t-sm" x="596" y="73">new connection</text>
+
+  <rect class="b2" x="20" y="100" width="250" height="50" rx="10"/>
+  <use href="#ic-transaction" class="ic i2" x="32" y="107" width="36" height="36"/>
+  <text class="t-b" x="78" y="121">Database transaction</text>
+  <text class="t-sm" x="78" y="139">one commit or abort</text>
+  <rect class="b0" x="280" y="100" width="260" height="50" rx="10"/>
+  <text class="mid" x="410" y="121">Half-finished writes</text>
+  <text class="mid t-sm" x="410" y="139">inside one transaction</text>
+  <rect class="b5" x="550" y="100" width="150" height="50" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="560" y="111" width="28" height="28"/>
+  <text class="t-b" x="596" y="121">No</text>
+  <text class="t-sm" x="596" y="139">new transaction</text>
+
+  <rect class="b4" x="20" y="166" width="250" height="50" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="32" y="173" width="36" height="36"/>
+  <text class="t-b" x="78" y="187">Stream processor</text>
+  <text class="t-sm" x="78" y="205">exactly-once processing</text>
+  <rect class="b0" x="280" y="166" width="260" height="50" rx="10"/>
+  <text class="mid" x="410" y="187">Repeated processing</text>
+  <text class="mid t-sm" x="410" y="205">of messages it handles</text>
+  <rect class="b5" x="550" y="166" width="150" height="50" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="560" y="177" width="28" height="28"/>
+  <text class="t-b" x="596" y="187">No</text>
+  <text class="t-sm" x="596" y="205">new message</text>
+
+  <rect class="b1" x="20" y="232" width="250" height="50" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="32" y="239" width="36" height="36"/>
+  <text class="t-b" x="78" y="253">Request ID end to end</text>
+  <text class="t-sm" x="78" y="271">from client to database</text>
+  <rect class="b0" x="280" y="232" width="260" height="50" rx="10"/>
+  <text class="mid" x="410" y="253">Repeated requests</text>
+  <text class="mid t-sm" x="410" y="271">from one user action</text>
+  <rect class="b2" x="550" y="232" width="150" height="50" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="560" y="243" width="28" height="28"/>
+  <text class="t-b" x="596" y="253">Yes</text>
+  <text class="t-sm" x="596" y="271">same ID, once</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Only the end-to-end ID sees the whole retry.</b> TCP, transactions and stream processors each work inside their own scope. A user’s retry is a new request to each of them.</figcaption>
+<div class="legend"><span><i class="l5"></i>Cannot see the retry</span><span><i class="l2"></i>Catches the retry</span></div>
+</figure>
+
+<h3 class="q">Does the same rule apply to checksums and encryption?</h3>
+<p>The end-to-end argument also applies to data integrity. A checksum is a small number calculated from data. If the data changes, the checksum no longer matches.</p>
+<p>Checksums in Ethernet, TCP and TLS (Transport Layer Security) detect corrupted packets on the network. For example, one flipped bit in a packet changes the checksum, so the receiver can spot the damage.</p>
+<p>Checksums cannot detect bugs in the software at either end. They also cannot detect corruption on the disks where data is stored. To catch every source of corruption, you also need end-to-end checksums that cover the whole path.</p>
+
+<p>The same argument applies to encryption. Encryption scrambles data so that only the right reader can understand it. Each protection covers only part of the path.</p>
+<table>
+<thead><tr><th>Protection</th><th>Stops</th><th>Does not stop</th></tr></thead>
+<tbody>
+<tr><td>Home WiFi password</td><td>Others reading your WiFi traffic</td><td>Attackers elsewhere on the internet</td></tr>
+<tr><td>TLS (Transport Layer Security) or SSL (Secure Sockets Layer) between client and server</td><td>Network attackers</td><td>A compromise of the server</td></tr>
+<tr><td>End-to-end encryption and authentication</td><td>All of the threats above</td><td>None of the threats above</td></tr>
+</tbody>
+</table>
+
+<p>Low-level features are still useful. Low-level means close to the network and hardware. TCP duplicate suppression, Ethernet checksums and WiFi encryption reduce the chance of problems at higher levels.</p>
+<p>For example, HTTP requests would often be garbled if TCP did not put packets back in order. The point is that low-level reliability alone cannot ensure end-to-end correctness.</p>
+
+<h3 id="applying-end-to-end-thinking-to-databases" class="q">Why must the application add its own end-to-end checks?</h3>
+<p>This brings us back to the original thesis. A data system with strong safety properties, such as serializable transactions, does not make the application free from loss or corruption.</p>
+<p>The application must take end-to-end steps too, such as duplicate suppression. Fault tolerance means the ability to keep working correctly when parts fail. It is hard to get right, but low-level mechanisms such as TCP already work well.</p>
+<p>Still, we have not found an abstraction for high-level fault tolerance. An abstraction is a simple layer that hides complex details from application code. As Chapter 8 discussed, transactions are one such abstraction.</p>
+<p>They group many problems into two outcomes: commit or abort. The problems include writes at the same time, broken rules, crashes, network cuts and disk failures. That is a huge simplification, but it is not enough.</p>
+<p>Transactions are expensive, especially across different storage technologies (see <a data-ref="xa">XA transactions</a>, a standard for transactions that span different systems). When teams avoid them, they must rebuild fault tolerance in application code.</p>
+<p>Reasoning about concurrency and partial failure is hard. Partial failure means that only some parts of a system fail. So most application-level mechanisms do not work correctly, and the result is lost or corrupted data.</p>
+<p>We need fault-tolerance abstractions that give application-specific end-to-end correctness. They must also keep good performance and easy day-to-day running in a large system spread over many machines.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of an end-to-end request ID?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It catches retries that TCP and database transactions cannot see.</li>
+<li>It works across any number of network hops.</li>
+<li>The database makes the final decision, so one check decides each request.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every layer must pass the same ID along.</li>
+<li>The database needs a uniqueness rule, and the check and insert must happen together.</li>
+<li>The request table grows, because it keeps one row per request.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an end-to-end request ID?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>End-to-end request ID</td><td>The client sends one ID, and the database rejects repeats.</td><td>A user or a network may resend a request after a timeout.</td></tr>
+<tr><td>TCP duplicate suppression</td><td>Removes repeats on one connection only.</td><td>The connection itself is the only risk.</td></tr>
+<tr><td>Database transaction alone</td><td>Commits or aborts one connection’s work. A retry is a new transaction.</td><td>The client never retries after a lost reply.</td></tr>
+<tr><td>Two-phase commit</td><td>Makes several databases agree. It does not stop a repeated request.</td><td>Several databases must commit together, plus an ID.</td></tr>
+<tr><td>Idempotent write</td><td>Sets a fixed value, so repeats change nothing.</td><td>The change can be written as a set, not an add.</td></tr>
+</tbody></table>
+<p>Use an end-to-end request ID whenever a user or a network can send the same request twice.</p>
+
+<h2 id="enforcing-constraints">Enforcing Constraints</h2>
+<div class="tldr"><p>Uniqueness and other rules can be enforced by sending conflicting writes to one place, in order.</p></div>
+<p>Let us think about correctness in the context of unbundled databases. An unbundled database splits the parts of a database, such as logs and indexes, into separate services. We saw that a request ID can suppress duplicates end to end.</p>
+<p>What about other kinds of constraints? A constraint is a rule that the data must always follow.</p>
+
+<h3 class="q" data-step="what">What kinds of constraints do applications need?</h3>
+<p>Uniqueness constraints are the clearest example. A username or email address must identify one user. A file name must be unique within its directory.</p>
+<p>Two people cannot book the same seat on a flight or in a theatre. Other constraints are similar: an account balance must not go negative, and stock must not be oversold.</p>
+<p>A meeting room must not have overlapping bookings. The techniques that enforce uniqueness often work for these constraints too.</p>
+
+<h3 id="uniqueness-constraints-require-consensus" class="q" data-step="why">Why do uniqueness constraints need consensus?</h3>
+<p>Chapter 10 showed that, in a distributed setting (many machines working together), enforcing uniqueness requires consensus. Consensus means that several nodes agree on one answer. A node is one machine or process in the group.</p>
+<p>If several concurrent requests want the same value, the system must decide which one wins. It must then reject the others as violations of the constraint.</p>
+<div class="example illustrative" data-title="Two people, one username"><p>Two people try to register the username ada at the same moment, on two different machines. The system must pick one winner.</p><p>It accepts the first request and rejects the second. The second person sees a message that the name is taken.</p></div>
+
+<h4 class="q" data-step="how">How do systems usually reach that decision?</h4>
+<p>The most common way is to make one node the leader, which is the node in charge. The leader makes all the decisions. This works well, even if the client is on the other side of the world.</p>
+<p>But it works only while that node stays up. If the leader fails, a new one must be chosen safely.</p>
+<p><a data-ref="raft">Raft</a> and similar consensus algorithms do this. A consensus algorithm is a set of steps that lets nodes agree safely. They elect a new leader when the old one fails, or seems to fail because of a network problem.</p>
+<p>They also prevent split brain. Split brain is when two nodes both think they are in charge. For example, a network cut can leave two nodes each believing they lead.</p>
+
+<h4 class="q">Can uniqueness checks scale across many machines?</h4>
+<p>Yes, by sharding on the value that must be unique. Sharding splits data into parts, called shards, stored on different machines. For example, all requests with the same request ID can be routed to the same shard.</p>
+<p>If usernames must be unique, shard by a hash of the username. A hash is a number computed from the name. The same name always gives the same hash, so it always goes to the same shard.</p>
+
+<h4 class="q">Why not use multi-leader replication?</h4>
+<p>Multi-leader replication means that more than one node accepts writes. Asynchronous means the writes are copied to the other nodes later, without waiting for them.</p>
+<p>Asynchronous multi-leader replication cannot enforce uniqueness. Two leaders can accept conflicting writes at the same time, so the values are no longer unique.</p>
+<p>To reject a violating write immediately, you need synchronous coordination (see <a data-ref="multi-leader">multi-leader replication</a>). Synchronous coordination means each node waits for the others to agree before it answers.</p>
+
+<figure class="diagram arch" id="dg-multileader-conflict">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Two clients claim the same username through different leaders. Each leader accepts it. The leaders copy writes to each other later, so the username ends up taken twice.">
+  <rect class="b1" x="20" y="40" width="170" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="30" y="50" width="36" height="36"/>
+  <text class="t-b" x="76" y="64">Client A</text>
+  <text class="t-sm" x="76" y="82">claims ‘ada’</text>
+  <rect class="b1" x="20" y="140" width="170" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="30" y="150" width="36" height="36"/>
+  <text class="t-b" x="76" y="164">Client B</text>
+  <text class="t-sm" x="76" y="182">claims ‘ada’</text>
+  <path class="ln arr" d="M190 68 H 258"/>
+  <path class="ln arr" d="M190 168 H 258"/>
+
+  <rect class="b4" x="260" y="40" width="170" height="56" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="270" y="50" width="36" height="36"/>
+  <text class="t-b" x="316" y="64">Leader 1</text>
+  <text class="t-sm" x="316" y="82">accepts ‘ada’</text>
+  <rect class="b4" x="260" y="140" width="170" height="56" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="270" y="150" width="36" height="36"/>
+  <text class="t-b" x="316" y="164">Leader 2</text>
+  <text class="t-sm" x="316" y="182">accepts ‘ada’</text>
+  <path class="ln dash" d="M345 96 V 140"/>
+  <text class="t-sm" x="358" y="122">async copy</text>
+
+  <path class="ln5 arr5" d="M430 68 H 470 V 90 H 498"/>
+  <path class="ln5 arr5" d="M430 168 H 470 V 150 H 498"/>
+  <rect class="b5" x="500" y="70" width="200" height="100" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="582" y="78" width="36" height="36"/>
+  <text class="mid t-b" x="600" y="134">Duplicate ‘ada’</text>
+  <text class="mid t-sm" x="600" y="154">uniqueness broken</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two leaders, two yeses.</b> Each leader checks only its own writes. Because the copy between them is asynchronous, both accept the same name.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Leader</span><span><i class="l5"></i>Broken constraint</span></div>
+</figure>
+
+<h3 id="uniqueness-in-log-based-messaging" class="q" data-step="how">How can a log enforce uniqueness?</h3>
+<p>A shared log is an ordered list of messages that many programs can read. Each program that reads it is a consumer.</p>
+<p>A shared log shows all consumers the messages in the same order. This total order broadcast is equivalent to consensus, as Chapter 10 showed.</p>
+<div class="example illustrative" data-title="Every consumer sees the same order"><p>Message 1 says “claim ada” from Client A. Message 2 says “claim ada” from Client B.</p><p>Every consumer reads message 1 first. So every consumer agrees that Client A got the name.</p></div>
+<p>Unbundled databases can use a similar approach with log-based messaging. A stream processor reads one log shard in order, using a single thread. A thread is one worker that does one step at a time.</p>
+<p>If the log is sharded by the value that must be unique, the processor can decide which conflicting request came first. It decides clearly and deterministically. Deterministic means the same input always gives the same result.</p>
+
+<figure class="diagram arch" id="dg-username-sharded-log">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Two clients claim the same username. Both requests go to one log shard chosen by the hash of the name. One stream processor reads them in order. The first claim is accepted and the second is rejected.">
+  <rect class="b1" x="20" y="50" width="190" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="30" y="60" width="36" height="36"/>
+  <text class="t-b" x="76" y="74">Client 1</text>
+  <text class="t-sm" x="76" y="92">claims ‘ada’</text>
+  <rect class="b1" x="20" y="214" width="190" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="30" y="224" width="36" height="36"/>
+  <text class="t-b" x="76" y="238">Client 2</text>
+  <text class="t-sm" x="76" y="256">claims ‘ada’</text>
+  <path class="ln arr" d="M210 78 H 230 V 150 H 248"/>
+  <path class="ln arr" d="M210 242 H 230 V 170 H 248"/>
+
+  <rect class="b6" x="250" y="110" width="180" height="100" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="262" y="122" width="36" height="36"/>
+  <text class="t-b" x="308" y="140">Log shard</text>
+  <text class="t-sm" x="308" y="162">by hash of name</text>
+  <text class="t-sm" x="308" y="180">requests in order</text>
+  <path class="ln arr" d="M430 160 H 488"/>
+  <rect class="b4" x="490" y="110" width="210" height="100" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="502" y="122" width="36" height="36"/>
+  <text class="t-b" x="548" y="140">Stream processor</text>
+  <text class="t-sm" x="548" y="162">one thread, one log</text>
+  <text class="t-sm" x="548" y="180">keeps taken names</text>
+
+  <path class="ln arr" d="M540 210 V 248"/>
+  <rect class="b2" x="490" y="250" width="100" height="50" rx="10"/>
+  <text class="mid t-b" x="540" y="272">Success</text>
+  <text class="mid t-sm" x="540" y="290">1st claim</text>
+  <path class="ln arr" d="M650 210 V 248"/>
+  <rect class="b5" x="600" y="250" width="100" height="50" rx="10"/>
+  <text class="mid t-b" x="650" y="272">Rejected</text>
+  <text class="mid t-sm" x="650" y="290">2nd claim</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One processor decides the order.</b> Both claims for the same name land in the same shard. The processor handles them one after the other, so only the first one wins.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l6"></i>Log shard</span><span><i class="l4"></i>Processor</span><span><i class="l2"></i>Accepted</span><span><i class="l5"></i>Rejected</span></div>
+</figure>
+
+<div class="example book" data-title="Claiming a username through a sharded log">
+<p>Several users try to claim the same username. The algorithm works as follows.</p>
+<ol class="steps">
+<li>Every request for a username is encoded as a message and appended to a log shard chosen by the hash of the username.</li>
+<li>A stream processor reads the requests in the log one at a time. It uses a local database to track which usernames are taken. For an available name, it records the name as taken and emits a success message. For a taken name, it emits a rejection message.</li>
+<li>The client waits for the success or rejection message that matches its request.</li>
+</ol>
+</div>
+
+<p>This is the same construction used to reach consensus with a shared log (see <a data-ref="atomic-broadcast">shared logs</a>). It scales easily, because you can add shards and process each one independently.</p>
+<p>The approach works for many other constraints too. The principle is simple: writes that may conflict go to the same shard and are processed in sequence.</p>
+<p>What counts as a conflict depends on the application. The stream processor can run any logic to validate a request.</p>
+
+<h3 id="multishard-request-processing" class="q">What about a transfer that touches several shards?</h3>
+<p>Atomic work (all or nothing) gets harder when several shards are involved. In Example 13-2, there could be three shards.</p>
+<ul class="points">
+<li><b>Request ID.</b> One shard holds the request ID.</li>
+<li><b>Payee account.</b> One shard holds the payee account, which receives the money.</li>
+<li><b>Payer account.</b> One shard holds the payer account, which sends the money.</li>
+</ul>
+<p>These three things are independent, so there is no reason they must share a shard. The traditional approach still needs one atomic commit across all three shards.</p>
+<p>That forces a single total order on every other transaction on those shards. The shards can no longer be processed independently. Throughput, meaning how much work gets done per second, is likely to suffer.</p>
+<p>Equivalent correctness is possible without cross-shard transactions, using sharded logs and stream processors. Figure 13-2 shows a payment.</p>
+<p>The source account is where the money leaves. The destination account is where it goes.</p>
+<p>The processor first checks whether the source account has enough funds. If so, it transfers money to the destination account and deducts fees.</p>
+
+<figure class="book-fig" id="fig-13-2"><div class="fig-frame"><img src="assets/figures/fig-13-2.png" alt="A payment request goes into the source account log. The source account event processor checks its state and sends an outgoing payment back to its own log. It also sends incoming payment and incoming fees events to the destination and fees account logs." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-2</span><b>Check the funds, then move money with logs.</b> The source account is checked first. Then the result goes out as events to the destination and fees accounts.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top left. The user’s payment request is added to the source account log.</li>
+<li>The source account event processor reads that log. Its account state, drawn as a cylinder below it, is kept by the processor.</li>
+<li>The arrow marked “Outgoing payment” loops back into the source log. It runs later, when the processor reads it.</li>
+<li>The arrow marked “Incoming payment” goes to the destination account log. The destination processor then updates its state.</li>
+<li>The arrow marked “Incoming fees” goes to the fees account log. The fees processor then updates its own state.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Note on the figure"><p>The book’s text calls both downstream events “incoming payment” events. Figure 13-2 labels the fee event “incoming fees”, and this page follows the figure.</p></div>
+
+<h3 class="q" data-step="how">How does the payment work, step by step?</h3>
+<ol class="steps">
+<li>The user’s client gives the transfer a unique request ID. It appends (adds at the end) the request to a log shard chosen by the source account ID.</li>
+<li>A stream processor reads the request log. It keeps a local database with the source account’s state and the IDs of requests it has already handled. For a new request ID, it checks whether the source account has enough money. If so, it reserves the amount, which means setting it aside so it cannot be spent elsewhere.</li>
+<li>The processor sends out three events, and each carries the original request ID. An outgoing payment goes to the source account’s own log. An incoming payment goes to the destination log. An incoming fees event goes to the fees log.</li>
+<li>Later, the outgoing payment reaches the source processor, which may have handled unrelated events in between. It recognizes the request ID as a payment it reserved, executes the payment and updates its state. It ignores duplicates by request ID.</li>
+<li>The destination and fees processors each consume their own log. For each incoming event, they update their state and remove duplicates by request ID.</li>
+</ol>
+
+<p>The figure shows three accounts in three shards, but they could share one shard.</p>
+<p>The only requirements are these. Events for each account must be processed strictly in log order. The stream processors must be deterministic.</p>
+<p>At-least-once semantics means each event is handled one time or more, but never zero times.</p>
+
+<h4 class="q">What happens if the source processor crashes mid-payment?</h4>
+<p>The output messages may or may not have been sent before the crash. For example, the processor may crash after it reserves $50 but before it sends its events.</p>
+<p>After recovery, the processor handles the same request again, because delivery is at-least-once.</p>
+<p>Because the processor is deterministic, it makes the same decision. It emits the same messages with the same request ID, and downstream consumers ignore the duplicates.</p>
+
+<h4 class="q">Where does atomicity come from, if not from transactions?</h4>
+<p>Atomicity comes from writing the initial request event to the source log. That write is one atomic action.</p>
+<p>Once that one event is in the log, the downstream events will eventually be written too. This may happen after recovery from crashes, and possibly with duplicates. But they will appear eventually.</p>
+<p>With exactly-once semantics, the example is easier to implement. The processor’s local state then matches the messages it has processed. If it crashes and replays messages, its state resets to what it was before them.</p>
+
+<h4 class="q">How does the user learn the outcome?</h4>
+<p>To find out whether the transfer was approved, the user subscribes to the source account log. They wait for the outgoing payment event.</p>
+<p>To tell the user that funds are insufficient, the processor can emit a declined payment event to that log shard.</p>
+
+<p>By breaking the multishard transaction into differently sharded stages, and using the request ID end to end, we get the same correctness. Every request is applied exactly once to both the payer and the payee. This holds even with faults, and no atomic commit protocol is needed.</p>
+
+<div class="example illustrative" data-title="ShopNow: reserve stock and charge a card without a cross-shard transaction">
+<p>An order needs one unit of stock from <code>inventory</code> and a charge in <code>payments</code>. The client gives the order a request ID and appends it to the log shard for the product.</p>
+<p>The inventory processor checks stock. If a unit is available, it reserves it and emits a payment request with the same ID. The payments processor charges the card, emits a success or decline event, and ignores duplicates by request ID.</p>
+<div class="io">
+<div><b>Input</b>Order request o-8842 for one unit of product P-17, when stock is 1.</div>
+<div><b>Output</b>Stock falls to 0 and the card is charged once. A retry with the same ID changes nothing. A second order for P-17 is declined, because the only unit is already reserved.</div>
+</div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of processing through sharded logs?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each stage is sharded independently, so throughput grows with the number of shards.</li>
+<li>No atomic commit protocol is needed across different kinds of systems.</li>
+<li>Failures stay local, and retries are safe because every event carries the request ID.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The result is not visible immediately, so the application must wait for, or subscribe to, an outcome event.</li>
+<li>Intermediate states can be seen, such as stock reserved before the payment completes.</li>
+<li>Each stage must be deterministic and must handle duplicates, which takes careful design.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a sharded log for uniqueness?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sharded log and processor</td><td>One processor decides the order of claims in each shard.</td><td>The constraint must be exact, and the work splits into shards.</td></tr>
+<tr><td>Single leader with consensus</td><td>One node decides every claim. A new leader is chosen if it fails.</td><td>One place can handle all the writes for the constraint.</td></tr>
+<tr><td>Asynchronous multi-leader</td><td>Two leaders can both accept the same value.</td><td>Duplicates are acceptable and can be fixed later.</td></tr>
+<tr><td>Cross-shard atomic commit</td><td>One commit spans several shards, and each shard waits for the others.</td><td>A few shards need one commit, and speed matters less.</td></tr>
+<tr><td>Check, then insert, in the app</td><td>The app checks, then inserts. Two requests can both pass the check.</td><td>Only with serializable isolation or a database uniqueness rule.</td></tr>
+</tbody></table>
+<p>The sharded log suits many writes that must stay exact. Simpler designs fit when one node or one region handles every write.</p>
+
+<h2 id="timeliness-and-integrity">Timeliness and Integrity</h2>
+<div class="tldr"><p>Timeliness is about how fresh the data you see is. Integrity is about data that is never corrupted, lost or false.</p></div>
+
+<h3 id="c-timeliness-integrity" class="q" data-step="what" data-label="Timeliness vs integrity" data-def="Timeliness means users see up-to-date data, and its problems are temporary. Integrity means data is not corrupted, lost or false, and its problems last until someone repairs them.">What are timeliness and integrity?</h3>
+
+<h4 class="q">What is timeliness?</h4>
+<p>Timeliness means users observe the system in an up-to-date state. If a user reads a stale copy, they may see an inconsistent state. A stale copy is an old copy that has not caught up yet.</p>
+<p>The delay before a copy catches up is called <a data-ref="replication-lag">replication lag</a>. That inconsistency is temporary. It is resolved simply by waiting and trying again.</p>
+<div class="example illustrative" data-title="A comment that is not there yet"><p>A user posts a comment. Their next read goes to a copy that is one second behind, so the comment is missing.</p><p>Refreshing a second later shows the comment. Nothing was lost.</p></div>
+<p>The CAP theorem says that during a network split, a system must choose between consistency and availability. In that theorem, “consistency” means linearizability. Linearizability means every read returns the latest write, as if there were only one copy of the data.</p>
+<p>Weaker forms of timeliness can also be useful. <a data-ref="read-your-writes">Read-after-write consistency</a> means you always see your own writes, even if other users do not yet.</p>
+
+<h4 class="q">What is integrity?</h4>
+<p>Integrity means absence of corruption: no data loss, and no contradictory or false data. Derived data is computed from other data, such as an index or a cache. If a derived dataset is a view of underlying data, its derivation must be correct.</p>
+<p>For example, a database index must correctly reflect the contents of the database. An index is a lookup structure that finds rows quickly. An index with missing records is not very useful.</p>
+<p>If integrity is violated, the damage is permanent. Waiting and trying again will not fix corruption in most cases, so explicit checking and repair are needed.</p>
+<p>In ACID (atomicity, consistency, isolation and durability, the four transaction promises), “consistency” usually means an application-specific form of integrity. Atomicity and durability are important tools for preserving it.</p>
+
+<figure class="diagram" id="dg-timeliness-vs-integrity">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two cards compared. Timeliness asks whether the view is up to date. Its violations are temporary and are fixed by waiting. Integrity asks whether data is correct and complete. Its violations are permanent and need explicit repair.">
+  <rect class="b3" x="20" y="20" width="330" height="250" rx="10"/>
+  <text class="mid t-lg t-b" x="185" y="54">Timeliness</text>
+  <text class="mid t-sm" x="185" y="78">Is the view up to date?</text>
+  <rect class="b0" x="46" y="98" width="278" height="40" rx="10"/>
+  <text class="mid t-sm" x="185" y="122">Violation: a stale read</text>
+  <rect class="b2" x="46" y="154" width="278" height="40" rx="10"/>
+  <text class="mid t-sm" x="185" y="178">Fix: wait and read again</text>
+  <rect class="b3" x="46" y="210" width="278" height="40" rx="10"/>
+  <text class="mid t-sm t-b" x="185" y="234">Result: temporary</text>
+
+  <rect class="b5" x="370" y="20" width="330" height="250" rx="10"/>
+  <text class="mid t-lg t-b" x="535" y="54">Integrity</text>
+  <text class="mid t-sm" x="535" y="78">Is the data correct and complete?</text>
+  <rect class="b0" x="396" y="98" width="278" height="40" rx="10"/>
+  <text class="mid t-sm" x="535" y="122">Violation: lost or false data</text>
+  <rect class="b2" x="396" y="154" width="278" height="40" rx="10"/>
+  <text class="mid t-sm" x="535" y="178">Fix: explicit check and repair</text>
+  <rect class="b5" x="396" y="210" width="278" height="40" rx="10"/>
+  <text class="mid t-sm t-b" x="535" y="234">Result: permanent</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two kinds of “consistency”.</b> Timeliness problems fade as the system catches up. Integrity problems stay until someone repairs them.</figcaption>
+<div class="legend"><span><i class="l3"></i>Temporary, fades on its own</span><span><i class="l5"></i>Permanent, needs repair</span></div>
+</figure>
+
+<p>In short: violations of timeliness are allowed under eventual consistency, which means copies agree again after a while. Violations of integrity result in perpetual inconsistency, which does not fix itself.</p>
+<p>In most applications, integrity matters much more than timeliness. Timeliness violations are annoying and confusing, but integrity violations can be catastrophic.</p>
+
+<div class="example book" data-title="A credit card statement">
+<p>On a credit card statement, a purchase from the last 24 hours may not appear yet. Banks reconcile (compare records) and settle (complete payments) transactions asynchronously, so this lag is normal. Timeliness is not very important here.</p>
+<p>But the statement balance must equal the previous balance plus the transactions. If it does not, the sums are wrong.</p>
+<p>A charge that is never paid to the merchant means money disappears. Both cases would be violations of the system’s integrity.</p>
+</div>
+
+<h3 class="q" data-step="why">Why is timeliness harder in dataflow systems?</h3>
+<p>In many transactional systems, a commit is visible to others as soon as it happens. This property is formalized as strict serializability (see <a data-ref="linearizability">linearizability versus serializability</a>). Strict serializability means that once a transaction commits, every later transaction sees its changes.</p>
+<p>Unbundled stages do not work this way. Log consumers are asynchronous by design, which means a producer does not wait for them.</p>
+<p>A client can still wait for a message on an output stream. In Figure 13-2, the user waits for an outgoing payment or a declined payment event.</p>
+<p>The balance check stays correct even if the user does not wait. The waiting only tells the user the result. That notification is separate from processing the request.</p>
+<p>More generally, the word “consistency” mixes two requirements. It is worth considering them separately.</p>
+
+<h3 id="correctness-of-dataflow-systems" class="q" data-step="how">How do dataflow systems handle correctness?</h3>
+<p>ACID transactions usually give both timeliness (for example, linearizability) and integrity (for example, atomic commit). So, with ACID, the difference between the two matters little.</p>
+<p>Event-based dataflow systems are different, because they separate timeliness from integrity. When streams are processed asynchronously, timeliness is not guaranteed.</p>
+<p>A user can request a payment and read the account before the processor runs it. They will not see the payment yet.</p>
+
+<figure class="diagram arch" id="dg-arch-async-outcome">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Architecture: the user sends a request to an ordered log. A stream processor reads the log in order and updates the account state. The processor also writes an outcome event to an output stream, which the user waits on.">
+  <rect class="b1" x="20" y="40" width="160" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="28" y="54" width="28" height="28"/>
+  <text class="t-b" x="64" y="64">User</text>
+  <text class="t-sm t-mute" x="64" y="82">sends and reads</text>
+  <rect class="b6" x="270" y="40" width="160" height="56" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="278" y="54" width="28" height="28"/>
+  <text class="t-b" x="314" y="64">Request log</text>
+  <text class="t-sm t-mute" x="314" y="82">ordered events</text>
+  <rect class="b4" x="520" y="40" width="160" height="56" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="528" y="54" width="28" height="28"/>
+  <text class="t-b" x="564" y="64">Processor</text>
+  <text class="t-sm t-mute" x="564" y="82">stream consumer</text>
+  <rect class="b2" x="520" y="170" width="160" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="528" y="184" width="28" height="28"/>
+  <text class="t-b" x="564" y="194">Account state</text>
+  <text class="t-sm t-mute" x="564" y="212">stored balance</text>
+  <rect class="b6" x="270" y="170" width="160" height="56" rx="10"/>
+  <use href="#ic-stream" class="ic i6" x="278" y="184" width="28" height="28"/>
+  <text class="t-b" x="314" y="194">Output stream</text>
+  <text class="t-sm t-mute" x="314" y="212">outcome events</text>
+
+  <path class="ln1 arr1" d="M182 68 H 268"/>
+  <text class="mid t-sm" x="225" y="58">request</text>
+  <path class="ln arr" d="M432 68 H 518"/>
+  <text class="mid t-sm" x="475" y="58">in order</text>
+  <path class="ln arr" d="M600 98 V 168"/>
+  <text class="t-sm" x="612" y="138">updates</text>
+  <path class="ln2 arr2" d="M540 98 V 132 H 350 V 168"/>
+  <text class="mid t-sm" x="445" y="124">outcome</text>
+  <path class="ln2 dash arr2" d="M268 198 H 100 V 98"/>
+  <text class="mid t-sm" x="184" y="190">user waits</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Request now, result later.</b> The log and the processor run apart from the user. The user waits on the output stream for the result, so the balance can be stale for a while.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l6"></i>Log or stream</span><span><i class="l4"></i>Processor</span><span><i class="l2"></i>Storage or outcome</span></div>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-stale-read" data-seq-why="The processor applies the payment later, so only the time order shows why an early read misses it.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: the user requests a payment, then reads the balance before the processor runs it and sees no payment. The processor delivers the request, checks funds and writes the new balance, and sends an outcome event. The user then reads the balance and sees the payment.">
+  <rect class="b1" x="52" y="20" width="128" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="58" y="34" width="18" height="18"/><text class="t-b" x="82" y="39">User</text><text class="t-sm t-mute" x="82" y="56">sends, reads</text>
+  <rect class="b6" x="220" y="20" width="128" height="44" rx="10"/><use href="#ic-log" class="ic i6" x="226" y="34" width="18" height="18"/><text class="t-b" x="250" y="39">Request log</text><text class="t-sm t-mute" x="250" y="56">ordered events</text>
+  <rect class="b4" x="388" y="20" width="128" height="44" rx="10"/><use href="#ic-gear" class="ic i4" x="394" y="34" width="18" height="18"/><text class="t-b" x="418" y="39">Processor</text><text class="t-sm t-mute" x="418" y="56">reads the log</text>
+  <rect class="b2" x="556" y="20" width="128" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="562" y="34" width="18" height="18"/><text class="t-b" x="586" y="39">Account</text><text class="t-sm t-mute" x="586" y="56">stored balance</text>
+  <path class="life" d="M116 64 V 460"/><path class="life" d="M284 64 V 460"/><path class="life" d="M452 64 V 460"/><path class="life" d="M620 64 V 460"/>
+
+  <path class="ln1 arr1" d="M118 100 H 282"/><text class="mid t-sm" x="200" y="92">request a payment</text>
+  <circle class="step" cx="34" cy="100" r="11"/><text class="step-t" x="34" y="104">1</text>
+  <rect class="b3" x="52" y="124" width="128" height="44" rx="10"/>
+  <text class="mid t-sm" x="116" y="142">reads balance:</text>
+  <text class="mid t-sm" x="116" y="160">payment not seen</text>
+  <circle class="step" cx="34" cy="146" r="11"/><text class="step-t" x="34" y="150">2</text>
+  <path class="ln1 arr1" d="M286 200 H 450"/><text class="mid t-sm" x="368" y="192">delivers request</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <rect class="b4" x="388" y="222" width="128" height="44" rx="10"/>
+  <text class="mid t-sm" x="452" y="240">checks funds,</text>
+  <text class="mid t-sm" x="452" y="258">writes balance</text>
+  <circle class="step" cx="34" cy="244" r="11"/><text class="step-t" x="34" y="248">4</text>
+  <path class="ln4 arr4" d="M454 300 H 618"/><text class="mid t-sm" x="536" y="292">new balance</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+  <path class="ln2 dash arr2" d="M450 340 H 286"/><text class="mid t-sm" x="368" y="332">outcome event</text>
+  <circle class="step" cx="34" cy="340" r="11"/><text class="step-t" x="34" y="344">6</text>
+  <path class="ln2 dash arr2" d="M282 380 H 118"/><text class="mid t-sm" x="200" y="372">user sees result</text>
+  <circle class="step" cx="34" cy="380" r="11"/><text class="step-t" x="34" y="384">7</text>
+  <rect class="b2" x="52" y="404" width="128" height="44" rx="10"/>
+  <text class="mid t-sm" x="116" y="422">reads balance:</text>
+  <text class="mid t-sm" x="116" y="440">payment now seen</text>
+  <circle class="step" cx="34" cy="424" r="11"/><text class="step-t" x="34" y="428">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A read can come too early.</b> The processor applies the payment later, so an early read misses it. Once the processor writes the new balance, a later read shows the payment.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l4"></i>Processing or write</span><span><i class="l2"></i>Outcome</span><span><i class="l3"></i>Early read</span></div>
+</figure>
+<p>Integrity is central to streaming systems. Exactly-once or effectively-once semantics help preserve it. If an event is lost or takes effect twice, the integrity of the data system can break.</p>
+<p>So fault-tolerant delivery and duplicate suppression, such as idempotent operations, are important for keeping integrity under faults.</p>
+<p>Reliable stream processing can preserve integrity without distributed transactions or an atomic commit protocol. It can reach comparable correctness with better performance and operational robustness. This integrity comes from four mechanisms:</p>
+<ul class="points">
+<li><b>One message per write.</b> The write’s content is a single message, which can be written atomically. This fits well with event sourcing. For example, a transfer is one event that is either written or not written.</li>
+<li><b>Deterministic derivation.</b> All other state updates are derived from that message by deterministic functions, similar to stored procedures. For example, the same events always give the same balance.</li>
+<li><b>A request ID end to end.</b> A client-generated request ID passes through every level. It enables duplicate suppression and idempotence. For example, the ID the browser makes is still the same when it reaches the database.</li>
+<li><b>Immutable messages.</b> Messages are never changed, and derived data can be reprocessed from time to time. This makes bugs easier to recover from. For example, after a bug is fixed, the derived data can be rebuilt from the old messages.</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of dataflow correctness?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Integrity holds without distributed transactions or an atomic commit protocol.</li>
+<li>Each stage runs on its own, so the system scales out.</li>
+<li>Derived data can be rebuilt from immutable logs after a bug is fixed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Timeliness is weak, so a read can miss a recent write.</li>
+<li>The application must wait for, or watch, an outcome event.</li>
+<li>Each stage must handle duplicates and stay deterministic.</li>
+</ul></div></div>
+
+<h3 id="loosely-interpreted-constraints" class="q">Do all constraints have to be strict?</h3>
+<p>Enforcing a uniqueness constraint requires consensus. It is usually done by sending all events for one shard through a single node.</p>
+<p>This limit is unavoidable for the traditional form of uniqueness constraint. Stream processing cannot get around it.</p>
+<p>Hard constraints are rules that must never break. But many real applications have a business need to allow violations of these hard constraints.</p>
+<ul class="points">
+<li><b>Warehouse stock.</b> If customers order more than you have, you can order more stock, apologize and offer a discount. A forklift accident could cause the same shortfall. So an apology process is needed anyway, and a hard stock limit may be unnecessary.</li>
+<li><b>Overbooking.</b> To overbook means to sell more seats or rooms than exist. Airlines overbook flights, expecting some passengers to miss them. Hotels overbook rooms, expecting some guests to cancel. Refunds, upgrades or a room at a neighboring hotel handle the extra demand.</li>
+<li><b>Overdrafts.</b> An overdraft means an account goes below zero. If someone withdraws more money than they have, the bank can charge an overdraft fee and ask them to repay. Limiting total withdrawals per day limits the bank’s risk.</li>
+<li><b>Data across organizations.</b> Inconsistencies will happen between organizations, so correction mechanisms are needed. Settling payments between banks, which means the final transfer of money between them, is an example (see batch use cases in Chapter 11).</li>
+</ul>
+<p>Flights canceled by bad weather or a strike also need compensation. Recovering from such issues is a normal part of business.</p>
+
+<p>In many business contexts, it is acceptable to break a constraint for a while and fix it with an apology. A change that corrects a mistake this way is called a <dfn>compensating transaction</dfn>. For example, a refund for a double charge is a compensating transaction.</p>
+<p>The cost of an apology varies, but it is often low. You cannot unsend an email, but you can send a correction. If you charge a card twice, you can refund one charge, at the cost of processing fees and perhaps a complaint.</p>
+<p>Cash paid out of an ATM is harder to recover. In principle, debt collectors can recover an overdrawn balance (money owed below zero) if the customer will not repay it.</p>
+
+<figure class="diagram" id="dg-strict-vs-loose">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Two lanes. Strict: check the rule, then write, and store only valid data. Loose: write first, check afterwards, then apologize or fix if the rule was broken.">
+  <text class="t-b" x="20" y="62">Strict</text>
+  <text class="t-sm" x="20" y="82">check first</text>
+  <rect class="b2" x="170" y="40" width="150" height="50" rx="10"/>
+  <text class="mid" x="245" y="70">Check the rule</text>
+  <path class="ln arr" d="M322 65 H 348"/>
+  <rect class="b1" x="350" y="40" width="150" height="50" rx="10"/>
+  <text class="mid" x="425" y="70">Write the data</text>
+  <path class="ln arr" d="M502 65 H 528"/>
+  <rect class="b0" x="530" y="40" width="150" height="50" rx="10"/>
+  <text class="mid" x="605" y="70">Stored if valid</text>
+
+  <text class="t-b" x="20" y="152">Loose</text>
+  <text class="t-sm" x="20" y="172">write first</text>
+  <rect class="b1" x="170" y="130" width="150" height="50" rx="10"/>
+  <text class="mid" x="245" y="160">Write the data</text>
+  <path class="ln arr" d="M322 155 H 348"/>
+  <rect class="b4" x="350" y="130" width="150" height="50" rx="10"/>
+  <text class="mid" x="425" y="160">Check afterwards</text>
+  <path class="ln arr" d="M502 155 H 528"/>
+  <rect class="b3" x="530" y="130" width="150" height="50" rx="10"/>
+  <text class="mid" x="605" y="160">Apologize or fix</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The same rule, checked in two orders.</b> Strict checking blocks a bad write. Loose checking allows it, then repairs it with an apology or a compensating transaction.</figcaption>
+<div class="legend"><span><i class="l2"></i>Check</span><span><i class="l1"></i>Write</span><span><i class="l4"></i>Check after writing</span><span><i class="l3"></i>Apology or repair</span></div>
+</figure>
+
+<p>Whether the cost of an apology is acceptable is a business decision. If it is, checking every constraint before writing the data is too restrictive.</p>
+<p>It can be reasonable to write optimistically, which means writing first and assuming the check will pass. You check afterwards. You still validate before actions that are expensive to recover from, but not necessarily before every write.</p>
+<p>These applications still need integrity. You would not want to lose a reservation, or let money vanish through mismatched credits and debits. Credits add money to an account, and debits take money away.</p>
+<p>They do not need timeliness in enforcing the constraint. If you have sold more items than you have, you can patch the problem after the fact. This is similar to the conflict resolution approaches for replicated writes (see Chapter 6).</p>
+
+<h3 id="coordination-avoiding-data-systems" class="q">What is a coordination-avoiding data system?</h3>
+<p>We have now made two observations.</p>
+<ul>
+<li>Dataflow systems can keep integrity on derived data without atomic commit, linearizability or synchronous cross-shard coordination.</li>
+<li>Strict uniqueness constraints need timeliness and coordination. But many applications are fine with loose constraints. A loose constraint may be broken for a while, as long as it is fixed later and integrity holds.</li>
+</ul>
+<p>Together, these mean dataflow systems can serve many applications without coordination. They can still give strong integrity guarantees.</p>
+<p>Such <dfn>coordination-avoiding data systems</dfn> are appealing. These systems rarely make their parts wait for each other. They can achieve better performance and fault tolerance than systems that coordinate synchronously.</p>
+<p>For example, a system could run across several datacenters in a multi-leader setup, replicating asynchronously between regions. Each datacenter can keep working independently, because no synchronous cross-region coordination is needed.</p>
+<p>Such a system would have weak timeliness, since it cannot be linearizable without coordination. It can still have strong integrity.</p>
+<p>Serializable transactions still help maintain derived state, but they work well at a small scope (see <a data-ref="serializability">serializability</a>). Transactions that span different kinds of systems, such as XA transactions, are not required.</p>
+<p>Synchronous coordination can still be added where it is needed. An example is enforcing a strict constraint before an action that cannot be recovered from.</p>
+<p>For example, a bank checks funds before it sends a wire transfer, because a sent transfer is hard to undo. Not everything has to pay the cost of coordination if only a small part needs it.</p>
+
+<figure class="diagram" id="dg-coordination-dial">
+<svg class="dg" viewBox="0 0 720 170" role="img" aria-label="A scale from little coordination to heavy coordination. Little coordination gives more inconsistencies. The sweet spot is in the middle. Heavy coordination gives more outage risk.">
+  <rect class="b3" x="20" y="40" width="220" height="70" rx="10"/>
+  <text class="mid t-b" x="130" y="66">Little coordination</text>
+  <text class="mid t-sm" x="130" y="90">more inconsistencies</text>
+  <rect class="b2" x="250" y="40" width="220" height="70" rx="10"/>
+  <text class="mid t-b" x="360" y="66">Sweet spot</text>
+  <text class="mid t-sm" x="360" y="90">the best trade-off</text>
+  <rect class="b5" x="480" y="40" width="220" height="70" rx="10"/>
+  <text class="mid t-b" x="590" y="66">Heavy coordination</text>
+  <text class="mid t-sm" x="590" y="90">more outage risk</text>
+  <path class="ln arr" d="M20 130 H 700"/>
+  <text class="t-sm" x="20" y="150">Less coordination</text>
+  <text class="end t-sm" x="700" y="150">More coordination</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Coordination is a dial.</b> Moving right removes some inconsistencies but adds outage risk. The goal is the middle, not either extreme.</figcaption>
+</figure>
+
+<div class="block key"><p>Coordination is a dial, not a switch. Use synchronous checks where recovery is impossible, and let loosely enforced constraints with compensating actions cover the rest.</p></div>
+
+<p>Coordination reduces the number of apologies for inconsistencies. But it can also reduce performance and availability, which can increase the number of apologies for outages.</p>
+<p>You cannot reduce apologies to zero. The aim is the sweet spot, with neither too many inconsistencies nor too many availability problems.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to dataflow correctness?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Dataflow with logs</td><td>Writes go to a log, and derived state follows later.</td><td>Many shards need work, and a short delay is fine.</td></tr>
+<tr><td>Strict serializable transactions</td><td>A commit is visible at once, and integrity holds.</td><td>The scope is small, and fresh reads matter most.</td></tr>
+<tr><td>Loose constraint with apology</td><td>Breaks the rule briefly, then fixes it with a compensating step.</td><td>A fix is cheap, such as a refund.</td></tr>
+<tr><td>Synchronous check first</td><td>Checks the rule before the action.</td><td>The action cannot be undone, such as a wire transfer.</td></tr>
+<tr><td>Synchronous cross-region coordination</td><td>Every write waits until all regions agree.</td><td>Answers must be exact everywhere, and some downtime is acceptable.</td></tr>
+</tbody></table>
+<p>Most real systems mix these approaches for different parts of the data.</p>
+
+<h2 id="trust-but-verify">Trust, but Verify</h2>
+<div class="tldr"><p>Assume that bugs and rare corruption can happen. Then verify the data end to end, and design the system so audits are possible.</p></div>
+
+<h3 id="c-auditing" class="q" data-step="what" data-label="Auditing" data-def="Auditing means checking data for corruption after it is stored, so that damage can be found and fixed. Auditability is how easily a system allows such checks.">What is auditing?</h3>
+<p>Hardware and software do not always work as we hope, so corruption seems likely sooner or later. We need a way to find out whether data has been corrupted.</p>
+<p>Checking the integrity of data is called auditing. An audit lets us fix the damage and track down the source of the error.</p>
+<p>Auditing is not just for financial applications (see <a data-ref="immutability">immutable event logs</a>). But auditability matters most in finance, because everyone knows mistakes happen. Everyone also recognizes the need to detect and fix problems.</p>
+<div class="example illustrative" data-title="A simple audit of stock counts"><p>A shop keeps a stock count for each product. Each night, an audit recomputes each count from the full list of stock changes.</p><p>If the two numbers differ, the audit flags that product. Someone then finds where the error started.</p></div>
+
+<h3 class="q">What does our system model assume?</h3>
+<p>All our discussion of correctness assumed that some things might go wrong, but others will not. These assumptions form our <a data-ref="system-model">system model</a>, which is the list of what we expect to go wrong.</p>
+<p>We assume processes can crash, machines can suddenly lose power, and the network can delay or drop messages.</p>
+<p>We might also assume that data written to disk survives an fsync. An fsync is a command that asks the system to write data to disk. We might also assume that memory is not corrupted, and that the CPU multiplies correctly.</p>
+<p>These assumptions are reasonable, because they hold most of the time. Constantly worrying about computers making mistakes would make it hard to get anything done.</p>
+<p>Traditionally, system models treat faults as either possible or impossible. In reality, it is a question of probability. Some things are more likely, and others less likely.</p>
+<p>The real question is whether our assumptions break often enough that we see it in practice.</p>
+<div class="example illustrative" data-title="A rare fault in a large system"><p>A team may assume that a disk never returns wrong data. For one disk, that may be true in practice.</p><p>If the assumption is false for one disk in a million, a system with a million disks is likely to meet the problem.</p></div>
+
+<h3 class="q" data-step="why">Can data really become corrupted?</h3>
+<p>Data can be corrupted in three places: memory, disk and the network. Each one has its own section in this book: Hardware and Software Faults (Chapter 2), Replication and Durability, and Weak forms of lying (Chapter 9).</p>
+<p>If you operate at a large enough scale, even very unlikely things do happen.</p>
+<div class="example illustrative" data-title="Rare events at scale"><p>Suppose a fault happens once in a million operations. A system that runs one million operations a day sees that fault about once a day.</p></div>
+
+<h3 id="maintaining-integrity-in-the-face-of-software-bugs" class="q" data-step="problem">Can software bugs corrupt data too?</h3>
+<p>Software bugs are a risk too. Lower-level network, memory and filesystem checksums cannot catch them.</p>
+<p>Even widely used database software has bugs. Past versions of MySQL failed to maintain uniqueness constraints correctly. PostgreSQL’s serializable isolation level has shown write skew anomalies in the past.</p>
+<p>Write skew is a bug where two transactions each read some data, then write changes that together break a rule.</p>
+<p>MySQL and PostgreSQL are robust, well-regarded databases, tested by heavy real-world use for many years. Less mature software is likely to be much worse.</p>
+<p>Despite careful design, testing and review, bugs still creep in. They are rare and are eventually fixed, but until then they can corrupt data.</p>
+<p>Application code needs even more suspicion. Most applications get far less review and testing than database code.</p>
+<p>Many applications do not even use the database features that protect integrity, such as foreign-key or uniqueness constraints. A foreign key is a rule that a value must match a row in another table.</p>
+<p>ACID consistency assumes the database starts in a consistent state, meaning all the rules hold. Each transaction moves it to another consistent state. That holds only if the transaction is free from bugs.</p>
+<p>If the application uses the database incorrectly, for example by running at a weak isolation level unsafely, integrity cannot be guaranteed.</p>
+
+<h3 class="q" data-step="how">How do large storage systems check their data?</h3>
+<p>Large storage systems such as <a data-ref="distributed-filesystem">HDFS</a> (Hadoop Distributed File System) and <a data-ref="object-store">Amazon S3</a> (Simple Storage Service) do not fully trust their disks.</p>
+<p>They run background processes that continually read back files. Each file is compared with its replicas, which are copies on other disks. The processes can also move files from one disk to another.</p>
+<p>This reduces the risk of silent corruption. Silent corruption is damage that nobody notices at first.</p>
+<div class="example illustrative" data-title="A scan finds a bad copy"><p>A scan reads one copy of a file and finds that one bit has flipped. The other copies match each other.</p><p>The scan knows which copy is wrong, so the system can replace it.</p></div>
+
+<h3 class="q">Should we check our backups too?</h3>
+<p>If you want to be sure your data is still there, you have to read it and check. Most of the time it will be, but if it is not, you want to know sooner rather than later.</p>
+<p>By the same argument, restore from your backups from time to time. Otherwise, you may find that a backup is broken only when it is too late.</p>
+<div class="example illustrative" data-title="A monthly restore test"><p>A team restores last week’s backup onto a spare server each month. The test shows whether the backup can be read.</p><p>If the restore fails, the team fixes the problem while the live data is still safe.</p></div>
+<p>Do not blindly trust that it is all working.</p>
+
+<h3 class="q">Why is “trust, but verify” still rare?</h3>
+<p>Systems like HDFS and S3 still assume that disks work most of the time. That is reasonable, but it is not the same as assuming they always work.</p>
+<p>Few systems continually audit themselves in this way. Many assume correctness guarantees are absolute, and make no provision for rare data corruption.</p>
+<p>In the future, we may see more self-validating systems. They check their own integrity continuously, instead of relying on blind trust.</p>
+
+<h3 id="designing-for-auditability" class="q">Why are event logs easier to audit?</h3>
+<p>If a transaction changes several objects in a database, the reason can be hard to find later. The logs of inserts, updates and deletes do not explain why they happened.</p>
+<div class="example illustrative" data-title="A status that changed"><p>A row changes from “pending” to “paid”. The log shows the change, but not whether a customer, a refund or a script caused it.</p></div>
+<p>The application code that made those decisions ran once and is gone. So the decision cannot be reproduced.</p>
+<p>Event-based systems do better. In event sourcing, user input is stored as one immutable event, and every state update is derived from it.</p>
+<p>If the derivation is deterministic, running the same events through the same version of the code gives the same state.</p>
+
+<figure class="diagram html-dg"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-user"/></svg>User action<small>stored as one event</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-code"/></svg>Derivation code<small>same version, deterministic</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-table"/></svg>Derived state<small>can be rebuilt and compared</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>Replay gives the same state.</b> The input is immutable and the code is deterministic. So a rebuild can be checked against the live state.</figcaption></figure>
+
+<p>Being explicit about dataflow makes the provenance of data clearer. Provenance means where data came from and how it was made. Clear provenance makes integrity checking more practical.</p>
+<p>A hash is a short fingerprint of data. If the data changes, its hash changes.</p>
+<p>For the event log, hashes can show that the stored events have not been corrupted. For derived state, you can rerun the batch and stream processors on the log, and check whether the result matches. A batch processor handles a large set of stored data in one job.</p>
+<p>A deterministic, well-defined dataflow also helps debugging. If something unexpected happens, you can reproduce the exact circumstances. This is a kind of time-travel debugging, where you replay the past to see exactly what happened.</p>
+
+<div class="example illustrative" data-title="ShopNow: a nightly audit of the inventory view">
+<p>The inventory view that powers stock badges is derived from the <code>inventory</code> event log. Each night, a verification job hashes the day’s log segment, which is one part of the log.</p>
+<p>It replays the same events through the same version of the derivation code, in a separate environment. Then it compares the rebuilt view with the live one.</p>
+<div class="io">
+<div><b>Input</b>The day’s log segment and the derivation code at version 3.8.</div>
+<div><b>Output</b>The hashes match and the rebuilt view equals the live view. A mismatch on one product raises an alert, and the derivation can be replayed to find where the two diverged.</div>
+</div>
+</div>
+
+<figure class="diagram arch" id="dg-audit-loop">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Nightly audit. A hash check confirms the event log is intact. The log feeds two paths: a replay with the same code, and the live view. The two views are compared. A match means the data is intact. A mismatch raises an alert and triggers a replay.">
+  <rect class="b3" x="20" y="22" width="200" height="54" rx="10"/>
+  <use href="#ic-hash" class="ic i3" x="30" y="31" width="36" height="36"/>
+  <text class="t-b" x="76" y="45">Hash check</text>
+  <text class="t-sm" x="76" y="64">log is not corrupted</text>
+  <path class="ln3 arr3" d="M220 49 H 258"/>
+  <rect class="b6" x="260" y="22" width="220" height="54" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="270" y="31" width="36" height="36"/>
+  <text class="t-b" x="316" y="45">Event log</text>
+  <text class="t-sm" x="316" y="64">one day’s segment</text>
+
+  <path class="ln arr" d="M300 76 V 110 H 160 V 150"/>
+  <rect class="b4" x="60" y="150" width="200" height="56" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="70" y="160" width="36" height="36"/>
+  <text class="t-b" x="116" y="174">Replay, same code</text>
+  <text class="t-sm" x="116" y="192">separate environment</text>
+
+  <path class="ln arr" d="M440 76 V 110 H 560 V 150"/>
+  <rect class="b2" x="460" y="150" width="200" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="470" y="160" width="36" height="36"/>
+  <text class="t-b" x="516" y="174">Live view</text>
+  <text class="t-sm" x="516" y="192">serves stock badges</text>
+
+  <path class="ln arr" d="M160 206 V 246 H 300 V 270"/>
+  <path class="ln arr" d="M560 206 V 246 H 420 V 270"/>
+  <rect class="b7" x="240" y="270" width="240" height="56" rx="10"/>
+  <use href="#ic-search" class="ic i7" x="252" y="280" width="36" height="36"/>
+  <text class="t-b" x="298" y="294">Compare the two views</text>
+  <text class="t-sm" x="298" y="312">do the two views match?</text>
+
+  <path class="ln arr" d="M300 326 V 340 H 170 V 356"/>
+  <path class="ln arr" d="M420 326 V 340 H 550 V 356"/>
+  <rect class="b2" x="40" y="356" width="260" height="50" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="54" y="363" width="36" height="36"/>
+  <text class="t-b" x="102" y="377">Match</text>
+  <text class="t-sm" x="102" y="395">data is intact</text>
+  <rect class="b5" x="420" y="356" width="260" height="50" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="434" y="363" width="36" height="36"/>
+  <text class="t-b" x="482" y="377">Mismatch</text>
+  <text class="t-sm" x="482" y="395">raise alert and replay</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>An audit loop for a derived view.</b> Hashes check the event log. A rebuilt view and the live view are then compared. Any mismatch is a signal to replay and find the cause.</figcaption>
+<div class="legend"><span><i class="l3"></i>Hash check</span><span><i class="l6"></i>Event log</span><span><i class="l4"></i>Replay</span><span><i class="l2"></i>Live view or match</span><span><i class="l7"></i>Compare</span><span><i class="l5"></i>Mismatch</span></div>
+</figure>
+
+<h3 id="the-end-to-end-argument-again" class="q">Why check the whole pipeline at once?</h3>
+<p>If we cannot fully trust every component, we must check data integrity periodically. We cannot assume that every piece of hardware is fault-free, or that every piece of software is bug-free.</p>
+<p>Without checks, corruption may go unnoticed until it causes downstream damage, meaning harm to later steps. By then, the problem is much harder and more expensive to trace.</p>
+<p>Checks work best end to end. The more systems a check includes, the fewer places corruption can hide.</p>
+<p>A pipeline is a chain of steps that transform data. If you can check that an entire derived data pipeline is correct, every disk, network, service and algorithm on the path is included.</p>
+
+<figure class="diagram" id="dg-end-to-end-check">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Five stages in a chain: source data, network, app service, processor and derived view. Dashed lines drop from each stage to one bar that says one end-to-end check covers every stage.">
+  <rect class="b2" x="20" y="30" width="120" height="70" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="68" y="34" width="24" height="24"/>
+  <text class="mid t-b" x="80" y="88">Source data</text>
+  <rect class="b6" x="160" y="30" width="120" height="70" rx="10"/>
+  <use href="#ic-network" class="ic i6" x="208" y="34" width="24" height="24"/>
+  <text class="mid t-b" x="220" y="88">Network</text>
+  <rect class="b4" x="300" y="30" width="120" height="70" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="348" y="34" width="24" height="24"/>
+  <text class="mid t-b" x="360" y="88">App service</text>
+  <rect class="b4" x="440" y="30" width="120" height="70" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="488" y="34" width="24" height="24"/>
+  <text class="mid t-b" x="500" y="88">Processor</text>
+  <rect class="b2" x="580" y="30" width="120" height="70" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="628" y="34" width="24" height="24"/>
+  <text class="mid t-b" x="640" y="88">Derived view</text>
+  <path class="ln arr" d="M140 65 H 158"/>
+  <path class="ln arr" d="M280 65 H 298"/>
+  <path class="ln arr" d="M420 65 H 438"/>
+  <path class="ln arr" d="M560 65 H 578"/>
+
+  <path class="ln dash" d="M80 100 V 128"/>
+  <path class="ln dash" d="M220 100 V 128"/>
+  <path class="ln dash" d="M360 100 V 128"/>
+  <path class="ln dash" d="M500 100 V 128"/>
+  <path class="ln dash" d="M640 100 V 128"/>
+  <rect class="b3" x="20" y="128" width="680" height="50" rx="10"/>
+  <text class="mid t-b" x="360" y="158">One end-to-end check covers every stage</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One check for the whole chain.</b> A checksum covers only one hop, such as a network packet or a disk block. An end-to-end check compares the final result with a rebuild, so it covers every stage.</figcaption>
+<div class="legend"><span><i class="l2"></i>Storage</span><span><i class="l6"></i>Network</span><span><i class="l4"></i>Processing</span><span><i class="l3"></i>End-to-end check</span></div>
+</figure>
+
+<p>Continuous end-to-end checks give you more confidence in your systems. That confidence lets you move faster.</p>
+<p>Like automated tests, audits find bugs quickly. So a change to the system, or a new storage technology, is less likely to do damage.</p>
+<p>If you are not afraid of making changes, you can change and grow an application more easily to meet new requirements.</p>
+
+<h3 id="tools-for-auditable-data-systems" class="q" data-step="alternatives">What tools help make data systems auditable?</h3>
+<p>Few data systems make auditability a top priority. Some applications write their own audit logs, for example to a separate audit table.</p>
+<p>But guaranteeing the integrity of the audit log and the database state is still hard. A transaction log can be made tamper-proof by periodically signing it with a hardware security module (HSM).</p>
+<p>An HSM is a physical device that keeps signing keys safe. Signing does not prove the right transactions went into the log in the first place.</p>
+
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Replay and compare</td><td>Rebuilds derived state from the event log and compares it with the live view.</td><td>Derived data must match its source, and the code can be rerun.</td></tr>
+<tr><td>Audit table in the application</td><td>Logs every change to a separate table. The audit log itself is hard to protect.</td><td>You want a simple record of changes.</td></tr>
+<tr><td>Signed transaction log</td><td>Signs the log with a hardware security module. It cannot prove the right transactions were logged.</td><td>The log must resist later edits.</td></tr>
+<tr><td>Blockchain</td><td>A shared, append-only log with consensus and cryptographic checks.</td><td>Many parties share one log and none is trusted. Overhead is high.</td></tr>
+<tr><td>Certificate transparency</td><td>Append-only logs with Merkle trees (trees of hashes) and one leader per log.</td><td>You check TLS and SSL certificates. This is a specialized case.</td></tr>
+</tbody></table>
+
+<h4 class="q">How do blockchains provide integrity?</h4>
+<p>Blockchains such as Bitcoin and Ethereum are shared, append-only logs with cryptographic consistency checks. These checks use hashes and signatures to show that data was not changed.</p>
+<p>Their transactions are events. Smart contracts, which are small programs stored on the chain, are basically stream processors.</p>
+<p>Their consensus protocols make all nodes agree on the same sequence of events.</p>
+<p>Blockchains are <a data-ref="byzantine-fault">Byzantine fault-tolerant</a>. This means they keep working even when some nodes act wrongly, for example by holding corrupted data. The consensus protocols of Chapter 10 are not.</p>
+<p>So they still work if some nodes have corrupted data, because the replicas continually check one another’s integrity. For most applications, though, blockchains have too much overhead, meaning extra work and cost.</p>
+<div class="example illustrative" data-title="A bad copy is outvoted"><p>A blockchain has many nodes, and each keeps a copy of the chain. One node’s copy gets corrupted.</p><p>The other copies disagree with it, so the honest copies win. The corrupted copy is not accepted.</p></div>
+
+<h4 class="q">Which blockchain tools work in a lighter way?</h4>
+<p>Some of their cryptographic tools can be used in a lighter-weight context. A Merkle tree is a tree of hashes. Each parent node stores the hash of its children.</p>
+<p>A Merkle tree can efficiently prove that a record appears in a dataset, among other things. It needs only a few hashes, not the whole dataset, to check one record. The figure below shows how.</p>
+
+<figure class="diagram" id="dg-merkle-tree">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="A Merkle tree. Four records each have a hash at the bottom. Pairs of hashes combine into H12 and H34, and those combine into one root hash. To check record 3, you need H4, H12 and the root hash.">
+  <rect class="b4" x="260" y="16" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="360" y="40">Root hash</text>
+  <text class="mid t-sm" x="360" y="58">one fingerprint for all</text>
+
+  <rect class="b3" x="120" y="112" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="220" y="134">H12</text>
+  <text class="mid t-sm" x="220" y="152">hash of H1 and H2</text>
+  <rect class="b4" x="400" y="112" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="500" y="134">H34</text>
+  <text class="mid t-sm" x="500" y="152">hash of H3 and H4</text>
+
+  <path class="ln" d="M360 70 V 92 H 220 V 112"/>
+  <path class="ln" d="M360 70 V 92 H 500 V 112"/>
+
+  <path class="ln" d="M220 162 V 190 H 90 V 214"/>
+  <path class="ln" d="M220 162 V 190 H 270 V 214"/>
+  <path class="ln" d="M500 162 V 190 H 450 V 214"/>
+  <path class="ln" d="M500 162 V 190 H 630 V 214"/>
+
+  <rect class="b6" x="20" y="214" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="90" y="238">Record 1</text>
+  <text class="mid t-sm" x="90" y="256">hash H1</text>
+  <rect class="b6" x="200" y="214" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="270" y="238">Record 2</text>
+  <text class="mid t-sm" x="270" y="256">hash H2</text>
+  <rect class="b2" x="380" y="214" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="450" y="238">Record 3</text>
+  <text class="mid t-sm" x="450" y="256">hash H3</text>
+  <rect class="b3" x="560" y="214" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="630" y="238">Record 4</text>
+  <text class="mid t-sm" x="630" y="256">hash H4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A tree of hashes.</b> Each parent stores the hash of its two children, so one root hash summarizes all four records. To check record 3, you need H4, H12 and the root hash, not the other records.</figcaption>
+<div class="legend"><span><i class="l6"></i>Record</span><span><i class="l4"></i>Hash node</span><span><i class="l2"></i>Record to check</span><span><i class="l3"></i>Needed for the proof</span></div>
+</figure>
+
+<p>Certificate transparency uses cryptographically verified append-only logs and Merkle trees to check the validity of TLS and SSL certificates. A certificate is a digital ID that proves a website is who it says it is.</p>
+<p>The system avoids a consensus protocol by having a single leader per log. The leader is the one node that decides what goes into each log.</p>
+<p>Integrity-checking and auditing algorithms like these might become more common in data systems. Work is needed to make them as scalable as systems without cryptographic auditing. They are nevertheless interesting.</p>
+
+<div class="takeaways"><ul>
+<li>Stateful mistakes last a long time, so correctness needs deliberate design. Immutable, append-only data makes recovery from application bugs easier.</li>
+<li>Exactly-once effects come from idempotent operations and a request ID passed end to end. TCP, database transactions and stream processors cannot rule out duplicates on their own.</li>
+<li>Enforce a uniqueness constraint by routing conflicting writes to one shard and processing them in sequence, through a leader or a log.</li>
+<li>Multishard operations can be correct without atomic commit. Append one request event atomically, derive the rest deterministically, and deduplicate by request ID.</li>
+<li>Timeliness violations are temporary under eventual consistency. Integrity violations are permanent and need explicit checking and repair.</li>
+<li>Many business constraints can be enforced loosely and corrected later with compensating transactions. Use coordination only where recovery is impossible.</li>
+<li>Assume that bugs and rare corruption can happen. Verify end to end with checksums, hashes, reruns of derivations and restore tests.</li>
+<li>Design for auditability with immutable events and deterministic derivations, so you can explain and reproduce how each state came about.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="end-to-end-argument">End-to-end argument</a> · <a data-ref="timeliness-integrity">Timeliness vs integrity</a> · <a data-ref="auditing">Auditability</a> · <a data-ref="exactly-once">Exactly-once processing</a> · <a data-ref="idempotence">Idempotence</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="xa">XA transactions</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="atomic-broadcast">Shared logs</a> · <a data-ref="linearizability">Linearizability</a> · <a data-ref="cap-theorem">CAP theorem</a> · <a data-ref="replication-lag">Replication lag</a> · <a data-ref="serializability">Serializability</a> · <a data-ref="byzantine-fault">Byzantine faults</a> · <a data-ref="immutability">Immutable event logs</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="unbundling-databases">Unbundling databases</a></p></div>

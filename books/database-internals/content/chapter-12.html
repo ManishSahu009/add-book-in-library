@@ -1,0 +1,183 @@
+<h1>Anti-Entropy and Dissemination</h1>
+<p class="lead">Eventually consistent replicas can diverge. Anti-entropy repairs the gaps, and dissemination spreads cluster-wide information to every node. This chapter covers the repair mechanisms, the structures that find what is missing, and gossip.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is reliably spreading information harder than it looks?</li>
+<li>What are the three broad ways to spread an update to all nodes?</li>
+<li>How do read repair, digest reads, and hinted handoff keep replicas in sync?</li>
+<li>How do Merkle trees and bitmap version vectors find what is missing?</li>
+<li>How does gossip get the reach of a broadcast and the reliability of anti-entropy?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>Most data moves between a coordinator and its replicas. Cluster-wide information must reach every node, but one propagating node is limited by its availability and throughput. Anti-entropy repairs what the first delivery missed, and gossip spreads information widely.</p></div>
+
+<h3 class="q">Why is spreading information harder than sending a message?</h3>
+<p>Most communication patterns in this part are peer-to-peer or one-to-many, between a coordinator and its replicas. To propagate records through the whole system, the propagating node must be available and able to reach the other nodes.</p>
+<p>Even then, the throughput is limited to a single machine.</p>
+
+<h3 class="q">Which information needs fast, reliable spreading?</h3>
+<p>Quick and reliable propagation may matter less for data records than for cluster-wide metadata. Metadata includes membership (nodes joining and leaving), node states, failures, and schema changes.</p>
+<p>These messages are generally infrequent and small, but they have to be propagated as quickly and reliably as possible.</p>
+
+<h3 class="q">What are the three broad ways to spread an update?</h3>
+<p>The book groups the approaches into three broad patterns. Figure 12-1 shows them side by side.</p>
+<ul class="points">
+<li><b>a) Broadcast.</b> One process notifies all the others.</li>
+<li><b>b) Periodic exchange (anti-entropy).</b> Peers connect pairwise and exchange messages.</li>
+<li><b>c) Cooperative broadcast (gossip).</b> Recipients become broadcasters, and help spread the information more quickly and reliably.</li>
+</ul>
+
+<figure class="book-fig" id="fig-12-1"><div class="fig-frame"><img src="assets/figures/fig-12-1.png" alt="Three panels of circles joined by arrows. a) One circle sends arrows to six others. b) Circles joined by two-way arrows. c) Arrows pass the update from circle to circle in a branching chain." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-1</span><b>Three ways to spread an update.</b> Panel a) broadcasts from one sender. Panel b) has peers exchange in pairs (anti-entropy). Panel c) passes the update on from node to node (gossip).</figcaption>
+<div class="fig-notes"><h4>How to read this figure</h4><ol><li>Panel a): one circle at the bottom sends a one-way arrow to each of six circles.</li><li>Panel b): circles sit in a ring of two-way arrows. Each pair of neighbours exchanges data.</li><li>Panel c): the top circle starts the update. Arrows carry it on, so recipients pass it further.</li><li>Compare the arrows: one sender in a), many pairs in b), a branching chain in c).</li></ol></div></figure>
+
+<h3 class="q">Why is simple broadcast not enough?</h3>
+<p>Broadcasting the message to all other processes is the most straightforward approach. It works well when the cluster is small.</p>
+<p>In large clusters it becomes expensive, because of the number of nodes. It is also unreliable, because it depends too much on a single process. Processes may not know about all the others, and the broadcaster and each recipient must be up at the same time.</p>
+
+<h3 class="q">How does anti-entropy share the work?</h3>
+<p>To relax these constraints, we assume that some updates may fail to propagate. The coordinator does its best and delivers the message to all available participants.</p>
+<p>Then anti-entropy brings the nodes back in sync if there were failures. The responsibility is shared by all nodes and split into two steps: primary delivery and periodic sync.</p>
+
+<h3 class="q">What is entropy?</h3>
+<p>Entropy measures the disorder in a system. In a distributed system, it is the degree of state divergence between nodes.</p>
+<p>Since divergence is undesired, its amount should be kept to a minimum. Many techniques help with this.</p>
+
+<h3 class="q">What does anti-entropy do?</h3>
+<p>Anti-entropy is usually used to bring nodes back up to date when the primary delivery has failed. The system keeps working even if the coordinator fails, because other nodes keep spreading the information.</p>
+<p>In other words, <a data-ref="anti-entropy">anti-entropy</a> lowers the convergence time bounds in eventually consistent systems.</p>
+<p>To keep nodes in sync, anti-entropy triggers a background or a foreground process. That process compares and reconciles missing or conflicting records.</p>
+<ul class="points">
+<li><b>Background.</b> These processes use structures such as Merkle trees and update logs to identify divergence.</li>
+<li><b>Foreground.</b> These processes piggyback on read or write requests, for example hinted handoff and read repairs.</li>
+</ul>
+
+<h3 class="q">Why is repairing replicas costly?</h3>
+<p>If replicas diverge, we must find and repair the missing records by comparing their states pairwise. For large datasets this is very costly: we have to read the whole dataset on both nodes and notify replicas about more recent state changes that have not yet propagated.</p>
+<p>To reduce this cost, we can look at the ways replicas fall out of date, and at the patterns in which data is accessed.</p>
+
+<figure class="diagram arch" id="dg-ch12-map">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Anti-entropy and dissemination at the centre. Three repair groups on the left: read and digest reads, hinted handoff, and Merkle trees with version vectors. On the right: gossip dissemination, and the three goals of anti-entropy.">
+<rect class="b0" x="280" y="145" width="160" height="80" rx="10"/>
+<text class="mid t-b" x="360" y="177">Anti-entropy</text>
+<text class="mid t-b" x="360" y="199">and dissemination</text>
+<path class="ln" d="M240 75 L280 160"/>
+<path class="ln" d="M240 185 H280"/>
+<path class="ln" d="M240 295 L280 210"/>
+<path class="ln" d="M440 170 L480 130"/>
+<path class="ln" d="M440 200 L480 240"/>
+<rect class="b1" x="30" y="40" width="210" height="70" rx="10"/>
+<text class="mid t-b" x="135" y="68">Read repair and digests</text>
+<text class="mid t-sm" x="135" y="92">sections 12.1 and 12.2</text>
+<rect class="b1" x="30" y="150" width="210" height="70" rx="10"/>
+<text class="mid t-b" x="135" y="178">Hinted handoff</text>
+<text class="mid t-sm" x="135" y="202">section 12.3</text>
+<rect class="b4" x="30" y="260" width="210" height="70" rx="10"/>
+<text class="mid t-b" x="135" y="288">Merkle trees and vectors</text>
+<text class="mid t-sm" x="135" y="312">sections 12.4 and 12.5</text>
+<rect class="b2" x="480" y="95" width="210" height="70" rx="10"/>
+<text class="mid t-b" x="585" y="123">Gossip dissemination</text>
+<text class="mid t-sm" x="585" y="147">section 12.6</text>
+<rect class="b2" x="480" y="205" width="210" height="70" rx="10"/>
+<text class="mid t-b" x="585" y="233">Goals of anti-entropy</text>
+<text class="mid t-sm" x="585" y="257">scope, recency, completeness</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter map.</b> Read and write-path repairs, and background comparison, are on the left. Gossip and the goals of anti-entropy are on the right.</figcaption>
+<div class="legend"><span><i class="l1"></i>Foreground repair</span><span><i class="l4"></i>Background comparison</span><span><i class="l2"></i>Spreading and goals</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The first sections repair replicas on the read and write paths. The next two find missing data in the background. The last section spreads information with gossip.</p></div>
+
+<figure class="diagram html-dg" id="dg-ch12-path">
+<div class="flow">
+<div class="node n1">Read and write paths<small>12.1 to 12.3</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Background comparison<small>12.4 and 12.5</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Gossip<small>12.6</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading order.</b> Work through the sections from left to right.</figcaption>
+</figure>
+
+<div class="card-grid">
+<a class="sec-card" href="ch12-1-read-repair.html"><span class="num">12.1</span><span class="title">Read Repair</span><span class="desc">Compare replica responses during a read, and send missing updates to lagging replicas.</span><span class="subs">Blocking and asynchronous repair</span></a>
+<a class="sec-card" href="ch12-2-digest-reads.html"><span class="num">12.2</span><span class="title">Digest Reads</span><span class="desc">Compare hashes instead of full responses, and read in full only when they differ.</span><span class="subs">Digests · Hash collisions</span></a>
+<a class="sec-card" href="ch12-3-hinted-handoff.html"><span class="num">12.3</span><span class="title">Hinted Handoff</span><span class="desc">Store a hint for a down node, and replay it when the node returns.</span><span class="subs">Hints · Sloppy quorums</span></a>
+<a class="sec-card" href="ch12-4-merkle-trees.html"><span class="num">12.4</span><span class="title">Merkle Trees</span><span class="desc">A tree of hashes that finds differing data ranges without comparing every record.</span><span class="subs">Anti-entropy · Root hashes</span></a>
+<a class="sec-card" href="ch12-5-bitmap-version-vectors.html"><span class="num">12.5</span><span class="title">Bitmap Version Vectors</span><span class="desc">Dots and logical clocks that record which writes each node has seen.</span><span class="subs">Dots · Logical clocks · Bitmap</span></a>
+<a class="sec-card" href="ch12-6-gossip-dissemination.html"><span class="num">12.6</span><span class="title">Gossip Dissemination</span><span class="desc">Spread information through random peers, with overlays, hybrid gossip, and partial views.</span><span class="subs">Gossip Mechanics · Overlay Networks · Hybrid Gossip · Partial Views</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Eventually consistent systems let replicas diverge. Anti-entropy mechanisms bring them back in sync, and gossip spreads information through large clusters.</p></div>
+
+<h3 class="q">What does eventual consistency allow?</h3>
+<p>Eventually consistent systems allow replica states to diverge. <a data-ref="tunable-consistency">Tunable consistency</a> lets us trade consistency for availability, and vice versa.</p>
+<p>Replica divergence can be resolved with one of the anti-entropy mechanisms.</p>
+
+<h3 class="q">Which anti-entropy mechanisms did we cover?</h3>
+<ul class="points">
+<li><b>Hinted handoff.</b> Temporarily store writes on neighboring nodes when the target is down. Replay them on the target as soon as it comes back up.</li>
+<li><b>Read repair.</b> Reconcile the requested data during the read. Compare the responses, detect missing records, and send them to lagging replicas.</li>
+<li><b>Merkle trees.</b> Detect the data ranges that need repair by computing and exchanging hierarchical trees of hashes.</li>
+<li><b>Bitmap version vectors.</b> Detect missing replica writes by keeping compact records about the most recent writes.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch12-goals">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three goals of anti-entropy, each with its mechanisms. Scope reduction: read repair and hinted handoff. Recency: bitmap version vectors. Completeness: Merkle trees.">
+<rect class="b1" x="30" y="40" width="200" height="180" rx="10"/>
+<text class="mid t-b" x="130" y="72">Scope reduction</text>
+<rect class="b0" x="55" y="95" width="150" height="50" rx="8"/><text class="mid t-sm" x="130" y="125">Read repair</text>
+<rect class="b0" x="55" y="160" width="150" height="50" rx="8"/><text class="mid t-sm" x="130" y="190">Hinted handoff</text>
+<rect class="b4" x="260" y="40" width="200" height="180" rx="10"/>
+<text class="mid t-b" x="360" y="72">Recency</text>
+<rect class="b0" x="275" y="110" width="170" height="50" rx="8"/><text class="mid t-sm" x="360" y="140">Bitmap version vectors</text>
+<rect class="b2" x="490" y="40" width="200" height="180" rx="10"/>
+<text class="mid t-b" x="590" y="72">Completeness</text>
+<rect class="b0" x="515" y="110" width="150" height="50" rx="8"/><text class="mid t-sm" x="590" y="140">Merkle trees</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three goals.</b> Each anti-entropy approach optimizes for one of the three goals. The grouping follows the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Scope reduction</span><span><i class="l4"></i>Recency</span><span><i class="l2"></i>Completeness</span></div>
+</figure>
+
+<h3 class="q">How do the mechanisms differ in goal?</h3>
+<p>These anti-entropy approaches optimize for one of three parameters: scope reduction, recency, or completeness.</p>
+<p>We reduce the scope by synchronizing only the data that is being actively queried, as read repairs do. We can also sync individual missing writes, as hinted handoff does.</p>
+<p>If most failures are temporary, we can store the log of the most recent diverged events. Bitmap version vectors then show exactly what to synchronize. If we need to compare whole datasets and locate differences efficiently, we hash the data and compare hashes, as Merkle trees do.</p>
+
+<h3 class="q">How does gossip fit in?</h3>
+<p>To distribute information reliably in a large-scale system, gossip protocols can be used. Hybrid gossip protocols reduce the number of exchanged messages, while remaining resistant to network partitions when possible.</p>
+<p>Many modern systems use <a data-ref="gossip-failure-detection">gossip for failure detection</a> and membership information. HyParView is used in Partisan, the high-performance, high-scalability distributed computing framework. Plumtree was used in the Riak core for cluster-wide information.</p>
+
+<section class="revision" id="revision">
+<h2>Quick revision</h2>
+<ul>
+<li>Replicas diverge in eventually consistent systems, and anti-entropy brings them back in sync.</li>
+<li>Three ways to spread an update: broadcast, periodic pairwise exchange, and cooperative gossip.</li>
+<li>Entropy is the degree of state divergence between nodes.</li>
+<li>Read repair compares replica responses during a read, and sends missing updates to lagging replicas.</li>
+<li>Blocking read repair gives read monotonicity for quorum reads, at the cost of availability.</li>
+<li>A digest read sends one full read and digest requests, which are hashes, to the other replicas.</li>
+<li>Hinted handoff stores a hint for a down node, and replays it when the node returns.</li>
+<li>A sloppy quorum uses healthy nodes that are not the target replicas, trading consistency for availability.</li>
+<li>Merkle trees compare hashes from the root downward, to find differing data ranges.</li>
+<li>Bitmap version vectors use dots, logical clocks, and a bitmap to track the writes each node has seen.</li>
+<li>A version vector can be truncated once all nodes have seen consecutive writes up to an index.</li>
+<li>Gossip spreads information through random peers, with fanout, latency, and interest loss controlling it.</li>
+<li>Spanning trees in an overlay network let messages reach all nodes in a fixed number of steps.</li>
+<li>Plumtree sends full messages along a tree and only message IDs on lazy links.</li>
+<li>A partial view, kept by a peer sampling service, lets nodes gossip without a full member list.</li>
+</ul>
+<h4>Key terms</h4>
+<p><a data-ref="anti-entropy">Anti-entropy</a> · <a data-ref="read-repair">Read repair</a> · <a data-ref="digest-read">Digest read</a> · <a data-ref="hinted-handoff">Hinted handoff</a> · <a data-ref="sloppy-quorum">Sloppy quorum</a> · <a data-ref="merkle-tree">Merkle tree</a> · <a data-ref="bitmap-version-vector">Bitmap version vector</a> · <a data-ref="version-vector">Version vector</a> · <a data-ref="gossip">Gossip dissemination</a> · <a data-ref="overlay-network">Overlay network</a> · <a data-ref="hybrid-gossip">Hybrid gossip</a> · <a data-ref="partial-view">Partial view</a></p>
+<h4>Check yourself</h4>
+<div class="quiz">
+<details class="deep"><summary>Why is simple broadcast unreliable in a large cluster?</summary><div><p>Its cost grows with the number of nodes. It also depends on one process, and the broadcaster and each recipient must be up at the same time.</p></div></details>
+<details class="deep"><summary>What does a digest request return?</summary><div><p>A hash of the response the replica would have sent for the read, not the data itself.</p></div></details>
+<details class="deep"><summary>What does a sloppy quorum allow a write to do?</summary><div><p>It can use additional healthy nodes from the node list, which do not have to be the target replicas.</p></div></details>
+<details class="deep"><summary>Why do Merkle trees compare root hashes first?</summary><div><p>If the root hashes match, the replicas hold the same data. If they differ, the comparison goes down only through the differing branches.</p></div></details>
+<details class="deep"><summary>Why can a long outage stop a peer from truncating its version vector?</summary><div><p>The data still has to be replicated to the lagging node once it comes back up, so the log must be kept.</p></div></details>
+<details class="deep"><summary>What decides when a node stops relaying a gossip message?</summary><div><p>Interest loss. It is computed probabilistically, or by counting duplicates against a threshold.</p></div></details>
+</div>
+</section>

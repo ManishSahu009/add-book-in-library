@@ -1,0 +1,399 @@
+<h1>Bitmap Version Vectors</h1>
+<p class="lead">Bitmap version vectors record which writes each node has seen. Nodes compare these records during anti-entropy (background repair), so they can send exactly the writes that the other side is missing. This section explains dots (a unique label for each write), logical clocks, the compact bitmap, and when old records can be removed.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does each node keep, and how does anti-entropy use it?</li>
+<li>What is a dot, and how are sequence numbers assigned?</li>
+<li>What is a logical clock, and where do gaps come from?</li>
+<li>How does a bitmap compress the record of seen writes?</li>
+<li>When can the version vector be truncated (cut shorter), and what is the downside?</li>
+</ul></div>
+
+<h2 id="what-bitmap-version-vectors-track">What bitmap version vectors track</h2>
+<div class="tldr"><p>Each node records the writes it has seen, either directly or through other nodes. During anti-entropy, the nodes compare these records and replicate only the missing writes.</p></div>
+
+<h3 class="q" data-step="what">What is a bitmap version vector?</h3>
+<p id="c-bitmap-version-vector" data-def="A compact record of the writes each node has seen. Nodes compare these records during anti-entropy, and the writes that one side is missing are copied to it.">A <b>bitmap version vector</b> is a compact record of the writes that each node has seen. It is a more recent research idea. It resolves data conflicts by recency, which means by which write is newer.</p>
+<p>For example, node P2 might have seen writes 1 and 3 from node P1, but not write 2.</p>
+
+<h3 class="q" data-step="why">Why do nodes need this record?</h3>
+<p>Copies of the same data live on several nodes, called replicas. Replicas can miss writes, for example when a node is down or a message is lost.</p>
+<p>To repair a replica, a node must know exactly which writes the other side lacks.</p>
+
+<h3 class="q" data-step="problem">What problem does it solve?</h3>
+<p>For large datasets, comparing all the data is very costly. Every record would have to be read and compared.</p>
+<p>Repair should copy only the writes that are really missing.</p>
+
+<h3 class="q" data-step="solution">How does it solve the problem?</h3>
+<p>Each node keeps a short record of the writes it has seen. During anti-entropy, two nodes compare their records.</p>
+<p>The node that is behind then receives only the writes it is missing.</p>
+
+<h3 class="q" data-step="how">How does it work?</h3>
+<ol class="steps">
+<li>Each node keeps a per-peer log: a separate list of operations for each peer. A peer is another node in the system.</li>
+<li>Each operation is either local (made on this node) or replicated (copied from another node).</li>
+<li>During anti-entropy, two nodes compare their logs.</li>
+<li>The missing data is replicated to the target node, which is the node that is behind.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-logs">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Architecture: target node P2 and peer node P1 each keep a per-peer log. During anti-entropy, the logs are compared, and P1 sends the missing data to P2.">
+  <rect class="zone" x="30" y="20" width="270" height="240" rx="12"/>
+  <text class="t-sm t-mute t-b" x="48" y="44">TARGET</text>
+  <use href="#ic-server" class="ic i1" x="48" y="54" width="40" height="40"/>
+  <text class="t-b" x="100" y="72">Node P2</text>
+  <text class="t-sm t-mute" x="100" y="90">receives missing data</text>
+  <rect class="b2" x="48" y="112" width="234" height="60" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="60" y="124" width="36" height="36"/>
+  <text class="t-b" x="106" y="140">Per-peer log</text>
+  <text class="t-sm t-mute" x="106" y="160">local and replicated writes</text>
+  <rect class="b4" x="48" y="190" width="234" height="48" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="60" y="196" width="36" height="36"/>
+  <text class="t-b" x="106" y="219">Compares the logs</text>
+  <rect class="zone" x="420" y="20" width="270" height="240" rx="12"/>
+  <text class="t-sm t-mute t-b" x="438" y="44">PEER</text>
+  <use href="#ic-server" class="ic i1" x="438" y="54" width="40" height="40"/>
+  <text class="t-b" x="490" y="72">Node P1</text>
+  <text class="t-sm t-mute" x="490" y="90">holds writes P2 may lack</text>
+  <rect class="b2" x="438" y="112" width="234" height="60" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="450" y="124" width="36" height="36"/>
+  <text class="t-b" x="496" y="140">Per-peer log</text>
+  <text class="t-sm t-mute" x="496" y="160">local and replicated writes</text>
+  <rect class="b3" x="438" y="190" width="234" height="48" rx="10"/>
+  <use href="#ic-file" class="ic i3" x="450" y="196" width="36" height="36"/>
+  <text class="t-b" x="496" y="219">Sends missing data</text>
+  <path class="ln4 arr4" d="M284 142 H 436"/>
+  <text class="mid t-sm" x="351" y="134">compare logs</text>
+  <path class="ln3 arr3" d="M436 214 H 284"/>
+  <text class="mid t-sm" x="351" y="206">missing data</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two nodes and their logs.</b> Each node keeps a per-peer log of local and replicated writes. During anti-entropy, P2 compares the logs. The missing data is sent to P2.</figcaption>
+<div class="legend"><span><i class="l2"></i>Per-peer log</span><span><i class="l4"></i>Comparing logs</span><span><i class="l3"></i>Missing data</span></div>
+</figure>
+
+<div class="example illustrative" data-title="P2 misses write 2 (illustrative)"><p>This example is illustrative and not from the book. Node P1 makes three writes, with dots (1, P1), (2, P1) and (3, P1).</p>
+<p>Node P2 receives write 1 and write 3, but not write 2. So P2 has a gap at write 2, which means a missing write in its list. When P2 later receives write 2, the gap is closed.</p></div>
+
+<h2 id="dots-one-per-write">Dots: one identifier per write</h2>
+<div class="tldr"><p>Each write gets a dot. A dot pairs a sequence number (a counter) with the node that coordinated the write (the node that handled it).</p></div>
+
+<h3 class="q" data-step="what">What is a dot?</h3>
+<p>A <b>dot</b> is a unique label for one write. It has the form (i, n).</p>
+<p>The number i is a sequence number, a counter that counts up. The symbol n is the name of the node that handled the write.</p>
+<p>That node is called the coordinator. Each dot therefore names one event: one write, handled by one node.</p>
+
+<h3 class="q" data-step="why">Why does each write need a dot?</h3>
+<p>Nodes need one shared name for each write. Then they can say exactly which writes they have seen.</p>
+<p>Without such names, one node cannot tell another node which write is missing.</p>
+
+<h3 class="q" data-step="how">How are the sequence numbers assigned?</h3>
+<p>The sequence number i starts at 1. The node adds 1 to it each time it runs a write operation. So each node counts its own writes, one by one.</p>
+<ol class="steps">
+<li>A write request arrives from a client.</li>
+<li>The node adds 1 to its counter i.</li>
+<li>The new number i is paired with the node name n.</li>
+<li>The pair (i, n) is attached to the write as its dot.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-dot-counter">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Architecture: a client sends a write to node n. The node adds 1 to its counter i and pairs i with n to make the dot (i, n), which is attached to the write.">
+  <use href="#ic-user" class="ic i1" x="60" y="76" width="56" height="56"/>
+  <text class="mid t-b" x="88" y="152">Client</text>
+  <text class="mid t-sm t-mute" x="88" y="170">sends a write</text>
+  <path class="ln1 arr1" d="M122 104 H 196"/>
+  <rect class="zone" x="200" y="20" width="330" height="200" rx="12"/>
+  <text class="t-sm t-mute t-b" x="216" y="44">COORDINATING NODE</text>
+  <use href="#ic-server" class="ic i1" x="216" y="54" width="36" height="36"/>
+  <text class="t-b" x="262" y="78">Node n</text>
+  <rect class="b4" x="216" y="112" width="150" height="78" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="228" y="122" width="26" height="26"/>
+  <text class="t-b" x="262" y="141">Counter i</text>
+  <text class="t-sm t-mute" x="228" y="168">adds 1 per write</text>
+  <path class="ln4 arr4" d="M368 151 H 398"/>
+  <circle class="b2" cx="440" cy="151" r="38"/>
+  <text class="mid t-b t-lg" x="440" y="157">(i, n)</text>
+  <text class="mid t-sm t-mute" x="440" y="208">the dot</text>
+  <path class="ln2 arr2" d="M482 151 H 572"/>
+  <use href="#ic-file" class="ic i2" x="576" y="122" width="48" height="48"/>
+  <text class="mid t-sm" x="600" y="192">write with dot</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a dot comes from.</b> The node adds 1 to its counter for each write. The new number i is paired with the node name n, giving the dot (i, n).</figcaption>
+<div class="legend"><span><i class="l1"></i>Client request</span><span><i class="l4"></i>Counter</span><span><i class="l2"></i>Dot</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: four writes on one node</h3>
+<div class="example illustrative" data-title="Four writes on node n (illustrative)"><p>This example is illustrative and not from the book. Node n handles four writes, one after another.</p>
+<p>The first write gets the dot (1, n). The second gets (2, n), the third gets (3, n), and the fourth gets (4, n).</p></div>
+
+<figure class="diagram" id="dg-dots">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Four writes handled by node n. Each write gets a dot in order: (1, n), (2, n), (3, n) and (4, n).">
+  <use href="#ic-server" class="ic i1" x="40" y="18" width="34" height="34"/>
+  <text class="t-b" x="84" y="42">Node n handles four writes in order</text>
+  <rect class="b1" x="40" y="70" width="136" height="160" rx="12"/>
+  <use href="#ic-file" class="ic i1" x="86" y="82" width="44" height="44"/>
+  <text class="mid t-sm" x="108" y="146">1st write</text>
+  <circle class="b2" cx="108" cy="186" r="28"/>
+  <text class="mid t-b" x="108" y="191">(1, n)</text>
+  <path class="ln arr" d="M180 150 H 204"/>
+  <rect class="b1" x="208" y="70" width="136" height="160" rx="12"/>
+  <use href="#ic-file" class="ic i1" x="254" y="82" width="44" height="44"/>
+  <text class="mid t-sm" x="276" y="146">2nd write</text>
+  <circle class="b2" cx="276" cy="186" r="28"/>
+  <text class="mid t-b" x="276" y="191">(2, n)</text>
+  <path class="ln arr" d="M348 150 H 372"/>
+  <rect class="b1" x="376" y="70" width="136" height="160" rx="12"/>
+  <use href="#ic-file" class="ic i1" x="422" y="82" width="44" height="44"/>
+  <text class="mid t-sm" x="444" y="146">3rd write</text>
+  <circle class="b2" cx="444" cy="186" r="28"/>
+  <text class="mid t-b" x="444" y="191">(3, n)</text>
+  <path class="ln arr" d="M516 150 H 540"/>
+  <rect class="b1" x="544" y="70" width="136" height="160" rx="12"/>
+  <use href="#ic-file" class="ic i1" x="590" y="82" width="44" height="44"/>
+  <text class="mid t-sm" x="612" y="146">4th write</text>
+  <circle class="b2" cx="612" cy="186" r="28"/>
+  <text class="mid t-b" x="612" y="191">(4, n)</text>
+  <text class="mid t-sm t-mute" x="360" y="268">Each new write adds 1 to the counter i</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One dot per write.</b> Node n numbers its own writes in order. The first write gets (1, n), and each new write takes the next number.</figcaption>
+<div class="legend"><span><i class="l1"></i>Write</span><span><i class="l2"></i>Dot (i, n)</span></div>
+</figure>
+
+<h2 id="logical-clocks-and-gaps">Logical clocks and gaps</h2>
+<div class="tldr"><p>A logical clock is the set of dots that a node has seen. Writes that the node coordinates itself have no gaps. Writes from other nodes can leave gaps (missing dots).</p></div>
+
+<h3 class="q" data-step="what">What is a logical clock?</h3>
+<p>A <b>logical clock</b> is not a clock that shows the time. It is the set of dots that one node has seen. Each node keeps its own logical clock to track the state of its replicas.</p>
+<p>The set holds two kinds of dots. Some are writes the node coordinated itself. Others are writes that other nodes coordinated and copied to this node.</p>
+
+<h3 class="q" data-step="problem">Where do gaps come from?</h3>
+<p>A node's own writes never have gaps, because the node numbers them in order. Writes from other nodes can go missing, for example when a message is lost.</p>
+<p>A <b>gap</b> is a missing dot. If one write from another node does not arrive, the clock has a gap.</p>
+
+<figure class="diagram arch" id="dg-gaps">
+<svg class="dg" viewBox="0 0 720 262" role="img" aria-label="Illustrative example. P2's own writes, (1, P2), (2, P2) and (3, P2), are all seen. P1's writes seen by P2 are (1, P1), a gap where (2, P1) is not seen, and (3, P1).">
+  <use href="#ic-server" class="ic i1" x="40" y="58" width="36" height="36"/>
+  <text class="t-b" x="88" y="76">P2's own writes</text>
+  <text class="t-sm t-mute" x="88" y="94">no gaps possible</text>
+  <rect class="b2" x="240" y="56" width="96" height="56" rx="10"/><text class="mid t-b" x="288" y="90">(1, P2)</text>
+  <rect class="b2" x="352" y="56" width="96" height="56" rx="10"/><text class="mid t-b" x="400" y="90">(2, P2)</text>
+  <rect class="b2" x="464" y="56" width="96" height="56" rx="10"/><text class="mid t-b" x="512" y="90">(3, P2)</text>
+  <use href="#ic-server" class="ic i1" x="40" y="150" width="36" height="36"/>
+  <text class="t-b" x="88" y="168">P1's writes</text>
+  <text class="t-sm t-mute" x="88" y="186">seen by P2</text>
+  <rect class="b2" x="240" y="150" width="96" height="56" rx="10"/><text class="mid t-b" x="288" y="184">(1, P1)</text>
+  <rect class="b5 dash" x="352" y="150" width="96" height="56" rx="10"/><text class="mid t-b" x="400" y="178">(2, P1)</text><text class="mid t-sm" x="400" y="196">not seen</text>
+  <rect class="b2" x="464" y="150" width="96" height="56" rx="10"/><text class="mid t-b" x="512" y="184">(3, P1)</text>
+  <text class="mid t-sm t-mute" x="360" y="240">Illustrative example, with made-up numbers</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Gaps in a logical clock.</b> P2’s own writes have no gaps. Dot (2, P1) did not arrive, so P2’s clock has a gap there.</figcaption>
+<div class="legend"><span><i class="l2"></i>Dot seen</span><span><i class="l5"></i>Gap: dot not seen</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How are the gaps repaired?</h3>
+<ol class="steps">
+<li>Two nodes exchange their logical clocks.</li>
+<li>They find the gaps, which are the missing dots.</li>
+<li>They copy the data records that belong to those dots.</li>
+</ol>
+<p>To copy a record, a node must know which record each dot refers to. The <b>dotted causal container</b> (DCC) keeps this map for each key.</p>
+<p>A key is the name of a data item. The DCC also records causal information, which shows which write came before which.</p>
+<p>So conflict resolution can capture the causal relationships between writes.</p>
+
+<figure class="diagram seq" id="dg-seq-gap-repair" data-seq-why="The order matters: P2 must find the gap before it can ask for the record.">
+<svg class="dg" viewBox="0 0 720 276" role="img" aria-label="Sequence: node P2 and node P1 exchange logical clocks. P2 finds that dot (2, P1) is missing, requests it, and P1 sends the record for that dot.">
+  <rect class="b2" x="130" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="142" y="28" width="28" height="28"/><text class="t-b" x="178" y="47">Node P2</text>
+  <rect class="b2" x="450" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="462" y="28" width="28" height="28"/><text class="t-b" x="498" y="47">Node P1</text>
+  <path class="life" d="M200 64 V 266"/><path class="life" d="M520 64 V 266"/>
+  <path class="ln1 arr1" d="M202 104 H 518"/><text class="mid t-sm" x="360" y="96">send logical clock</text>
+  <path class="ln2 arr2" d="M518 136 H 202"/><text class="mid t-sm" x="360" y="128">reply with its clock</text>
+  <rect class="b4" x="210" y="152" width="300" height="30" rx="8"/><text class="mid t-sm" x="360" y="171">gap found: dot (2, P1) is missing</text>
+  <path class="ln1 arr1" d="M202 212 H 518"/><text class="mid t-sm" x="360" y="204">request the missing dot</text>
+  <path class="ln2 arr2" d="M518 250 H 202"/><text class="mid t-sm" x="360" y="242">send the record for dot (2, P1)</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="136" r="11"/><text class="step-t" x="34" y="140">2</text>
+  <circle class="step" cx="34" cy="167" r="11"/><text class="step-t" x="34" y="171">3</text>
+  <circle class="step" cx="34" cy="212" r="11"/><text class="step-t" x="34" y="216">4</text>
+  <circle class="step" cx="34" cy="250" r="11"/><text class="step-t" x="34" y="254">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Repairing a gap.</b> Time flows down. The nodes exchange logical clocks, and P2 finds that dot (2, P1) is missing. P2 requests it, and P1 sends the data record for that dot. The DCC maps each dot to its record.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l4"></i>Comparison</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Repairing the gap at dot (2, P1) (illustrative)"><p>This example is illustrative and not from the book. P2’s own writes are (1, P2), (2, P2) and (3, P2), so its own clock has no gaps.</p>
+<p>P2’s clock for P1 shows dots 1 and 3, but not dot 2. P2 asks P1 for dot (2, P1). After P1 sends the record, P2’s clock has no gap.</p></div>
+
+<h2 id="bitmap-state">A compact state with a bitmap</h2>
+<div class="tldr"><p>Instead of listing every dot, a node stores one pair per peer. The pair holds the highest sequence number reached without gaps, plus a bitmap of the other writes seen. A bitmap is a row of 0s and 1s, where 1 means "seen".</p></div>
+
+<h3 class="q" data-step="what">What is stored for each node?</h3>
+<p id="c-version-vector" data-def="A compact map from each node identifier to a pair. The pair holds the latest sequence number seen consecutively, and a bitmap that marks the other writes seen after it.">During replication, a node builds a short summary of what it has seen. The summary is a <b>map</b>, a table that links each node name to a pair of values.</p>
+<p>The first value is the <b>base</b>. It is the highest sequence number up to which the node has seen writes in a row, with no gaps.</p>
+<p>The second value is the <b>bitmap</b>. Each 1 in the bitmap marks another write that the node has seen after the base.</p>
+<p>For example, in the figure below, P2’s view of P1 is (3, 01101₂). The base 3 means writes 1, 2 and 3 are seen in a row.</p>
+
+<figure class="book-fig" id="fig-12-3" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-3.png" alt="Grid with three rows, for P1, P2 and P3, and columns numbered 1 to 8. The pairs are P1 (3, 01101), P2 (5, 0) and P3 (1, 0001). Dark cells run from column 1 up to each base." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-3</span><b>Bitmap version vector, seen by P2.</b> Each row is one node’s writes, as P2 sees them. Dark cells are writes seen in a row, up to the base. Shaded cells are writes seen after a gap. Pale cells are writes not seen.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each row is one node. The top row is P1, then P2 and P3.</li>
+<li>The label on the left is the pair (base, bitmap). For P1 it is (3, 01101₂).</li>
+<li>Dark cells run from column 1 up to the base. P1’s base is 3, so columns 1 to 3 are dark.</li>
+<li>Shaded cells are writes seen after a gap. In P1’s row they are columns 5, 6 and 8.</li>
+<li>Pale cells are writes not seen. The three dots on the right mean the rows go on past column 8.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why store a base and a bitmap?</h3>
+<p>A full list of every dot grows with every write. It takes a lot of space.</p>
+<p>A base and a bitmap hold the same facts in a shorter form. The base covers the run of writes with no gaps. The bitmap covers the rest, with one bit for each write.</p>
+
+<figure class="diagram" id="dg-compact-bitmap">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Comparison. The top row lists six seen writes, 1, 2, 3, 5, 6 and 8. The bottom row stores them as base 3 and the bits 0, 1, 1, 0, 1 for writes 4 to 8.">
+  <use href="#ic-table" class="ic i1" x="40" y="14" width="30" height="30"/>
+  <text class="t-b" x="82" y="35">Full list of seen writes</text>
+  <rect class="b4" x="60" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="95" y="84">1</text>
+  <rect class="b4" x="136" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="171" y="84">2</text>
+  <rect class="b4" x="212" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="247" y="84">3</text>
+  <rect class="b0" x="288" y="56" width="70" height="44" rx="8"/><text class="mid t-sm t-mute" x="323" y="84">4</text>
+  <rect class="b1" x="364" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="399" y="84">5</text>
+  <rect class="b1" x="440" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="475" y="84">6</text>
+  <rect class="b0" x="516" y="56" width="70" height="44" rx="8"/><text class="mid t-sm t-mute" x="551" y="84">7</text>
+  <rect class="b1" x="592" y="56" width="70" height="44" rx="8"/><text class="mid t-b" x="627" y="84">8</text>
+  <text class="t-sm t-mute" x="60" y="124">6 numbers to store</text>
+  <path class="ln4 arr4" d="M360 134 V 170"/>
+  <text class="end t-sm" x="342" y="156">store as a base and bits</text>
+  <use href="#ic-hash" class="ic i4" x="40" y="186" width="30" height="30"/>
+  <text class="t-b" x="82" y="207">Compact form for P1</text>
+  <rect class="b4" x="60" y="224" width="222" height="44" rx="8"/><text class="mid t-b t-lg" x="171" y="252">base 3</text>
+  <rect class="b0" x="288" y="224" width="70" height="44" rx="8"/><text class="mid t-b" x="323" y="252">0</text>
+  <rect class="b1" x="364" y="224" width="70" height="44" rx="8"/><text class="mid t-b" x="399" y="252">1</text>
+  <rect class="b1" x="440" y="224" width="70" height="44" rx="8"/><text class="mid t-b" x="475" y="252">1</text>
+  <rect class="b0" x="516" y="224" width="70" height="44" rx="8"/><text class="mid t-b" x="551" y="252">0</text>
+  <rect class="b1" x="592" y="224" width="70" height="44" rx="8"/><text class="mid t-b" x="627" y="252">1</text>
+  <text class="mid t-sm t-mute" x="171" y="290">no gaps up to 3</text>
+  <text class="mid t-sm t-mute" x="475" y="290">one bit for each of writes 4 to 8</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same facts, two shorter forms.</b> The top row lists the six writes P1 has seen. The bottom row stores them as the base 3 plus five bits, for writes 4 to 8.</figcaption>
+<div class="legend"><span><i class="l4"></i>Base: no gaps up to 3</span><span><i class="l1"></i>Seen after a gap</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do you read a bitmap?</h3>
+<p>The subscript 2 in 01101₂ means the digits are binary. The bitmap marks writes seen after the base of 3, and it reads from left to right.</p>
+<ol class="steps">
+<li>Start from the base value, 3. Every write up to 3 has been seen.</li>
+<li>Read the bitmap 01101 from left to right. Position 1 is write 4, position 2 is write 5, and so on up to position 5, which is write 8.</li>
+<li>A 1 means the write was seen. The 1s are at positions 2, 3 and 5.</li>
+<li>So P2 has seen P1’s writes with sequence numbers 1, 2, 3, 5, 6 and 8.</li>
+</ol>
+
+<div class="example book" data-title="Reading the P3 row of the book figure"><p>The P3 entry is (1, 0001₂). The base is 1, so write 1 has been seen with no gaps.</p>
+<p>The bitmap 0001 has a 1 only at position 4. Position 4 is write 5 (1 + 4). So P3 has also seen write 5, but writes 2, 3 and 4 are not seen.</p></div>
+
+<h2 id="when-the-log-can-shrink">When the version vector can shrink</h2>
+<div class="tldr"><p>Once every node has seen all writes up to an index, the version vector can be truncated up to that index. Truncating means cutting the vector down to a shorter size. A node that stays down for a long time blocks this clean-up.</p></div>
+
+<h3 class="q" data-step="what">What does truncation mean?</h3>
+<p>Truncating means cutting the version vector down to a shorter size. The cut is made at an index i, a position number that every node can refer to.</p>
+<p>Once every node has the writes up to i, those entries can be removed.</p>
+
+<h3 class="q" data-step="why">Why do we need to shrink it?</h3>
+<p>Without clean-up, the record of writes keeps growing. It would keep old entries that every node already has.</p>
+
+<h3 class="q" data-step="how">When can the version vector be truncated?</h3>
+<p>During an exchange, a node receives the updates that the other node has seen and it has missed.</p>
+<ol class="steps">
+<li>Nodes exchange their state during anti-entropy, so each one gets the updates it is missing.</li>
+<li>Each node reports how far it has seen writes in a row, up to an index i.</li>
+<li>When every node has seen all writes up to i, the vector is cut at i.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-truncate-point">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Architecture: three replicas, P1, P2 and P3, each report that they have seen writes up to index i. When every node has seen all writes up to i, the log is truncated up to i.">
+  <rect class="zone" x="40" y="20" width="640" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="58" y="44">REPLICAS</text>
+  <rect class="b2" x="76" y="60" width="188" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="92" y="84" width="36" height="36"/>
+  <text class="t-b" x="140" y="104">Node P1</text>
+  <text class="t-sm t-mute" x="140" y="124">has seen up to i</text>
+  <use href="#ic-check" class="ic i2" x="230" y="66" width="22" height="22"/>
+  <rect class="b2" x="266" y="60" width="188" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="282" y="84" width="36" height="36"/>
+  <text class="t-b" x="330" y="104">Node P2</text>
+  <text class="t-sm t-mute" x="330" y="124">has seen up to i</text>
+  <use href="#ic-check" class="ic i2" x="420" y="66" width="22" height="22"/>
+  <rect class="b2" x="456" y="60" width="188" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="472" y="84" width="36" height="36"/>
+  <text class="t-b" x="520" y="104">Node P3</text>
+  <text class="t-sm t-mute" x="520" y="124">has seen up to i</text>
+  <use href="#ic-check" class="ic i2" x="610" y="66" width="22" height="22"/>
+  <path class="ln4" d="M170 150 V 176 H 360"/>
+  <path class="ln4" d="M360 150 V 176"/>
+  <path class="ln4" d="M550 150 V 176 H 360"/>
+  <path class="ln4 arr4" d="M360 176 V 198"/>
+  <rect class="b4" x="200" y="198" width="320" height="46" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="218" y="206" width="30" height="30"/>
+  <text class="t-b" x="258" y="226">Truncate the log up to i</text>
+  <text class="mid t-sm t-mute" x="360" y="268">Shared index i, seen by every node</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Truncation needs every node.</b> Each replica reports the writes it has seen up to index i. Once all of them have seen writes in a row up to i, the vector can be truncated up to i.</figcaption>
+<div class="legend"><span><i class="l2"></i>Replica</span><span><i class="l4"></i>Truncation</span></div>
+</figure>
+
+<div class="example illustrative" data-title="A node that is away for a week (illustrative)"><p>This example is illustrative and not from the book. Node P3 is down for a week. Nodes P1 and P2 keep taking writes, and they keep every write in their logs, because P3 still needs them.</p>
+<p>When P3 comes back, P1 and P2 send it the writes it missed. Only then can the logs be truncated again.</p></div>
+
+<h3 class="q" data-step="problem">What goes wrong when a node stays down?</h3>
+<p>If a node is down for a long time, its peers cannot truncate the log. They must keep the writes that the node has not yet seen.</p>
+<p>When the node returns, the peers replicate the missing data to it. Only then can the log shrink again.</p>
+
+<figure class="diagram seq" id="dg-seq-long-outage" data-seq-why="The order matters: the log can shrink only after the node returns and catches up.">
+<svg class="dg" viewBox="0 0 720 292" role="img" aria-label="Sequence: node P3 is down, so node P1 keeps its log and cannot truncate it. When P3 returns and sends its state, P1 replicates the missing writes. Once all nodes have seen writes up to i, the log is truncated.">
+  <rect class="b2" x="130" y="20" width="140" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="142" y="28" width="28" height="28"/><text class="t-b" x="178" y="47">Node P1</text>
+  <rect class="b5" x="450" y="20" width="140" height="44" rx="10"/><use href="#ic-crash" class="ic i5" x="462" y="28" width="28" height="28"/><text class="t-b" x="498" y="47">Node P3</text>
+  <path class="life" d="M200 64 V 280"/><path class="life" d="M520 64 V 280"/>
+  <rect class="b5" x="210" y="80" width="300" height="30" rx="8"/><text class="mid t-sm" x="360" y="99">P3 is down</text>
+  <rect class="b4" x="210" y="122" width="300" height="30" rx="8"/><text class="mid t-sm" x="360" y="141">P1 keeps its log, no truncation</text>
+  <path class="ln1 arr1" d="M518 188 H 202"/><text class="mid t-sm" x="360" y="180">P3 returns, sends its state</text>
+  <path class="ln2 arr2" d="M202 226 H 518"/><text class="mid t-sm" x="360" y="218">replicate the missing writes</text>
+  <rect class="b2" x="210" y="244" width="300" height="30" rx="8"/><text class="mid t-sm" x="360" y="263">all nodes have seen up to i: truncate</text>
+  <circle class="step" cx="34" cy="95" r="11"/><text class="step-t" x="34" y="99">1</text>
+  <circle class="step" cx="34" cy="137" r="11"/><text class="step-t" x="34" y="141">2</text>
+  <circle class="step" cx="34" cy="188" r="11"/><text class="step-t" x="34" y="192">3</text>
+  <circle class="step" cx="34" cy="226" r="11"/><text class="step-t" x="34" y="230">4</text>
+  <circle class="step" cx="34" cy="259" r="11"/><text class="step-t" x="34" y="263">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A long outage holds back truncation.</b> Time flows down. While P3 is down, P1 keeps its log. When P3 returns, the missing writes are replicated. The log can be truncated only after all nodes have seen writes up to the index.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l5"></i>Failure</span><span><i class="l4"></i>Log kept</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of bitmap version vectors?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The record captures the causal relation between writes, meaning which write came before which.</li>
+<li>Nodes can find exactly which data points are missing on the other nodes.</li>
+<li>The state stays compact: one base and one bitmap for each peer.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>If a node is down for a long time, its peers cannot truncate the log.</li>
+<li>The log keeps growing until the node returns and catches up.</li>
+<li>The returning node must receive all the data it missed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to bitmap version vectors?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Bitmap version vector</td><td>Keeps a base and a bitmap of seen writes for each peer</td><td>Most failures are temporary, and you want to send only the exact missing writes</td></tr>
+<tr><td>Merkle trees</td><td>Compares short fingerprints (hashes) of data ranges, from the top of a tree down</td><td>You must compare whole datasets across nodes and find where they differ</td></tr>
+<tr><td>Plain version vector</td><td>Keeps only the highest counter for each node, so it cannot show a gap</td><td>You only need to know which write came before which</td></tr>
+<tr><td>Read repair and hinted handoff</td><td>Fix the data a request reads, or resend single missing writes</td><td>You only need to fix a small part of the data</td></tr>
+</tbody></table>
+<p>Choose bitmap version vectors when you want exact repairs and most failures are temporary. Choose Merkle trees when you need to compare entire datasets.</p>
+
+<div class="takeaways"><ul>
+<li>A bitmap version vector records the writes each node has seen, and anti-entropy replicates the missing ones.</li>
+<li>Each write gets a dot (i, n), with a sequence number i from its coordinating node n.</li>
+<li>A node’s logical clock is the set of dots it has seen, directly or transitively.</li>
+<li>A node’s own writes never have gaps. Writes from other nodes can leave gaps.</li>
+<li>Nodes exchange clocks, find the missing dots, and replicate the matching records.</li>
+<li>The dotted causal container maps each dot to its causal information for a key.</li>
+<li>Each node stores, per peer, a base sequence number and a bitmap of the other writes it has seen.</li>
+<li>Once all nodes have seen consecutive writes up to an index, the vector can be truncated there.</li>
+<li>A node that stays down a long time prevents truncation, because its missing data must still be replicated.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="bitmap-version-vector">Bitmap version vector</a> · <a data-ref="version-vector">Version vector</a> · <a data-ref="anti-entropy">Anti-entropy</a> · <a data-ref="merkle-tree">Merkle tree</a></p></div>

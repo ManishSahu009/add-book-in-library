@@ -1,0 +1,261 @@
+<h1>Copy-on-Write</h1>
+<p class="lead">A copy-on-write B-tree never changes a page in place. Instead, it copies the page, changes the copy, and then switches to the new version. Readers keep using the old version while the writer prepares the new one.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does copy-on-write mean for a B-tree page?</li>
+<li>How is a new tree built beside the old one?</li>
+<li>Why can readers run without any locks?</li>
+<li>What does copy-on-write cost in space and processor time?</li>
+<li>How does LMDB use copy-on-write in practice?</li>
+</ul></div>
+
+<h2 id="how-copy-on-write-works">How copy-on-write protects readers</h2>
+<div class="tldr"><p>A copy-on-write B-tree never changes a page in place. It copies the page, changes the copy, and writes a new tree that reuses every untouched page.</p></div>
+
+<h3 class="q" data-step="what">What is copy-on-write?</h3>
+<p id="c-copy-on-write" data-def="A copy-on-write B-tree never changes a page in place. It copies the page, changes the copy, and builds a parallel tree that reuses the untouched pages.">A <b>copy-on-write B-tree</b> copies a page before it changes it. The copy is changed, and the original page is left alone. A new tree is built beside the old one, with the same levels of pages.</p>
+<p>For example, if key 20 changes in a leaf, that leaf is copied and the copy is changed. The old leaf stays as it was.</p>
+<p>Some databases use this technique instead of complex latching. A <b>latch</b> is a short lock that protects a page while it is read or changed. Copy-on-write keeps data correct when many operations run at once.</p>
+
+<h3 class="q" data-step="why">Why do databases use copy-on-write?</h3>
+<p>Keeping data correct while many operations run at once is hard. Building complex latching mechanisms is one answer, but it is hard to get right.</p>
+<p>Without care, a reader can see a page that is only half changed. A crash in the middle of a change can also leave a page broken.</p>
+<p>Copy-on-write avoids both problems. Changes go to a copy, so the old page stays as it was. The new version becomes visible only at the end.</p>
+
+<h3 class="q" data-step="how">How does an update work, step by step?</h3>
+<ol class="steps">
+<li><b>Copy the page.</b> When a page is about to change, its contents are copied first.</li>
+<li><b>Change the copy.</b> The copied page is modified instead of the original.</li>
+<li><b>Build a parallel tree.</b> A new tree is created next to the old one. Pages that did not change are reused.</li>
+<li><b>Switch the top pointer.</b> The pointer to the top page (the root) is updated in one atomic step. Atomic means the change happens all at once or not at all.</li>
+</ol>
+<p>Only the top pointer decides which tree is current. The picture below shows the switch.</p>
+
+<figure class="diagram" id="dg-cow-switch">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Before the switch, the top pointer leads to the old tree, and the new tree is still being built. After the switch, the top pointer leads to the new tree, and the old tree waits to be reclaimed.">
+  <rect class="zone" x="20" y="20" width="330" height="290" rx="12"/>
+  <rect class="zone" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="mid t-b" x="185" y="50">Before the switch</text>
+  <text class="mid t-b" x="535" y="50">After the switch</text>
+  <use href="#ic-user" class="ic i1" x="52" y="72" width="40" height="40"/>
+  <text class="mid t-sm" x="72" y="130">Reader</text>
+  <path class="ln arr" d="M96 92 H126"/>
+  <rect class="b4" x="130" y="70" width="190" height="52" rx="10"/>
+  <text class="mid t-b" x="225" y="92">Top pointer</text>
+  <text class="mid t-sm t-mute" x="225" y="110">says which tree is live</text>
+  <path class="ln arr" d="M170 122 V150 H98 V194"/>
+  <use href="#ic-tree" class="ic i7" x="70" y="196" width="56" height="56"/>
+  <text class="mid t-b" x="98" y="276">Old tree</text>
+  <text class="mid t-sm t-mute" x="98" y="292">readers use it</text>
+  <path class="ln dash arr" d="M250 122 V194"/>
+  <rect class="ln dash" x="212" y="184" width="100" height="118" rx="10"/>
+  <use href="#ic-tree" class="ic i1" x="234" y="196" width="56" height="56"/>
+  <text class="mid t-b" x="262" y="276">New tree</text>
+  <text class="mid t-sm t-mute" x="262" y="292">writer builds it</text>
+  <use href="#ic-user" class="ic i1" x="402" y="72" width="40" height="40"/>
+  <text class="mid t-sm" x="422" y="130">Reader</text>
+  <path class="ln arr" d="M446 92 H476"/>
+  <rect class="b4" x="480" y="70" width="190" height="52" rx="10"/>
+  <text class="mid t-b" x="575" y="92">Top pointer</text>
+  <text class="mid t-sm t-mute" x="575" y="110">says which tree is live</text>
+  <path class="ln dash arr" d="M520 122 V150 H448 V194"/>
+  <rect class="ln dash" x="398" y="184" width="100" height="118" rx="10"/>
+  <use href="#ic-tree" class="ic i7" x="420" y="196" width="56" height="56"/>
+  <text class="mid t-b" x="448" y="276">Old tree</text>
+  <text class="mid t-sm t-mute" x="448" y="292">reclaimed later</text>
+  <path class="ln arr" d="M600 122 V194"/>
+  <use href="#ic-tree" class="ic i1" x="584" y="196" width="56" height="56"/>
+  <text class="mid t-b" x="612" y="276">New tree</text>
+  <text class="mid t-sm t-mute" x="612" y="292">live now</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The top pointer picks the live tree.</b> Before the switch, readers follow the pointer to the old tree. After the switch, they follow it to the new tree, all at once.</figcaption>
+<div class="legend"><span><i class="l7"></i>Old tree</span><span><i class="l1"></i>New tree</span><span><i class="l4"></i>Top pointer</span><span>Solid arrow: live. Dashed: not live yet.</span></div>
+</figure>
+
+<h3 class="q">What does Figure 6-1 show?</h3>
+<p>Figure 6-1 shows a whole tree after the update. The new tree is built beside the old one. Untouched pages are shared by both trees, and only the changed path is new.</p>
+
+<figure class="book-fig" id="fig-6-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-1.png" alt="Book figure 6-1: two trees side by side. The old tree root is faded at the top left. The new tree root, with heavy outlines, is at the top right. Both roots point to the same two middle pages on the left." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-1</span><b>Copy-on-write B-trees.</b> The new tree (top right) is built beside the old one (top left). Pages that did not change are shared. Only the changed path is new.</figcaption>
+<div class="fig-notes"><ol>
+<li>The faded tree at the top left is the old tree. Readers can still use it.</li>
+<li>The tree at the top right, with heavy outlines, is the new tree.</li>
+<li>Both roots point to the two middle pages on the left. Those pages are shared.</li>
+<li>The new root's right pointer leads to a new middle page, drawn with heavy outlines.</li>
+<li>That new middle page points to one shared leaf and to one new leaf at the far right.</li>
+<li>Only this path (new root, new middle page, new leaf) is new. Everything else is shared or old.</li>
+</ol></div></figure>
+
+<h3 class="q">Why can the old tree stay readable?</h3>
+<p>Old tree versions stay readable. Readers that run at the same time as the writer can keep using them. A writer that needs the same modified pages must wait until earlier writes finish.</p>
+<p>The new tree becomes visible only when the top pointer switches. A reader sees either the full old tree or the full new tree, never a mix of the two.</p>
+
+<figure class="diagram seq" id="dg-seq-cow-readers-writer" data-seq-why="The order of events decides what a reader sees: the old tree before the pointer switch, and the new tree after it.">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Sequence: a writer copies a page and builds a new path while a reader still uses the old tree. The writer switches the top pointer in one atomic step. Later readers see the new tree, and old pages are reclaimed.">
+  <rect class="b1" x="35" y="12" width="150" height="90" rx="10"/><use href="#ic-user" class="ic i1" x="92" y="18" width="36" height="36"/><text class="mid t-b" x="110" y="72">Writer</text><text class="mid t-sm t-mute" x="110" y="90">changes a copy</text>
+  <rect class="b4" x="285" y="12" width="150" height="90" rx="10"/><use href="#ic-tree" class="ic i4" x="342" y="18" width="36" height="36"/><text class="mid t-b" x="360" y="72">Tree</text><text class="mid t-sm t-mute" x="360" y="90">top pointer</text>
+  <rect class="b6" x="535" y="12" width="150" height="90" rx="10"/><use href="#ic-user" class="ic i6" x="592" y="18" width="36" height="36"/><text class="mid t-b" x="610" y="72">Reader</text><text class="mid t-sm t-mute" x="610" y="90">no locks</text>
+  <path class="life" d="M110 102 V420"/><path class="life" d="M360 102 V420"/><path class="life" d="M610 102 V420"/>
+  <rect class="act" x="104" y="126" width="12" height="216" rx="3"/>
+  <rect class="act" x="604" y="206" width="12" height="150" rx="3"/>
+  <path class="ln1 arr1" d="M116 134 H354"/><text class="mid t-sm" x="235" y="126">copy the page</text>
+  <path class="ln1 arr1" d="M116 176 H354"/><text class="mid t-sm" x="235" y="168">change the copy, build new path</text>
+  <path class="ln6 arr6" d="M606 218 H366"/><text class="mid t-sm" x="485" y="210">read top pointer</text>
+  <path class="ln2 dash arr2" d="M366 252 H604"/><text class="mid t-sm" x="485" y="244">old tree, no latch</text>
+  <path class="ln4 arr4" d="M116 294 H354"/><text class="mid t-sm" x="235" y="286">switch top pointer (atomic)</text>
+  <path class="ln6 arr6" d="M606 336 H366"/><text class="mid t-sm" x="485" y="328">read top pointer</text>
+  <path class="ln2 dash arr2" d="M366 370 H604"/><text class="mid t-sm" x="485" y="362">new tree</text>
+  <rect class="b3" x="320" y="386" width="380" height="34" rx="8"/><text class="mid t-sm" x="510" y="408">old pages reclaimed when old readers end</text>
+  <circle class="step" cx="34" cy="134" r="11"/><text class="step-t" x="34" y="138">1</text>
+  <circle class="step" cx="34" cy="176" r="11"/><text class="step-t" x="34" y="180">2</text>
+  <circle class="step" cx="34" cy="218" r="11"/><text class="step-t" x="34" y="222">3</text>
+  <circle class="step" cx="34" cy="294" r="11"/><text class="step-t" x="34" y="298">4</text>
+  <circle class="step" cx="34" cy="336" r="11"/><text class="step-t" x="34" y="340">5</text>
+  <circle class="step" cx="34" cy="408" r="11"/><text class="step-t" x="34" y="412">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A writer and a reader, in order.</b> The reader keeps using the old tree until the pointer switch (step 4). The switch is the only moment the new version becomes visible.</figcaption>
+<div class="legend"><span><i class="l1"></i>Writer work</span><span><i class="l6"></i>Reader</span><span><i class="l4"></i>Atomic switch</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: changing one key in a leaf</h3>
+<div class="example illustrative" data-title="Illustrative: changing one key in a leaf"><p>A leaf page holds the keys 10, 20 and 30. A writer changes the value of key 20.</p><p>The database copies the leaf and changes the copy. It also copies the parent page, one level up, so the parent points to the new leaf. Leaves that did not change are shared by both trees.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of copy-on-write?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>No latches for readers.</b> Written pages never change, so readers can read them without a latch.</li>
+<li><b>Readers do not block writers.</b> Writes go to copied pages, not to the pages readers use.</li>
+<li><b>No half-finished pages.</b> No operation can see a page that is only partly updated.</li>
+<li><b>Crash safety.</b> A crash cannot leave pages broken, because the top pointer switches last.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>More space.</b> Old and new versions exist together for a short time.</li>
+<li><b>More processor time.</b> The whole contents of each changed page must be copied.</li>
+<li><b>Cleanup later.</b> Old pages can be reused only after the operations that use them finish.</li>
+</ul></div></div>
+<p>B-trees are generally shallow, which means they have only a few levels. So one change copies only a few pages. For example, a three-level tree copies at most three pages: the leaf, its parent, and the root.</p>
+<p>The book says that the simple design and its advantages often still outweigh these costs.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to copy-on-write?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Copy-on-write B-tree</td><td>Copies each changed page. Readers need no latches.</td><td>Many readers and writers run at once, and a simple design matters.</td></tr>
+<tr><td>Latch-based updates</td><td>Changes pages in place. Short locks (latches) keep readers and writers apart.</td><td>Space is tight, and the team can manage complex locking.</td></tr>
+<tr><td>Write-ahead log (<a data-ref="wal">WAL</a>)</td><td>Changes pages in place. Each change is logged first, so a crash can be recovered from the log.</td><td>You want in-place updates with crash recovery from a log.</td></tr>
+</tbody></table>
+<p>Choose copy-on-write when readers must never wait and a simple design matters.</p>
+
+<h2 id="implementing-copy-on-write-lmdb">Implementing Copy-on-Write: LMDB</h2>
+<div class="tldr"><p>LMDB is a key-value store that uses copy-on-write. It needs no page cache, no write-ahead log, no checkpoints, and no compaction.</p></div>
+
+<h3 class="q" data-step="what">What is LMDB?</h3>
+<p id="c-lmdb" data-def="LMDB (Lightning Memory-Mapped Database) is a key-value store used by the OpenLDAP project. It uses copy-on-write B-trees on top of a memory map.">The <b>Lightning Memory-Mapped Database (LMDB)</b> is a key-value store. A key-value store saves data as pairs, each with a key and a value. LMDB is used by the OpenLDAP project.</p>
+<p>For example, the key "user:42" can hold the value "Maria". A read for that key then returns "Maria".</p>
+
+<h3 class="q" data-step="why">Why does LMDB skip these parts?</h3>
+<p>LMDB does not need the four parts below. Most storage engines use them.</p>
+<ul class="points">
+<li><b><a data-ref="page-cache">Page cache</a>.</b> A memory area that keeps recently used pages.</li>
+<li><b><a data-ref="wal">Write-ahead log</a>.</b> A log of each change, written before the change is made.</li>
+<li><b><a data-ref="checkpoint">Checkpointing</a>.</b> Saving the changed data to disk at set points.</li>
+<li><b><a data-ref="compaction">Compaction</a>.</b> Rewriting files to remove old data.</li>
+</ul>
+<p>The reason is its design. LMDB is a single-level data store, which the next part explains.</p>
+<div class="block note" data-label="Footnote"><p>The book's footnote 1 reads: "To learn more about LMDB, see the code comments and the presentation."</p></div>
+
+<h3 class="q" data-step="how">How does LMDB read and write data?</h3>
+<p>LMDB is a single-level data store. This means it has no second layer of storage. Reads and writes go straight through the memory map.</p>
+<p>A memory map is a file that the operating system shows as if it were in memory. No extra application-level cache sits in between. Pages need no extra <a data-ref="materialization">materialization</a> step.</p>
+<p>Materializing means copying page data into a separate buffer before it can be used. LMDB skips this copy.</p>
+<p>For example, a read of key 5 looks at the page in the memory map. It does not first copy the page into a buffer.</p>
+
+<h3 class="q" data-step="example">Example: a key-value pair in LMDB</h3>
+<div class="example illustrative" data-title="Illustrative: a key-value pair in LMDB"><p>A key-value store can hold the pair "user:42" with the value "Maria". A read for the key "user:42" returns "Maria".</p></div>
+
+<h3 class="q">What happens during an update?</h3>
+<ol class="steps">
+<li><b>Walk the path.</b> Start at the root. Follow the path down to the leaf that holds the key.</li>
+<li><b>Copy the branch nodes.</b> A branch node is a page that points to child pages. Every branch node on the path is copied. Each copy may be changed.</li>
+<li><b>Keep the rest.</b> Nodes that the change does not reach stay as they were.</li>
+<li><b>Create the new root.</b> The new root holds the changes that will be committed (saved). The old root is no longer used for new reads or writes.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-lmdb-roots">
+<svg class="dg" viewBox="0 0 720 344" role="img" aria-label="Two columns. The old version has a root, a branch and a leaf. The new version has copies of the root, the branch and the leaf, drawn in blue, with arrows from each old page to its copy. Old pages are reclaimed later, and the new root commits the change.">
+<text class="mid t-b" x="180" y="28">Old version</text>
+<text class="mid t-b" x="540" y="28">New version</text>
+<rect class="b0" x="60" y="44" width="240" height="56" rx="10"/><use href="#ic-tree" class="ic i7" x="74" y="54" width="36" height="36"/><text class="t-b" x="122" y="72">Root (old)</text><text class="t-sm t-mute" x="122" y="88">top page</text>
+<rect class="b0" x="60" y="136" width="240" height="56" rx="10"/><use href="#ic-node" class="ic i7" x="74" y="146" width="36" height="36"/><text class="t-b" x="122" y="164">Branch (old)</text><text class="t-sm t-mute" x="122" y="180">points to children</text>
+<rect class="b0" x="60" y="228" width="240" height="56" rx="10"/><use href="#ic-table" class="ic i7" x="74" y="238" width="36" height="36"/><text class="t-b" x="122" y="256">Leaf (old)</text><text class="t-sm t-mute" x="122" y="272">keys and values</text>
+<rect class="b1" x="420" y="44" width="240" height="56" rx="10"/><use href="#ic-tree" class="ic i1" x="434" y="54" width="36" height="36"/><text class="t-b" x="482" y="72">Root (new)</text><text class="t-sm t-mute" x="482" y="88">new top page</text>
+<rect class="b1" x="420" y="136" width="240" height="56" rx="10"/><use href="#ic-node" class="ic i1" x="434" y="146" width="36" height="36"/><text class="t-b" x="482" y="164">Branch (copied)</text><text class="t-sm t-mute" x="482" y="180">changed copy</text>
+<rect class="b1" x="420" y="228" width="240" height="56" rx="10"/><use href="#ic-table" class="ic i1" x="434" y="238" width="36" height="36"/><text class="t-b" x="482" y="256">Leaf (new value)</text><text class="t-sm t-mute" x="482" y="272">holds the new value</text>
+<path class="ln dash arr" d="M180 100 V136"/>
+<path class="ln dash arr" d="M180 192 V228"/>
+<path class="ln1 arr1" d="M540 100 V136"/>
+<path class="ln1 arr1" d="M540 192 V228"/>
+<path class="ln arr" d="M302 72 H418"/>
+<path class="ln arr" d="M302 164 H418"/>
+<path class="ln arr" d="M302 256 H418"/>
+<text class="mid t-sm t-mute" x="360" y="66">copied</text>
+<text class="mid t-sm t-mute" x="360" y="158">copied</text>
+<text class="mid t-sm t-mute" x="360" y="250">copied</text>
+<rect class="b2" x="60" y="300" width="240" height="30" rx="8"/><text class="mid t-sm" x="180" y="320">old pages reclaimed later</text>
+<rect class="b2" x="420" y="300" width="240" height="30" rx="8"/><text class="mid t-sm" x="540" y="320">committed on new root</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Path copying in LMDB.</b> Only the root-to-leaf path is copied. The old pages are reclaimed after the readers that use them finish.</figcaption>
+<div class="legend"><span><i class="l1"></i>New copy</span><span><i class="l7"></i>Old version</span><span><i class="l2"></i>Commit or reclaim</span></div>
+</figure>
+
+<h3 class="q">Why does LMDB keep only two root versions?</h3>
+<p>LMDB holds two root versions. One is the latest version. The other is the new version, where the next changes will be committed.</p>
+<p>Two is enough because every write goes through the root node. Once the new root exists, the old root is closed to new readers and writers.</p>
+<p>For example, a reader that started on the old root can finish its work. A new reader uses only the new root. The pages of the old version are freed and reused after the reads that use them finish.</p>
+
+<h3 class="q">Why does LMDB have no sibling pointers?</h3>
+<p>LMDB is append-only. This means it writes new data instead of changing old data in place. For that reason, it does not use <a data-ref="sibling-pointer">sibling pointers</a>.</p>
+<p>A sibling pointer is a link from one leaf page to the next leaf page. A sequential scan reads the keys in order, leaf by leaf.</p>
+<p>Without sibling pointers, a scan must climb back up to the parent page to reach the next leaf. The picture below shows this.</p>
+<figure class="diagram" id="dg-scan-without-siblings">
+<svg class="dg" viewBox="0 0 720 276" role="img" aria-label="A parent page points to two leaves, leaf 1 with keys 1 to 3 and leaf 2 with keys 4 to 6. A scan reads leaf 1, climbs up to the parent, then goes down to leaf 2. No direct link joins the two leaves.">
+  <rect class="b4" x="240" y="26" width="240" height="64" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="256" y="40" width="36" height="36"/>
+  <text class="t-b" x="302" y="58">Parent page</text>
+  <text class="t-sm t-mute" x="302" y="76">points to both leaves</text>
+  <path class="ln arr" d="M290 90 V146 H150 V192"/>
+  <path class="ln arr" d="M430 90 V146 H570 V192"/>
+  <rect class="b2" x="40" y="192" width="220" height="64" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="54" y="206" width="36" height="36"/>
+  <text class="t-b" x="102" y="226">Leaf 1</text>
+  <text class="t-sm t-mute" x="102" y="244">keys 1 to 3</text>
+  <rect class="b2" x="460" y="192" width="220" height="64" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="474" y="206" width="36" height="36"/>
+  <text class="t-b" x="522" y="226">Leaf 2</text>
+  <text class="t-sm t-mute" x="522" y="244">keys 4 to 6</text>
+  <path class="ln dash" d="M262 224 H438"/>
+  <text class="mid t-sm t-mute" x="350" y="216">no sibling link</text>
+  <path class="ln2 dash arr2" d="M96 192 V58 H238"/>
+  <text class="t-sm" x="112" y="112">climb up</text>
+  <path class="ln2 dash arr2" d="M480 58 H650 V190"/>
+  <text class="mid t-sm" x="565" y="50">go down to leaf 2</text>
+  <circle class="step" cx="30" cy="224" r="11"/><text class="step-t" x="30" y="228">1</text>
+  <circle class="step" cx="96" cy="128" r="11"/><text class="step-t" x="96" y="132">2</text>
+  <circle class="step" cx="650" cy="124" r="11"/><text class="step-t" x="650" y="128">3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A scan without sibling pointers.</b> The scan reads leaf 1 (step 1), climbs to the parent (step 2), then goes down to leaf 2 (step 3). Each new leaf costs a climb and a step back down.</figcaption>
+</figure>
+
+<h3 class="q">Why can readers run without locks?</h3>
+<p>It would be impractical to keep old (stale) data inside the copied nodes. The copy already exists. It can serve <a data-ref="mvcc">MVCC</a> reads for transactions that are still running.</p>
+<p>MVCC (multiversion concurrency control) keeps more than one version of the data. A reader can see an older version while a writer works on a newer one.</p>
+<p>The structure keeps many versions by its design. Readers never get in the way of writers. So readers need no locks at all.</p>
+
+<div class="takeaways"><ul>
+<li>Copy-on-write never changes a page in place. It copies the page, changes the copy, and switches the tree to the new version.</li>
+<li>Readers need no latches, and they do not block writers.</li>
+<li>A crash cannot corrupt pages, because the top pointer switches only after all changes are done.</li>
+<li>The costs are extra space and processor time, because pages are copied.</li>
+<li>Old pages are reclaimed once the operations that use them finish.</li>
+<li>LMDB uses copy-on-write and needs no page cache, write-ahead log, checkpoints, or compaction.</li>
+<li>LMDB copies only the branch nodes on the path to the target leaf.</li>
+<li>LMDB keeps only two root versions and has no sibling pointers.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="copy-on-write">Copy-on-write B-tree</a> · <a data-ref="lmdb">LMDB</a> · <a data-ref="b-tree">B-tree</a> · <a data-ref="page">Page</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="wal">Write-ahead log</a></p></div>

@@ -1,0 +1,263 @@
+<h1>Transactions</h1>
+<p class="lead">Transactions let an application treat several reads and writes as one all-or-nothing unit, shielded from concurrent work and from crashes. This chapter explains what ACID really promises, the weak isolation levels most databases use, the serializable techniques that remove every race, and how atomic commit works across several nodes and systems.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What can go wrong in a data system, and how do transactions help?</li>
+<li>What does ACID promise, and what does it cost?</li>
+<li>Which weak isolation levels do databases use, and which races remain?</li>
+<li>How do serializable techniques remove every race condition?</li>
+<li>How does atomic commit work across several nodes and systems?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>A transaction groups several reads and writes into one all-or-nothing unit. It hides many failures and races, so the application can keep its logic simple.</p></div>
+
+<div class="block quote">
+<p>“Some authors have claimed that general two-phase commit is too expensive to support, because of the performance or availability problems that it brings. We believe it is better to have application programmers deal with performance problems due to overuse of transactions as bottlenecks arise, rather than always coding around the lack of transactions.”</p>
+<p>—James Corbett et al., “Spanner: Google’s Globally-Distributed Database” (2012)</p>
+</div>
+
+<h3 class="q">What can go wrong in a data system?</h3>
+<p>In the harsh reality of data systems, many things can go wrong. Six kinds of trouble come up again and again.</p>
+<ul class="points">
+<li><b>Database failure</b>The database or its hardware may fail at any time, even in the middle of a write.</li>
+<li><b>Application crash</b>The application may crash at any time, even halfway through a series of operations.</li>
+<li><b>Network interruption</b>The network can cut the application off from the database, or one database node from another.</li>
+<li><b>Overwritten changes</b>Several clients may write at the same time and overwrite one another’s changes.</li>
+<li><b>Partly updated data</b>A client may read data that has only partly been updated.</li>
+<li><b>Race conditions</b>Races between clients can cause surprising bugs.</li>
+</ul>
+
+<h3 class="q">Why is this hard to handle?</h3>
+<p>A reliable system must deal with all of these faults. It must make sure they never cause a catastrophic failure.</p>
+<p>Fault tolerance is a lot of work. It needs careful thought about everything that can go wrong, and rigorous testing to check that each fix really works.</p>
+
+<h3 class="q">What is a transaction?</h3>
+<p>For decades, transactions have been the main way to simplify these problems. A transaction lets an application group several reads and writes into one logical unit.</p>
+<p>Conceptually, all the reads and writes in a transaction run as one operation. Either the whole transaction succeeds and <b>commits</b>, or it fails and <b>aborts</b> (is rolled back).</p>
+<p>If it fails, the application can safely retry it.</p>
+
+<figure class="diagram html-dg" id="dg-ch08-commit-abort">
+<div class="flow">
+<div class="node n1">Begin<small>group reads and writes</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Reads and writes<small>several operations</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Commit<small>whole group succeeds</small></div>
+</div>
+<div class="flow">
+<div class="node n5">Fault<small>crash, network or error</small></div>
+<div class="arrow">→</div>
+<div class="node n5">Abort<small>rolled back, no partial writes</small></div>
+<div class="arrow">→</div>
+<div class="node n1">Retry<small>safe to try again</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Commit or abort.</b> A transaction ends as a whole. If a fault happens, the application retries the whole group.</figcaption>
+</figure>
+
+<h3 class="q">Why does this make error handling simpler?</h3>
+<p>Without transactions, the application must handle partial failures. Some operations succeed and some fail, so the application must work out what state the data is in.</p>
+<p>With transactions, the database takes care of this. The application can treat the whole group as all-or-nothing.</p>
+
+<div class="compare">
+<div class="c5"><h4>Without transactions</h4><ul>
+<li>A failure can leave some writes done and others missing.</li>
+<li>The application must detect and repair partial results.</li>
+</ul></div>
+<div class="c2"><h4>With transactions</h4><ul>
+<li>Either all writes commit or none of them do.</li>
+<li>After a failure, the application retries the whole group.</li>
+</ul></div>
+</div>
+
+<h3 class="q">Are transactions a law of nature?</h3>
+<p>No. Transactions were created with a purpose. That purpose is to simplify the programming model for applications that use a database.</p>
+<p>Using transactions lets the application ignore certain error cases and concurrency problems. The database handles them instead. The book calls these promises <b>safety guarantees</b>.</p>
+
+<h3 class="q">Does every application need transactions?</h3>
+<p>No. Sometimes weaker guarantees are worth it, for example for better performance or higher availability. Some safety properties can be achieved without transactions.</p>
+<p>On the other hand, transactions can prevent a lot of grief. The Post Office Horizon scandal is an example. Its technical cause was probably a lack of ACID transactions in the underlying accounting system (reference 1 in the book; see “How Important Is Reliability?” on page 48).</p>
+
+<h3 class="q">How do you decide whether you need transactions?</h3>
+<p>First, learn the exact safety guarantees that transactions give. Then learn what they cost.</p>
+<p>Transactions look simple at first glance, but many subtle details come into play.</p>
+
+<h3 class="q">Where does concurrency control matter?</h3>
+<p>Concurrency control matters on a single node and in a distributed database. This chapter covers three topics:</p>
+<ul class="points">
+<li><b>Race conditions and isolation levels</b>The kinds of races that can occur, and how read committed, snapshot isolation and serializability handle them.</li>
+<li><b>Serializability</b>How databases implement it, so that concurrent transactions give results as if they ran one at a time.</li>
+<li><b>Atomic commit</b>The two-phase commit protocol, and the challenge of atomicity in a distributed transaction.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-ch08-map">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Concept map of chapter 8. A transaction is the unit. Four sections refine it. Each section prevents a different set of problems.">
+  <rect class="b1" x="200" y="14" width="320" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="40">Transaction</text>
+  <text class="mid t-sm" x="360" y="60">a group of reads and writes</text>
+  <path class="ln" d="M360 74 V98 M102 98 H618 M102 98 V122 M274 98 V122 M446 98 V122 M618 98 V122"/>
+  <rect class="b7" x="24" y="122" width="156" height="112" rx="10"/>
+  <text class="mid t-sm t-mute" x="102" y="146">Section 8.1</text>
+  <text class="mid t-b" x="102" y="170">ACID</text>
+  <text class="mid t-sm" x="102" y="196">the safety promise</text>
+  <rect class="b7" x="196" y="122" width="156" height="112" rx="10"/>
+  <text class="mid t-sm t-mute" x="274" y="146">Section 8.2</text>
+  <text class="mid t-b" x="274" y="170">Weak isolation</text>
+  <text class="mid t-sm" x="274" y="196">snapshot isolation</text>
+  <rect class="b7" x="368" y="122" width="156" height="112" rx="10"/>
+  <text class="mid t-sm t-mute" x="446" y="146">Section 8.3</text>
+  <text class="mid t-b" x="446" y="170">Serializability</text>
+  <text class="mid t-sm" x="446" y="196">serial, 2PL, SSI</text>
+  <rect class="b7" x="540" y="122" width="156" height="112" rx="10"/>
+  <text class="mid t-sm t-mute" x="618" y="146">Section 8.4</text>
+  <text class="mid t-b" x="618" y="170">Distributed</text>
+  <text class="mid t-sm" x="618" y="196">commit across nodes</text>
+  <path class="ln dash" d="M102 234 V262 M274 234 V262 M446 234 V262 M618 234 V262"/>
+  <rect class="b5" x="24" y="262" width="156" height="56" rx="8"/>
+  <text class="mid t-sm" x="102" y="285">partial failures</text>
+  <text class="mid t-sm" x="102" y="303">crashes</text>
+  <rect class="b5" x="196" y="262" width="156" height="56" rx="8"/>
+  <text class="mid t-sm" x="274" y="285">dirty reads</text>
+  <text class="mid t-sm" x="274" y="303">lost updates</text>
+  <rect class="b5" x="368" y="262" width="156" height="56" rx="8"/>
+  <text class="mid t-sm" x="446" y="285">write skew</text>
+  <text class="mid t-sm" x="446" y="303">phantoms</text>
+  <rect class="b5" x="540" y="262" width="156" height="56" rx="8"/>
+  <text class="mid t-sm" x="618" y="285">split commits</text>
+  <text class="mid t-sm" x="618" y="303">across nodes</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter 8 concept map.</b> Read from top to bottom. The transaction is the unit. Each section refines it and prevents the problems shown in red below it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Unit: transaction</span><span><i class="l7"></i>Section of this chapter</span><span><i class="l5"></i>Problem it prevents or manages</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The chapter has four sections, read in order. First the promise, then weaker versions of it, then the exact version, then the version that spans several nodes.</p></div>
+
+<h3 class="q">How do the four sections connect?</h3>
+<p>Each section builds on the one before it. The later sections explain what the earlier ones leave open.</p>
+<figure class="diagram html-dg" id="dg-ch08-roadmap">
+<div class="flow">
+<div class="node n1">8.1 ACID<small>what the promise is</small></div>
+<div class="arrow">→</div>
+<div class="node n3">8.2 Weak isolation<small>faster, but some races remain</small></div>
+<div class="arrow">→</div>
+<div class="node n4">8.3 Serializability<small>all anomalies prevented</small></div>
+<div class="arrow">→</div>
+<div class="node n2">8.4 Distributed<small>atomic commit across nodes</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading order.</b> The chapter moves from one-node guarantees to atomic commit across several nodes and systems.</figcaption>
+</figure>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch08-1-what-exactly-is-a.html"><span class="num">8.1</span><span class="title">What Exactly Is a Transaction?</span><span class="desc">Atomicity, consistency, isolation and durability, and why multi-object operations and retries matter.</span><span class="subs">The meaning of ACID · Single-object and multi-object operations</span></a>
+  <a class="sec-card" href="ch08-2-weak-isolation-levels.html"><span class="num">8.2</span><span class="title">Weak Isolation Levels</span><span class="desc">Read committed, snapshot isolation with MVCC, and the race conditions that remain.</span><span class="subs">Read committed · Snapshot isolation and repeatable read · Preventing lost updates · Write skew and phantoms</span></a>
+  <a class="sec-card" href="ch08-3-serializability.html"><span class="num">8.3</span><span class="title">Serializability</span><span class="desc">Three ways to get serializable results: serial execution, two-phase locking and SSI.</span><span class="subs">Actual serial execution · Two-phase locking · Serializable snapshot isolation</span></a>
+  <a class="sec-card" href="ch08-4-distributed-transactions.html"><span class="num">8.4</span><span class="title">Distributed Transactions</span><span class="desc">Atomic commit across nodes with two-phase commit, the limits of XA, and exactly-once processing.</span><span class="subs">Two-phase commit · Across different systems · Database-internal transactions · Exactly-once revisited</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Transactions let an application pretend that many concurrency problems and faults do not exist. Only serializable isolation prevents every anomaly, and two-phase commit gives atomicity across nodes.</p></div>
+
+<h3 class="q">Why are transactions valuable?</h3>
+<p>Transactions are an abstraction layer. They let an application pretend that certain concurrency problems and certain kinds of hardware and software faults do not exist.</p>
+<p>A large class of errors is reduced to a simple transaction abort. The application just tries again.</p>
+<figure class="diagram html-dg" id="dg-ch08-summary-flow">
+<div class="flow">
+<div class="node n5">Fault<small>crash, network, power or disk</small></div>
+<div class="arrow">→</div>
+<div class="node n1">Abort<small>all writes discarded</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Retry<small>application tries again</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Errors become aborts.</b> Many error cases reduce to one abort and one retry, so the application has fewer cases to handle.</figcaption>
+</figure>
+<p>This chapter showed many problems that transactions help prevent. Not every application is affected by all of them.</p>
+
+<div class="compare">
+<div class="c1"><h4>Simple access</h4><ul>
+<li>Reading or writing a single record.</li>
+<li>Can often manage without transactions.</li>
+</ul></div>
+<div class="c3"><h4>Complex access</h4><ul>
+<li>Several records that depend on each other.</li>
+<li>Transactions greatly reduce the error cases to consider.</li>
+</ul></div>
+</div>
+
+<p>Without transactions, crashes, network interruptions, power outages, full disks and unexpected concurrency can leave data inconsistent. Denormalized data can easily go out of sync with its source. It also becomes very difficult to reason about how complex, interacting accesses affect the database.</p>
+
+<h3 class="q">Which isolation levels did we compare?</h3>
+<p>We went deep into concurrency control. We discussed three widely used isolation levels: read committed, snapshot isolation (sometimes called repeatable read) and serializable.</p>
+<p>We compared them by looking at race conditions. Table 8-1 shows which anomalies each level prevents.</p>
+
+<table>
+<caption>Table 8-1. Summary of anomalies that can occur at various isolation levels</caption>
+<thead><tr><th>Isolation level</th><th>Dirty reads</th><th>Read skew</th><th>Phantom reads</th><th>Lost updates</th><th>Write skew</th></tr></thead>
+<tbody>
+<tr><td>Read uncommitted</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+<tr><td>Read committed</td><td>Prevented</td><td>Possible</td><td>Possible</td><td>Possible</td><td>Possible</td></tr>
+<tr><td>Snapshot isolation</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Depends</td><td>Possible</td></tr>
+<tr><td>Serializable</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td><td>Prevented</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">What is each anomaly?</h3>
+<p>An anomaly is a race condition that breaks the data in a surprising way. Here is a short recap of the six anomalies in the table.</p>
+<ul class="points">
+<li><b>Dirty reads</b>One client reads another client’s writes before they are committed. Read committed and stronger levels prevent dirty reads.</li>
+<li><b>Dirty writes</b>One client overwrites data that another client has written but not yet committed. Almost all transaction implementations prevent dirty writes, so the table leaves this column out.</li>
+<li><b>Read skew</b>A client sees different parts of the database at different points in time. Some cases are also called nonrepeatable reads. Snapshot isolation, usually built with MVCC, is the most common cure.</li>
+<li><b>Phantom reads</b>A transaction reads the objects that match a search. Another client writes something that changes that result. Snapshot isolation prevents simple phantom reads, but phantoms in write skew need special care, such as index-range locks.</li>
+<li><b>Lost updates</b>Two clients do a read-modify-write cycle at the same time. One overwrites the other’s write, so data is lost. Some snapshot implementations prevent this automatically. Others need a manual lock, such as <code>SELECT FOR UPDATE</code>.</li>
+<li><b>Write skew</b>A transaction reads something and decides based on what it saw. By the time it writes, the premise of the decision is no longer true. Only serializable isolation prevents this.</li>
+</ul>
+
+<h3 class="q">Which approaches give serializability?</h3>
+<p>Weak isolation levels protect against some anomalies. They leave the others to the application developer, who must handle them by hand, for example with explicit locking.</p>
+<p>Only serializable isolation protects against all of them. There are three ways to implement serializable transactions.</p>
+<ul class="points">
+<li><b>Serial execution</b>Run transactions one at a time, in serial order. This works well when each transaction is very fast, usually as a stored procedure, and the load fits on one CPU core or can be sharded.</li>
+<li><b>Two-phase locking</b>For decades, this was the standard way to implement serializability. Many applications avoid it today because of its poor performance.</li>
+<li><b>Serializable snapshot isolation (SSI)</b>A newer algorithm that avoids most of the downsides of the other two. It runs transactions optimistically without blocking. At commit, it aborts a transaction if its execution was not serializable.</li>
+</ul>
+
+<h3 class="q">How is atomicity kept across several nodes?</h3>
+<p>We examined how to achieve atomicity when a transaction spans several nodes. The tool for this is two-phase commit (2PC).</p>
+<div class="compare">
+<div class="c2"><h4>Same database software</h4><p>Distributed transactions can work quite well across nodes that run the same database.</p></div>
+<div class="c5"><h4>Different systems (XA)</h4><p>2PC is problematic. It is very sensitive to faults in the coordinator and the application code, and it interacts poorly with concurrency control.</p></div>
+</div>
+<p>Fortunately, idempotence can ensure exactly-once semantics without atomic commit across different storage technologies. We will see more on this in later chapters.</p>
+<p>The examples in this chapter used a relational data model. But transactions are a valuable database feature no matter which data model you use. See “The need for multi-object transactions” on page 287 of the book.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>Use this list to check the main ideas. Each bullet gives one rule or one trade-off.</p></div>
+  <ul>
+    <li>A transaction groups reads and writes so that they either all commit or all abort. A failed transaction can be retried safely.</li>
+    <li>Atomicity is about faults: an aborted transaction is discarded. Isolation is the concurrency property.</li>
+    <li>In ACID, consistency means the application’s own rules. The database enforces only the constraints you declare. Durability is only as strong as your disks and replicas.</li>
+    <li>A single-object write is usually atomic and isolated on one node. Multi-object transactions are needed for foreign keys, denormalized data and secondary indexes.</li>
+    <li>Read committed prevents dirty reads and dirty writes, using row locks or old committed versions. It still allows read skew, lost updates and write skew.</li>
+    <li>Snapshot isolation gives each transaction a consistent snapshot. MVCC keeps versions tagged with transaction IDs. Readers never block writers.</li>
+    <li>Lost updates can be prevented by atomic operations, explicit locks, automatic detection, compare-and-set, optimistic version checks or merging. Last write wins loses updates.</li>
+    <li>Write skew happens when a decision rests on a premise that a concurrent transaction changes. Use serializable isolation, index-range locks, materialized conflicts or explicit locks.</li>
+    <li>Serial execution is simple when transactions are short and in memory, using stored procedures and single-shard work.</li>
+    <li>Two-phase locking makes readers and writers block each other. It is correct but slow under contention, and deadlocks force retries. Predicate and index-range locks prevent phantoms.</li>
+    <li>SSI runs transactions on snapshots without blocking. At commit, it aborts transactions that read stale MVCC versions or whose reads a later write overwrote.</li>
+    <li>In 2PC, a yes vote is a promise. The coordinator’s logged decision is the commit point. An in-doubt participant holds its locks until the coordinator decides.</li>
+    <li>XA brings 2PC to different systems. But the coordinator and application code are single points of failure, and in-doubt locks can block the system.</li>
+    <li>Exactly-once processing needs only transactions inside one database. Store the message ID in the same transaction as the side effects.</li>
+  </ul>
+  <h4>Key terms</h4>
+  <p><a data-ref="transaction">Transaction</a> · <a data-ref="acid">ACID</a> · <a data-ref="atomicity">Atomicity</a> · <a data-ref="isolation">Isolation</a> · <a data-ref="durability">Durability</a> · <a data-ref="read-committed">Read committed</a> · <a data-ref="dirty-read">Dirty reads and writes</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="lost-update">Lost updates</a> · <a data-ref="compare-and-set">Compare-and-set</a> · <a data-ref="write-skew">Write skew</a> · <a data-ref="phantom">Phantoms</a> · <a data-ref="serializability">Serializability</a> · <a data-ref="serial-execution">Serial execution</a> · <a data-ref="stored-procedure">Stored procedures</a> · <a data-ref="two-phase-locking">Two-phase locking</a> · <a data-ref="predicate-lock">Predicate locks</a> · <a data-ref="ssi">SSI</a> · <a data-ref="distributed-transaction">Distributed transactions</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="xa">XA transactions</a> · <a data-ref="exactly-once">Exactly-once processing</a></p>
+
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>Why is atomicity not a concurrency property in ACID?</summary><div><p>ACID atomicity describes what happens when a fault interrupts a sequence of writes. It guarantees that an aborted transaction leaves no trace. Concurrency is the job of isolation, which decides how overlapping transactions can interfere with each other.</p></div></details>
+    <details class="deep"><summary>Why does read committed still allow read skew?</summary><div><p>Read committed guarantees that each read sees only committed data, but it does not guarantee a consistent point in time across several reads. A transaction can read one account before a transfer and another account after it, so it sees a total that never existed.</p></div></details>
+    <details class="deep"><summary>Under snapshot isolation, why does a transaction ignore a write made by a transaction that started after it?</summary><div><p>That is visibility rule 2. A write from a later transaction ID is ignored, whether or not it has committed, so the reader keeps the state of the database as it was when it started.</p></div></details>
+    <details class="deep"><summary>Why is the on-call doctors example write skew and not a lost update?</summary><div><p>The two transactions write different rows, one for each doctor. Neither overwrites the other’s write, so no update is lost. The anomaly comes from both transactions reading the same premise, at least two doctors on call, and then making decisions that together break the invariant.</p></div></details>
+    <details class="deep"><summary>Why can SELECT FOR UPDATE fail to prevent a double booking when no booking exists yet?</summary><div><p>When the query returns no rows, there is nothing to lock. The fix is to materialize the conflict: pre-create slot rows for each room and time, and lock those rows instead.</p></div></details>
+    <details class="deep"><summary>Why must a 2PC participant wait after it votes yes?</summary><div><p>A yes vote is a promise to commit if asked, so the participant gives up its right to abort on its own. It is in doubt until the coordinator sends the decision. It cannot safely commit or abort without that decision, because another participant may have decided differently.</p></div></details>
+  </div>
+</section>

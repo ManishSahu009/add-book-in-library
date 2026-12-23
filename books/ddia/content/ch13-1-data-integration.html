@@ -1,0 +1,823 @@
+<h1>Data Integration</h1>
+<p class="lead">Real applications use several data systems at once. This section shows how to keep them in sync by building each copy from one ordered stream of changes. It also explains why one total order is hard to keep at scale, and how batch and stream processing can work together.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does one application need several data systems?</li>
+<li>Why is writing to two systems at the same time risky?</li>
+<li>How can every copy of the data stay consistent with its source?</li>
+<li>Why does one ordered log become hard to run at scale?</li>
+<li>How are batch and stream processing alike, and how do they differ?</li>
+<li>How can batch and stream processing be unified in one system?</li>
+</ul></div>
+
+<h2 id="the-integration-problem">The integration problem</h2>
+<div class="tldr"><p>Real systems use many data tools. Each tool is good at one job. The hard part is keeping all of them correct together.</p></div>
+
+<h3 class="q">How does this chapter build on the earlier chapters?</h3>
+<p>Chapter 2 set three goals: reliable, scalable and maintainable systems. Earlier chapters tackled these goals one piece at a time, covering fault tolerance, sharding (splitting data across machines) and ways to evolve software. This chapter brings all of them together.</p>
+<p>It builds on the streaming and event-driven ideas from Chapter 12. It is also more opinionated than earlier chapters, which means it argues for one view. Instead of comparing many approaches, it goes deep into one philosophy of application design.</p>
+<p>The chapter opens with a quote from Thomas Aquinas. A ship exists to sail. A captain who keeps it safe in port forever has missed its purpose.</p>
+
+<h3 id="c-data-integration" class="q" data-step="what" data-def="Data integration is the work of making sure that data ends up in the right form in all the right places when an application combines several specialized data systems.">What is data integration?</h3>
+<div class="block what">
+<p>Data integration is the work of combining several data systems. Each copy must hold the right form of the data. All the copies must also agree with each other.</p>
+<p>For example, a shop stores each product price once. The search index, the cache and the sales report each keep a copy shaped for their own use.</p>
+</div>
+<div class="block why">
+<p>Each app feature needs the data in a different shape. Search needs one shape, analytics needs another, and a cache needs a third. If the copies do not agree, users see wrong answers.</p>
+</div>
+
+<h3 class="q" data-step="why">Why is there no single right tool?</h3>
+<p>A recurring theme in this book is that every problem has several solutions. Chapter 4 compared three ways to store data on disk: log-structured storage, B-trees and column-oriented storage.</p>
+<p>Chapter 6 compared three ways to copy data across machines: single-leader, multi-leader and leaderless replication.</p>
+<p>Each option fits some situations and not others. A software product usually has to pick one approach. It is hard enough to make one code path robust and fast.</p>
+<p>Trying to serve many use cases with many features often gives weaker versions of each feature. Specialized tools usually do better. Even a database called “general-purpose” is built for one kind of use.</p>
+
+<h3 class="q" data-step="problem">What makes choosing and combining tools hard?</h3>
+<ul class="points">
+<li><b>Choosing the right tool.</b> Vendors rarely say which kinds of work (workloads) their software handles poorly. Read between the lines. Use the questions from the earlier chapters.</li>
+<li><b>Using the same data in many ways.</b> Complex applications read and write the same data in many ways. No single tool suits all of them, so you combine several tools.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does one source feed many copies?</h3>
+<p>The usual design picks one source of truth. Every other store is built from it, and each store is shaped for its own reader.</p>
+
+<figure class="diagram arch" id="dg-integration-hub">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: one products table in the centre is the system of record. Arrows lead to a search index, a cache, a data warehouse, an ML model and a notification service.">
+  <text class="mid t-sm t-mute" x="360" y="26">Derived copies</text>
+  <rect class="b1" x="270" y="130" width="180" height="70" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="282" y="150" width="30" height="30"/>
+  <text class="mid t-b" x="374" y="160">Products table</text>
+  <text class="mid t-sm" x="374" y="182">system of record</text>
+
+  <rect class="b2" x="30" y="44" width="170" height="52" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="40" y="55" width="26" height="26"/>
+  <text class="mid t-b" x="130" y="66">Search index</text>
+  <text class="mid t-sm" x="130" y="84">keyword search</text>
+  <rect class="b2" x="520" y="44" width="170" height="52" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="530" y="55" width="26" height="26"/>
+  <text class="mid t-b" x="620" y="66">Cache</text>
+  <text class="mid t-sm" x="620" y="84">product page</text>
+
+  <rect class="b2" x="30" y="144" width="170" height="52" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="40" y="155" width="26" height="26"/>
+  <text class="mid t-b" x="130" y="166">Data warehouse</text>
+  <text class="mid t-sm" x="130" y="184">analytics</text>
+  <rect class="b2" x="520" y="144" width="170" height="52" rx="10"/>
+  <use href="#ic-model" class="ic i2" x="530" y="155" width="26" height="26"/>
+  <text class="mid t-b" x="620" y="166">ML model</text>
+  <text class="mid t-sm" x="620" y="184">recommendations</text>
+
+  <rect class="b3" x="270" y="256" width="180" height="60" rx="10"/>
+  <use href="#ic-message" class="ic i3" x="282" y="270" width="30" height="30"/>
+  <text class="mid t-b" x="374" y="280">Notifications</text>
+  <text class="mid t-sm" x="374" y="300">back in stock</text>
+
+  <path class="ln arr" d="M270 150 L 200 90"/>
+  <path class="ln arr" d="M450 150 L 520 90"/>
+  <path class="ln arr" d="M270 170 H 200"/>
+  <path class="ln arr" d="M450 170 H 520"/>
+  <path class="ln arr" d="M360 200 V 256"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One source, many derived copies.</b> The products table holds the facts. Each other box shows the same product data in a different shape, for its own reader.</figcaption>
+<div class="legend"><span><i class="l1"></i>Source of truth</span><span><i class="l2"></i>Derived copy</span><span><i class="l3"></i>Notification</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a database plus a full-text search index</h3>
+<div class="example book" data-title="A database plus a full-text search index">
+<p>It is common to integrate an <a data-ref="oltp">OLTP</a> database (a database for many small, live reads and writes) with a full-text search index. The index answers queries for any keyword. PostgreSQL, a popular open-source database, has a built-in full-text feature that is enough for simple applications.</p>
+<p>More sophisticated search needs specialist information-retrieval tools. Search indexes are also not very suitable as the main, safe store of the data, which is the <a data-ref="system-of-record">system of record</a>. So many applications need to combine two tools.</p>
+</div>
+
+<h3 class="q" data-step="problem">What else needs a copy of the data?</h3>
+<p>The problem grows with the number of forms (representations) of the data. Besides the database and the search index, you may need to:</p>
+<ul class="points">
+<li><b>Keep analytical copies.</b> Send the data to <a data-ref="data-warehouse">data warehouses</a> (stores for reports and analysis), or to batch and stream processing systems.</li>
+<li><b>Keep caches.</b> A cache is a fast copy for quick reads. Store denormalized versions of objects, which are copies built from the original data with the parts already combined.</li>
+<li><b>Feed machine learning.</b> Pass the data through machine learning systems. These sort items into groups, rank them or recommend them.</li>
+<li><b>Send notifications.</b> Alert people when the data changes.</li>
+</ul>
+
+<h3 class="q" data-step="example">Example: ShopNow and one product in many forms</h3>
+<div class="example illustrative" data-title="ShopNow: one product, many representations">
+<p>In ShopNow, one product record in the <code>products</code> table is the source of truth. That means it is the copy that counts as correct.</p>
+<p>The platform must keep the search index up to date from that record. It must also refresh the cached product page and update the analytics warehouse.</p>
+<p>The same record feeds the recommendation model. It also triggers a “back in stock” notification when <code>inventory</code> changes. Each copy is a different shape of the same fact, and each has its own reader.</p>
+</div>
+
+<h2 id="combining-specialized-tools-by-deriving-data">Combining Specialized Tools by Deriving Data</h2>
+<div class="tldr"><p>Pick one system of record as the source of truth. Build every other copy from it. Apply the changes in the same order.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to derive data from one source?</h3>
+<p>A common approach is to pick one system of record. This is the trusted copy of the facts.</p>
+<p>Every other copy is derived from it through a transformation. A transformation is a step that changes the form of the data, such as building an index from the rows.</p>
+<p>Each derived dataset is a function of its source. In plain words, it is a rule that turns the source into the copy. When the source changes, the derived data follows.</p>
+
+<h3 class="q" data-step="why">Why do copies of one fact need a single source?</h3>
+<p>Each copy serves its own readers, and each one is written by its own code path. If the app writes to every copy directly, the copies can disagree.</p>
+<p>One trusted source avoids this. Every other copy follows that source, so the copies agree in the end.</p>
+
+<h3 class="q" data-step="problem">What is the dual-write problem?</h3>
+<p>The alternative is dual writes. The application writes directly to both the search index and the database. This creates a race, because two clients send conflicting writes at about the same time.</p>
+<p>The two storage systems may process those writes in different orders. Neither system is in charge of the order.</p>
+<p>They can make contradictory decisions, and then stay permanently inconsistent. Figure 12-4 in the book, from Chapter 12, shows this race.</p>
+
+<figure class="diagram seq" id="dg-dual-write-race" data-seq-why="The order of writes over time is the whole problem: two clients race, and the two systems apply the writes in different orders.">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Sequence: client A sets price 10 on the database. Client B sets price 12 on the database. Client B then sets price 12 on the search index. Client A then sets price 10 on the search index. The database ends at 12 and the index ends at 10.">
+  <path class="life" d="M120 80 V 270"/><path class="life" d="M270 80 V 270"/><path class="life" d="M420 80 V 270"/><path class="life" d="M570 80 V 270"/>
+  <rect class="b1" x="55" y="14" width="130" height="66" rx="10"/><use href="#ic-user" class="ic i1" x="108" y="18" width="24" height="24"/><text class="mid t-b" x="120" y="56">Client A</text><text class="mid t-sm" x="120" y="72">sets price 10</text>
+  <rect class="b2" x="205" y="14" width="130" height="66" rx="10"/><use href="#ic-database" class="ic i2" x="258" y="18" width="24" height="24"/><text class="mid t-b" x="270" y="56">Database</text><text class="mid t-sm t-mute" x="270" y="72">system of record</text>
+  <rect class="b3" x="355" y="14" width="130" height="66" rx="10"/><use href="#ic-user" class="ic i3" x="408" y="18" width="24" height="24"/><text class="mid t-b" x="420" y="56">Client B</text><text class="mid t-sm" x="420" y="72">sets price 12</text>
+  <rect class="b2" x="505" y="14" width="130" height="66" rx="10"/><use href="#ic-search" class="ic i2" x="558" y="18" width="24" height="24"/><text class="mid t-b" x="570" y="56">Search index</text><text class="mid t-sm t-mute" x="570" y="72">derived copy</text>
+  <path class="ln1 arr1" d="M124 116 H 266"/><text class="mid t-sm" x="195" y="108">price = 10</text>
+  <path class="ln3 arr3" d="M416 156 H 274"/><text class="mid t-sm" x="345" y="148">price = 12</text>
+  <path class="ln3 arr3" d="M424 196 H 566"/><text class="mid t-sm" x="495" y="188">price = 12</text>
+  <path class="ln1 arr1" d="M124 236 H 566"/><text class="mid t-sm" x="345" y="228">price = 10</text>
+  <circle class="step" cx="30" cy="116" r="11"/><text class="step-t" x="30" y="120">1</text>
+  <circle class="step" cx="30" cy="156" r="11"/><text class="step-t" x="30" y="160">2</text>
+  <circle class="step" cx="30" cy="196" r="11"/><text class="step-t" x="30" y="200">3</text>
+  <circle class="step" cx="30" cy="236" r="11"/><text class="step-t" x="30" y="240">4</text>
+  <rect class="b5" x="30" y="286" width="660" height="40" rx="10"/>
+  <text class="mid t-b" x="360" y="311">Copies never converge: database 12, index 10</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The dual-write race.</b> Both clients write to both systems. The database applies A, then B, and ends at 12. The index applies B, then A, and ends at 10. The book shows the same race in Figure 12-4.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client A</span><span><i class="l3"></i>Client B</span><span><i class="l5"></i>Divergence</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How do you avoid the race?</h3>
+<p>If all user input goes through one system, that system can order every write. Derived copies then process the writes in that same order.</p>
+<p>This is an example of state machine replication (see <a data-ref="consensus">consensus</a>). In that method, every copy runs the same steps in the same order.</p>
+<p>Whether you use CDC or an <a data-ref="event-sourcing">event sourcing</a> log matters less. Event sourcing saves every change as an event in a log.</p>
+<p>The key idea is to agree on one total order for all events. A total order is one fixed sequence that every copy follows.</p>
+
+<figure class="diagram arch" id="dg-ordered-log">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: two price writes enter one ordered log. The search index and the cache both read the log in the same order, and both end at price 12.">
+  <rect class="b1" x="30" y="50" width="190" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="40" y="63" width="30" height="30"/>
+  <text class="mid t-b" x="130" y="73">Client A</text>
+  <text class="mid t-sm" x="130" y="92">sets price to 10</text>
+  <rect class="b3" x="30" y="184" width="190" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i3" x="40" y="197" width="30" height="30"/>
+  <text class="mid t-b" x="130" y="207">Client B</text>
+  <text class="mid t-sm" x="130" y="226">sets price to 12</text>
+
+  <path class="ln arr" d="M222 78 L 300 118"/>
+  <path class="ln arr" d="M222 212 L 300 172"/>
+
+  <rect class="b6" x="300" y="70" width="190" height="150" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="312" y="80" width="28" height="28"/>
+  <text class="mid t-b" x="395" y="98">Ordered log</text>
+  <text class="mid t-sm" x="395" y="132">offset 41: price 10</text>
+  <text class="mid t-sm" x="395" y="156">offset 42: price 12</text>
+  <text class="mid t-sm t-mute" x="395" y="200">one order for all</text>
+
+  <path class="ln arr" d="M490 116 L 558 92"/>
+  <path class="ln arr" d="M490 172 L 558 218"/>
+
+  <rect class="b2" x="560" y="44" width="130" height="96" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="610" y="50" width="30" height="30"/>
+  <text class="mid t-b" x="625" y="104">Search index</text>
+  <text class="mid t-sm" x="625" y="124">ends at 12</text>
+  <rect class="b2" x="560" y="170" width="130" height="96" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="610" y="176" width="30" height="30"/>
+  <text class="mid t-b" x="625" y="230">Cache</text>
+  <text class="mid t-sm" x="625" y="250">ends at 12</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One log, one order.</b> Both derived copies read the same log in the same order. So both end at the same price.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client A</span><span><i class="l3"></i>Client B</span><span><i class="l6"></i>Ordered log</span><span><i class="l2"></i>Derived copy</span></div>
+</figure>
+
+<h3 id="reasoning-about-dataflows" class="q" data-step="how">How do you know where the data flows?</h3>
+<p>When copies of the same data live in several storage systems, be clear about inputs and outputs. Ask three questions.</p>
+<ul>
+<li>Where is the data written first?</li>
+<li>Which copies come from which sources?</li>
+<li>How does each copy get the data in the right format?</li>
+</ul>
+<p>One common answer is to write first to a system-of-record database. Then capture the changes made to that database with <a data-ref="change-data-capture">change data capture</a> (CDC).</p>
+<p>CDC reads the database’s log of changes and sends each change onward. Apply those changes to the search index in the same order.</p>
+
+<figure class="diagram html-dg" id="dg-cdc-flow">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-laptop"/></svg>Client<small>writes once</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-database"/></svg>Database<small>system of record</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-stream"/></svg>CDC<small>captures each change</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-search"/></svg>Search index<small>derived copy</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>One write path.</b> The client writes only to the database. The index follows the database’s change stream, in the same order.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How does a copy catch up after a fault?</h3>
+<p>Updating a derived system from an event log can often be deterministic and <a data-ref="idempotence">idempotent</a>. Deterministic means the same input always gives the same output.</p>
+<p>Idempotent means that doing an update twice has the same effect as doing it once. This makes recovery from faults fairly easy.</p>
+<p>A crashed derived system resumes from its last position in the log. It then replays (reads again) the unfinished events. It reaches the same state as the other copies.</p>
+
+<figure class="diagram" id="dg-idempotent">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Two rows of replayed updates. Row 1: set price to 12 is applied twice, and the price stays 12. Row 2: add 2 to stock is applied twice, and the stock goes from 5 to 7 to 9.">
+  <text class="t-b" x="20" y="28">Replaying the same update twice</text>
+
+  <text class="t-b" x="20" y="94">Set price to 12</text>
+  <text class="t-sm t-mute" x="20" y="114">idempotent update</text>
+  <rect class="b0" x="190" y="70" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="250" y="92">Price 10</text>
+  <text class="mid t-sm t-mute" x="250" y="110">before</text>
+  <path class="ln arr" d="M312 95 H 368"/>
+  <text class="mid t-sm" x="340" y="88">apply</text>
+  <rect class="b2" x="370" y="70" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="430" y="92">Price 12</text>
+  <text class="mid t-sm t-mute" x="430" y="110">after 1st</text>
+  <path class="ln arr" d="M492 95 H 548"/>
+  <text class="mid t-sm" x="520" y="88">replay</text>
+  <rect class="b2" x="550" y="70" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="610" y="92">Price 12</text>
+  <text class="mid t-sm t-mute" x="610" y="110">after replay</text>
+
+  <text class="t-b" x="20" y="194">Add 2 to stock</text>
+  <text class="t-sm t-mute" x="20" y="214">not idempotent</text>
+  <rect class="b0" x="190" y="170" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="250" y="192">Stock 5</text>
+  <text class="mid t-sm t-mute" x="250" y="210">before</text>
+  <path class="ln arr" d="M312 195 H 368"/>
+  <text class="mid t-sm" x="340" y="188">apply</text>
+  <rect class="b5" x="370" y="170" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="430" y="192">Stock 7</text>
+  <text class="mid t-sm t-mute" x="430" y="210">after 1st</text>
+  <path class="ln arr" d="M492 195 H 548"/>
+  <text class="mid t-sm" x="520" y="188">replay</text>
+  <rect class="b5" x="550" y="170" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="610" y="192">Stock 9</text>
+  <text class="mid t-sm t-mute" x="610" y="210">after replay</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same update, replayed.</b> Setting the price to 12 is idempotent, so a replay leaves it at 12. Adding 2 to a stock count is not idempotent. Each replay adds 2 more, so the result is wrong.</figcaption>
+<div class="legend"><span><i class="l2"></i>Same result, safe</span><span><i class="l5"></i>Wrong result</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: ShopNow price changes through one ordered log</h3>
+<div class="example illustrative" data-title="ShopNow price changes through one ordered log">
+<p>Every price change for a product is added to one log shard. A shard is one part of a larger log. Changes are keyed by product ID, so all changes for one product go to the same shard.</p>
+<p>A stream processor (a program that reads a stream of events) applies each change in log order. It updates the search index and the cached product page. Both views see the same sequence, so they end up the same.</p>
+<div class="io">
+<div><b>Input</b>Client A sets the price to 10 at log offset 41. Client B sets it to 12 at offset 42. The offset is the position of an event in the log.</div>
+<div><b>Output</b>The index and the cache both end with price 12. If the index processor crashes after offset 40 and restarts from there, it reads 41 and 42 again. It still ends with price 12.</div>
+</div>
+</div>
+
+<h3 id="the-limits-of-total-ordering" class="q" data-step="problem">Where does one total order break down?</h3>
+<p>For small systems, a totally ordered event log is fully practical. A total order means every event has one fixed place in the sequence.</p>
+<p>Databases with single-leader replication build exactly such a log. In that setup, one main copy (the leader) takes all the writes. That is part of why these databases are so popular.</p>
+<p>As systems grow bigger and more complex, four limits appear.</p>
+<ul class="points">
+<li><b>One leader decides the order.</b> A total order usually needs every event to pass through one leader node. If events arrive faster than one machine can handle, the log must be sharded (split across machines). Then the order between events in two shards is unclear.</li>
+<li><b>Several datacenters.</b> Servers are spread across regions, so one whole datacenter can go offline safely. Each region usually has its own leader. Network delays make it inefficient to coordinate every step across datacenters, so the order of events from two datacenters is undefined.</li>
+<li><b>Microservices.</b> Microservices are small services that each do one job. Each service and its durable state (saved data) form an independent unit. No saved state is shared between services, so events from different services have no defined order.</li>
+<li><b>Offline clients.</b> Some apps update the state on the user’s device at once. They keep working offline. Then clients and servers are very likely to see events in different orders.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-order-limits">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: four zones where one total order breaks. Zone 1: one leader feeds two log shards with no shared order. Zone 2: two datacenters, each with its own leader. Zone 3: two microservices, each with its own state. Zone 4: an offline phone and a server that see events in different orders.">
+  <rect class="zone" x="20" y="20" width="330" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">1. ONE LEADER, SHARDED LOG</text>
+  <rect class="b4" x="50" y="70" width="120" height="50" rx="10"/><use href="#ic-leader" class="ic i4" x="60" y="82" width="26" height="26"/><text class="mid t-b" x="124" y="92">Leader</text><text class="mid t-sm t-mute" x="124" y="110">orders all</text>
+  <rect class="b6" x="230" y="50" width="110" height="40" rx="10"/><use href="#ic-shard" class="ic i6" x="236" y="57" width="26" height="26"/><text class="mid t-sm" x="290" y="75">Shard 1</text>
+  <rect class="b6" x="230" y="110" width="110" height="40" rx="10"/><use href="#ic-shard" class="ic i6" x="236" y="117" width="26" height="26"/><text class="mid t-sm" x="290" y="135">Shard 2</text>
+  <path class="ln4 arr4" d="M170 88 L 228 70"/><path class="ln4 arr4" d="M170 102 L 228 130"/>
+  <text class="mid t-sm t-mute" x="185" y="162">shards have no shared order</text>
+
+  <rect class="zone" x="370" y="20" width="330" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="42">2. SEVERAL DATACENTERS</text>
+  <rect class="b4" x="390" y="70" width="120" height="50" rx="10"/><use href="#ic-datacenter" class="ic i4" x="398" y="82" width="26" height="26"/><text class="mid t-b" x="462" y="92">Leader</text><text class="mid t-sm t-mute" x="466" y="110">datacenter 1</text>
+  <rect class="b4" x="570" y="70" width="120" height="50" rx="10"/><use href="#ic-datacenter" class="ic i4" x="578" y="82" width="26" height="26"/><text class="mid t-b" x="642" y="92">Leader</text><text class="mid t-sm t-mute" x="646" y="110">datacenter 2</text>
+  <path class="ln5 dash" d="M512 95 H 568"/>
+  <text class="mid t-sm t-mute" x="535" y="162">cross-region order is undefined</text>
+
+  <rect class="zone" x="20" y="186" width="330" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="208">3. MICROSERVICES</text>
+  <rect class="b1" x="50" y="236" width="120" height="50" rx="10"/><use href="#ic-api" class="ic i1" x="60" y="248" width="26" height="26"/><text class="mid t-b" x="124" y="258">Orders</text><text class="mid t-sm t-mute" x="124" y="276">own state</text>
+  <rect class="b1" x="230" y="236" width="120" height="50" rx="10"/><use href="#ic-money" class="ic i1" x="240" y="248" width="26" height="26"/><text class="mid t-b" x="304" y="258">Payments</text><text class="mid t-sm t-mute" x="304" y="276">own state</text>
+  <path class="ln5 dash" d="M172 261 H 228"/>
+  <text class="mid t-sm t-mute" x="185" y="328">events across services are unordered</text>
+
+  <rect class="zone" x="370" y="186" width="330" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="208">4. OFFLINE CLIENTS</text>
+  <rect class="b1" x="390" y="236" width="120" height="50" rx="10"/><use href="#ic-phone" class="ic i1" x="398" y="248" width="26" height="26"/><text class="mid t-b" x="462" y="258">Phone</text><text class="mid t-sm t-mute" x="462" y="276">offline</text>
+  <rect class="b2" x="570" y="236" width="120" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="578" y="248" width="26" height="26"/><text class="mid t-b" x="642" y="258">Server</text><text class="mid t-sm t-mute" x="646" y="276">other order</text>
+  <path class="ln5 dash" d="M512 261 H 568"/>
+  <text class="mid t-sm t-mute" x="535" y="328">clients and server see other orders</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Four places one total order breaks.</b> Each zone keeps its own order or state. The red dashed line marks where no shared order exists.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client or service</span><span><i class="l2"></i>Store</span><span><i class="l4"></i>Leader</span><span><i class="l6"></i>Log shard</span><span><i class="l5"></i>No shared order</span></div>
+</figure>
+
+<p>In formal terms, agreeing on one total order of events is called <a data-ref="atomic-broadcast">total order broadcast</a>. It is equivalent to <a data-ref="consensus">consensus</a>.</p>
+<p>Most consensus algorithms (methods that help nodes agree) assume one node can process the whole stream of events. They do not give many nodes a way to share the work of ordering events.</p>
+
+<div class="block key">
+<p>A total order keeps a derived-data design simple. But it can become a bottleneck, which means a point where everything slows down.</p>
+<p>It cannot scale past one leader’s throughput (the amount of work one leader can handle). It also does not cover datacenters or independent services without extra coordination.</p>
+</div>
+
+<h3 id="ordering-events-to-capture-causality" class="q" data-step="problem">What happens when events depend on each other?</h3>
+<p>If no causal link exists between events, a missing total order is not a big problem. A causal link means one event depends on another.</p>
+<p>Concurrent events (events that do not depend on each other) can be ordered in any way. Some cases are easy. For example, updates to one object can all go to the same log shard.</p>
+<p>Causal dependencies can also appear in subtle ways. The example below shows one.</p>
+
+<div class="example book" data-title="Unfriend, then complain">
+<p>Two users were in a relationship, and they have just broken up. One user removes the other as a friend. Then the user sends a rude message to their remaining friends about the ex-partner.</p>
+<p>The user wants the ex-partner to miss that message. The message was sent after the friendship was removed.</p>
+<p>But friendship status and messages may be stored in two different places. Then the order between the unfriend event and the message event can be lost.</p>
+<p>A service that sends notifications may process the message first. It then wrongly notifies the ex-partner.</p>
+</div>
+
+<figure class="diagram seq" id="dg-unfriend-order" data-seq-why="The order of two events over time is the whole story: the unfriend must be seen before the message, or the notice goes out wrongly.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: the user unfriends, then posts a message. The message event reaches the notifier first, and the unfriend event arrives second. The notifier sends a notice to the ex-partner, which is the wrong result.">
+  <path class="life" d="M114 80 V 336"/><path class="life" d="M246 80 V 336"/><path class="life" d="M378 80 V 336"/><path class="life" d="M510 80 V 336"/><path class="life" d="M642 80 V 336"/>
+  <rect class="b1" x="56" y="14" width="116" height="66" rx="10"/><use href="#ic-user" class="ic i1" x="102" y="18" width="24" height="24"/><text class="mid t-b" x="114" y="56">User</text><text class="mid t-sm t-mute" x="114" y="72">takes actions</text>
+  <rect class="b2" x="188" y="14" width="116" height="66" rx="10"/><use href="#ic-users" class="ic i2" x="234" y="18" width="24" height="24"/><text class="mid t-b" x="246" y="56">Friend list</text><text class="mid t-sm t-mute" x="246" y="72">friend status</text>
+  <rect class="b2" x="320" y="14" width="116" height="66" rx="10"/><use href="#ic-message" class="ic i2" x="366" y="18" width="24" height="24"/><text class="mid t-b" x="378" y="56">Messages</text><text class="mid t-sm t-mute" x="378" y="72">message store</text>
+  <rect class="b3" x="452" y="14" width="116" height="66" rx="10"/><use href="#ic-gear" class="ic i3" x="498" y="18" width="24" height="24"/><text class="mid t-b" x="510" y="56">Notifier</text><text class="mid t-sm t-mute" x="510" y="72">sends notices</text>
+  <rect class="b0" x="584" y="14" width="116" height="66" rx="10"/><use href="#ic-user" class="ic i7" x="630" y="18" width="24" height="24"/><text class="mid t-b" x="642" y="56">Ex-partner</text><text class="mid t-sm t-mute" x="642" y="72">gets notice</text>
+  <path class="ln1 arr1" d="M118 116 H 242"/><text class="mid t-sm" x="180" y="108">unfriend</text>
+  <path class="ln1 arr1" d="M118 156 H 372"/><text class="mid t-sm" x="170" y="148">post message</text>
+  <path class="ln3 arr3" d="M382 206 H 506"/><text class="mid t-sm" x="444" y="198">message event</text>
+  <path class="ln3 arr3" d="M250 256 H 506"/><text class="mid t-sm" x="312" y="248">unfriend event</text>
+  <path class="ln5 arr5" d="M514 306 H 638"/><text class="mid t-sm" x="576" y="298">notice sent</text>
+  <rect class="b5" x="56" y="346" width="644" height="34" rx="10"/>
+  <text class="mid t-b" x="378" y="368">Wrong result: the ex-partner is notified</text>
+  <circle class="step" cx="30" cy="116" r="11"/><text class="step-t" x="30" y="120">1</text>
+  <circle class="step" cx="30" cy="156" r="11"/><text class="step-t" x="30" y="160">2</text>
+  <circle class="step" cx="30" cy="206" r="11"/><text class="step-t" x="30" y="210">3</text>
+  <circle class="step" cx="30" cy="256" r="11"/><text class="step-t" x="30" y="260">4</text>
+  <circle class="step" cx="30" cy="306" r="11"/><text class="step-t" x="30" y="310">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The lost ordering.</b> The user unfriends first, then posts. The message event reaches the notifier before the unfriend event, so the causal link is lost.</figcaption>
+<div class="legend"><span><i class="l1"></i>User action</span><span><i class="l3"></i>Event in flight</span><span><i class="l5"></i>Wrong result</span></div>
+</figure>
+
+<p>This problem is a join between messages and the friend list. A join combines two data sets by matching their keys.</p>
+<p>Its timing issues are like those of stream joins (see <a data-ref="stream-join">stream joins</a>). The book notes that this problem has no simple answer. Three starting points are:</p>
+<ul class="points">
+<li><b>Logical timestamps.</b> <a data-ref="logical-clock">Logical clocks</a> give a total order without coordination. A logical clock is a counter that orders events, not a real clock time. They help when total order broadcast is not practical. Receivers must still handle events that arrive out of order, and extra metadata is needed.</li>
+<li><b>Logging what the user saw.</b> Log the state the user saw before a decision. Give that event a unique ID. Later events can then point to that ID to record the causal link.</li>
+<li><b>Conflict resolution algorithms.</b> These are rules that settle clashing updates. They help process events that arrive in an unexpected order. They do not help when an action has a side effect, such as sending a notification.</li>
+</ul>
+<p>Future patterns may capture causal links efficiently. They may keep derived state correct without sending every event through total order broadcast.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of deriving data from one log?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each consumer (a program that reads the log) fails and recovers on its own, so a fault stays local.</li>
+<li>No cross-system commit protocol is needed, so different systems can be combined.</li>
+<li>Derived views can be rebuilt by replaying the log.</li>
+<li>If CDC is the only way an index changes, the two stay consistent, unless there are bugs.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Derived reads can be out of date (stale), so reading your own writes needs extra work.</li>
+<li>Consumers must be idempotent (safe to repeat), and the log must allow replay.</li>
+<li>Writing to the database becomes the only way to add new input.</li>
+<li>Lag, meaning how far behind a consumer is, is a new signal to monitor.</li>
+</ul></div></div>
+
+<h3 id="derived-data-versus-distributed-transactions" class="q" data-step="alternatives">What are the alternatives to deriving data from one log?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Log-derived data</td><td>One log orders the writes. Each copy reads the log in order and applies the changes.</td><td>Several systems must stay in step, and some reads can be a little behind.</td></tr>
+<tr><td>Distributed transactions</td><td>All systems commit together, so reads are up to date. XA has poor fault tolerance and performance.</td><td>Reads must always be current, and every system supports the same commit protocol.</td></tr>
+<tr><td>Synchronous update in one transaction</td><td>A relational database updates a secondary index in the same transaction as the table write.</td><td>All the data lives in one database.</td></tr>
+<tr><td>Dual writes</td><td>The app writes to each system itself, with no shared order.</td><td>Avoid it for copies that must agree. Two clients can leave them permanently different.</td></tr>
+</tbody></table>
+
+<p>The classic way to keep data systems consistent is <a data-ref="distributed-transaction">distributed transactions</a>. A distributed transaction changes data on several systems as one unit. They often use <a data-ref="two-phase-commit">two-phase commit</a>, which first asks every system to prepare, then tells them all to commit.</p>
+<p>Both approaches reach a similar goal by different means.</p>
+<p>Distributed transactions use an atomic commit protocol. This means all the changes apply together, or none of them apply. Log-based systems use deterministic retries and idempotence instead.</p>
+
+<table>
+<caption>Distributed transactions compared with log-derived data</caption>
+<thead><tr><th>Question</th><th>Distributed transactions</th><th>Log-derived data</th></tr></thead>
+<tbody>
+<tr><td>How is atomicity achieved?</td><td>An atomic commit protocol across all participants</td><td>One atomic append to the log, then deterministic retries and idempotent consumers</td></tr>
+<tr><td>Is a read after a write up to date?</td><td>Usually yes, once the commit has finished</td><td>Not by default, because derived systems update asynchronously (later, not at once)</td></tr>
+<tr><td>What happens when one participant fails?</td><td>The transaction can abort, which spreads the failure to the others</td><td>The consumer falls behind, then catches up from the log. The failure stays in one place.</td></tr>
+<tr><td>Cost and compatibility</td><td>Heavy. XA, a standard protocol for distributed transactions, has poor fault tolerance and performance</td><td>Needs a log and idempotent consumers, but works across different systems</td></tr>
+</tbody>
+</table>
+
+<p>The biggest difference is about reads. Transaction systems usually let you read the latest value right after a write. This is called <a data-ref="read-your-writes">read-after-write consistency</a>.</p>
+<p>Derived data systems are often updated asynchronously. So by default, their reads may be out of date.</p>
+<p>Distributed transactions work in places that accept their costs. However, <a data-ref="xa">XA transactions</a> have poor fault tolerance (they recover badly from failures) and poor performance. This limits how useful they are.</p>
+<p>A better protocol might be possible. But it would be hard to get it widely adopted and to work with existing tools. It is unlikely to happen soon.</p>
+<p>Without a good distributed transaction protocol, log-based derived data is the most promising way to integrate systems. Guarantees such as reading your own writes still matter.</p>
+<p>Eventual consistency means copies agree in the end, but may differ for a while. Telling people they must simply live with it does not help, unless you also give practical guidance.</p>
+<p>Later in the chapter, the book looks at stronger guarantees on top of asynchronous systems. The aim is a middle ground between the two approaches.</p>
+<p>Use log-derived data when the systems differ and a short delay is acceptable. Use distributed transactions only when every read must be current, and every system supports the same protocol.</p>
+
+<h2 id="batch-and-stream-processing">Batch and Stream Processing</h2>
+<div class="tldr"><p>Batch and stream processors both build derived data. Their main difference is the input. Stream input never ends, but batch input has a fixed size.</p></div>
+
+<h3 class="q" data-step="what">What are batch and stream processing?</h3>
+<p>A batch processor reads a fixed set of input data, runs a job, and then finishes. A stream processor handles events one at a time as they arrive. It never really finishes.</p>
+
+<figure class="diagram arch" id="dg-arch-batch-stream">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: an event log holds the history and new events. A stream processor handles new events with low delay, and a batch processor reprocesses the history. Both write derived datasets such as search indexes, materialized views, recommendations and aggregate metrics.">
+  <rect class="b6" x="30" y="100" width="180" height="60" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="40" y="109" width="26" height="26"/>
+  <text class="mid t-b" x="120" y="124">Event log</text>
+  <text class="mid t-sm" x="120" y="144">history + new events</text>
+  <rect class="b4" x="250" y="40" width="190" height="56" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="262" y="49" width="26" height="26"/>
+  <text class="mid t-b" x="359" y="63">Stream processor</text>
+  <text class="mid t-sm" x="357" y="83">new events, low delay</text>
+  <rect class="b4" x="250" y="164" width="190" height="56" rx="10"/>
+  <use href="#ic-batch" class="ic i4" x="262" y="173" width="26" height="26"/>
+  <text class="mid t-b" x="359" y="187">Batch processor</text>
+  <text class="mid t-sm" x="357" y="207">reprocess history</text>
+  <rect class="b2" x="500" y="50" width="190" height="160" rx="10"/>
+  <use href="#ic-dataset" class="ic i2" x="582" y="58" width="26" height="26"/>
+  <text class="mid t-b" x="595" y="104">Derived datasets</text>
+  <text class="mid t-sm" x="595" y="128">search indexes</text>
+  <text class="mid t-sm" x="595" y="148">materialized views</text>
+  <text class="mid t-sm" x="595" y="168">recommendations</text>
+  <text class="mid t-sm" x="595" y="188">aggregate metrics</text>
+  <path class="ln6 arr6" d="M210 116 L 248 68"/>
+  <path class="ln4 arr4" d="M210 144 L 248 192"/>
+  <path class="ln2 arr2" d="M440 68 L 498 100"/>
+  <path class="ln2 arr2" d="M440 192 L 498 160"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two processors, one set of derived data.</b> The stream processor keeps views fresh as events arrive. The batch processor rebuilds them from the history.</figcaption>
+<div class="legend"><span><i class="l6"></i>Event log</span><span><i class="l4"></i>Processor</span><span><i class="l2"></i>Derived data</span></div>
+</figure>
+<p>The goal of data integration is to put the right data in the right places. Many steps are needed to reach it.</p>
+<p>These steps include reading inputs, transforming data, joining it, filtering it and aggregating it. Filtering keeps only some records, and aggregating summarizes many records into totals. Other steps train models, evaluate them and write the outputs.</p>
+<p>Batch and stream processors do this work. Their outputs are derived datasets. Examples are search indexes, materialized views (saved query results), recommendations and aggregate metrics (summary numbers).</p>
+
+<h3 class="q">How are batch and stream processing alike, and how do they differ?</h3>
+<p>As Chapters 11 and 12 showed, batch and stream processing share many principles. Their main difference is the size of the input.</p>
+<table>
+<caption>Batch and stream processing compared</caption>
+<thead><tr><th>Question</th><th>Batch processing</th><th>Stream processing</th></tr></thead>
+<tbody>
+<tr><td>What is the input?</td><td>A known, finite dataset</td><td>An unbounded dataset that never ends</td></tr>
+<tr><td>When are results ready?</td><td>After the job reads all of its input</td><td>Continuously, with low delay</td></tr>
+<tr><td>What is it good at?</td><td>Reprocessing large amounts of history</td><td>Reflecting changes as they happen</td></tr>
+</tbody>
+</table>
+
+<h3 id="maintaining-derived-state" class="q" data-step="how">What makes derived state easy to reason about?</h3>
+<p>Batch processing has a strongly functional style. Functional style means building programs from functions that take inputs and give outputs.</p>
+<p>This holds even when the code is not in a functional language. It encourages deterministic, pure functions (functions that always give the same output for the same input).</p>
+<p>A pure function’s output depends only on its input. Its only effects are its explicit outputs.</p>
+<p>Inputs are immutable, which means they are never changed. Outputs are append-only, which means new results are only added, never edited.</p>
+<p>Stream processing is similar. Its operators can also keep managed state that survives faults (fault-tolerant state).</p>
+
+<figure class="diagram html-dg" id="dg-derivation-pipeline">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-log"/></svg>Input log<small>immutable</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-gear"/></svg>Pure function<small>deterministic</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-file"/></svg>Output<small>append-only</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-dataset"/></svg>Derived system<small>index, model or cache</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A derivation pipeline.</b> State changes pass through functional code. Their effects are then applied to the derived system.</figcaption>
+</figure>
+
+<p>Determinism helps fault tolerance. A deterministic step gives the same output for the same input, so a rerun gives the same result.</p>
+<p>It also makes it easier to understand the data flows in an organization. Whether the derived data is a search index, a model or a cache, think of pipelines. Each pipeline derives one thing from another.</p>
+
+<h4 class="q">Why not update derived data synchronously?</h4>
+<p>In principle, derived data could be updated synchronously. That means at the same moment as the write. A relational database does this for secondary indexes, in the same transaction as the table write.</p>
+<p>Asynchrony (updating later, not at once) is what makes event-log systems robust. It keeps a fault in one part of the system local.</p>
+<table>
+<caption>Synchronous and asynchronous derived data</caption>
+<thead><tr><th>Question</th><th>Synchronous update</th><th>Asynchronous update from a log</th></tr></thead>
+<tbody>
+<tr><td>When is the derived copy updated?</td><td>In the same transaction as the write</td><td>Later, by reading the log</td></tr>
+<tr><td>What if one part fails?</td><td>Distributed transactions abort, spreading the failure</td><td>The fault stays local, and the consumer catches up later</td></tr>
+</tbody>
+</table>
+
+<h3 id="asynchronous-cross-shard-indexes" class="q" data-step="problem">Why are secondary indexes hard across shards?</h3>
+<p>Chapter 7 showed that secondary indexes often cross shard boundaries. A shard is one part of a dataset split across machines.</p>
+<p>A sharded system with secondary indexes must choose one of two designs. Each design has a cost.</p>
+<ul class="points">
+<li><b>Term-partitioned index.</b> The index is split by word (term). Each write must be sent to several shards. The index entries for one document can live on different shards.</li>
+<li><b>Document-partitioned index.</b> Each shard indexes only its own documents. So each read must be sent to all shards.</li>
+</ul>
+<p>Either way, cross-shard communication is most reliable and scalable when the index is updated asynchronously.</p>
+
+<figure class="diagram arch" id="dg-cross-shard-index">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Left: a term-partitioned index, where one write goes to three index shards. Right: a document-partitioned index, where one read goes to all three shards.">
+  <text class="t-b" x="30" y="24">Term-partitioned index</text>
+  <text class="t-sm t-mute" x="30" y="42">one write goes to several shards</text>
+  <rect class="b1" x="80" y="56" width="220" height="44" rx="10"/>
+  <use href="#ic-file" class="ic i1" x="92" y="67" width="22" height="22"/>
+  <text class="mid t-b" x="202" y="83">Write: new document</text>
+  <path class="ln1 arr1" d="M170 100 L 75 150"/>
+  <path class="ln1 arr1" d="M190 100 V 150"/>
+  <path class="ln1 arr1" d="M210 100 L 285 150"/>
+  <rect class="b2" x="30" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="62" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="75" y="201">Terms A–H</text>
+  <text class="mid t-sm t-mute" x="75" y="219">shard 1</text>
+  <rect class="b2" x="135" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="167" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="180" y="201">Terms I–P</text>
+  <text class="mid t-sm t-mute" x="180" y="219">shard 2</text>
+  <rect class="b2" x="240" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="272" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="285" y="201">Terms Q–Z</text>
+  <text class="mid t-sm t-mute" x="285" y="219">shard 3</text>
+
+  <text class="t-b" x="380" y="24">Document-partitioned index</text>
+  <text class="t-sm t-mute" x="380" y="42">one read goes to all shards</text>
+  <rect class="b4" x="430" y="56" width="220" height="44" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="442" y="67" width="22" height="22"/>
+  <text class="mid t-b" x="550" y="83">Read: search a word</text>
+  <path class="ln4 arr4" d="M520 100 L 425 150"/>
+  <path class="ln4 arr4" d="M540 100 V 150"/>
+  <path class="ln4 arr4" d="M560 100 L 635 150"/>
+  <rect class="b2" x="380" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="412" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="425" y="201">Docs on</text>
+  <text class="mid t-sm" x="425" y="219">shard 1</text>
+  <rect class="b2" x="485" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="517" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="530" y="201">Docs on</text>
+  <text class="mid t-sm" x="530" y="219">shard 2</text>
+  <rect class="b2" x="590" y="150" width="90" height="80" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="622" y="157" width="26" height="26"/>
+  <text class="mid t-sm" x="635" y="201">Docs on</text>
+  <text class="mid t-sm" x="635" y="219">shard 3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the cost falls.</b> A term-partitioned index makes writes fan out. A document-partitioned index makes reads fan out.</figcaption>
+<div class="legend"><span><i class="l1"></i>Write</span><span><i class="l4"></i>Read</span><span><i class="l2"></i>Index shard</span></div>
+</figure>
+
+<h3 id="reprocessing-data-for-application-evolution" class="q" data-step="why">Why reprocess old data?</h3>
+<p>Stream processing shows changes in the input with low delay (very little waiting). Batch processing lets you reprocess large amounts of past data.</p>
+<p>This builds new views of an existing dataset. Reprocessing is a good way to maintain and evolve a system. It supports new features and changed requirements.</p>
+<p>A schema is the defined structure of the data. Without reprocessing, schema changes must stay simple.</p>
+<p>Simple changes include adding an optional field or a new type of record. With reprocessing, a dataset can be rebuilt into a completely different model.</p>
+
+<h3 class="q" data-step="example">Schema migrations on railways: what can gauge changes teach us?</h3>
+<p>Big changes, which the book calls schema migrations, also happen outside computing. Railways are one example.</p>
+<p>In 19th-century England, railways used competing standards for the gauge. The gauge is the distance between the two rails.</p>
+<p>A train built for one gauge could not run on tracks of another gauge. This limited how the train network could connect.</p>
+
+<div class="example book" data-title="Changing the gauge of a railway">
+<p>After one standard gauge was chosen in 1846, other tracks had to be converted. But how do you convert them without closing the line for months or years?</p>
+<p>The solution is to first convert the track to dual or mixed gauge. This means adding a third rail.</p>
+<p>Then the conversion can be done gradually. Trains of both gauges can run on the line, using two of the three rails.</p>
+<p>Once every train uses the standard gauge, the nonstandard rail can be removed.</p>
+<p>The work is expensive. That is why nonstandard gauges still exist. The BART system in the San Francisco Bay Area, for example, uses a different gauge from most of the US.</p>
+</div>
+
+<figure class="diagram" id="dg-rail-gauge">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Three stages of changing the gauge: a two-rail track for one gauge, a third rail added for mixed gauge, and the standard gauge alone after the old rail is removed.">
+  <rect class="b0" x="30" y="30" width="190" height="150" rx="10"/>
+  <text class="mid t-b" x="125" y="58">Stage 1</text>
+  <text class="mid t-sm" x="125" y="76">one nonstandard gauge</text>
+  <path class="ln thick" d="M60 120 H 190"/>
+  <path class="ln thick" d="M60 146 H 190"/>
+
+  <rect class="b3" x="265" y="30" width="190" height="150" rx="10"/>
+  <text class="mid t-b" x="360" y="58">Stage 2</text>
+  <text class="mid t-sm" x="360" y="76">third rail added</text>
+  <path class="ln thick" d="M295 110 H 425"/>
+  <path class="ln thick" d="M295 134 H 425"/>
+  <path class="ln thick" d="M295 158 H 425"/>
+
+  <rect class="b2" x="500" y="30" width="190" height="150" rx="10"/>
+  <text class="mid t-b" x="595" y="58">Stage 3</text>
+  <text class="mid t-sm" x="595" y="76">standard gauge only</text>
+  <path class="ln thick" d="M530 120 H 660"/>
+  <path class="ln thick" d="M530 146 H 660"/>
+
+  <path class="ln arr" d="M222 105 H 262"/>
+  <path class="ln arr" d="M457 105 H 497"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Gauge change, step by step.</b> Each stage keeps the line usable. Stage 2 runs two gauges on three rails. Stage 3 removes the old rail.</figcaption>
+</figure>
+
+<p>Derived views allow the same kind of gradual change. You do not need a sudden switch to restructure a dataset.</p>
+<p>Instead, keep the old schema and the new schema side by side, as two derived views of the same data. Then follow these steps:</p>
+<ol class="steps">
+<li>Move a small number of users to the new view. This tests its speed and finds bugs. Most users stay on the old view.</li>
+<li>Gradually increase the share of users on the new view.</li>
+<li>Eventually drop the old view, once nobody depends on it.</li>
+</ol>
+
+<figure class="diagram" id="dg-gradual-migration">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Three steps of a migration. Each row shows 20 user icons, and each icon stands for 5 percent of users. Step 1: 19 icons use the old view and 1 uses the new view. Step 2: 10 use each view. Step 3: all 20 use the new view.">
+  <text class="t-b" x="30" y="36">Step 1</text>
+  <text class="t-sm t-mute" x="30" y="56">small test: 95% old</text>
+  <use href="#ic-user" class="ic i7" x="200" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="224" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="248" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="272" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="296" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="320" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="344" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="368" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="392" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="416" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="440" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="464" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="488" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="512" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="536" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="560" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="584" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="608" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="632" y="24" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="656" y="24" width="22" height="22"/>
+
+  <text class="t-b" x="30" y="126">Step 2</text>
+  <text class="t-sm t-mute" x="30" y="146">half of users: 50% each</text>
+  <use href="#ic-user" class="ic i7" x="200" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="224" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="248" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="272" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="296" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="320" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="344" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="368" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="392" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i7" x="416" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="440" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="464" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="488" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="512" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="536" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="560" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="584" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="608" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="632" y="114" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="656" y="114" width="22" height="22"/>
+
+  <text class="t-b" x="30" y="216">Step 3</text>
+  <text class="t-sm t-mute" x="30" y="236">full switch: 100% new</text>
+  <use href="#ic-user" class="ic i2" x="200" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="224" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="248" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="272" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="296" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="320" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="344" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="368" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="392" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="416" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="440" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="464" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="488" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="512" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="536" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="560" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="584" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="608" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="632" y="204" width="22" height="22"/>
+  <use href="#ic-user" class="ic i2" x="656" y="204" width="22" height="22"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Moving traffic in steps.</b> Each user icon stands for 5 percent of users. The shares are illustrative. Each stage can be reversed by routing users back to the old view.</figcaption>
+<div class="legend"><span><i class="l7"></i>Old view</span><span><i class="l2"></i>New view</span></div>
+</figure>
+
+<p>The main benefit of this gradual migration is that every stage can be reversed. If something goes wrong, a working system is still there to return to.</p>
+<p>Lower risk lets you move faster to improve the system.</p>
+
+<h3 class="q" data-step="example">Example: ShopNow moves product search to a new index</h3>
+<div class="example illustrative" data-title="ShopNow moves product search to a new index schema">
+<p>ShopNow wants product search to filter by brand and by size. The old index and the new index are both derived from the same product change log.</p>
+<p>The team routes 5 percent of search traffic to the new index. It compares error rates and latency (how long each search takes). When the numbers look good, the share grows to 100 percent.</p>
+<p>If the new index misbehaves, routing returns to the old index. Rolling back (returning to the old version) is a routing change, not a restore from backup.</p>
+</div>
+
+<h3 id="c-lambda-architecture" data-def="The lambda architecture is an early design that runs batch and stream processing as separate layers, while the kappa architecture runs both in one system.">Lambda and kappa architectures</h3>
+<p>An early proposal for unifying batch and stream processing was the lambda architecture. It had several problems, so people have mostly stopped using it.</p>
+<p>In the lambda design, batch and stream processing run as separate layers. Their results must agree, which means keeping two code paths in step.</p>
+<p>More recent systems allow batch computations (reprocessing historical data) and stream computations (processing events as they arrive) in the same system. This approach is sometimes called the kappa architecture.</p>
+
+<figure class="diagram arch" id="dg-lambda-vs-kappa">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Comparison of the lambda architecture, with separate batch and speed layers merged in a serving layer, and the kappa architecture, with one stream engine reading a replayable log">
+  <text class="mid t-b" x="185" y="26">Lambda: two code paths</text>
+  <text class="mid t-b" x="535" y="26">Kappa: one code path</text>
+  <path class="ln dash" d="M360 40 V 310"/>
+
+  <rect class="b0" x="40" y="44" width="290" height="40" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="50" y="49" width="30" height="30"/>
+  <text class="mid t-b" x="185" y="69">Event log</text>
+  <path class="ln3 arr3" d="M102 84 V 120"/>
+  <path class="ln4 arr4" d="M267 84 V 120"/>
+
+  <rect class="b3" x="30" y="122" width="145" height="64" rx="10"/>
+  <use href="#ic-batch" class="ic i3" x="38" y="146" width="24" height="24"/>
+  <text class="mid t-b" x="122" y="148">Batch layer</text>
+  <text class="mid t-sm" x="122" y="168">replay history</text>
+  <rect class="b4" x="195" y="122" width="145" height="64" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="203" y="146" width="24" height="24"/>
+  <text class="mid t-b" x="287" y="148">Speed layer</text>
+  <text class="mid t-sm" x="287" y="168">recent events</text>
+
+  <path class="ln3 arr3" d="M102 186 V 220"/>
+  <path class="ln4 arr4" d="M267 186 V 220"/>
+  <rect class="b1" x="30" y="222" width="310" height="50" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="46" y="232" width="28" height="28"/>
+  <text class="mid t-b" x="200" y="245">Serving layer</text>
+  <text class="mid t-sm" x="200" y="263">merge the two views</text>
+  <text class="mid t-sm t-mute" x="185" y="296">Two code paths must agree</text>
+
+  <rect class="b0" x="390" y="44" width="290" height="40" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="400" y="49" width="30" height="30"/>
+  <text class="mid t-b" x="535" y="69">Replayable event log</text>
+  <path class="ln2 arr2" d="M535 84 V 120"/>
+
+  <rect class="b2" x="390" y="122" width="290" height="64" rx="10"/>
+  <use href="#ic-stream" class="ic i2" x="400" y="146" width="24" height="24"/>
+  <text class="mid t-b" x="535" y="148">One stream engine</text>
+  <text class="mid t-sm" x="535" y="168">replays old and new events</text>
+  <path class="ln2 arr2" d="M535 186 V 220"/>
+
+  <rect class="b1" x="390" y="222" width="290" height="50" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="400" y="232" width="28" height="28"/>
+  <text class="mid t-b" x="535" y="245">Serving store</text>
+  <text class="mid t-sm" x="535" y="263">one derivation, one ordering</text>
+  <text class="mid t-sm t-mute" x="535" y="296">Reprocessing is a normal operation</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Lambda compared with kappa.</b> Lambda runs batch and speed layers side by side and merges their results in a serving layer. Kappa runs one stream engine over a replayable log, so the same logic handles live events and historical reprocessing.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">Example: ShopNow counts product page views two ways</h3>
+<div class="example illustrative" data-title="ShopNow counts product page views two ways">
+<p>ShopNow wants a total count of page views for each product. Under lambda, a batch layer recounts all past views every night.</p>
+<p>A speed layer counts the views that arrived since the last batch run. A serving layer adds the two counts to show one total.</p>
+<p>The two layers use separate code, so their counts must agree. Under kappa, one stream engine reads the whole log of views and also handles new views. Only one code path is needed.</p>
+</div>
+
+<h3 class="q" data-step="how">What does a unified system need?</h3>
+<p>Unifying batch and stream processing in one system requires three features.</p>
+<ul class="points">
+<li><b>Replay history through the same engine.</b> The engine that handles recent events must also replay old ones. Log-based message brokers (systems that store messages in an ordered log) can replay messages. Some stream processors read input from a distributed file system (files spread across many machines) or object storage (cloud file storage).</li>
+<li><b>Exactly-once semantics.</b> Each event must affect the output exactly one time, even after faults. The output must match what would happen with no faults. As with batch processing, this means discarding the partial output of failed tasks (see <a data-ref="exactly-once">exactly-once processing</a>).</li>
+<li><b>Windows by event time.</b> A window groups events by time, such as every five minutes. Windows must use when events actually happened (<a data-ref="event-time">event time</a>), not when the system saw them. Processing time is meaningless when you reprocess history. Apache Beam is an API for such computations. It can run on Apache Flink or Google Cloud Dataflow.</li>
+</ul>
+
+<figure class="diagram" id="dg-event-vs-processing-time">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="One click has two times. Event time is 09:00, when the user clicked. Processing time is 09:03, when the stream job saw it. Event-time windows give a stable result. Processing-time windows change when history is reprocessed.">
+  <rect class="b1" x="30" y="40" width="300" height="70" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="46" y="56" width="28" height="28"/>
+  <text class="mid t-b" x="194" y="66">Event time</text>
+  <text class="mid t-sm" x="194" y="88">09:00, the user clicked</text>
+  <rect class="b3" x="390" y="40" width="300" height="70" rx="10"/>
+  <use href="#ic-stream" class="ic i3" x="406" y="56" width="28" height="28"/>
+  <text class="mid t-b" x="554" y="66">Processing time</text>
+  <text class="mid t-sm" x="554" y="88">09:03, the job saw it</text>
+  <path class="ln arr" d="M332 75 H 388"/>
+  <text class="mid t-sm t-mute" x="360" y="68">delay</text>
+
+  <path class="ln arr" d="M180 110 V 150"/>
+  <path class="ln arr" d="M540 110 V 150"/>
+
+  <rect class="b2" x="30" y="150" width="300" height="70" rx="10"/>
+  <use href="#ic-clock" class="ic i2" x="46" y="166" width="28" height="28"/>
+  <text class="mid t-b" x="194" y="176">Event-time window</text>
+  <text class="mid t-sm" x="194" y="198">09:00 to 09:05, always the same</text>
+  <rect class="b5" x="390" y="150" width="300" height="70" rx="10"/>
+  <use href="#ic-clock" class="ic i5" x="406" y="166" width="28" height="28"/>
+  <text class="mid t-b" x="554" y="176">Processing-time window</text>
+  <text class="mid t-sm" x="554" y="198">moves if you reprocess later</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Event time versus processing time.</b> Event time is when something happened. Processing time is when the system handled it. Windows based on event time give the same result when history is reprocessed.</figcaption>
+<div class="legend"><span><i class="l1"></i>Event time</span><span><i class="l3"></i>Processing time</span><span><i class="l2"></i>Stable result</span><span><i class="l5"></i>Changes on replay</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a unified system?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One set of logic serves both live data and reprocessing. So the two cannot drift apart.</li>
+<li>Fixing a bug means fixing the code and replaying history through it.</li>
+<li>Only one system has to be operated and monitored.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It needs a replayable log, exactly-once processing and event-time windows. Not every stack has all three.</li>
+<li>Replaying a long history can be expensive, so good storage and throughput are needed.</li>
+<li>Moving away from an existing lambda setup is a big project in itself.</li>
+</ul></div></div>
+
+<div class="block when">
+<p>Use a unified, kappa-style design when you own a replayable log. Use it when you want the same logic for live updates and for rebuilding a derived dataset (recreating it from its source).</p>
+<p>Systems built on log-based brokers, on stream processors with exactly-once semantics, or on Apache Beam with Flink or Google Cloud Dataflow are typical examples.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>Data integration combines specialized tools so that each piece of data is correct in every place it appears.</li>
+<li>Pick a system of record and derive everything else from it. Avoid dual writes, because two systems can apply conflicting writes in different orders.</li>
+<li>Deriving data from one ordered log is simple and robust. The cost is that derived reads are asynchronous and not up to date by default.</li>
+<li>Total order broadcast is equivalent to consensus. It becomes a bottleneck at scale, across datacenters and between independent services.</li>
+<li>Causal links can be lost when events have no defined order. Logical timestamps and logged state references help, but there is no simple answer yet.</li>
+<li>Batch and stream processing differ mainly in whether the input is bounded (has a fixed end). Deterministic functions and immutable inputs make derived data easy to rebuild.</li>
+<li>Reprocessing history lets you migrate schemas gradually and reversibly, using side-by-side derived views.</li>
+<li>Unified (kappa) processing needs a replayable log, exactly-once semantics and event-time windows.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="system-of-record">System of record</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="change-data-capture">Change data capture</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="atomic-broadcast">Total order broadcast</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="xa">XA transactions</a> · <a data-ref="stream-processing">Stream processing</a> · <a data-ref="batch-processing">Batch processing</a> · <a data-ref="stream-join">Stream joins</a> · <a data-ref="event-time">Event time</a> · <a data-ref="exactly-once">Exactly-once processing</a> · <a data-ref="materialized-view">Materialized views</a> · <a data-ref="unbundling-databases">Unbundling databases</a></p></div>
+
+

@@ -1,0 +1,252 @@
+<h1>Unordered LSM Storage</h1>
+<p class="lead">Some log-structured stores do not keep records in key order. They write each record in the order it arrives, which keeps writes cheap. This part covers two designs, Bitcask and WiscKey, and the trade-off each one makes for range queries.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How is an unordered store different from a sorted SSTable-based LSM Tree?</li>
+<li>How does Bitcask find the latest value for a key?</li>
+<li>What does Bitcask gain, and what does it give up?</li>
+<li>How does WiscKey keep keys sorted while its values stay unordered?</li>
+</ul></div>
+
+<p>Most storage structures discussed so far store data in order. B-Tree pages, FD-Tree runs (sorted groups of records), and <a data-ref="sstable">SSTables</a> all keep records in key order. Each one keeps that order in a different way.</p>
+<p>B-Tree pages are changed in place, on the same disk location. FD-Tree runs are created by merging two runs. SSTables are created by collecting records in memory and sorting them.</p>
+<p id="c-unordered-lsm" data-def="Unordered LSM storage writes records in insertion order instead of key order. It needs no separate log, which keeps writes cheap, but range queries become harder.">In this part, the structures store records in <b>unordered</b> form. This means records are kept in insertion order, which is the order they arrive.</p>
+<p>Unordered stores usually do not need a separate log. That lowers the cost of writes.</p>
+
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>A store receives three writes in this order: <i>name = Ann</i>, <i>city = Paris</i>, and <i>name = Ben</i>. An unordered store adds each record to the end of its file. The file holds the records in exactly that order, not sorted by key.</p>
+</div></div>
+
+<h3 class="q">How do sorted and unordered storage compare?</h3>
+<table>
+<tr><th>Question</th><th>Sorted (SSTable-based LSM Tree)</th><th>Unordered (Bitcask, WiscKey values)</th></tr>
+<tr><td>How are records kept?</td><td>In key order</td><td>In insertion order</td></tr>
+<tr><td>How do writes work?</td><td>Buffered in memory, then sorted and written to a table</td><td>Added straight to the end of a log file</td></tr>
+<tr><td>Is a separate log needed?</td><td>Usually yes</td><td>Generally no</td></tr>
+<tr><td>Are range queries easy?</td><td>Yes, the records are read in order</td><td>Harder, because records are scattered</td></tr>
+</table>
+
+<h2 id="bitcask">Bitcask</h2>
+<div class="tldr"><p>Bitcask adds every record to the end of a log file. An in-memory keydir points to the latest value of each key. Point lookups (finding one key) are fast, but range scans are not possible.</p></div>
+
+<h3 class="q" data-step="what">What is Bitcask?</h3>
+<p id="c-bitcask" data-def="Bitcask is an unordered log-structured storage engine. It appends records to log files and keeps an in-memory keydir that points to the latest value of each key.">Bitcask is one of the storage engines used in Riak. A storage engine is the part of a database that stores and reads data. Bitcask is an <b>unordered log-structured storage engine</b>.</p>
+<p>"Log-structured" means new data is always added to the end of a log file. Bitcask does not sort the records. It keeps them in the order they were written.</p>
+<p>Unlike the other log-structured systems discussed so far, Bitcask does not use a memtable. A memtable is an in-memory table that holds recent writes before they go to disk. Bitcask stores data records directly in log files.</p>
+
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>Bitcask gets three writes in this order: <i>name = Ann</i>, <i>city = Paris</i>, and <i>name = Ben</i>. Each one is added to the end of the log file as record 1, record 2, and record 3.</p>
+<p>The keydir then has two entries. <i>name</i> points to record 3 (Ben), and <i>city</i> points to record 2 (Paris).</p>
+<p>Record 1 (Ann) is still in the log, but it is old. Nothing points to it.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why does Bitcask skip sorting?</h3>
+<p>Sorted stores usually buffer records, sort them, and keep a separate write-ahead log. This adds work to every write.</p>
+<p>Bitcask adds each record to the end of a log file, with no sorting and no separate log. So each write is cheap.</p>
+
+<h3 class="q" data-step="what">What is the keydir?</h3>
+<p>To find values quickly, Bitcask uses a structure called the <b>keydir</b>. The keydir holds references (pointers) to the latest data record for each key.</p>
+<p>Old data records may still be on disk. The keydir does not point to them. Compaction removes them later, in a clean-up step called garbage collection.</p>
+<p>The keydir is an in-memory hash map, a table that finds a key in one step. It has to be rebuilt from the log files when the database starts.</p>
+
+<h3 class="q" data-step="how">What happens during a write?</h3>
+<ol class="steps">
+<li>Add the key and the data record to the end of the log file.</li>
+<li>Store a pointer to the new record’s location in the keydir.</li>
+</ol>
+<p>The older record stays on disk, but the keydir no longer points to it.</p>
+
+<figure class="diagram" id="dg-bitcask-keydir-append">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="After three writes, the log file holds three records in order. Record 1 holds the old name Ann and is grey. Records 2 and 3 are the latest values. The keydir has entries for city, which points to record 2, and name, which points to record 3.">
+  <use href="#ic-hash" class="ic i4" x="40" y="40" width="36" height="36"/>
+  <text class="t-b" x="86" y="58">Keydir</text>
+  <text class="t-sm t-mute" x="86" y="76">in memory</text>
+  <rect class="b4" x="265" y="44" width="190" height="48" rx="10"/>
+  <text class="mid t-b" x="360" y="73">city → record 2</text>
+  <rect class="b4" x="485" y="44" width="190" height="48" rx="10"/>
+  <text class="mid t-b" x="580" y="73">name → record 3</text>
+  <path class="ln4 arr4" d="M360 92 V236"/>
+  <path class="ln4 arr4" d="M580 92 V236"/>
+  <use href="#ic-log" class="ic i2" x="40" y="194" width="28" height="28"/>
+  <text class="t-b" x="76" y="214">Log file on disk</text>
+  <rect class="b7" x="40" y="236" width="200" height="72" rx="10"/>
+  <text class="mid t-b" x="140" y="266">1 · name = Ann</text>
+  <text class="mid t-sm" x="140" y="288">old, nothing points here</text>
+  <rect class="b2" x="260" y="236" width="200" height="72" rx="10"/>
+  <text class="mid t-b" x="360" y="266">2 · city = Paris</text>
+  <text class="mid t-sm" x="360" y="288">latest city value</text>
+  <rect class="b2" x="480" y="236" width="200" height="72" rx="10"/>
+  <text class="mid t-b" x="580" y="266">3 · name = Ben</text>
+  <text class="mid t-sm" x="580" y="288">latest name value</text>
+  <path class="ln arr" d="M480 326 H690"/>
+  <text class="mid t-sm t-mute" x="580" y="346">new records are added here</text>
+  <circle class="step" cx="500" cy="254" r="11"/><text class="step-t" x="500" y="258">1</text>
+  <circle class="step" cx="600" cy="160" r="11"/><text class="step-t" x="600" y="164">2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Bitcask after three writes.</b> Each write adds a record at the end of the log. The keydir points to the newest record for each key. Record 1 is still on disk, but nothing points to it.</figcaption>
+<div class="legend"><span><i class="l4"></i>Keydir pointer</span><span><i class="l2"></i>Latest value</span><span><i class="l7"></i>Old value, still on disk</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens during a read?</h3>
+<p>A read checks the keydir to find the key. It then follows the pointer to the log file and reads the data record.</p>
+<p>At any moment, the keydir holds only one value for each key. So a point query (a lookup of one key) does not have to merge data from several sources.</p>
+
+<h3 class="q" data-step="how">How do the keydir and the data files fit together?</h3>
+<p>Figure 7-11 shows how the keydir maps keys to records in the data files. Each keydir entry points to the latest live record of its key.</p>
+<p>Shadowed records are old records. A later write or delete has replaced them. They are shown in gray.</p>
+
+<figure class="book-fig" id="fig-7-11" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-11.png" alt="The keydir on the left is a column of five keys: key1, key2, key3, key5 and key4, each with an arrow. On the right, two blocks of data records hold a key and a value each. Arrows point from each key to one black record, its latest value. Older records are light grey." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-11</span><b>Keydir and data files in Bitcask.</b> Each keydir entry points to the newest record for its key. Grey records are old, and they stay on disk until compaction removes them.</figcaption>
+<div class="fig-notes"><ol>
+<li>The keydir on the left has one row per key: key1, key2, key3, key5 and key4.</li>
+<li>The data records sit in two blocks on the right. Each record holds a key and its value.</li>
+<li>Black records are the latest values. Grey records were replaced by later writes or deletes.</li>
+<li>Follow the arrows. key1 points to v3, key4 to v6, key2 to v7, key5 to v8 and key3 to v10.</li>
+<li>The grey records stay on disk until compaction removes them.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How does compaction clean up the log files?</h3>
+<p>Bitcask never changes a record in place. Instead, compaction removes the shadowed (old) records and keeps the rest.</p>
+<ol class="steps">
+<li>Read all log files, from start to end.</li>
+<li>Merge them, and write only the live data records (the latest value of each key) to a new location.</li>
+<li>Discard the shadowed records.</li>
+<li>Update the keydir so its pointers point to the relocated records.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Bitcask?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Bitcask is simple, and its point queries are very fast.</li>
+<li>No separate log is kept. So there is less space overhead (extra disk space used) and less write amplification (extra disk writes for each change).</li>
+<li>Several versions of a record can exist on disk. But the keydir only points to the latest one.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Range queries are not possible. Records are unordered in both the keydir and the data files. So the database cannot scan a range of keys, such as all keys from a to m.</li>
+<li>All keys must fit in memory.</li>
+<li>The keydir must be rebuilt from the log files at startup.</li>
+</ul></div></div>
+<p>For some use cases, these limits are a deal breaker (a problem that rules the design out).</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Bitcask?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Bitcask</td><td>Unordered log, keys in memory, point queries only</td><td>Single-key reads matter most, and all keys fit in memory</td></tr>
+<tr><td>Sorted LSM Tree (SSTables)</td><td>Keys kept in order, so range scans work. Needs a memtable and compaction.</td><td>Range scans are needed</td></tr>
+<tr><td>WiscKey</td><td>Keys sorted in LSM Trees, values in unordered vLogs</td><td>Keys are too many for memory, and range scans are needed</td></tr>
+<tr><td>B-Tree</td><td>Sorted pages, updated in place</td><td>Sorted reads and in-place updates matter</td></tr>
+</tbody></table>
+<p>Bitcask is the simplest choice here. It fits best when you only look up single keys.</p>
+
+<h2 id="wisckey">WiscKey</h2>
+<div class="tldr"><p>WiscKey keeps keys sorted in LSM Trees. It stores values in unordered value logs (vLogs). It keeps the write and space benefits of unordered storage, and it still allows range scans.</p></div>
+
+<h3 class="q" data-step="why">Why is a new design needed?</h3>
+<p>Many applications need range queries. A range query reads all keys between a start key and an end key.</p>
+<p>It would help to have a storage structure with the write and space benefits of unordered storage. It should still allow range scans.</p>
+
+<h3 class="q" data-step="what">What is WiscKey?</h3>
+<p id="c-wisckey" data-def="WiscKey is an LSM-based store that separates keys from values. It keeps keys sorted in LSM Trees and stores data records in unordered, append-only value logs (vLogs).">WiscKey, described by Lu and colleagues, <b>separates sorting from garbage collection</b>. In plain words, it stores keys and values apart. It keeps the keys sorted in LSM Trees.</p>
+<p>For example, the key user1 stays in the sorted tree, and its value stays in a value log.</p>
+<p>This solves two problems from Bitcask. First, the keys do not have to be kept in memory. Second, no hash table has to be rebuilt at startup.</p>
+
+<h3 class="q" data-step="how">How does WiscKey split keys from values?</h3>
+<p>WiscKey keeps the data records in unordered, append-only files called <b>vLogs</b>, or value logs. Append-only means new data is only added at the end of a file.</p>
+<p>The keys live in sorted LSM Trees. Each key points to the latest value in a vLog.</p>
+
+<figure class="book-fig" id="fig-7-12" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-12.png" alt="Left: two index LSM trees, drawn as small trees of boxes. Their bottom boxes hold pointers. Right: vLog files holding values v1 to v22 in a grid, in no particular order. Black values are the latest, and grey values are old. Lines run from the index to the black values." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-12</span><b>Key components of WiscKey.</b> Sorted index LSM trees point to the latest value in unordered vLog files. Grey values are old, and they stay on disk until garbage collection removes them.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left side shows two index LSM trees. Their bottom boxes hold the pointers.</li>
+<li>The right side shows the vLog files. The values are not in key order.</li>
+<li>Black values are the latest values. Grey values were replaced by later writes or deletes.</li>
+<li>Each solid line runs from an index pointer to one latest value in a vLog.</li>
+<li>Garbage collection removes the grey values later.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: a range scan over user1 to user5</h3>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body">
+<p>Keys <i>user1</i> to <i>user5</i> sit in the sorted index LSM Tree. Their values were written at different times, so they are spread across the vLog.</p>
+<p>A range scan for these keys reads the sorted keys in order. Then it jumps around the vLog to read each value. Those jumps are the random I/O that the next sections describe.</p>
+</div></div>
+
+<h3 class="q">What is the main cost of range scans?</h3>
+<p>vLog data is unsorted, so a range scan needs <b>random I/O</b>. Random I/O means the disk must jump to many different places to read.</p>
+<p>WiscKey uses internal SSD parallelism to prefetch blocks in parallel during range scans. An SSD can serve several reads at once. This reduces the cost of random I/O.</p>
+<p>The cost in block transfers is still high. A block is a unit of data read from disk. To fetch one data record during a range scan, the whole page holding it must be read.</p>
+
+<h3 class="q" data-step="how">How does garbage collection work for vLogs?</h3>
+<p>During compaction, the vLog contents are read in order, from start to end. The live values are merged and written to a new location. Pointers in the key LSM Trees are then updated to point to the new locations.</p>
+<p>To avoid scanning the whole vLog, WiscKey uses <b>head and tail pointers</b>. They hold information about the vLog segments (parts of the log) that hold live keys.</p>
+<p>The vLog data is unsorted. It also has no liveness information, which means no record of which values are still live. So the key tree has to be scanned to find them.</p>
+<p>This adds complexity. A traditional LSM Tree can decide which records to keep during compaction, without using the key index.</p>
+<p>Keys are usually much smaller than the values linked to them. So compacting the keys is much more efficient.</p>
+<ol class="steps">
+<li>Read the vLog contents in order.</li>
+<li>Scan the key tree to find which values are still live.</li>
+<li>Write the live values to a new location.</li>
+<li>Update the key tree pointers to point to the new locations.</li>
+</ol>
+
+<figure class="diagram" id="dg-wisckey-live-check">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Garbage collection checks each value in a vLog segment against the key tree. Values that the key tree points to are copied to a new segment. Old and deleted values have no pointer and are dropped. The new segment keeps v2 and v3.">
+  <text class="mid t-sm t-mute" x="150" y="40">vLog value</text>
+  <text class="mid t-sm t-mute" x="400" y="40">Key tree points here?</text>
+  <text class="mid t-sm t-mute" x="610" y="40">Result</text>
+  <rect class="b0" x="40" y="56" width="220" height="50" rx="8"/><text class="mid t-b" x="150" y="86">v1 · user1, old</text>
+  <rect class="b4" x="300" y="56" width="200" height="50" rx="8"/><use href="#ic-tree" class="ic i4" x="314" y="66" width="30" height="30"/><text class="t-b" x="354" y="78">points here?</text><text class="t-sm" x="354" y="96">no</text>
+  <rect class="b5" x="540" y="56" width="140" height="50" rx="8"/><use href="#ic-cross" class="ic i5" x="552" y="66" width="30" height="30"/><text class="t-b" x="592" y="86">Drop</text>
+  <path class="ln arr" d="M260 81 H298"/><path class="ln arr" d="M500 81 H538"/>
+  <rect class="b0" x="40" y="120" width="220" height="50" rx="8"/><text class="mid t-b" x="150" y="150">v2 · user2</text>
+  <rect class="b4" x="300" y="120" width="200" height="50" rx="8"/><use href="#ic-tree" class="ic i4" x="314" y="130" width="30" height="30"/><text class="t-b" x="354" y="142">points here?</text><text class="t-sm" x="354" y="160">yes</text>
+  <rect class="b2" x="540" y="120" width="140" height="50" rx="8"/><use href="#ic-check" class="ic i2" x="552" y="130" width="30" height="30"/><text class="t-b" x="592" y="150">Copy</text>
+  <path class="ln arr" d="M260 145 H298"/><path class="ln arr" d="M500 145 H538"/>
+  <rect class="b0" x="40" y="184" width="220" height="50" rx="8"/><text class="mid t-b" x="150" y="214">v3 · user1, newest</text>
+  <rect class="b4" x="300" y="184" width="200" height="50" rx="8"/><use href="#ic-tree" class="ic i4" x="314" y="194" width="30" height="30"/><text class="t-b" x="354" y="206">points here?</text><text class="t-sm" x="354" y="224">yes</text>
+  <rect class="b2" x="540" y="184" width="140" height="50" rx="8"/><use href="#ic-check" class="ic i2" x="552" y="194" width="30" height="30"/><text class="t-b" x="592" y="214">Copy</text>
+  <path class="ln arr" d="M260 209 H298"/><path class="ln arr" d="M500 209 H538"/>
+  <rect class="b0" x="40" y="248" width="220" height="50" rx="8"/><text class="mid t-b" x="150" y="278">v4 · user3, deleted</text>
+  <rect class="b4" x="300" y="248" width="200" height="50" rx="8"/><use href="#ic-tree" class="ic i4" x="314" y="258" width="30" height="30"/><text class="t-b" x="354" y="270">points here?</text><text class="t-sm" x="354" y="288">no</text>
+  <rect class="b5" x="540" y="248" width="140" height="50" rx="8"/><use href="#ic-cross" class="ic i5" x="552" y="258" width="30" height="30"/><text class="t-b" x="592" y="278">Drop</text>
+  <path class="ln arr" d="M260 273 H298"/><path class="ln arr" d="M500 273 H538"/>
+  <rect class="b2" x="40" y="318" width="640" height="36" rx="8"/><text class="mid t-b" x="360" y="341">New vLog segment keeps v2 and v3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Checking values during garbage collection.</b> The vLog has no liveness information, so each value is checked against the key tree. A value the tree points to is copied. A value with no pointer is dropped. The values are illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Live: copied</span><span><i class="l5"></i>Dead: dropped</span><span><i class="l4"></i>Key tree check</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of WiscKey?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Keys stay sorted, so range scans are possible.</li>
+<li>Keys do not have to be kept in memory, and no hash table is rebuilt at startup.</li>
+<li>Writes and space use keep the benefits of unordered storage.</li>
+<li>Cleaning up keys is cheap, because keys are much smaller than values.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Range scans need random I/O, because the values in vLogs are unsorted.</li>
+<li>Even with SSD parallelism, reading one record can mean reading a whole page.</li>
+<li>Garbage collection must scan the key tree, which adds complexity.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to WiscKey?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>WiscKey</td><td>Sorted keys, unordered values in vLogs</td><td>Values are large, updates are rare, and range scans are needed</td></tr>
+<tr><td>Bitcask</td><td>Unordered log, all keys in memory, no range scans</td><td>Only single-key lookups are needed</td></tr>
+<tr><td>Traditional LSM Tree</td><td>Keys and values stored together in sorted tables. Garbage collection happens during compaction.</td><td>Values are small, so sorting them costs little</td></tr>
+</tbody></table>
+<p>WiscKey is a good fit when values are much larger than keys and range scans still matter.</p>
+<p>It also suits workloads with few updates and deletes. A workload is the mix of reads and writes an application does.</p>
+<p>In such workloads, garbage collection would not free much disk space anyway.</p>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>Unordered stores write records in insertion order, so they need no separate log and writes are cheap.</li>
+<li>Bitcask keeps an in-memory keydir that points to the latest value of each key.</li>
+<li>Bitcask answers point queries quickly, but it cannot run range scans, and all keys must fit in memory.</li>
+<li>Compaction in Bitcask reads all log files, keeps only live records, and updates the keydir.</li>
+<li>WiscKey keeps keys sorted in LSM Trees and stores values in unordered vLog files.</li>
+<li>Because keys are much smaller than values, compacting the keys is significantly more efficient.</li>
+<li>Range scans in WiscKey need random I/O, and an entire page must be read for each record.</li>
+<li>Garbage collection in WiscKey must scan the key tree, because the vLog holds no liveness information.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="unordered-lsm">Unordered LSM storage</a> · <a data-ref="bitcask">Bitcask</a> · <a data-ref="wisckey">WiscKey</a> · <a data-ref="lsm-tree">LSM tree</a> · <a data-ref="sstable">SSTable</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="write-amplification">Write amplification</a></p></div>

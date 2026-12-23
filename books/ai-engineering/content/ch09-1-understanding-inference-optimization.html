@@ -1,0 +1,1044 @@
+<h1>Understanding Inference Optimization</h1>
+<p class="lead">Inference is the step where a trained model turns an input into an output. This page explains what inference is, how a language model runs it in two steps, and how speed and cost are measured. It also covers the chips (AI accelerators) that do the work and the three levels where optimization happens.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is inference, and how is it different from training?</li>
+<li>What do an inference server and an inference service do?</li>
+<li>Why is a workload compute-bound or memory-bound?</li>
+<li>Which metrics measure speed (latency, TTFT, TPOT) and cost (throughput, goodput, MFU, MBU)?</li>
+<li>Which chip features matter, and where can optimization happen?</li>
+</ul></div>
+
+<h2 id="inference-overview">Inference Overview</h2>
+<div class="tldr"><p>Inference means using a trained model to produce an output for an input. An inference server runs the models on hardware. An inference service wraps that server with routing (sending each request to the right place) and preprocessing (preparing the input before the model sees it).</p></div>
+
+<h3 class="q" id="c-inference" data-step="what" data-def="Inference is the process of using a trained model to compute an output for a given input.">What is inference?</h3>
+<p>An AI model has two phases in its life: training and inference. Training builds the model. Inference uses the finished model to compute an output for a given input.</p>
+<p>Unless you train or <a data-ref="finetuning">finetune</a> a model (adjust an existing model with extra data), you mostly need to care about inference.</p>
+<div class="example illustrative" data-title="Illustrative example: training and inference"><div class="io"><div><b>Input</b>Training, done once: the team gives the model 10,000 emails labeled spam or not spam. Inference, later: a new email arrives that says, "You won a prize! Click here."</div><div><b>Output</b>The finished model computes a label, spam, for the new email. That computation is inference.</div></div></div>
+
+<h3 class="q" data-step="how">How is inference different from training?</h3>
+<p>Training runs two passes: a forward pass and a backward pass. Inference runs only the forward pass.</p>
+<p>A forward pass takes an input and computes an output. A backward pass uses the errors to adjust the model. <a href="chapter-07.html">Chapter 7</a> covers both passes in detail.</p>
+<figure class="diagram" id="dg-training-vs-inference">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Training runs a forward pass, then a backward pass that updates the model. Inference runs only the forward pass, from input to output, and the model stays fixed.">
+  <text class="t-xl" x="20" y="36">Training</text>
+  <rect class="b0" x="20" y="52" width="150" height="80" rx="10"/>
+  <use href="#ic-dataset" class="ic i6" x="79" y="60" width="32" height="32"/>
+  <text class="mid t-b" x="95" y="112">Training data</text>
+  <text class="mid t-sm t-mute" x="95" y="128">labeled examples</text>
+  <path class="ln arr" d="M170 92 H215"/>
+  <rect class="b1" x="215" y="52" width="150" height="80" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="274" y="60" width="32" height="32"/>
+  <text class="mid t-b" x="290" y="112">Forward pass</text>
+  <text class="mid t-sm" x="290" y="128">computes a guess</text>
+  <path class="ln arr" d="M365 92 H410"/>
+  <rect class="b4" x="410" y="52" width="150" height="80" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="469" y="60" width="32" height="32"/>
+  <text class="mid t-b" x="485" y="112">Backward pass</text>
+  <text class="mid t-sm" x="485" y="128">updates the model</text>
+  <path class="ln4 dash arr4" d="M485 132 V160 H290 V134"/>
+  <text class="mid t-sm t-mute" x="387" y="178">feedback loop</text>
+  <text class="t-xl" x="20" y="214">Inference</text>
+  <rect class="b0" x="20" y="230" width="150" height="80" rx="10"/>
+  <use href="#ic-message" class="ic i7" x="79" y="238" width="32" height="32"/>
+  <text class="mid t-b" x="95" y="290">New request</text>
+  <text class="mid t-sm t-mute" x="95" y="306">one new prompt</text>
+  <path class="ln arr" d="M170 270 H215"/>
+  <rect class="b1" x="215" y="230" width="150" height="80" rx="10"/>
+  <use href="#ic-model" class="ic i1" x="274" y="238" width="32" height="32"/>
+  <text class="mid t-b" x="290" y="290">Forward pass</text>
+  <text class="mid t-sm" x="290" y="306">computes an answer</text>
+  <path class="ln arr" d="M365 270 H410"/>
+  <rect class="b2" x="410" y="230" width="150" height="80" rx="10"/>
+  <use href="#ic-chat" class="ic i2" x="469" y="238" width="32" height="32"/>
+  <text class="mid t-b" x="485" y="290">Output</text>
+  <text class="mid t-sm" x="485" y="306">the response</text>
+  <use href="#ic-lock" class="ic i3" x="20" y="330" width="26" height="26"/>
+  <text class="t-sm" x="56" y="348">Model stays fixed: no backward pass</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Training and inference.</b> Training runs a forward pass and a backward pass. Inference runs only the forward pass, which produces the output.</figcaption>
+<div class="legend"><span><i class="l1"></i>Forward pass</span><span><i class="l4"></i>Backward pass</span><span><i class="l2"></i>Output</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does inference cost matter to a model provider?</h3>
+<p>Think of a model provider with three numbers. The rule below links them.</p>
+<div class="block key" data-label="The break-even rule"><p><b>T ≤ p × N</b></p><ul>
+<li>T: total training cost</li>
+<li>p: price charged per inference call</li>
+<li>N: number of inference calls sold</li>
+</ul></div>
+<div class="example illustrative" data-title="Illustrative example: the break-even number of calls"><div class="io"><div><b>Input</b>Training cost T = $1,000,000. Price p = $0.002 per inference call.</div><div><b>Output</b>N must be at least 1,000,000 ÷ 0.002 = 500,000,000 calls. Only then does the money from inference cover the training cost.</div></div></div>
+<p>Building a model only makes sense if the money recovered from inference is more than its training cost. The more a model is used in production, the more a provider can lower its inference cost.</p>
+<p>This rule does not apply to third-party API providers. These companies sell inference calls through an API (a way for software to send requests to a service). The calls run on <a data-ref="open-source-model">open-source models</a> (models anyone can download and use).</p>
+
+<h3 class="q" data-step="why">How does this chapter help me?</h3>
+<p>The chapter covers performance metrics and trade-offs. A trade-off means you gain one thing and lose another. A change that speeds up a model can also lower its cost.</p>
+<p>For example, lower precision makes a model smaller and faster. Precision is how many bits (binary digits) the model uses to store each number. Fewer bits means less precision but less memory use.</p>
+<p>Optimization often has trade-offs. The best hardware can make a model faster, but it costs more. More teams now run open-source models in their own inference services.</p>
+<p>Even if you never build one, these ideas help you judge inference services and frameworks (software tools for running models). If latency (the time a user waits for a response) and cost hurt your app, this chapter helps you find the causes.</p>
+
+<h3 class="q" data-step="what">What is an inference server?</h3>
+<p>In production (when real users use the app), the component that runs inference is the inference server. It hosts the available models and has access to the hardware they need. When a request arrives, it assigns resources, runs the right model, and returns the response.</p>
+<p>An inference service is the larger system around the server. It receives requests, routes them, and may preprocess them before they reach the server. Figure 9-1 shows a simple inference service.</p>
+<figure class="book-fig" id="fig-9-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-1.png" alt="Diagram of a simple inference service. Apps on the right send requests to an inference server on the left. The server hosts Model 1, Model 2, and Model 3, and runs on a hardware box with chip icons below it. Responses flow back to the apps." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-1</span>A simple inference service.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the right. The apps send requests to the inference server.</li>
+<li>The top-left box is the inference server. It holds three models.</li>
+<li>The bottom-left box is the hardware, the chips that do the computing.</li>
+<li>Responses travel back from the server to the apps.</li>
+</ol></div></figure>
+<p>A token is a small piece of text, such as a word or part of a word. The server does its work in two steps, prefill and decode (both explained below). Decoding ends when the model writes a special end-of-sequence token, written as &lt;eos&gt;.</p>
+<p>The sequence below follows one request through this service, from the app to the server and back.</p>
+<figure class="diagram seq" id="dg-seq-inference-request" data-seq-why="one request passes through three parties in order, and decoding repeats one token per step">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: the app sends a prompt to the inference service, which routes it to the inference server. The server runs prefill, then decodes one token at a time. Tokens return through the service to the app.">
+  <rect class="b1" x="75" y="20" width="170" height="76" rx="10"/><use href="#ic-phone" class="ic i1" x="144" y="26" width="32" height="32"/><text class="mid t-b" x="160" y="74">App</text><text class="mid t-sm t-mute" x="160" y="90">sends prompts</text>
+  <rect class="b4" x="285" y="20" width="170" height="76" rx="10"/><use href="#ic-lb" class="ic i4" x="354" y="26" width="32" height="32"/><text class="mid t-b" x="370" y="74">Inference service</text><text class="mid t-sm t-mute" x="370" y="90">routes requests</text>
+  <rect class="b4" x="495" y="20" width="170" height="76" rx="10"/><use href="#ic-server" class="ic i4" x="564" y="26" width="32" height="32"/><text class="mid t-b" x="580" y="74">Inference server</text><text class="mid t-sm t-mute" x="580" y="90">runs the model</text>
+  <path class="life" d="M160 96 V380"/><path class="life" d="M370 96 V380"/><path class="life" d="M580 96 V380"/>
+  <rect class="act" x="574" y="150" width="12" height="200" rx="3"/>
+  <path class="ln1 arr1" d="M162 130 H368"/><text class="mid t-sm" x="265" y="122">send prompt</text>
+  <path class="ln1 arr1" d="M372 170 H572"/><text class="mid t-sm" x="475" y="162">route and forward</text>
+  <path class="ln4 arr4" d="M586 196 H614 V220 H588"/><text class="mid t-sm" x="475" y="201">prefill reads the input</text>
+  <path class="ln4 arr4" d="M586 240 H614 V264 H588"/><text class="mid t-sm" x="475" y="245">decode: 1 token per step</text>
+  <path class="ln2 dash arr2" d="M572 300 H372"/><text class="mid t-sm" x="475" y="292">tokens stream back</text>
+  <path class="ln2 dash arr2" d="M368 340 H162"/><text class="mid t-sm" x="265" y="332">response</text>
+  <rect class="b0" x="230" y="372" width="260" height="30" rx="8"/><text class="mid t-sm" x="360" y="391">Decoding stops at &lt;eos&gt;</text>
+  <circle class="step" cx="34" cy="130" r="11"/><text class="step-t" x="34" y="134">1</text>
+  <circle class="step" cx="34" cy="170" r="11"/><text class="step-t" x="34" y="174">2</text>
+  <circle class="step" cx="34" cy="196" r="11"/><text class="step-t" x="34" y="200">3</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">4</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+  <circle class="step" cx="34" cy="340" r="11"/><text class="step-t" x="34" y="344">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One request, in order.</b> The service routes the request to the server. The server runs prefill, then decodes one token per step until the end-of-sequence token. Tokens travel back through the service to the app.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l4"></i>Model work</span><span><i class="l2"></i>Reply (dashed)</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a computational bottleneck?</h3>
+<p>Optimization starts by finding the bottleneck. A bottleneck is the part that limits speed.</p>
+<p>City planners do something similar. They find traffic congestion points and then ease them. An inference server should likewise be designed around the bottlenecks of its workload (the jobs it runs).</p>
+<p>There are two main computational bottlenecks. The first is <b>compute-bound</b>, which means the limit is the math work. The second is <b>memory bandwidth-bound</b>, which means the limit is how fast data can move.</p>
+<p>Math speed is measured in FLOP/s, which means floating-point operations (number calculations) per second. A CPU is the main processor of a computer. A GPU (graphics processing unit) is a chip built for many small jobs at once.</p>
+<figure class="diagram" id="dg-two-bottlenecks">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Compute-bound work is limited by math speed. Memory bandwidth-bound work is limited by how fast data moves.">
+  <rect class="b3" x="20" y="20" width="330" height="250" rx="12"/>
+  <text class="mid t-xl" x="185" y="56">Compute-bound</text>
+  <text class="mid t-sm" x="185" y="80">Limited by math speed (FLOP/s)</text>
+  <rect class="b0" x="36" y="100" width="76" height="70" rx="8"/>
+  <use href="#ic-file" class="ic i7" x="60" y="104" width="28" height="28"/>
+  <text class="mid t-sm" x="74" y="158">Input</text>
+  <path class="ln arr" d="M112 135 H128"/>
+  <rect class="b3" x="128" y="100" width="112" height="70" rx="8"/>
+  <use href="#ic-gear" class="ic i3" x="170" y="104" width="28" height="28"/>
+  <text class="mid t-b" x="184" y="158">Heavy math</text>
+  <path class="ln arr" d="M240 135 H256"/>
+  <rect class="b0" x="256" y="100" width="76" height="70" rx="8"/>
+  <use href="#ic-check" class="ic i2" x="280" y="104" width="28" height="28"/>
+  <text class="mid t-sm" x="294" y="158">Result</text>
+  <use href="#ic-key" class="ic i3" x="66" y="188" width="24" height="24"/>
+  <text class="t-sm" x="100" y="206">Example: password decryption</text>
+  <use href="#ic-cpu" class="ic i3" x="66" y="228" width="24" height="24"/>
+  <text class="t-sm" x="100" y="246">Fix: more or faster compute</text>
+  <rect class="b1" x="370" y="20" width="330" height="250" rx="12"/>
+  <text class="mid t-xl" x="535" y="56">Memory bandwidth-bound</text>
+  <text class="mid t-sm" x="535" y="80">Limited by data transfer speed</text>
+  <rect class="b0" x="384" y="100" width="100" height="70" rx="8"/>
+  <use href="#ic-memory" class="ic i5" x="420" y="104" width="28" height="28"/>
+  <text class="mid t-sm" x="434" y="158">CPU memory</text>
+  <path class="ln arr" d="M484 135 H576"/>
+  <text class="mid t-sm t-mute" x="530" y="126">data moves</text>
+  <rect class="b0" x="576" y="100" width="100" height="70" rx="8"/>
+  <use href="#ic-gpu" class="ic i2" x="612" y="104" width="28" height="28"/>
+  <text class="mid t-sm" x="626" y="158">GPU</text>
+  <use href="#ic-memory" class="ic i5" x="392" y="188" width="24" height="24"/>
+  <text class="t-sm" x="426" y="206">Example: copy data from CPU to GPU</text>
+  <use href="#ic-gpu" class="ic i2" x="392" y="228" width="24" height="24"/>
+  <text class="t-sm" x="426" y="246">Fix: chips with higher bandwidth</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two kinds of bottleneck.</b> Compute-bound work waits on math. Memory bandwidth-bound work waits on data that is moving.</figcaption>
+<div class="legend"><span><i class="l3"></i>Compute-bound</span><span><i class="l1"></i>Memory bandwidth-bound</span></div>
+</figure>
+
+<h4 class="q" id="c-compute-bound" data-def="A compute-bound task is one whose time to finish is set by the amount of computation it needs.">What does compute-bound mean?</h4>
+<p>A task is <b>compute-bound</b> when its time to finish depends on how much math it needs. Password decryption is a typical example. Breaking encryption needs many heavy math calculations.</p>
+
+<h4 class="q" id="c-memory-bound" data-def="A memory-bound (memory bandwidth-bound) task is one whose speed is limited by how fast data moves between memory and the processors.">What does memory bandwidth-bound mean?</h4>
+<p>A task is <b>memory bandwidth-bound</b> when the data transfer rate limits it. Bandwidth is how fast data can move within the system. In research papers and books, memory bandwidth-bound is often shortened to <b>memory-bound</b>.</p>
+<p>For example, suppose you store your data in CPU memory and train a model on GPUs. The data must move from the CPU to the GPU. That move can take a long time.</p>
+
+<h4 class="q">Why does memory-bound sometimes mean something else?</h4>
+<p>Some people use memory-bound for tasks limited by memory capacity (how much data fits), not bandwidth (how fast data moves). This happens when a machine does not have enough memory for the task. Engineers often see this as an OOM error, which means out of memory.</p>
+<p>Splitting the task can help. If a model does not fit in GPU memory, you can split it across GPU memory and CPU memory. This slows the work, because data must move between the two, so the real limit is bandwidth.</p>
+<div class="example illustrative" data-title="Illustrative example: a model too big for one GPU"><div class="io"><div><b>Input</b>A 70B model (70 billion parameters) stored in FP16, which uses 2 bytes per parameter. An A100-80GB GPU has 80 GB of memory.</div><div><b>Output</b>The weights need 70 × 2 = 140 GB, which is more than 80 GB. So part of the model must sit in CPU memory, and the work slows down.</div></div></div>
+<div class="block note"><b>Terminology note.</b> Engineers with a systems background, such as GPU and optimization engineers, use memory-bound to mean bandwidth-bound. ML and AI engineers often use it to mean memory capacity-bound. The Roofline paper uses it to mean bandwidth-bound.</div>
+
+<h4 class="q">How can I tell which bottleneck my workload has?</h4>
+<p>An operation (one math step) is compute-bound or bandwidth-bound based on its <b>arithmetic intensity</b>. That is the number of arithmetic operations per byte of memory access. The Roofline paper (Williams et al., 2009) introduced these ideas.</p>
+<p>Profiling tools (programs that measure how a workload uses the hardware), such as NVIDIA Nsight, draw a roofline chart for your workload. Roofline charts are common in hardware performance analysis. Figure 9-2 shows one.</p>
+<figure class="book-fig" id="fig-9-2"><div class="fig-frame"><img src="assets/figures/fig-9-2.png" alt="Floating point operations roofline chart on log scales. Performance in FLOP/s is on the vertical axis and arithmetic intensity in FLOP per byte is on the horizontal axis. A blue memory bound region sits on the left and a green compute bound region on the right. A sloped blue line rises to a flat roof. A dot sits in the memory bound region with a dotted line up to the roof." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-2</span>A roofline chart. Its shape looks like a roof, and it is drawn on a log scale.</figcaption>
+<div class="fig-notes"><ol>
+<li>Both axes use a log scale, so each gridline is ten times the one before it.</li>
+<li>The blue area on the left is the memory-bound region. The green area on the right is the compute-bound region.</li>
+<li>The sloped line is the performance limit set by memory. The flat roof on the right is the limit set by compute.</li>
+<li>The dot is one workload. The dotted line runs up to the sloped line above it. The gap is the room left for speedup.</li>
+</ol></div></figure>
+
+<h4 class="q">What is the right fix for each bottleneck?</h4>
+<p>The fix depends on the bottleneck. A compute-bound workload speeds up when you spread it across more chips, or use chips with more computing power. A bandwidth-bound workload speeds up on chips with higher memory bandwidth.</p>
+<table>
+<thead><tr><th>Bottleneck</th><th>What limits it</th><th>Typical fix</th></tr></thead>
+<tbody>
+<tr><td>Compute-bound</td><td>The amount of computation</td><td>More chips, or chips with more FLOP/s</td></tr>
+<tr><td>Memory bandwidth-bound</td><td>How fast data moves</td><td>Chips with higher memory bandwidth</td></tr>
+</tbody>
+</table>
+
+<h4 class="q">Which AI workloads are compute-bound or bandwidth-bound?</h4>
+<p>It depends on the model. Image generators, such as Stable Diffusion, are typically compute-bound. Autoregressive language model inference (a model writes one token at a time, each based on the tokens before it) is typically memory bandwidth-bound.</p>
+<p>When the book was written, many AI and data workloads were memory bandwidth-bound. This comes from how common the <a data-ref="transformer">transformer</a> design is (the design behind most modern language models) and from the limits of today's AI chips. Future advances in software and hardware may make these workloads compute-bound.</p>
+
+<h3 class="q" data-step="how">How does a language model run inference?</h3>
+<p>An <a data-ref="autoregressive-model">autoregressive</a> language model runs inference in two steps: prefill and decode. Each step has its own bottleneck.</p>
+
+<h4 class="q" id="c-prefill" data-def="Prefill is the first inference step, where the model reads all input tokens at once and builds the initial KV cache.">What is prefill?</h4>
+<p>In prefill, the model reads the input tokens at the same time (in parallel). Prefill also builds the initial <a data-ref="kv-cache">KV cache</a>.</p>
+<p>The KV cache stores the key and value vectors (lists of numbers) that the model has already computed. The model reuses them at each decoding step instead of computing them again.</p>
+<p>How many tokens can be processed at once depends on how many operations the hardware can execute in a given time. Because of this limit, prefill is <b>compute-bound</b>.</p>
+
+<h4 class="q">What is decode?</h4>
+<p>In decode, the model generates one output token at a time. Each step loads large matrices (big grids of numbers), such as the model weights, into the GPU. That step is limited by how fast the hardware can load data into memory, so decode is <b>memory bandwidth-bound</b>.</p>
+<figure class="book-fig" id="fig-9-3"><div class="fig-frame"><img src="assets/figures/fig-9-3.png" alt="Input box with the prompt Who wrote the book Chaos. An orange prefill block leads into five blue decode blocks. The decode blocks produce the output tokens James, Gleick, did, a period, and a red end-of-sequence token. Braces mark prefill as compute-bound and the decode blocks as memory bandwidth-bound." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-3</span>Autoregressive language models run inference in two steps: prefill and decode.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left with the input prompt, Who wrote the book Chaos?</li>
+<li>The orange prefill block reads the whole input. The brace under it says compute-bound.</li>
+<li>Each blue decode block writes one output token: James, then Gleick, then did, then a period.</li>
+<li>The red end-of-sequence token marks the end of the answer.</li>
+<li>The brace under the decode blocks says memory bandwidth-bound.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Book example: prefill and decode for one question"><div class="io"><div><b>Input</b>The prompt "Who wrote the book Chaos?"</div><div><b>Output</b>One prefill step reads the whole prompt. Then decode writes James, Gleick, did, a period, and the &lt;eos&gt; token, one token per step (Figure 9-3).</div></div></div>
+
+<h4 class="q">What happens step by step?</h4>
+<ol class="steps">
+<li><b>Prefill.</b> The model reads all the input tokens in parallel. This step is compute-bound.</li>
+<li><b>Decode.</b> The model writes one output token.</li>
+<li><b>Repeat.</b> Decode keeps adding one token at a time until the model emits the end-of-sequence token, written as &lt;eos&gt;. This step is memory bandwidth-bound.</li>
+</ol>
+
+<h4 class="q">Why are prefill and decode often split across machines?</h4>
+<p>Prefill and decode use the hardware in different ways. So production systems often separate them and run each step on its own machines. The next page, <a href="ch09-2-inference-optimization.html#inference-service-optimization">Inference Service Optimization</a>, explains how this is done.</p>
+<figure class="diagram" id="dg-prefill-decode-split">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="A user request goes to prefill machines, which are compute-bound. The output then goes to decode machines, which are memory bandwidth-bound. The two steps run on separate machines.">
+  <rect class="zone" x="200" y="56" width="496" height="174" rx="14"/>
+  <text class="mid t-sm t-mute" x="448" y="46">Separate machines</text>
+  <rect class="b0" x="24" y="90" width="132" height="120" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="74" y="102" width="32" height="32"/>
+  <text class="mid t-b" x="90" y="160">User request</text>
+  <text class="mid t-sm" x="90" y="180">input tokens</text>
+  <path class="ln arr" d="M156 150 H218"/>
+  <rect class="b3" x="220" y="90" width="200" height="120" rx="10"/>
+  <circle class="step" cx="320" cy="90" r="12"/><text class="step-t" x="320" y="94">1</text>
+  <use href="#ic-server" class="ic i3" x="304" y="102" width="32" height="32"/>
+  <text class="mid t-b" x="320" y="160">Prefill machines</text>
+  <text class="mid t-sm" x="320" y="180">compute-bound</text>
+  <text class="mid t-sm" x="320" y="198">read input in parallel</text>
+  <path class="ln arr" d="M420 150 H474"/>
+  <rect class="b1" x="476" y="90" width="200" height="120" rx="10"/>
+  <circle class="step" cx="576" cy="90" r="12"/><text class="step-t" x="576" y="94">2</text>
+  <use href="#ic-server" class="ic i1" x="560" y="102" width="32" height="32"/>
+  <text class="mid t-b" x="576" y="160">Decode machines</text>
+  <text class="mid t-sm" x="576" y="180">memory bandwidth-bound</text>
+  <text class="mid t-sm" x="576" y="198">one output token per step</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Prefill and decode on separate machines.</b> Each machine type can be set up for its own bottleneck. The step numbers show the order.</figcaption>
+<div class="legend"><span><i class="l3"></i>Compute-bound step</span><span><i class="l1"></i>Memory bandwidth-bound step</span></div>
+</figure>
+
+<h4 class="q">What changes the amount of prefill and decode work?</h4>
+<p>Three factors change how much prefill and decode work a server does. They also decide which bottleneck the server hits.</p>
+<ul class="points">
+<li><b><a data-ref="context-length">Context length</a></b>The amount of input context the model reads. Long context typically makes a workload memory bandwidth-bound, but techniques later in the chapter can remove that bottleneck.</li>
+<li><b>Output length</b>The number of tokens the model generates. Each output token needs its own decode step.</li>
+<li><b>Request batching strategy</b>How the server groups requests together before it runs them. Batching means running several requests as one group.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative example: long input, short output"><div class="io"><div><b>Input</b>A user uploads a 100-page report and asks for a one-line answer.</div><div><b>Output</b>The long input means a large prefill step. The one-line answer needs only a few decode steps.</div></div></div>
+
+<h3 class="q" data-step="what">What is the difference between online and batch APIs?</h3>
+<p>Many providers offer two kinds of inference API: online and batch. An online API optimizes for latency, so each request is processed as soon as it arrives.</p>
+<p>A batch API optimizes for cost. If your application does not need a fast answer, the work can be grouped and run more cheaply.</p>
+<figure class="diagram" id="dg-online-batch">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="An online API handles each request right away, for low latency. A batch API queues requests, processes them in batches, and returns results in hours, for lower cost.">
+  <rect class="b1" x="20" y="44" width="200" height="112" rx="12"/>
+  <text class="mid t-xl" x="120" y="86">Online API</text>
+  <text class="mid t-sm" x="120" y="110">Optimizes latency</text>
+  <text class="mid t-sm" x="120" y="130">Chatbots, coding tools</text>
+  <rect class="b1" x="250" y="44" width="124" height="112" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="268" y="52" width="36" height="36"/>
+  <text class="mid t-b" x="312" y="110">Request</text>
+  <text class="mid t-sm" x="312" y="130">arrives</text>
+  <path class="ln arr" d="M376 100 H394"/>
+  <rect class="b1" x="396" y="44" width="124" height="112" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="414" y="52" width="36" height="36"/>
+  <text class="mid t-b" x="458" y="110">Processed</text>
+  <text class="mid t-sm" x="458" y="130">right away</text>
+  <path class="ln arr" d="M522 100 H540"/>
+  <rect class="b1" x="542" y="44" width="124" height="112" rx="10"/>
+  <use href="#ic-chat" class="ic i1" x="560" y="52" width="36" height="36"/>
+  <text class="mid t-b" x="604" y="110">Answer</text>
+  <text class="mid t-sm" x="604" y="130">in seconds</text>
+  <rect class="b2" x="20" y="196" width="200" height="112" rx="12"/>
+  <text class="mid t-xl" x="120" y="238">Batch API</text>
+  <text class="mid t-sm" x="120" y="262">Optimizes cost</text>
+  <text class="mid t-sm" x="120" y="282">Less urgent work</text>
+  <rect class="b2" x="250" y="196" width="124" height="112" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="268" y="204" width="36" height="36"/>
+  <text class="mid t-b" x="312" y="262">Requests</text>
+  <text class="mid t-sm" x="312" y="282">wait in a queue</text>
+  <path class="ln arr" d="M376 252 H394"/>
+  <rect class="b2" x="396" y="196" width="124" height="112" rx="10"/>
+  <use href="#ic-batch" class="ic i2" x="414" y="204" width="36" height="36"/>
+  <text class="mid t-b" x="458" y="262">Processed</text>
+  <text class="mid t-sm" x="458" y="282">in batches</text>
+  <path class="ln arr" d="M522 252 H540"/>
+  <rect class="b2" x="542" y="196" width="124" height="112" rx="10"/>
+  <use href="#ic-clock" class="ic i2" x="560" y="204" width="36" height="36"/>
+  <text class="mid t-b" x="604" y="262">Results</text>
+  <text class="mid t-sm" x="604" y="282">in hours</text>
+  <text class="t-sm t-mute" x="20" y="334">Example: 50% cost reduction (Gemini, OpenAI)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Online versus batch.</b> Online APIs answer fast. Batch APIs wait for a group of requests and cost less.</figcaption>
+</figure>
+
+<h4 class="q">Why would I choose a batch API?</h4>
+<p>If your application has no strict latency needs, a batch API can cost much less. Higher latency allows more optimization, such as batching requests together and using cheaper hardware.</p>
+<p>When the book was written, Google Gemini and OpenAI both offered batch APIs at a 50% cost reduction. The trade-off is a much longer wait, in hours instead of seconds or minutes.</p>
+<div class="block tip" data-label="How batch work takes load off your service"><p>Say your server can handle at most X requests per second without latency getting worse. If you must serve Y requests per second, and Y is larger than X, send the less urgent requests to the batch API. Your service can then focus on the online requests first.</p><p><b>Illustrative numbers:</b> if X is 100 and Y is 150, the service receives 50 more requests per second than it can handle well. Moving those 50 less urgent requests to the batch API leaves 100 for the online service.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a batch API?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Lower cost. The book reports a 50% cost reduction from Google Gemini and OpenAI at the time of writing.</li>
+<li>Requests can be grouped, which allows batching and cheaper hardware.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Results take hours, not seconds or minutes.</li>
+<li>Not suitable when a user waits for the answer, such as in a chatbot.</li>
+</ul></div></div>
+
+<h4 class="q">Which jobs suit a batch API?</h4>
+<p>Jobs without a tight deadline suit batch APIs. Customer-facing use cases, such as chatbots and code generation, usually need online APIs. Typical batch jobs include:</p>
+<ul>
+<li>Synthetic data generation (making new data with a model, not from real users)</li>
+<li>Periodic reporting, such as summarizing Slack messages or analyzing customer support tickets</li>
+<li>Sentiment analysis (finding whether text is positive or negative) of brand mentions on social media</li>
+<li>Onboarding a new customer who needs all of their uploaded documents processed</li>
+<li>Migrating to a new model that requires reprocessing all of the data</li>
+<li>Generating personalized recommendations or newsletters for a large customer base</li>
+<li>Updating a knowledge base by reindexing (rebuilding the search index for) an organization's data</li>
+</ul>
+
+<h4 class="q">Can an online API still batch requests?</h4>
+<p>Yes. An online API may batch requests (group several requests and run them together) as long as this does not significantly hurt latency.</p>
+<p>The difference is the goal. An online API focuses on lower latency, and a batch API focuses on higher throughput (more work done per unit of time).</p>
+<p>Separating the two lets your service process urgent requests first. Less urgent work can wait in the batch queue (a waiting line).</p>
+
+<h4 class="q">What is streaming mode?</h4>
+<p>APIs usually return a complete response by default. Decoding can take a long time, and users get impatient. Streaming mode returns each token as soon as the model makes it, so users see text sooner.</p>
+<p>For example, a chatbot in streaming mode shows the first few words while the rest of the answer is still being written.</p>
+<figure class="diagram" id="dg-streaming">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Without streaming, the user waits for the full answer, then sees it all at once. With streaming, the first token appears early, and the other tokens follow one by one over time.">
+  <text class="t-b" x="20" y="36">Without streaming</text>
+  <rect class="b0" x="20" y="48" width="520" height="50" rx="8"/>
+  <use href="#ic-clock" class="ic i3" x="34" y="57" width="32" height="32"/>
+  <text class="mid" x="310" y="78">User waits</text>
+  <rect class="b2" x="560" y="48" width="140" height="50" rx="8"/>
+  <text class="mid t-b" x="630" y="78">Full answer</text>
+  <text class="t-b" x="20" y="132">With streaming</text>
+  <rect class="b2" x="20" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="52" y="170">token 1</text>
+  <rect class="b1" x="96" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="128" y="170">token 2</text>
+  <rect class="b1" x="172" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="204" y="170">token 3</text>
+  <rect class="b1" x="248" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="280" y="170">token 4</text>
+  <rect class="b1" x="324" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="356" y="170">token 5</text>
+  <rect class="b1" x="400" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="432" y="170">token 6</text>
+  <rect class="b1" x="476" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="508" y="170">token 7</text>
+  <rect class="b1" x="552" y="144" width="64" height="44" rx="8"/><text class="mid t-sm" x="584" y="170">token 8</text>
+  <text class="mid t-sm t-b" x="52" y="212">first token</text>
+  <path class="ln arr" d="M52 220 V236"/>
+  <use href="#ic-user" class="ic i1" x="648" y="144" width="40" height="40"/>
+  <text class="mid t-sm" x="668" y="204">user</text>
+  <path class="ln arr" d="M20 262 H700"/>
+  <text class="end t-sm t-mute" x="700" y="282">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Waiting with and without streaming.</b> Streaming shows the first token much sooner. The later tokens arrive while the model is still working.</figcaption>
+</figure>
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of streaming?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Users see the first token sooner, so they wait less for something to appear.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>You cannot check (score) a response for quality or safety before showing it. Users may see a bad response.</li>
+<li>A partial fix: you can still update or remove a response once a risk is found.</li>
+</ul></div></div>
+
+<h4 class="q">How is a batch API different from batch inference in traditional ML?</h4>
+<p>The word batch means something different here. In traditional ML (classic machine learning, such as recommendation systems), <b>online inference</b> computes predictions after a request arrives. <b>Batch inference</b> computes predictions before any request arrives.</p>
+<table>
+<thead><tr><th>Type</th><th>Traditional ML</th><th>Foundation models</th></tr></thead>
+<tbody>
+<tr><td>Online inference</td><td>Predictions are computed after the request arrives.</td><td>Output is computed when the request arrives.</td></tr>
+<tr><td>Batch inference</td><td>Predictions are precomputed before requests arrive.</td><td>Hard, because the inputs are open-ended and it is hard to predict every prompt.</td></tr>
+</tbody>
+</table>
+<p>Precomputing works when inputs are finite (limited in number) and predictable. A recommendation system can compute recommendations for all users in advance, then fetch them when a user visits.</p>
+<p>A foundation model is a large model that can handle many tasks. Its inputs are open-ended, so it is hard to predict every user prompt.</p>
+<figure class="diagram" id="dg-precompute-vs-live">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Two rows. Traditional ML precomputes results and stores them, and the app fetches them later. A foundation model receives a prompt, computes the answer, and sends it back.">
+  <text class="t-b" x="20" y="36">Traditional ML: precomputed</text>
+  <rect class="b2" x="20" y="50" width="170" height="100" rx="12"/>
+  <use href="#ic-gear" class="ic i2" x="87" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="105" y="116">Precompute</text>
+  <text class="mid t-sm" x="105" y="136">before any request</text>
+  <path class="ln arr" d="M190 100 H228"/>
+  <rect class="b2" x="230" y="50" width="170" height="100" rx="12"/>
+  <use href="#ic-database" class="ic i2" x="297" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="315" y="116">Store</text>
+  <text class="mid t-sm" x="315" y="136">results saved</text>
+  <path class="ln arr" d="M400 100 H438"/>
+  <rect class="b1" x="440" y="50" width="170" height="100" rx="12"/>
+  <use href="#ic-search" class="ic i1" x="507" y="58" width="36" height="36"/>
+  <text class="mid t-b" x="525" y="116">Fetch</text>
+  <text class="mid t-sm" x="525" y="136">when a user visits</text>
+  <text class="t-b" x="20" y="200">Foundation model: computed on request</text>
+  <rect class="b1" x="20" y="214" width="170" height="100" rx="12"/>
+  <use href="#ic-prompt" class="ic i1" x="87" y="222" width="36" height="36"/>
+  <text class="mid t-b" x="105" y="280">Prompt</text>
+  <text class="mid t-sm" x="105" y="300">arrives from the user</text>
+  <path class="ln arr" d="M190 264 H228"/>
+  <rect class="b1" x="230" y="214" width="170" height="100" rx="12"/>
+  <use href="#ic-llm" class="ic i1" x="297" y="222" width="36" height="36"/>
+  <text class="mid t-b" x="315" y="280">Model</text>
+  <text class="mid t-sm" x="315" y="300">computes output now</text>
+  <path class="ln arr" d="M400 264 H438"/>
+  <rect class="b1" x="440" y="214" width="170" height="100" rx="12"/>
+  <use href="#ic-chat" class="ic i1" x="507" y="222" width="36" height="36"/>
+  <text class="mid t-b" x="525" y="280">Answer</text>
+  <text class="mid t-sm" x="525" y="300">sent back to the user</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to get an answer.</b> Traditional ML precomputes results and stores them, so the app only fetches them. A foundation model computes the output when the prompt arrives, because the prompt cannot be known in advance.</figcaption>
+<div class="legend"><span><i class="l2"></i>Ready before any request</span><span><i class="l1"></i>Happens after the request</span></div>
+</figure>
+<p>The system prompt is the fixed set of instructions an app gives the model. You usually know it in advance, but the exact user queries are hard to predict. The later page on <a data-ref="prompt-caching">prompt caching</a> builds on that fact.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to building your own inference service?</h3>
+<p>Model APIs, such as those from OpenAI and Google, are inference services. If you use one, you do not implement most of the techniques in this chapter. The provider does that work for you.</p>
+<p>If you host a model yourself, you are responsible for building, optimizing, and maintaining its inference service.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Host a model yourself</td><td>You build, optimize, and maintain the inference service. The techniques in this chapter apply directly.</td><td>You need control over the model, or lower cost at high volume.</td></tr>
+<tr><td>Use a model API</td><td>The provider runs the inference service. You rely on its speed and cost.</td><td>You want to start quickly and avoid running servers.</td></tr>
+</tbody></table>
+
+<h2 id="inference-performance-metrics">Inference Performance Metrics</h2>
+<div class="tldr"><p>Users feel latency (the wait for a response) most. Developers also track throughput (work done per second) and utilization (how busy the hardware is), because these numbers set the cost of the application.</p></div>
+
+<h3 class="q" data-step="why">What should I optimize for?</h3>
+<p>From the user's side, the central measure is latency. Response quality also matters, but it is a property of the model itself, not of the inference service.</p>
+<p>Application developers must also consider throughput and utilization. These numbers decide how much the application costs to run.</p>
+<p>The diagram below shows where each metric applies. It uses an SLO (service-level objective), which is a speed target that you set. The questions below explain each metric.</p>
+<figure class="diagram arch" id="dg-arch-metrics-map">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Architecture: a user query goes to the inference service, which sends the request to the model server on the hardware. Latency is measured for the user. TTFT and TPOT measure the prefill and decode steps. Throughput and goodput describe the service. MFU and MBU describe the hardware.">
+  <rect class="b0" x="20" y="36" width="150" height="86" rx="10"/><use href="#ic-user" class="ic i7" x="79" y="44" width="32" height="32"/><text class="mid t-b" x="95" y="98">User</text><text class="mid t-sm t-mute" x="95" y="116">sends a query</text>
+  <rect class="b4" x="285" y="36" width="150" height="86" rx="10"/><use href="#ic-lb" class="ic i4" x="344" y="44" width="32" height="32"/><text class="mid t-b" x="360" y="98">Service</text><text class="mid t-sm t-mute" x="360" y="116">routes requests</text>
+  <rect class="b4" x="550" y="36" width="150" height="86" rx="10"/><use href="#ic-server" class="ic i4" x="609" y="44" width="32" height="32"/><text class="mid t-b" x="625" y="98">Model server</text><text class="mid t-sm t-mute" x="625" y="116">prefill + decode</text>
+  <path class="ln1 arr1" d="M172 66 H283"/><text class="mid t-sm" x="228" y="60">query</text>
+  <path class="ln1 arr1" d="M437 66 H548"/><text class="mid t-sm" x="492" y="60">request</text>
+  <path class="ln2 dash arr2" d="M548 104 H437"/><text class="mid t-sm" x="492" y="124">tokens</text>
+  <path class="ln2 dash arr2" d="M283 104 H172"/><text class="mid t-sm" x="228" y="124">tokens</text>
+  <path class="ln dash" d="M95 122 V168"/>
+  <rect class="b6" x="20" y="168" width="150" height="56" rx="10"/><text class="mid t-b" x="95" y="190">Latency</text><text class="mid t-sm" x="95" y="208">query to answer</text>
+  <path class="ln dash" d="M360 122 V168"/>
+  <rect class="b2" x="285" y="168" width="150" height="56" rx="10"/><text class="mid t-b" x="360" y="190">Throughput</text><text class="mid t-sm" x="360" y="208">tokens/s, all users</text>
+  <path class="ln dash" d="M360 224 V244"/>
+  <rect class="b2" x="285" y="244" width="150" height="56" rx="10"/><text class="mid t-b" x="360" y="266">Goodput</text><text class="mid t-sm" x="360" y="284">meets the SLO</text>
+  <path class="ln dash" d="M625 122 V168"/>
+  <rect class="b3" x="550" y="168" width="150" height="56" rx="10"/><text class="mid t-b" x="625" y="190">TTFT</text><text class="mid t-sm" x="625" y="208">time to first token</text>
+  <path class="ln dash" d="M625 224 V244"/>
+  <rect class="b1" x="550" y="244" width="150" height="56" rx="10"/><text class="mid t-b" x="625" y="266">TPOT</text><text class="mid t-sm" x="625" y="284">each later token</text>
+  <path class="ln dash" d="M625 300 V316"/>
+  <rect class="zone" x="20" y="316" width="680" height="84" rx="12"/>
+  <use href="#ic-gpu" class="ic i7" x="36" y="324" width="22" height="22"/>
+  <text class="t-sm t-mute t-b" x="66" y="340">HARDWARE</text>
+  <rect class="b7" x="60" y="348" width="270" height="40" rx="8"/><text class="mid t-b" x="195" y="366">MFU</text><text class="mid t-sm" x="195" y="382">share of peak FLOP/s used</text>
+  <rect class="b7" x="390" y="348" width="270" height="40" rx="8"/><text class="mid t-b" x="525" y="366">MBU</text><text class="mid t-sm" x="525" y="382">share of peak bandwidth used</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where each metric applies.</b> Latency is what the user feels. TTFT and TPOT split that wait into the prefill step and the decode steps. Throughput and goodput describe the whole service, and MFU and MBU describe how well the hardware is used.</figcaption>
+<div class="legend"><span><i class="l6"></i>Latency (user view)</span><span><i class="l3"></i>TTFT, prefill</span><span><i class="l1"></i>TPOT, decode</span><span><i class="l2"></i>Service-wide</span><span><i class="l7"></i>Hardware</span></div>
+</figure>
+
+<h3 class="q" id="c-latency" data-step="what" data-def="Latency is the time from when a user sends a query until the complete response arrives.">What are latency, TTFT, and TPOT?</h3>
+<p>Latency measures the time from when a user sends a query until the complete response arrives. For autoregressive generation (one token at a time), especially in streaming mode, this total splits into two smaller metrics.</p>
+<p>The first is TTFT, the wait for the first token. The second is TPOT, the time for each later token.</p>
+<figure class="diagram" id="dg-latency-breakdown">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="A timeline. After the query is sent, TTFT covers the prefill step. Each output token then takes one TPOT. Total latency equals TTFT plus TPOT times the number of output tokens.">
+  <text class="mid t-sm t-mute" x="440" y="84">TPOT for each output token</text>
+  <rect class="b0" x="20" y="100" width="100" height="56" rx="10"/>
+  <text class="mid" x="70" y="133">Query sent</text>
+  <path class="ln arr" d="M120 128 H140"/>
+  <rect class="b3" x="140" y="100" width="150" height="56" rx="10"/>
+  <text class="mid t-b" x="215" y="126">TTFT</text>
+  <text class="mid t-sm" x="215" y="146">prefill step</text>
+  <rect class="b1" x="300" y="100" width="40" height="56" rx="6"/><text class="mid" x="320" y="133">1</text>
+  <rect class="b1" x="348" y="100" width="40" height="56" rx="6"/><text class="mid" x="368" y="133">2</text>
+  <rect class="b1" x="396" y="100" width="40" height="56" rx="6"/><text class="mid" x="416" y="133">3</text>
+  <rect class="b1" x="444" y="100" width="40" height="56" rx="6"/><text class="mid" x="464" y="133">4</text>
+  <rect class="b1" x="492" y="100" width="40" height="56" rx="6"/><text class="mid" x="512" y="133">5</text>
+  <rect class="b1" x="540" y="100" width="40" height="56" rx="6"/><text class="mid" x="560" y="133">6</text>
+  <text class="mid t-lg" x="600" y="133">...</text>
+  <rect class="b2" x="620" y="100" width="80" height="56" rx="10"/>
+  <text class="mid t-sm t-b" x="660" y="126">Full</text>
+  <text class="mid t-sm" x="660" y="146">response</text>
+  <path class="ln arr" d="M140 186 H610"/>
+  <text class="end t-sm t-mute" x="612" y="204">time</text>
+  <text class="mid t-b" x="360" y="240">Total latency = TTFT + TPOT × output tokens</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where the time goes.</b> The first wait is TTFT, the prefill step. Each later token adds one TPOT.</figcaption>
+<div class="legend"><span><i class="l3"></i>TTFT (prefill, compute-bound)</span><span><i class="l1"></i>TPOT (decode, memory-bound)</span></div>
+</figure>
+
+<h4 class="q" id="c-ttft" data-def="Time to first token (TTFT) is how long a user waits before the first output token appears.">What is time to first token (TTFT)?</h4>
+<p>TTFT measures how quickly the first token is generated after the user sends a query. It corresponds to the duration of the prefill step, so it depends on the length of the input. For example, if the first token appears after 0.3 seconds, the answer starts quickly.</p>
+<p>Expectations differ by application. For a conversational chatbot (a chat app that answers back and forth), TTFT should feel instant. Users may accept a longer wait when they ask the model to summarize a long document.</p>
+<details class="deep"><summary>Deep dive: early chatbots and the speed of replies</summary><div>
+<p>In the early days of chatbots, some people complained that chatbots answered too fast, which seemed unnatural. As people became more familiar with chatbots, this is no longer the case. The book cites a 2017 report about a chatbot whose replies were deliberately delayed to seem more human.</p>
+</div></details>
+
+<h4 class="q" id="c-tpot" data-def="Time per output token (TPOT) is how long it takes to generate each output token after the first one.">What is time per output token (TPOT)?</h4>
+<p>TPOT measures how quickly each output token is generated after the first token. ms means milliseconds, or thousandths of a second. If each token takes 100 ms, a response of 1,000 tokens takes 100 seconds.</p>
+<p>In streaming mode, TPOT should be faster than a person can read. It does not have to be much faster. A very fast reader reads about one token every 120 ms.</p>
+<p>So a TPOT of around 120 ms, or 6 to 8 tokens per second, is enough for most use cases.</p>
+
+<h4 class="q">Are TBT and ITL the same as TPOT?</h4>
+<p>They measure the same gap between output tokens under different names. Time between tokens (TBT) is the name LinkedIn uses. Inter-token latency (ITL) is the name NVIDIA uses.</p>
+<p>For example, if a new token appears every 100 ms, TBT, ITL, and TPOT all equal 100 ms.</p>
+
+<h4 class="q">How do TTFT and TPOT add up to total latency?</h4>
+<p>The total latency equals TTFT + TPOT × (the number of output tokens). Two applications can have the same total latency and still feel different.</p>
+<p>One may show the first token at once, then type slowly. Another may wait a little longer, then type quickly.</p>
+<p>User studies (tests with real users) help you find the best balance. You can reduce TTFT by moving more machines from decode work to prefill work. The cost is a higher TPOT.</p>
+<div class="example illustrative" data-title="Illustrative example: total latency"><div class="io"><div><b>Input</b>TTFT = 200 ms, TPOT = 100 ms, and 300 output tokens.</div><div><b>Output</b>Total = 200 + 100 × 300 = 30,200 ms, about 30.2 seconds.</div></div></div>
+<details class="deep"><summary>Deep dive: does input length matter for latency?</summary><div>
+<p>Input length also affects latency. An experiment by Anyscale found that 100 input tokens have about the same impact on overall latency as one output token.</p>
+</div></details>
+
+<h4 class="q">Why can the user's TTFT differ from the model's?</h4>
+<p>Some queries have hidden steps that the user never sees. A chain-of-thought query has the model write reasoning steps that users do not see. An <a data-ref="agent">agentic</a> query (the model plans and uses tools) may plan, take actions, and save results before it answers.</p>
+<p>The model makes its first token in the first hidden step. The user only sees the first token of the final answer.</p>
+<figure class="diagram" id="dg-hidden-steps">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="An agent makes a plan, takes actions, and then gives a final response. The first two steps are hidden from the user, so the user sees the first token only at step 3.">
+  <text class="mid t-sm" x="125" y="98">Model’s first token</text>
+  <path class="ln arr" d="M125 102 V110"/>
+  <text class="mid t-sm" x="595" y="98">User’s first token</text>
+  <path class="ln arr" d="M595 102 V110"/>
+  <rect class="b7" x="20" y="112" width="210" height="104" rx="10"/>
+  <circle class="step" cx="42" cy="130" r="12"/><text class="step-t" x="42" y="134">1</text>
+  <use href="#ic-model" class="ic i7" x="109" y="126" width="32" height="32"/>
+  <text class="mid t-b" x="125" y="184">Plan</text>
+  <text class="mid t-sm" x="125" y="204">not shown to user</text>
+  <path class="ln arr" d="M230 164 H255"/>
+  <rect class="b7" x="255" y="112" width="210" height="104" rx="10"/>
+  <circle class="step" cx="277" cy="130" r="12"/><text class="step-t" x="277" y="134">2</text>
+  <use href="#ic-tool" class="ic i7" x="344" y="126" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="184">Take actions</text>
+  <text class="mid t-sm" x="360" y="204">outputs not shown</text>
+  <path class="ln arr" d="M465 164 H490"/>
+  <rect class="b2" x="490" y="112" width="210" height="104" rx="10"/>
+  <circle class="step" cx="512" cy="130" r="12"/><text class="step-t" x="512" y="134">3</text>
+  <use href="#ic-chat" class="ic i2" x="579" y="126" width="32" height="32"/>
+  <text class="mid t-b" x="595" y="184">Final response</text>
+  <text class="mid t-sm" x="595" y="204">shown to user</text>
+  <path class="ln dash" d="M125 216 V236 H595 V216"/>
+  <text class="mid t-sm" x="360" y="258">Extra wait for the user</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Hidden steps.</b> The model starts generating in step 1. The user sees the first token only in step 3.</figcaption>
+<div class="legend"><span><i class="l7"></i>Hidden from the user</span><span><i class="l2"></i>Shown to the user</span></div>
+</figure>
+<p>For that reason, some teams use the metric <b>time to publish</b>. It measures the time until the user sees the first token.</p>
+
+<h4 class="q">Why is the average latency misleading?</h4>
+<p>Latency values vary from one request to the next. Imagine ten requests with TTFT values of 100, 102, 100, 100, 99, 104, 110, 90, 3,000, and 95 ms.</p>
+<p>The average (all values added, then divided by 10) is 390 ms. That makes the service look slower than it is. The one slow request is an outlier, which means a value far from the rest.</p>
+<figure class="diagram" id="dg-ttft-outlier">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Ten TTFT bars. Nine are about 100 ms. One is 3,000 ms. A dashed line marks the average of 390 ms, which sits far above most requests.">
+  <text class="t-sm t-mute" x="40" y="30">TTFT (ms)</text>
+  <path class="ln" d="M40 270 H700"/>
+  <path class="ln3 dash" d="M40 244 H700"/>
+  <text class="t-sm t-b" x="40" y="236">Average: 390 ms</text>
+  <rect class="b1" x="74" y="263.33" width="36" height="6.67"/>
+  <rect class="b1" x="136" y="263.2" width="36" height="6.8"/>
+  <rect class="b1" x="198" y="263.33" width="36" height="6.67"/>
+  <rect class="b1" x="260" y="263.33" width="36" height="6.67"/>
+  <rect class="b1" x="322" y="263.4" width="36" height="6.6"/>
+  <rect class="b1" x="384" y="263.07" width="36" height="6.93"/>
+  <rect class="b1" x="446" y="262.67" width="36" height="7.33"/>
+  <rect class="b1" x="508" y="264" width="36" height="6"/>
+  <rect class="b5" x="570" y="70" width="36" height="200"/>
+  <rect class="b1" x="632" y="263.67" width="36" height="6.33"/>
+  <text class="mid t-sm t-b" x="588" y="60">3,000</text>
+  <text class="mid t-sm" x="92" y="292">100</text>
+  <text class="mid t-sm" x="154" y="292">102</text>
+  <text class="mid t-sm" x="216" y="292">100</text>
+  <text class="mid t-sm" x="278" y="292">100</text>
+  <text class="mid t-sm" x="340" y="292">99</text>
+  <text class="mid t-sm" x="402" y="292">104</text>
+  <text class="mid t-sm" x="464" y="292">110</text>
+  <text class="mid t-sm" x="526" y="292">90</text>
+  <text class="mid t-sm" x="588" y="292">3,000</text>
+  <text class="mid t-sm" x="650" y="292">95</text>
+  <text class="mid t-sm t-mute" x="360" y="320">Each bar is one request, TTFT in ms</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One outlier moves the average.</b> Nine requests sit near 100 ms. The one at 3,000 ms pulls the average up to 390 ms.</figcaption>
+<div class="legend"><span><i class="l1"></i>Typical request</span><span><i class="l5"></i>Outlier</span><span><i class="l3"></i>Average (dashed line)</span></div>
+</figure>
+<p>An outlier like this can come from a network error or from a very long prompt that takes a long time to prefill. Either way, you should investigate it. With a large volume of requests, some outliers are almost inevitable.</p>
+
+<h4 class="q">Which percentiles should I track?</h4>
+<p>A percentile tells you about a share of your requests. The 50th percentile (p50, the median) is the middle value. If the median TTFT is 100 ms, half of the requests take longer than 100 ms and half take less.</p>
+<p>Percentiles also reveal outliers, which can be signs of a problem. The percentiles to watch are p90, p95, and p99. For example, p99 is the value that 99 out of 100 requests stay below.</p>
+<p>It also helps to plot TTFT against input length (the size of each request's input). In the 10-request example above, the median is 100 ms, close to most of the requests.</p>
+
+<h3 class="q" data-step="how">How do I measure throughput?</h3>
+<p>Throughput is the amount of work the service finishes per unit of time, such as per second. It shows how much load (demand) the service can handle.</p>
+
+<h4 class="q" id="c-throughput" data-def="Throughput is the number of output tokens per second an inference service generates across all users and requests.">What is throughput?</h4>
+<p>Throughput measures how many output tokens per second an inference service can generate, across all users and requests. Input and output tokens are counted separately. Prefill and decode have different bottlenecks, and modern servers often split them.</p>
+<p>When people say throughput with no extra word, they usually mean output tokens. It is measured in tokens per second (TPS). To see how the system handles more users, teams also use tokens per second per user.</p>
+<p>Throughput can also count completed requests over time. Many applications use requests per second (RPS).</p>
+<p>For foundation model apps, a request can take seconds, so many teams use requests per minute (RPM). Some providers throttle (slow down or limit) a service that sends too many concurrent requests (requests at the same time). Tracking RPM shows how a service handles concurrent requests.</p>
+
+<h4 class="q">How does throughput affect cost?</h4>
+<p>Throughput is directly linked to compute cost (the price of the computing hardware). Higher throughput usually means lower cost per token.</p>
+<p>The book works through a practical example. In it, 1K means 1,000 and 1M means one million.</p>
+<div class="example book" data-title="Book example: the cost of 1K requests"><div class="io"><div><b>Input</b>A system costs $2 per hour in compute and makes 100 output tokens per second. Each request makes 200 output tokens on average. The same hardware can prefill 100 requests per minute.</div><div><b>Output</b>About $5.556 per 1M output tokens. Decoding 1K requests costs $1.11. Prefilling 1K requests costs $0.33. The total for 1K requests is $1.44.</div></div></div>
+<figure class="diagram html-dg" id="dg-cost-per-request"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-gpu"/></svg>$1.11<small>decode 1K requests</small></div><div class="arrow">+</div><div class="node n2"><svg class="ni"><use href="#ic-cpu"/></svg>$0.33<small>prefill 1K requests</small></div><div class="arrow">=</div><div class="node n3"><svg class="ni"><use href="#ic-money"/></svg>$1.44<small>total for 1K requests</small></div></div>
+<figcaption><span class="fig-tag book">From the book</span><b>Cost of 1K requests.</b> The decode cost and the prefill cost add up to the total.</figcaption></figure>
+<figure class="diagram html-dg" id="dg-cost-per-token"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-money"/></svg>$2 per hour<small>compute cost</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-token"/></svg>360K tokens/h<small>100 tokens/s for one hour</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-chart"/></svg>≈ $5.556<small>per 1M output tokens</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Cost per token.</b> Converting the hourly cost into tokens gives the cost per million output tokens. The middle step is worked out from the book's numbers.</figcaption></figure>
+
+<h4 class="q">Why compare inference servers by cost per request?</h4>
+<p>Direct throughput comparisons are only approximate. Token counts depend on what counts as a token. Different models have different <a data-ref="tokenization">tokenizers</a>, which are the tools that split text into tokens.</p>
+<p>What counts as good throughput depends on the model, the hardware, and the workload. Smaller models and higher-end chips usually give higher throughput. Workloads with consistent input and output lengths are easier to optimize than workloads with variable lengths.</p>
+<p>For a fair comparison, look at the cost per request instead.</p>
+
+<h4 class="q">What is the trade-off between latency and throughput?</h4>
+<p>AI applications have the same latency and throughput trade-off as other software. Batching (grouping requests to run together) can raise throughput, but it makes latency worse. The LinkedIn AI team reported that it is not uncommon to double or triple throughput if you accept worse TTFT and TPOT.</p>
+<figure class="diagram html-dg" id="dg-batching"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-files"/></svg>4 requests<small>illustrative count</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-batch"/></svg>1 batch<small>run as one group</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-chart"/></svg>More tokens per second<small>higher throughput</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Batching.</b> The server runs several requests as one group. More work is done per second, but each request may wait longer.</figcaption></figure>
+<p>For this reason, focusing only on throughput and cost can lead to a poor user experience. Teams need a metric that also covers user experience.</p>
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of batching?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Higher throughput. The LinkedIn AI team reports that doubling or tripling it is not uncommon.</li>
+<li>Lower cost per token, because the same hardware does more work each second.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each request may wait longer, so TTFT and TPOT get worse.</li>
+<li>Focusing only on throughput can hurt the user experience.</li>
+</ul></div></div>
+
+<h4 class="q">What is goodput?</h4>
+<p>Goodput is a metric borrowed from computer networking and adapted for LLM (large language model) applications. It measures the number of requests per second that satisfy the service-level objective (SLO). An SLO is the speed target you set, such as a maximum TTFT.</p>
+<div class="example book" data-title="Book example: goodput"><div class="io"><div><b>Input</b>The app has two targets: TTFT of at most 200 ms and TPOT of at most 100 ms. The service completes 100 requests per minute, but only 30 of them meet both targets.</div><div><b>Output</b>Goodput is 30 requests per minute.</div></div></div>
+<figure class="diagram" id="dg-goodput">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="The service completes 100 requests per minute. Only 30 of them meet both the TTFT and TPOT targets, so goodput is 30 requests per minute.">
+  <rect class="b0" x="40" y="30" width="640" height="50" rx="8"/>
+  <text class="mid" x="360" y="60">All completed: 100 requests per minute</text>
+  <path class="ln arr" d="M120 80 V126"/>
+  <text class="t-sm" x="132" y="108">filter by SLO</text>
+  <rect class="b2" x="40" y="130" width="192" height="50" rx="8"/>
+  <text class="mid" x="136" y="160">Goodput: 30 per minute</text>
+  <text class="t-sm" x="250" y="150">Meets TTFT ≤ 200 ms</text><text class="t-sm" x="250" y="170">and TPOT ≤ 100 ms</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Goodput filters requests.</b> Only requests that meet both targets count. The book example uses the numbers above.</figcaption>
+</figure>
+<figure class="book-fig" id="fig-9-4"><div class="fig-frame"><img src="assets/figures/fig-9-4.png" alt="Stacked column chart of ten requests. Each column has a top part for TTFT in milliseconds and a lower part for TPOT in milliseconds. Dashed orange lines mark 200 ms for TTFT and 100 ms for TPOT. Only two columns, the first and the fifth, fall under both lines." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-4</span>Ten requests, each a stacked column. Only the first and fifth columns fall under both dashed targets, so the chart shows 2 of 10 meeting the SLO.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each column is one request. The top part is its TTFT, and the lower part is its TPOT. The labels give the values in ms.</li>
+<li>The dashed lines are the targets: 200 ms for TTFT and 100 ms for TPOT.</li>
+<li>A request counts toward goodput only when it meets both targets.</li>
+<li>The book's own caption says 3 of the 10 requests satisfy the SLO. The chart shows only two columns, the first and the fifth, under both lines. This looks like a typo in the book.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what">What do utilization, MFU, and MBU mean?</h3>
+<p>Utilization metrics measure how efficiently a resource is used. They show the share of the resource that is active, compared with its total capacity. Higher utilization for similar work on the same hardware usually means the service is more efficient.</p>
+
+<h4 class="q">Why is GPU utilization from nvidia-smi misleading?</h4>
+<p>NVIDIA's monitoring tool, nvidia-smi (System Management Interface), shows GPU utilization. This is the percentage of time during which the GPU is actively processing tasks. If a GPU cluster (a group of connected machines) is busy for 5 of 10 hours, its GPU utilization is 50%.</p>
+<p>Active does not mean efficient. Take a tiny GPU that can do 100 operations per second. It can report 100% utilization even when it does only one operation per second.</p>
+<p>You pay for 100 operations but use only one, so money is wasted.</p>
+<p>A more useful metric compares the operations the machine actually does with all the operations it could do in the same time. That metric is MFU, explained next.</p>
+<figure class="diagram" id="dg-utilization-compare">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Two bars for one tiny GPU. The nvidia-smi utilization bar is full, at 100 percent, because the GPU is always busy. The MFU bar is nearly empty, at 1 percent, because the chip does 1 of 100 possible operations per second.">
+  <text class="t-b" x="40" y="44">Time busy (nvidia-smi utilization)</text>
+  <rect class="b0" x="40" y="56" width="640" height="34" rx="8"/>
+  <rect class="f1" x="40" y="56" width="640" height="34" rx="8"/>
+  <text class="t-sm" x="40" y="112">Busy all the time = 100% utilization</text>
+  <text class="t-b" x="40" y="150">Work done versus capacity (MFU)</text>
+  <rect class="b0" x="40" y="162" width="640" height="34" rx="8"/>
+  <rect class="f2" x="40" y="162" width="6.4" height="34" rx="3"/>
+  <text class="t-sm" x="40" y="218">1 of 100 possible operations per second = 1%</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to measure use.</b> The same tiny GPU looks 100% busy, but it does only 1% of the work it could do. This case is illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Time busy</span><span><i class="l2"></i>Work done</span></div>
+</figure>
+<p>The goal is not to get the chips with the highest utilization. What you really want is to get your jobs done faster and cheaper. A higher utilization rate means nothing if cost and latency both go up.</p>
+
+<h4 class="q" id="c-mfu" data-def="MFU (Model FLOP/s Utilization) is the observed throughput divided by the maximum throughput at peak FLOP/s. MBU (Model Bandwidth Utilization) is the share of achievable memory bandwidth in use.">What are MFU and MBU?</h4>
+<p><b>MFU</b> (Model FLOP/s Utilization) is the ratio of the observed throughput, in tokens per second, to the theoretical maximum at the chip's peak FLOP/s. The PaLM paper introduced the term.</p>
+<p>Example: a chip could make 100 tokens/s at its advertised peak, but your service makes only 20 tokens/s. Your MFU is 20%.</p>
+<p><b>MBU</b> (Model Bandwidth Utilization) measures the percentage of achievable memory bandwidth in use. Achievable means the speed the chip can really reach. For example, a chip with a peak bandwidth of 1 TB/s (one trillion bytes per second) that uses 500 GB/s has an MBU of 50%.</p>
+
+<h4 class="q">How do you calculate MBU for a language model?</h4>
+<p>The memory bandwidth used by LLM inference is: parameter count × bytes per parameter × tokens per second. A <a data-ref="model-parameters">parameter</a> is one learned number in the model. MBU divides this value by the theoretical bandwidth.</p>
+<p>Fewer bytes per parameter means the model uses less of this valuable bandwidth. This is why <a data-ref="quantization">quantization</a> matters. Quantization stores each number with fewer bits.</p>
+<p>Take a 7B model (7 billion parameters) in FP16, a 16-bit number format that uses 2 bytes per parameter. Run it at 100 tokens per second.</p>
+<figure class="diagram html-dg" id="dg-mbu-bandwidth"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-model"/></svg>7B<small>parameters</small></div><div class="arrow">×</div><div class="node n2"><svg class="ni"><use href="#ic-memory"/></svg>2 bytes<small>per parameter (FP16)</small></div><div class="arrow">×</div><div class="node n3"><svg class="ni"><use href="#ic-token"/></svg>100<small>tokens per second</small></div><div class="arrow">=</div><div class="node n4"><svg class="ni"><use href="#ic-stream"/></svg>1,400 GB/s<small>bandwidth used</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Bandwidth used.</b> Multiply the parameters, the bytes per parameter, and the tokens per second.</figcaption></figure>
+<figure class="diagram html-dg" id="dg-mbu-result"><div class="flow"><div class="node n4"><svg class="ni"><use href="#ic-stream"/></svg>1,400 GB/s<small>bandwidth used</small></div><div class="arrow">÷</div><div class="node n1"><svg class="ni"><use href="#ic-gpu"/></svg>2 TB/s<small>peak, A100-80GB</small></div><div class="arrow">=</div><div class="node n3"><svg class="ni"><use href="#ic-chart"/></svg>70%<small>MBU</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>MBU.</b> The used bandwidth divided by the theoretical bandwidth gives the MBU.</figcaption></figure>
+<div class="example illustrative" data-title="Illustrative example: fewer bytes per parameter"><div class="io"><div><b>Input</b>The same 7B model, but stored with half a byte per parameter (4-bit numbers), at 100 tokens per second.</div><div><b>Output</b>7 × 0.5 × 100 = 350 GB/s. That is one quarter of the 1,400 GB/s used before, so the model needs much less bandwidth.</div></div></div>
+<div class="block note"><b>Check the arithmetic.</b> The book prints 700 GB/s for this case. But 7 × 2 × 100 = 1,400 GB/s. Only 1,400 GB/s gives the 70% MBU that the book reports, so 700 GB/s is most likely a typo.</div>
+
+<h4 class="q">What MFU and MBU values are good?</h4>
+<p>What counts as good depends on the model, the hardware, and the workload. Compute-bound workloads usually have higher MFU and lower MBU. Bandwidth-bound workloads often show lower MFU and higher MBU.</p>
+<p>For inference, prefill is compute-bound and decode is memory bandwidth-bound. So MFU during prefill is usually higher than MFU during decode. Training usually reaches higher MFU than inference, because its workloads are more predictable.</p>
+<p>For model training, an MFU above 50% is generally considered good, but it can be hard to reach on specific hardware. Table 9-1 shows MFU values reported in the PaLM paper.</p>
+<p>Throughput, MFU, and MBU are linked by straight-line (linear) relationships. If one doubles, the other doubles too. Because of this, some people use throughput to mean MBU or MFU.</p>
+<p><b>Table 9-1. MFU examples from "PaLM: Scaling Language Modeling with Pathways" (Chowdhery et al., 2022).</b></p>
+<table>
+<thead><tr><th>Model</th><th>Number of parameters (in billions)</th><th>Accelerator chips</th><th>Model FLOP/s utilization</th></tr></thead>
+<tbody>
+<tr><td>GPT-3</td><td>175B</td><td>V100</td><td>21.3%</td></tr>
+<tr><td>Gopher</td><td>280B</td><td>4096 TPU v3</td><td>32.5%</td></tr>
+<tr><td>Megatron-Turing NLG</td><td>530B</td><td>2240 A100</td><td>30.2%</td></tr>
+<tr><td>PaLM</td><td>540B</td><td>6144 TPU v4</td><td>46.2%</td></tr>
+</tbody>
+</table>
+
+<h4 class="q">How does MBU change as more users arrive?</h4>
+<p>Figure 9-5 shows the MBU for inference with Llama 2-70B in FP16 on three types of hardware. MBU falls as the number of concurrent users (users at the same time) rises.</p>
+<figure class="book-fig" id="fig-9-5"><div class="fig-frame"><img src="assets/figures/fig-9-5.png" alt="Grouped bar chart titled Llama2-70B Model Bandwidth Utilization, higher is better. X axis is the number of concurrent users from 1 to 256. Y axis is MBU from 0 to 50 percent. Three bars per group: green for 8 A100-80GB, red for 8 H100-80GB, and blue for 8 Gaudi2-96GB. MBU is highest at 1 to 4 users and falls to about 14 to 19 percent at 256 users." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-5</span>Bandwidth utilization for Llama 2-70B in FP16 across three different chips. Image from the Databricks Intel Gaudi 2 study (2024).</figcaption>
+<div class="fig-notes"><ol>
+<li>Each group of bars is one number of concurrent users, from 1 to 256.</li>
+<li>Green is 8 A100-80GB, red is 8 H100-80GB, and blue is 8 Gaudi2-96GB.</li>
+<li>The blue Gaudi2 bars are the highest at every user count shown. All three series fall as users increase.</li>
+<li>The book suggests the cause: more users means more computation per second, so the workload shifts from bandwidth-bound toward compute-bound.</li>
+</ol></div></figure>
+
+<div class="block warn" data-label="Peak FLOP/s can be inflated"><p>Chip makers may test under special conditions, such as with sparse matrices (grids that are mostly zeros), to raise their peak FLOP/s. Higher peak numbers look more attractive. But users may find a high MFU harder to reach.</p></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these metrics?</h3>
+<p>Each metric answers a different question. Pick the one that matches your goal.</p>
+<table class="alts"><thead><tr><th>Metric</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Average latency</td><td>The mean wait across all requests.</td><td>You want one simple number, but outliers can mislead it.</td></tr>
+<tr><td>Percentiles (p50, p90, p99)</td><td>The wait that a share of requests stays under.</td><td>You want to see outliers and the slow tail.</td></tr>
+<tr><td>Throughput (tokens/s)</td><td>Output work the service finishes per second.</td><td>You compare cost per token across setups.</td></tr>
+<tr class="this"><td>Goodput</td><td>Requests per second that meet the SLO targets.</td><td>You care about both user experience and cost.</td></tr>
+<tr><td>MFU and MBU</td><td>Share of the chip's peak compute or bandwidth in use.</td><td>You compare how well the hardware is used.</td></tr>
+<tr><td>nvidia-smi utilization</td><td>Share of time the GPU is busy.</td><td>You only want to see whether the GPU is active.</td></tr>
+</tbody></table>
+<p>Goodput suits teams that care about both user experience and cost. Use percentiles to find outliers.</p>
+
+<h2 id="ai-accelerators">AI Accelerators</h2>
+<div class="tldr"><p>Software speed depends on the hardware it runs on. An accelerator is a chip built for one kind of work, and most AI work runs on GPUs. Knowing what is inside these chips helps you choose and tune them.</p></div>
+
+<h3 class="q" data-step="why">Why does hardware matter for AI?</h3>
+<p>The development of AI models and hardware has always been linked. This section looks at hardware from an inference perspective, but the same ideas apply to training.</p>
+<p>A lack of powerful computers was one reason for the first AI winter in the 1970s. An AI winter is a period when AI funding and interest dropped.</p>
+<p>Interest in deep learning (neural networks with many layers) revived in 2012. Compute, or computing power, was again central.</p>
+<p>AlexNet, a famous neural network from 2012, was the first paper to train neural networks successfully on GPUs. Before that, training at AlexNet's scale needed thousands of CPUs. A couple of GPUs were far easier for researchers to get, and that started the deep learning research boom.</p>
+<details class="deep"><summary>Deep dive: the history behind the first AI winter and GPU names</summary><div>
+<p>In the 1960s, computers could run only one-layer neural networks. In their 1969 book Perceptrons, Marvin Minsky and Seymour Papert argued that networks with hidden layers (layers between the input and output) could do little. There was not enough compute to dispute that view, and many people cited it as a key reason AI funding dried up in the 1970s.</p>
+<p>NVIDIA's CEO (chief executive officer), Jensen Huang, said the company considered renaming the GPU to something more general, such as GPGPU (general-purpose GPU) or XGU. It decided against the change, because buyers would know what a GPU is good for.</p>
+</div></details>
+
+<h3 class="q" id="c-ai-accelerator" data-step="what" data-def="An AI accelerator is a chip designed for AI workloads, such as a GPU or a TPU.">What is an AI accelerator?</h3>
+<p>An accelerator is a chip designed to speed up a specific type of workload. An AI accelerator is designed for AI workloads. The most common type is the GPU, and NVIDIA was the biggest force behind the AI boom in the early 2020s.</p>
+<p>Most of the math in a neural network is matrix multiplication, or matmul (multiplying two grids of numbers). Estimates say it is more than 90% of all floating-point operations. Chips that do matmul fast are therefore central to AI.</p>
+<p>Many companies now make accelerators. The book names these examples:</p>
+<ul class="points">
+<li><b>AMD GPUs</b>Newer generations of AMD's GPUs.</li>
+<li><b>Google TPU</b>The Tensor Processing Unit.</li>
+<li><b>Intel Habana Gaudi</b>Intel's accelerator line from Habana.</li>
+<li><b>Graphcore IPU</b>The Intelligent Processing Unit.</li>
+<li><b>Groq LPU</b>The Language Processing Unit.</li>
+<li><b>Cerebras QPU</b>The book calls it the Wafer-Scale Quant Processing Unit.</li>
+</ul>
+
+<h4 class="q">Why are chips becoming specialized for inference?</h4>
+<p>Many chips can handle both training and inference. A clear trend is the rise of chips specialized for inference. A survey by Desislavov et al. (2023) found that inference can exceed the cost of training in commonly used systems.</p>
+<p>The same survey estimates that inference accounts for up to 90% of machine learning costs for AI systems that are deployed (in real use).</p>
+
+<h3 class="q" data-step="what">What is the difference between a CPU and a GPU?</h3>
+<p>A CPU (central processing unit) is built for general-purpose use. A GPU is built for parallel processing, which means doing many jobs at the same time.</p>
+<p>A CPU has a few powerful cores, up to 64 in high-end consumer machines. A core is one unit that does work inside a chip.</p>
+<p>A GPU has thousands of smaller, less powerful cores. These suit work that splits into many small, independent calculations. Matrix multiplication can split into many parts that run at once, so it fits GPUs well.</p>
+<figure class="diagram" id="dg-cpu-gpu">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Two panels. A CPU has a few powerful cores and suits general and sequential work. A GPU has thousands of smaller cores, shown here as a grid, and suits many small, independent jobs such as matrix multiplication.">
+  <rect class="b1" x="20" y="20" width="330" height="280" rx="12"/>
+  <use href="#ic-cpu" class="ic i1" x="145" y="30" width="36" height="36"/><text class="t-xl" x="190" y="56">CPU</text>
+  <text class="mid t-sm" x="185" y="78">few powerful cores</text>
+  <path class="f1" d="M49 100h56v56h-56z M121 100h56v56h-56z M193 100h56v56h-56z M265 100h56v56h-56z"/>
+  <text class="mid t-sm" x="185" y="190">up to 64 cores in high-end</text>
+  <text class="mid t-sm" x="185" y="210">consumer machines</text>
+  <text class="mid t-sm" x="185" y="240">Good at: operating system, I/O,</text>
+  <text class="mid t-sm" x="185" y="260">and sequential, single-thread work</text>
+  <rect class="b2" x="370" y="20" width="330" height="280" rx="12"/>
+  <use href="#ic-gpu" class="ic i2" x="495" y="30" width="36" height="36"/><text class="t-xl" x="540" y="56">GPU</text>
+  <text class="mid t-sm" x="535" y="78">thousands of smaller cores</text>
+  <path class="f2" d="M437 100h20v20h-20z M462 100h20v20h-20z M487 100h20v20h-20z M512 100h20v20h-20z M537 100h20v20h-20z M562 100h20v20h-20z M587 100h20v20h-20z M612 100h20v20h-20z M437 125h20v20h-20z M462 125h20v20h-20z M487 125h20v20h-20z M512 125h20v20h-20z M537 125h20v20h-20z M562 125h20v20h-20z M587 125h20v20h-20z M612 125h20v20h-20z M437 150h20v20h-20z M462 150h20v20h-20z M487 150h20v20h-20z M512 150h20v20h-20z M537 150h20v20h-20z M562 150h20v20h-20z M587 150h20v20h-20z M612 150h20v20h-20z M437 175h20v20h-20z M462 175h20v20h-20z M487 175h20v20h-20z M512 175h20v20h-20z M537 175h20v20h-20z M562 175h20v20h-20z M587 175h20v20h-20z M612 175h20v20h-20z"/>
+  <text class="mid t-sm t-mute" x="535" y="212">grid shows many cores (illustrative)</text>
+  <text class="mid t-sm" x="535" y="240">Good at: many small, independent jobs</text>
+  <text class="mid t-sm" x="535" y="260">such as matrix multiplication</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>CPU versus GPU.</b> A CPU uses a few strong cores for varied, sequential work. A GPU uses many small cores for parallel math.</figcaption>
+<div class="legend"><span><i class="l1"></i>CPU</span><span><i class="l2"></i>GPU</span></div>
+</figure>
+<p>Parallel processing increases computing power, but it creates challenges for memory design and power consumption (how much electricity the chip uses).</p>
+
+<h3 class="q" data-step="why">Why are inference chips different from training chips?</h3>
+<p>Training needs much more memory, because of backpropagation (the backward pass that adjusts the model). It is also harder to run in lower precision.</p>
+<p>Training usually emphasizes throughput. Inference aims to minimize latency, which means cutting the wait time.</p>
+<p>So chips designed for inference are often tuned for lower precision and faster memory access. They do not need the huge memory capacity that training needs.</p>
+<p>Many chips are designed for data centers (large buildings full of servers). More and more are designed for consumer devices, such as phones and laptops. Examples the book gives include:</p>
+<ul class="points">
+<li><b>Inference-focused chips</b>Apple Neural Engine, AWS Inferentia, and MTIA (Meta Training and Inference Accelerator).</li>
+<li><b>Edge chips</b>Google's Edge TPU and the NVIDIA Jetson Xavier, for edge computing (running AI on the device itself, close to where data is made).</li>
+<li><b>Architecture-specific chips</b>Chips built for one model architecture, such as the transformer.</li>
+</ul>
+<details class="deep"><summary>Deep dive: a model and a chip can shape each other</summary><div>
+<p>A chip can be built to run one model architecture. A model architecture can also be designed to make the most of a chip. The transformer was originally designed by Google to run fast on TPUs, and was only later optimized on GPUs.</p>
+</div></details>
+
+<h3 class="q" data-step="how">How do chips organize their compute units?</h3>
+<p>Different hardware has different memory layouts (how data is organized in memory) and compute units (the parts that do the math).</p>
+<p>Each unit type is built for a different data shape.</p>
+<ul class="points"><li><b>Scalar</b>One number.</li><li><b>Vector</b>A line of numbers.</li><li><b>Tensor</b>A block of numbers.</li></ul>
+<p>A chip can mix several unit types.</p>
+<p>GPUs traditionally supported vector operations. Many modern GPUs now include tensor cores (special units for matrix and tensor math). TPUs are designed with tensor operations as their main building block.</p>
+<figure class="book-fig" id="fig-9-6"><div class="fig-frame"><img src="assets/figures/fig-9-6.png" alt="Figure titled Compute Primitive with three panels labelled Scalar, Vector, and Tensor. Each panel has two grids of small squares joined by a black dot. Orange squares mark the values used together: one square for scalar, a line for vector, and a block for tensor." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-6</span><b>Compute units.</b> The three panels show scalar, vector, and tensor operations. Each grid is a set of values, and the black dot stands for combining two inputs. The orange squares are the values used together. Image inspired by Chen et al. (2018).</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the three panels from left to right: Scalar, Vector, and Tensor.</li>
+<li>Scalar: one orange square in each grid. One value is combined with one value.</li>
+<li>Vector: a line of orange squares in each grid. A line of values is combined.</li>
+<li>Tensor: a block of orange squares in each grid. A block of values is combined.</li>
+</ol></div></figure>
+<p>To run a model efficiently, you must consider the chip's memory layout and compute units. A chip's specs (its technical details) contain many numbers. Three characteristics matter most for most use cases: computational capability, memory size and bandwidth, and power consumption.</p>
+
+<h3 class="q" data-step="how">How do I measure computational capability?</h3>
+<p>Computational capability is measured by the number of operations a chip can do in a given time. The most common metric is FLOP/s, often written FLOPS. It counts the peak (highest possible) number of floating-point operations per second.</p>
+<p>Applications rarely reach that peak. The ratio of actual FLOP/s to theoretical FLOP/s is one utilization metric.</p>
+<p>The number of operations also depends on <a data-ref="floating-point">numerical precision</a>, which is how many bits each number uses. The higher the precision, the fewer operations a chip can run per second.</p>
+<p>Adding two 32-bit numbers (numbers stored in 32 bits each) generally takes twice the computation of adding two 16-bit numbers. Chip design tricks mean the speed ratio is not exactly half.</p>
+<p><b>Table 9-2. FLOP/s specs for NVIDIA H100 SXM chips.</b></p>
+<table>
+<thead><tr><th>Numerical precision</th><th>teraFLOP/s (trillion FLOP/s) with sparsity</th></tr></thead>
+<tbody>
+<tr><td>TF32 Tensor Core</td><td>989</td></tr>
+<tr><td>BFLOAT16 Tensor Core</td><td>1,979</td></tr>
+<tr><td>FP16 Tensor Core</td><td>1,979</td></tr>
+<tr><td>FP8 Tensor Core</td><td>3,958</td></tr>
+</tbody>
+</table>
+<p>Each row is a number format. The formats that use fewer bits allow more operations per second.</p>
+<p><i>Note: TF32 is a 19-bit format, not a 32-bit one.</i></p>
+
+<h4 class="q">How much memory and bandwidth does a GPU need?</h4>
+<p>A GPU has many cores working in parallel. Data often has to move from memory to these cores, so transfer speed matters. Large weight matrices and training data must move quickly to keep the cores busy.</p>
+<p>So GPU memory needs higher bandwidth and lower latency than CPU memory. Here, latency means the wait before data starts to arrive. Faster memory of this kind needs more advanced technology, which is one reason GPU memory costs more.</p>
+<details class="deep"><summary>Deep dive: which memory types do chips use?</summary><div>
+<p>Lower-end and mid-range GPUs may use GDDR (Graphics Double Data Rate) memory. CPUs typically use DDR SDRAM, which has a 2D structure. High-end GPUs often use HBM (high-bandwidth memory), which has a 3D stacked structure (layers stacked on top of each other).</p>
+</div></details>
+
+<p>SRAM is very fast memory inside the chip. HBM is the GPU's own memory, located close to the chip.</p>
+<h4 class="q">What are the three memory levels of an accelerator?</h4>
+<p>An accelerator, such as a GPU, usually works with three memory levels. Figure 9-7 shows them as a pyramid. The top level is the fastest and smallest.</p>
+<figure class="book-fig" id="fig-9-7" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-9-7.png" alt="Pyramid with three levels. Level 1, CPU DRAM, is the base in purple: 1 TB and 25 GB/s. Level 2, GPU HBM, is the middle layer in green: 40 GB and 1.5 TB/s. Level 3, GPU SRAM, is the top in orange: 20 MB and 10 TB/s." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-7</span>The memory hierarchy of an AI accelerator. The numbers are for reference only, and they vary for each chip.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read from the bottom up. The base is the largest level, and the top is the fastest.</li>
+<li>Level 1, the purple base, is CPU DRAM: 1 TB at 25 GB/s.</li>
+<li>Level 2, the green middle, is GPU HBM: 40 GB at 1.5 TB/s.</li>
+<li>Level 3, the orange top, is GPU SRAM: 20 MB at 10 TB/s.</li>
+</ol></div></figure>
+<table>
+<thead><tr><th>Memory</th><th>Where it is</th><th>Bandwidth</th><th>Size</th></tr></thead>
+<tbody>
+<tr><td>CPU memory (DRAM)</td><td>Next to the CPU. Accelerators are usually deployed alongside CPUs and can use this memory. Also called system or host memory.</td><td>25 to 50 GB/s</td><td>Laptops about 16 to 64 GB. High-end workstations 1 TB or more.</td></tr>
+<tr><td>GPU high-bandwidth memory (HBM)</td><td>Dedicated to the GPU, close to it.</td><td>256 GB/s to over 1.5 TB/s</td><td>Consumer GPUs about 24 to 80 GB.</td></tr>
+<tr><td>GPU on-chip SRAM</td><td>Inside the chip. L1 and L2 caches, and L3 in some designs.</td><td>Often over 10 TB/s</td><td>Typically 40 MB or under.</td></tr>
+</tbody>
+</table>
+<p>The on-chip memory (memory inside the chip) also includes other parts, such as register files and shared memory. CPU memory has the lowest bandwidth of the three levels.</p>
+
+<h4 class="q">Why does GPU optimization focus on memory?</h4>
+<p>Much GPU optimization is about using this memory hierarchy (the three levels above) well.</p>
+<p>When the book was written, popular frameworks did not allow fine-grained (detailed, step-by-step) control of memory access. PyTorch and TensorFlow are two such frameworks (software libraries for building AI models). This has led many engineers to learn GPU programming languages:</p>
+<ul class="points">
+<li><b>CUDA</b>NVIDIA's proprietary platform (owned and controlled by one company). It originally stood for Compute Unified Device Architecture.</li>
+<li><b>Triton</b>A GPU programming language from OpenAI.</li>
+<li><b>ROCm</b>AMD's open-source alternative to CUDA (its code is public). It stands for Radeon Open Compute.</li>
+</ul>
+
+<h4 class="q">How much power do accelerators use?</h4>
+<p>Chips rely on transistors, which are tiny switches. A GPU can have billions of them. An NVIDIA A100 has 54 billion transistors, and an NVIDIA H100 has 80 billion.</p>
+<p>When transistors switch rapidly, they use a lot of energy and create heat. Cooling systems need electricity too, which adds to a data center's energy use.</p>
+<p>An H100 running at peak for a year consumes about 7,000 kWh. A kilowatt-hour (kWh) is the energy used by a 1,000-watt device running for one hour.</p>
+<figure class="diagram" id="dg-power-compare">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Two bars drawn to scale. An H100 running at peak for one year uses about 7,000 kWh. The average US household uses about 10,000 kWh per year.">
+  <use href="#ic-gpu" class="ic i3" x="30" y="40" width="48" height="48"/>
+  <text class="t-b" x="96" y="58">H100 at peak, one year</text>
+  <rect class="b3" x="96" y="66" width="364" height="36" rx="8"/>
+  <text class="t-b" x="112" y="89">about 7,000 kWh</text>
+  <text class="t-sm t-mute" x="96" y="124">about 70% of the household total</text>
+  <use href="#ic-power" class="ic i7" x="30" y="150" width="48" height="48"/>
+  <text class="t-b" x="96" y="168">Average US household, one year</text>
+  <rect class="b7" x="96" y="176" width="520" height="36" rx="8"/>
+  <text class="t-b" x="112" y="199">10,000 kWh</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Electricity is a bottleneck.</b> One H100 at peak for a year uses about 70% of the electricity an average US household uses in a year. The 70% is derived from the book's two numbers.</figcaption>
+</figure>
+<p>Energy use also affects the environment. That pressure pushes companies toward greener data centers, which use less or cleaner energy. This is why electricity is a bottleneck to scaling up compute (adding more computing power).</p>
+<details class="deep"><summary>Deep dive: why data center location matters</summary><div>
+<p>Building a data center with tens of thousands of GPUs needs a site that can guarantee enough electricity. Remote regions may have cheaper electricity, but they can add network latency. That makes such sites less suitable for latency-sensitive inference.</p>
+</div></details>
+
+<h4 class="q">What do maximum power draw and TDP mean?</h4>
+<p>Accelerators state their power use in two ways. Each has its own meaning.</p>
+<ul class="points">
+<li><b>Maximum power draw</b>The peak power the chip could draw under full load.</li>
+<li><b>TDP (thermal design power)</b>The maximum heat a cooling system must remove during typical workloads. It is not an exact measure of power, but it shows the expected power draw.</li>
+</ul>
+<p>For CPUs and GPUs, maximum power draw can be roughly 1.1 to 1.5 times the TDP. The exact ratio depends on the architecture (the chip's design) and workload. If you use a cloud provider, you do not need to worry about cooling or electricity.</p>
+<div class="example illustrative" data-title="Illustrative example: maximum power draw from TDP"><div class="io"><div><b>Input</b>A chip rated at 100 W (watts) TDP.</div><div><b>Output</b>Its maximum power draw is roughly 1.1 × 100 = 110 W to 1.5 × 100 = 150 W.</div></div></div>
+
+<h4 class="q">How do I choose an accelerator?</h4>
+<p>The choice depends on your workload. Compute-bound workloads need chips with more FLOP/s. Memory-bound workloads need chips with more bandwidth and more memory.</p>
+<p>Then ask three questions: can the hardware run the workload, how long will it take, and how much will it cost?</p>
+<figure class="diagram" id="dg-select-accelerator">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Start with the bottleneck. Compute-bound workloads need more FLOP/s. Memory-bound workloads need more bandwidth and memory. Then check whether the hardware can run the workload, how long it takes, and what it costs.">
+  <text class="t-b" x="20" y="30">Start with the bottleneck</text>
+  <rect class="b0" x="20" y="80" width="180" height="96" rx="10"/>
+  <use href="#ic-gear" class="ic i7" x="94" y="88" width="32" height="32"/>
+  <text class="mid t-b" x="110" y="150">Your workload</text>
+  <text class="mid t-sm" x="110" y="168">which bottleneck?</text>
+  <path class="ln" d="M200 128 H232"/>
+  <path class="ln" d="M232 90 V170"/>
+  <path class="ln arr" d="M232 90 H262"/>
+  <path class="ln arr" d="M232 170 H262"/>
+  <rect class="b3" x="262" y="50" width="300" height="80" rx="10"/>
+  <use href="#ic-cpu" class="ic i3" x="280" y="72" width="36" height="36"/>
+  <text class="t-b" x="334" y="84">Compute-bound</text>
+  <text class="t-sm" x="334" y="106">more FLOP/s</text>
+  <rect class="b1" x="262" y="146" width="300" height="80" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="280" y="168" width="36" height="36"/>
+  <text class="t-b" x="334" y="180">Memory-bound</text>
+  <text class="t-sm" x="334" y="202">more bandwidth and memory</text>
+  <text class="t-b" x="20" y="262">Then check three things</text>
+  <rect class="b7" x="20" y="276" width="210" height="88" rx="10"/>
+  <use href="#ic-check" class="ic i7" x="109" y="284" width="32" height="32"/>
+  <text class="mid t-b" x="125" y="338">1. Can it run it?</text>
+  <text class="mid t-sm" x="125" y="356">memory size and FLOP/s</text>
+  <rect class="b7" x="255" y="276" width="210" height="88" rx="10"/>
+  <use href="#ic-clock" class="ic i7" x="344" y="284" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="338">2. How long to run?</text>
+  <text class="mid t-sm" x="360" y="356">FLOP/s and bandwidth</text>
+  <rect class="b7" x="490" y="276" width="210" height="88" rx="10"/>
+  <use href="#ic-money" class="ic i7" x="579" y="284" width="32" height="32"/>
+  <text class="mid t-b" x="595" y="338">3. What does it cost?</text>
+  <text class="mid t-sm" x="595" y="356">cloud price or purchase</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing an accelerator.</b> Start with the bottleneck, then check the hardware against the three questions.</figcaption>
+</figure>
+<p>FLOP/s, memory size, and memory bandwidth help you answer the first two questions. The last question is usually simple.</p>
+<p>Cloud pricing is usage-based (you pay for the time you use) and fairly similar across providers. If you buy hardware, the cost is the initial price plus ongoing power consumption.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a GPU?</h3>
+<p>The book lists several other kinds of chips. Each one suits a different job.</p>
+<table class="alts"><thead><tr><th>Chip type</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>GPU</td><td>Thousands of smaller cores for many parallel jobs.</td><td>You need flexible, large-scale parallel math.</td></tr>
+<tr><td>CPU</td><td>A few powerful cores for general and sequential work.</td><td>The job is mostly sequential, such as system tasks and I/O.</td></tr>
+<tr><td>TPU (Google)</td><td>Built with tensor operations as its main building block.</td><td>Your work is mostly tensor math.</td></tr>
+<tr><td>Inference-focused chip</td><td>Tuned for lower precision and fast memory access. Examples include AWS Inferentia and Apple Neural Engine.</td><td>You serve models in production and do not train them.</td></tr>
+<tr><td>Edge chip</td><td>Runs AI on the device itself, such as Google's Edge TPU or NVIDIA Jetson Xavier.</td><td>The model must run close to where the data is made.</td></tr>
+</tbody></table>
+
+<h2 id="optimization-levels">Where Inference Optimization Happens</h2>
+<div class="tldr"><p>Inference can be optimized at the model, hardware, or service level. Production systems usually combine techniques from more than one level. Hardware design is outside this book, so the next page covers model and service techniques.</p></div>
+
+<h3 class="q" data-step="what">What are the three levels of optimization?</h3>
+<p>Picture archery. Model-level optimization is like crafting better arrows, and hardware-level optimization is like training a stronger archer.</p>
+<p>Service-level optimization is like refining the whole shooting process, including the bow and the aiming conditions.</p>
+<figure class="diagram arch" id="dg-three-levels">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Architecture: a request goes from the user app to the inference service, then to the model on the inference server, then to the hardware. The service level refines the serving process. The model level changes the model itself. The hardware level uses better chips, which this book does not cover.">
+  <rect class="zone" x="20" y="20" width="680" height="340" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">INFERENCE SYSTEM</text>
+  <rect class="b0" x="60" y="56" width="270" height="56" rx="10"/><use href="#ic-user" class="ic i7" x="78" y="70" width="28" height="28"/><text class="mid t-b" x="215" y="80">User app</text><text class="mid t-sm t-mute" x="215" y="100">sends requests</text>
+  <path class="ln arr" d="M195 112 V134"/>
+  <rect class="b4" x="60" y="134" width="270" height="56" rx="10"/><use href="#ic-lb" class="ic i4" x="78" y="148" width="28" height="28"/><text class="mid t-b" x="215" y="158">Inference service</text><text class="mid t-sm t-mute" x="215" y="178">routes and batches requests</text>
+  <path class="ln arr" d="M195 190 V212"/>
+  <rect class="b1" x="60" y="212" width="270" height="56" rx="10"/><use href="#ic-model" class="ic i1" x="78" y="226" width="28" height="28"/><text class="mid t-b" x="215" y="236">Model</text><text class="mid t-sm t-mute" x="215" y="256">on the inference server</text>
+  <path class="ln arr" d="M195 268 V290"/>
+  <rect class="b3" x="60" y="290" width="270" height="56" rx="10"/><use href="#ic-gpu" class="ic i3" x="78" y="304" width="28" height="28"/><text class="mid t-b" x="215" y="314">Hardware</text><text class="mid t-sm t-mute" x="215" y="334">chips that run the model</text>
+  <path class="ln dash" d="M332 162 H344"/><text class="t-b" x="356" y="156">Service level</text><text class="t-sm t-mute" x="356" y="176">Refines the whole serving process</text>
+  <path class="ln dash" d="M332 240 H344"/><text class="t-b" x="356" y="234">Model level</text><text class="t-sm t-mute" x="356" y="254">Makes the model more efficient</text><text class="t-sm t-mute" x="356" y="272">Can change how it answers</text>
+  <path class="ln dash" d="M332 318 H344"/><text class="t-b" x="356" y="312">Hardware level</text><text class="t-sm t-mute" x="356" y="332">Better chips, often at more cost</text><text class="t-sm t-mute" x="356" y="350">Not covered in this book</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three levels in one serving stack.</b> A request moves from the app to the service, then to the model, then to the chips. Production systems usually combine techniques from more than one level.</figcaption>
+<div class="legend"><span><i class="l4"></i>Service level</span><span><i class="l1"></i>Model level</span><span><i class="l3"></i>Hardware level</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do the three levels work together?</h3>
+<p>A request moves from the app to the service, then to the model, then to the hardware. Each level can be tuned.</p>
+<ul class="points">
+<li><b>Service level</b>Routes and batches requests. The next page, Inference Service Optimization, covers it.</li>
+<li><b>Model level</b>Makes the model itself more efficient. The next page, Model Optimization, covers it.</li>
+<li><b>Hardware level</b>Better chips, often at more cost. This book does not cover hardware design.</li>
+</ul>
+<p>Production systems usually combine techniques from more than one level.</p>
+
+<h3 class="q" data-step="problem">Should optimization change the model's answers?</h3>
+<p>Ideally, making a model faster and cheaper should not change its quality. In practice, many techniques can make a model worse. A technique that changes the model can also change how it behaves.</p>
+<p>Figure 9-8 shows the same Llama models, tested on different benchmarks (standard tests that score a model), and served by different inference service providers. Each provider can use different techniques, so the quality varies a little.</p>
+<figure class="book-fig" id="fig-9-8"><div class="fig-frame"><img src="assets/figures/fig-9-8.png" alt="Two bar chart panels. The left panel is Llama3.1-70B Instruct and the right is Llama3.1-8B Instruct. Each panel has six groups: MMLU, GPQA, MGSM, MATH, DROP, and Average, all labelled 0-shot CoT. Each group has four bars for the providers Fireworks, Together, Groq, and Cerebras. Bars show accuracy in percent." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-8</span>Providers may use optimization techniques that alter a model's behavior, so the same model can vary slightly across providers. The experiment was run by Cerebras (2024).</figcaption>
+<div class="fig-notes"><ol>
+<li>The left panel is Llama3.1-70B Instruct. The right panel is Llama3.1-8B Instruct.</li>
+<li>Each panel has six groups: MMLU, GPQA, MGSM, MATH, DROP, and Average. Every benchmark is labelled 0-shot, CoT.</li>
+<li>Each group has four bars, one per provider: Fireworks (lightest grey), Together, Groq (dark grey), and Cerebras (orange).</li>
+<li>The vertical axis shows accuracy in percent. Small gaps between bars are the quality differences the caption describes.</li>
+<li>The widest gap is on GPQA for the 70B model. Together has the lowest bar there.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Book example: the same model from four providers"><div class="io"><div><b>Input</b>Llama3.1-70B Instruct and Llama3.1-8B Instruct, scored on MMLU, GPQA, MGSM, MATH, and DROP. Each model was served by four providers: Fireworks, Together, Groq, and Cerebras.</div><div><b>Output</b>The scores for the same model differ a little by provider. The widest gap is on GPQA for the 70B model, where Together has the lowest bar.</div></div></div>
+<h3 class="q" data-step="why">Why is inference so resource-intensive?</h3>
+<p>Many foundation models follow the <a data-ref="transformer">transformer</a> architecture. They include an autoregressive language model component.</p>
+<p>Three characteristics make their inference resource-intensive, which means it needs a lot of compute and memory. They are the <a data-ref="model-parameters">model size</a>, autoregressive decoding, and the <a data-ref="attention">attention mechanism</a> (how each token relates to the others).</p>
+<p>The next page, <a href="ch09-2-inference-optimization.html#model-optimization">Model Optimization</a>, discusses approaches to address these three challenges. It is followed by <a href="ch09-2-inference-optimization.html#inference-service-optimization">Inference Service Optimization</a>.</p>
+
+<div class="takeaways"><ul>
+<li>Inference uses a trained model to compute outputs. An inference server runs the models, and an inference service wraps it with routing and preprocessing.</li>
+<li>Training runs a forward and a backward pass. Inference runs only the forward pass.</li>
+<li>A compute-bound task waits on math. A memory bandwidth-bound task waits on data movement.</li>
+<li>Prefill reads the input in parallel and is compute-bound. Decode writes one token at a time and is memory bandwidth-bound.</li>
+<li>Online APIs optimize latency. Batch APIs optimize cost and can be much cheaper.</li>
+<li>TTFT is the wait before the first token. TPOT is the time per later token. Total latency = TTFT + TPOT × output tokens.</li>
+<li>Use percentiles such as p50, p90, p95, and p99. A single average can hide outliers.</li>
+<li>Goodput counts only the requests that meet the SLO. Throughput alone can hide a poor user experience.</li>
+<li>MFU and MBU show how much of a chip's peak you really use. nvidia-smi utilization does not.</li>
+<li>GPUs suit parallel work. Choose hardware by its FLOP/s, memory size, memory bandwidth, and cost.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="inference">Inference</a> · <a data-ref="latency">Latency</a> · <a data-ref="ttft">Time to first token (TTFT)</a> · <a data-ref="tpot">Time per output token (TPOT)</a> · <a data-ref="throughput">Throughput</a> · <a data-ref="mfu">MFU and MBU (utilization)</a> · <a data-ref="prefill">Prefill and decode</a> · <a data-ref="compute-bound">Compute-bound</a> · <a data-ref="memory-bound">Memory-bound (bandwidth-bound)</a> · <a data-ref="ai-accelerator">AI accelerator (GPU, TPU)</a></p></div>

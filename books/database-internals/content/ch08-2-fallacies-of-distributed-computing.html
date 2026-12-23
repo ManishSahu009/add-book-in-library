@@ -1,0 +1,874 @@
+<h1>Fallacies of Distributed Computing</h1>
+<p class="lead">Engineers often assume that the network is reliable, fast, and free. These wrong assumptions are called fallacies, and they break in production (the live system that real users rely on). This part lists the main fallacies and shows how to design around them.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is a successful connection not a guarantee that the link is stable?</li>
+<li>Why can’t we assume that processing is instant, or that clocks agree?</li>
+<li>Why is a remote call not the same as a local one?</li>
+<li>How do network partitions and cascading failures spread damage?</li>
+<li>Which tools, such as backoff, jitter, circuit breakers, and checksums, limit the damage?</li>
+</ul></div>
+
+<h2 id="ideal-network-assumptions">Assumptions about the network</h2>
+<div class="tldr"><p>When two computers talk over a network, we tend to assume that everything works. Those assumptions are often wrong, and then the system behaves in ways that are hard to predict.</p></div>
+
+<h3 class="q" data-step="what">What are the fallacies of distributed computing?</h3>
+<p id="c-fallacies-of-distributed-computing" data-def="The fallacies of distributed computing are false assumptions about networks, such as that the network is reliable, latency is zero, and bandwidth is infinite.">The <b>fallacies of distributed computing</b> are wrong beliefs about networks. A fallacy is a false assumption that people treat as true. For example, a shop app may assume that every order always reaches the server.</p>
+<p>In the ideal case, a process opens a connection, sends data, gets responses, and everything works. Assuming that operations always succeed is dangerous.</p>
+
+<h3 class="q" data-step="why">Why do these wrong beliefs matter?</h3>
+<p>When an assumption breaks, the system can behave in ways that are hard or impossible to predict.</p>
+<p>Assuming that the network is reliable is often reasonable. A network has to be reliable to some extent to be useful.</p>
+<p>Most of us have seen a “Network is Unreachable” error when connecting to a server.</p>
+
+<h3 class="q" data-step="problem">What problem does an unreliable network cause?</h3>
+<p>A successful first connection does not guarantee a stable link. The connection can be interrupted at any time.</p>
+<p>The message may reach the other computer, while the response is lost. Or the connection may break before the response arrives. The sender cannot tell which of these happened.</p>
+
+<figure class="diagram" id="dg-response-lost">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Two possibilities that look the same to the client. A: the server gets the request and does the work, but the reply is lost. B: the request never reaches the server. In both cases the client sees no reply.">
+  <rect class="b0" x="20" y="20" width="680" height="130" rx="12"/>
+  <text class="t-b" x="40" y="46">A: the server did the work</text>
+  <use href="#ic-user" class="ic i1" x="36" y="60" width="48" height="48"/>
+  <text class="mid t-b" x="60" y="128">Client</text>
+  <use href="#ic-server" class="ic i2" x="612" y="60" width="48" height="48"/>
+  <text class="mid t-b" x="636" y="128">Server</text>
+  <path class="ln2 arr2" d="M92 84 H604"/>
+  <text class="mid t-sm" x="350" y="76">request arrives</text>
+  <path class="ln5 dash arr5" d="M604 112 H92"/>
+  <circle class="b5" cx="350" cy="112" r="11"/><text class="mid t-b" x="350" y="117">X</text>
+  <text class="mid t-sm" x="350" y="140">reply lost</text>
+  <rect class="b0" x="20" y="170" width="680" height="130" rx="12"/>
+  <text class="t-b" x="40" y="196">B: the request never arrives</text>
+  <use href="#ic-user" class="ic i1" x="36" y="210" width="48" height="48"/>
+  <text class="mid t-b" x="60" y="278">Client</text>
+  <path class="ln1 arr1" d="M92 234 H262"/>
+  <circle class="b5" cx="282" cy="234" r="11"/><text class="mid t-b" x="282" y="239">X</text>
+  <text class="mid t-sm" x="177" y="224">connection breaks</text>
+  <use href="#ic-server" class="ic i7" x="612" y="210" width="48" height="48"/>
+  <text class="mid t-b" x="636" y="278">Server</text>
+  <text class="mid t-sm" x="450" y="236">the server never sees it</text>
+  <rect class="b3" x="150" y="320" width="420" height="40" rx="10"/>
+  <text class="mid t-b" x="360" y="345">Client sees the same thing: no reply</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same silence, different causes.</b> In case A the server did the work, but the reply was lost. In case B the request never arrived. The client cannot tell which case happened.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Arrives</span><span><i class="l5"></i>Lost</span><span><i class="l3"></i>No reply</span></div>
+</figure>
+
+<p>Network switches (devices that connect computers) can break. Cables can get disconnected, and network settings can change at any time. We should handle all of these cases gracefully.</p>
+
+<h3 class="q" data-step="solution">How do we design around these assumptions?</h3>
+<p>We add retries (sending a request again) and reconnects (connecting again after a drop). We also stop assuming that execution is instant.</p>
+<p>A retry can repeat work that already happened. So the operation should be idempotent (safe to repeat, so a second try does no harm).</p>
+<p>But this is still not enough. The next topic starts with processing, another assumption that causes problems in operation.</p>
+
+<h3 class="q" data-step="how">How does a message travel, and where can it slow down?</h3>
+<p>A message passes through several software layers. Then it crosses a physical medium, such as a cable or optic fiber. None of these steps is instant.</p>
+
+<figure class="diagram arch" id="dg-arch-message-path">
+<svg class="dg" viewBox="0 0 720 265" role="img" aria-label="Architecture: a request leaves the client app, passes software layers, crosses the network, and reaches the server. The reply travels back the same way. A warning icon on each step shows that it can fail or slow down.">
+  <rect class="b1" x="20" y="40" width="140" height="150" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="66" y="58" width="48" height="48"/>
+  <text class="mid t-b" x="90" y="128">Client app</text><text class="mid t-sm t-mute" x="90" y="148">sends a request</text>
+  <use href="#ic-warning" class="ic i3" x="132" y="46" width="20" height="20"/>
+  <rect class="b7" x="200" y="40" width="140" height="150" rx="10"/>
+  <use href="#ic-gear" class="ic i7" x="246" y="58" width="48" height="48"/>
+  <text class="mid t-b" x="270" y="128">Software layers</text><text class="mid t-sm t-mute" x="270" y="148">turn data</text><text class="mid t-sm t-mute" x="270" y="166">into bytes</text>
+  <use href="#ic-warning" class="ic i3" x="312" y="46" width="20" height="20"/>
+  <rect class="b6" x="380" y="40" width="140" height="150" rx="10"/>
+  <use href="#ic-network" class="ic i6" x="426" y="58" width="48" height="48"/>
+  <text class="mid t-b" x="450" y="128">Network</text><text class="mid t-sm t-mute" x="450" y="148">cables and</text><text class="mid t-sm t-mute" x="450" y="166">switches</text>
+  <use href="#ic-warning" class="ic i3" x="492" y="46" width="20" height="20"/>
+  <rect class="b2" x="560" y="40" width="140" height="150" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="606" y="58" width="48" height="48"/>
+  <text class="mid t-b" x="630" y="128">Server</text><text class="mid t-sm t-mute" x="630" y="148">runs the</text><text class="mid t-sm t-mute" x="630" y="166">operation</text>
+  <use href="#ic-warning" class="ic i3" x="652" y="46" width="20" height="20"/>
+  <path class="ln arr" d="M160 115 H200"/>
+  <path class="ln arr" d="M340 115 H380"/>
+  <path class="ln arr" d="M520 115 H560"/>
+  <path class="ln2 dash arr2" d="M630 190 V228 H90 V190"/>
+  <text class="mid t-sm" x="360" y="250">reply travels back the same way</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Many layers between two machines.</b> A request passes software layers and the network before it reaches the server. The reply takes the same path back. Warning icons mark the steps that can fail or slow down.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l7"></i>Software</span><span><i class="l6"></i>Network</span><span><i class="l2"></i>Server</span><span><i class="l3"></i>Can fail or slow down</span></div>
+</figure>
+
+<h3 class="q">Is latency zero?</h3>
+<p>Latency is the delay before a message arrives. We should never assume that latency is zero.</p>
+
+<h3 class="q">Is bandwidth unlimited?</h3>
+<p>Bandwidth is how much data a network can carry each second. When we send more messages, larger ones, or add new processes, bandwidth becomes a limit.</p>
+<p>We should not assume that bandwidth is infinite.</p>
+
+<h3 class="q">What else can go wrong on a network?</h3>
+<p>In 1994, Peter Deutsch published a famous list titled “Fallacies of distributed computing.” Besides reliability, latency, and bandwidth, it lists these:</p>
+<ul class="points">
+<li><b>Security.</b> The network is not automatically safe. Adversarial parties (people who want to attack it) may be present.</li>
+<li><b>Topology.</b> Topology is the layout of the network. Planned and unplanned changes can break our assumptions about where resources are.</li>
+<li><b>Transport cost.</b> Moving data costs time and resources.</li>
+<li><b>One administrator.</b> There may be no single authority that knows and controls the whole network.</li>
+</ul>
+<p>Deutsch’s list focuses on messages sent from one process to another over a link. Many other assumptions also cause problems when we run distributed systems.</p>
+
+<h3 class="q" data-step="example">Example: what does a lost reply look like in a shop?</h3>
+<div class="example illustrative" data-title="A lost reply in a shop (illustrative)"><p>A shop app sends an order to the server. The server saves the order, but the reply is lost on the way back.</p><p>The app shows an error, so the customer tries again. Now the same order may be saved twice, because the app cannot tell what happened.</p></div>
+<div class="example book" data-title="Latency as a competitive advantage (from the book)">
+<p>Michael Lewis, in the book <i>Flash Boys</i>, tells a story. Companies spent millions of dollars to cut latency by several milliseconds (thousandths of a second). They wanted to reach stock exchanges faster than their competitors.</p>
+<p>Stale-quote arbitrage means profiting from knowing prices and placing orders faster than others. Other studies, cited in the book as BARTLETT16, found that this does not let fast traders exploit markets.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of assuming a reliable network?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>The code is simpler to write and read.</li><li>The assumption is right most of the time.</li><li>It is a reasonable first step when we start building a system.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>A lost reply can cause a repeated action, such as a duplicate order.</li><li>Delays and bandwidth limits surprise us under real load.</li><li>When the assumption fails, the problems are hard to predict and debug.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to assuming a reliable network?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Assume a reliable network</td><td>Simplest to write. Failures show up later as surprises.</td><td>A quick test or prototype does not need to handle failures.</td></tr>
+<tr><td>Retry and reconnect</td><td>Sends a failed request again. Can repeat work that already happened.</td><td>The operation is safe to repeat.</td></tr>
+<tr class="this"><td>Design for failure</td><td>Expect lost messages, slow links, and limits. Add retries and safe repeats.</td><td>Several machines must work together.</td></tr>
+</tbody></table>
+<p>Design for failure is the safer choice for any system that runs across several machines.</p>
+
+<h2 id="processing">Processing</h2>
+<div class="tldr"><p>A remote server needs time to process a message. Requests wait in queues (lines of messages waiting for their turn), and the slowest server sets the pace. Queues help, but they cannot grow forever.</p></div>
+
+<h3 class="q" data-step="what">What is processing time on a remote server?</h3>
+<p>Before a remote process can reply, it must do some work locally. So processing is never instant, and network delay is not the whole story.</p>
+<p>A message may also wait in a queue on the remote server. A queue is a line of messages that wait for their turn. The message waits until all messages that arrived before it are processed.</p>
+
+<h3 class="q" data-step="why">Why does the slowest server matter?</h3>
+<p>Nodes (computers in a cluster, a group of servers that work together) can be close to us or far away. They can have different CPUs (the chips that run the code), amounts of RAM (fast working memory), and disks.</p>
+<p>They can also run different software versions and configurations. So we cannot expect every node to process requests at the same rate.</p>
+<p>If we wait for several servers to finish one task, the whole task is as slow as the slowest server. For example, if three servers take 1, 2, and 10 seconds, the whole task takes 10 seconds.</p>
+
+<figure class="diagram" id="dg-slowest-server">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three bars show how long three servers take: 1 second, 2 seconds and 10 seconds. A dashed line at 10 seconds marks the end of the task, because the task waits for the slowest server.">
+  <path class="grid" d="M280 48 V262"/><path class="grid" d="M360 48 V262"/><path class="grid" d="M440 48 V262"/><path class="grid" d="M520 48 V262"/>
+  <path class="ln" d="M200 262 H600"/>
+  <text class="mid t-sm t-mute" x="200" y="280">0 s</text><text class="mid t-sm t-mute" x="280" y="280">2 s</text><text class="mid t-sm t-mute" x="360" y="280">4 s</text><text class="mid t-sm t-mute" x="440" y="280">6 s</text><text class="mid t-sm t-mute" x="520" y="280">8 s</text><text class="mid t-sm t-mute" x="600" y="280">10 s</text>
+  <use href="#ic-server" class="ic i2" x="36" y="72" width="36" height="36"/>
+  <text class="t-b" x="84" y="88">Server 1</text><text class="t-sm t-mute" x="84" y="106">fast</text>
+  <rect class="b2" x="200" y="75" width="40" height="30" rx="6"/><text class="mid t-sm" x="220" y="95">1 s</text>
+  <use href="#ic-server" class="ic i3" x="36" y="142" width="36" height="36"/>
+  <text class="t-b" x="84" y="158">Server 2</text><text class="t-sm t-mute" x="84" y="176">medium</text>
+  <rect class="b3" x="200" y="145" width="80" height="30" rx="6"/><text class="mid t-sm" x="240" y="165">2 s</text>
+  <use href="#ic-server" class="ic i5" x="36" y="212" width="36" height="36"/>
+  <text class="t-b" x="84" y="228">Server 3</text><text class="t-sm t-mute" x="84" y="246">slowest</text>
+  <rect class="b5" x="200" y="215" width="400" height="30" rx="6"/><text class="mid t-sm" x="400" y="235">10 s</text>
+  <path class="ln5 dash" d="M600 46 V262"/>
+  <text class="mid t-sm" x="600" y="36">task ends here</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The slowest server sets the pace.</b> Each bar shows how long one server takes. The task ends at 10 seconds, when the slowest server replies. Times are illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Fast</span><span><i class="l3"></i>Medium</span><span><i class="l5"></i>Slowest: sets the pace</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Why can’t we just make the queue bigger?</h3>
+<p>Queue capacity is not infinite. Piling up more requests does not help the system.</p>
+<p>A larger queue does not change how fast the server processes requests. So each extra waiting message only adds latency (the delay before its work starts).</p>
+
+<h3 class="q">Does a fast server always give a good answer?</h3>
+<p>No. A fast remote server can still send a failure. It may fail to make a write (save a change), it may not find the value, or it may hit a bug.</p>
+<p>Even in the best case, the system needs attention from us.</p>
+
+<h3 class="q" data-step="solution">What is backpressure, and how does it help?</h3>
+<p id="c-backpressure" data-def="Backpressure is a strategy that slows down producers when consumers cannot process messages as fast as they are sent.">Backpressure is a strategy for producers that send messages faster than consumers can process them. A producer is the part that sends messages. A consumer is the part that receives and processes them.</p>
+<p>Backpressure slows the producers down instead of letting the queue grow without limit. It is one of the least appreciated concepts in distributed systems. Teams often add it after the system is built, not while designing it.</p>
+
+<figure class="diagram arch" id="dg-backpressure">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A producer sends messages into a queue, and the queue feeds a consumer. A purple arrow runs back from the consumer to the producer, labelled slow down. A bar inside the queue shows how full it is.">
+  <rect class="b1" x="30" y="50" width="160" height="140" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="88" y="58" width="44" height="44"/>
+  <text class="mid t-b" x="110" y="124">Producer</text><text class="mid t-sm t-mute" x="110" y="142">sends fast</text>
+  <rect class="b3" x="270" y="50" width="180" height="140" rx="10"/>
+  <use href="#ic-queue" class="ic i3" x="338" y="58" width="44" height="44"/>
+  <text class="mid t-b" x="360" y="124">Queue</text><text class="mid t-sm t-mute" x="360" y="142">waiting messages</text>
+  <rect class="f3" x="290" y="152" width="140" height="16" rx="4"/>
+  <rect class="b2" x="530" y="50" width="160" height="140" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="588" y="58" width="44" height="44"/>
+  <text class="mid t-b" x="610" y="124">Consumer</text><text class="mid t-sm t-mute" x="610" y="142">processes slower</text>
+  <path class="ln arr" d="M190 120 H270"/>
+  <path class="ln arr" d="M450 120 H530"/>
+  <path class="ln4 arr4" d="M610 190 V226 H110 V192"/>
+  <text class="mid t-sm t-c4" x="360" y="216">slow down</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Backpressure pushes back on the sender.</b> When the queue fills up, the consumer signals the producer to slow down. The orange bar shows how full the queue is.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producer</span><span><i class="l3"></i>Queue of waiting messages</span><span><i class="l2"></i>Consumer</span><span><i class="l4"></i>Backpressure signal</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Backpressure in numbers (illustrative)"><p>A producer sends 100 messages per second. The consumer can process only 60 per second.</p><p>Without backpressure, the queue grows by 40 messages every second. With backpressure, the consumer slows the producer to 60 messages per second, so the queue stops growing.</p></div>
+
+<h3 class="q" data-step="how">How does a process-local queue help?</h3>
+<p>A process-local queue is a queue that lives inside one process. It separates receiving messages from processing them. It helps in three ways:</p>
+<ul class="points">
+<li><b>Decoupling</b> (keeping two parts separate). Receiving and processing happen at different times, and each runs on its own.</li>
+<li><b>Pipelining.</b> Requests in different stages are handled by independent parts. The receiving part does not wait until the previous message is fully processed.</li>
+<li><b>Absorbing short bursts.</b> A burst is a short spike of requests. The processing part does not see when each request arrives. Latency rises while requests wait, but this is usually better than failing and retrying.</li>
+</ul>
+
+<h3 class="q">How big should a queue be?</h3>
+<p>The right size depends on the workload (the amount and kind of work that arrives). Measure how long each task takes to process, and how long each task waits in the queue.</p>
+<table>
+<thead><tr><th>Workload</th><th>How to size the queue</th></tr></thead>
+<tbody>
+<tr><td>Stable, with predictable load</td><td>Keep latency (waiting time) within acceptable bounds while throughput (tasks finished per second) increases. The queue stays relatively small.</td></tr>
+<tr><td>Unpredictable, with tasks in bursts</td><td>Size the queue for bursts and for high load as well.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="example">Example: what does waiting in a queue cost?</h3>
+<div class="example illustrative" data-title="How long a wait in the queue takes (illustrative)"><p>Each task takes 0.1 seconds to process. The server handles one task at a time. Ten tasks are waiting ahead of a new task.</p><p>The new task waits 10 × 0.1 = 1 second before it starts. This wait is the extra latency that the queue adds.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of queues?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Receiving and processing happen at different times.</li><li>Parts of the system can work in a pipeline.</li><li>Short bursts are absorbed instead of causing failures.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Each waiting message adds latency.</li><li>A queue cannot grow forever.</li><li>A bigger queue does not make the server faster.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a bigger queue?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Bigger queue</td><td>Holds more waiting work. Adds latency, and does not raise the processing rate.</td><td>Only for short bursts that the queue can absorb.</td></tr>
+<tr class="this"><td>Backpressure</td><td>Slows the producers when the consumer falls behind. Stops the queue from growing without limit.</td><td>Producers can safely slow down.</td></tr>
+<tr><td>Fail fast and retry</td><td>Returns a failure at once, so the caller tries again later.</td><td>The book says this is usually worse than absorbing short bursts.</td></tr>
+</tbody></table>
+
+<h2 id="clocks-and-time">Clocks and time</h2>
+<div class="tldr"><p>Clocks on different machines never agree perfectly. A timestamp (the time written on an event) cannot safely order events from different machines, unless we use special high-precision time sources.</p></div>
+
+<div class="block quote" data-label="Quote"><p>“Time is an illusion. Lunchtime doubly so.”</p><p>Ford Prefect, <i>The Hitchhiker’s Guide to the Galaxy</i></p></div>
+
+<h3 class="q" data-step="what">What is clock synchronization?</h3>
+<p id="c-clock-synchronization" data-def="Clock synchronization means keeping clocks on different machines in agreement. Clock skew and drift mean the clocks never match exactly, so timestamps from different machines can disagree.">Assuming that clocks on remote machines agree is dangerous. <b>Clock synchronization</b> means keeping clocks on different machines in agreement. Clocks drift apart over time (their difference slowly grows).</p>
+
+<h3 class="q" data-step="why">Why do unsynchronized clocks cause trouble?</h3>
+<p>Combine unsynchronized clocks with zero latency and instant processing, and strange effects appear. They show up in time-series data (data recorded over time) and in real-time data processing.</p>
+<p>For example, two machines can stamp the same event with different times.</p>
+
+<h3 class="q" data-step="problem">What goes wrong when we sort events by their timestamps?</h3>
+<p>Two machines can record the same event, but their clocks may disagree. If we sort events by these timestamps, the order may be wrong.</p>
+<p>Without a special high-precision time source (a clock system with a known, very small error), we should not rely on such timestamps to order events.</p>
+
+<figure class="diagram arch" id="dg-clock-skew">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="One event is recorded by three machines, each with its own clock. Node A records 10:00:00.000, node B records 10:00:00.180, and node C records 09:59:59.940. The three timestamps disagree.">
+  <rect class="b0" x="250" y="16" width="220" height="52" rx="10"/>
+  <use href="#ic-event" class="ic i3" x="266" y="24" width="36" height="36"/>
+  <text class="t-b" x="314" y="48">Same event</text>
+  <path class="ln" d="M360 68 L136 104"/>
+  <path class="ln" d="M360 68 V104"/>
+  <path class="ln" d="M360 68 L584 104"/>
+  <rect class="b1" x="36" y="104" width="200" height="150" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="116" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="136" y="180">Node A</text>
+  <use href="#ic-clock" class="ic i1" x="125" y="190" width="22" height="22"/>
+  <text class="mid t-mono" x="136" y="232">10:00:00.000</text>
+  <text class="mid t-sm t-mute" x="136" y="246">its own clock</text>
+  <rect class="b2" x="260" y="104" width="200" height="150" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="340" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="180">Node B</text>
+  <use href="#ic-clock" class="ic i2" x="349" y="190" width="22" height="22"/>
+  <text class="mid t-mono" x="360" y="232">10:00:00.180</text>
+  <text class="mid t-sm t-mute" x="360" y="246">its own clock</text>
+  <rect class="b3" x="484" y="104" width="200" height="150" rx="10"/>
+  <use href="#ic-server" class="ic i3" x="564" y="116" width="40" height="40"/>
+  <text class="mid t-b" x="584" y="180">Node C</text>
+  <use href="#ic-clock" class="ic i3" x="573" y="190" width="22" height="22"/>
+  <text class="mid t-mono" x="584" y="232">09:59:59.940</text>
+  <text class="mid t-sm t-mute" x="584" y="246">its own clock</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three clocks, three timestamps.</b> Each machine records the same event with its own clock. The values are illustrative, but the disagreement is the real problem.</figcaption>
+<div class="legend"><span><i class="l1"></i>Node A</span><span><i class="l2"></i>Node B</span><span><i class="l3"></i>Node C</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">What should we do about time differences?</h3>
+<p>Understand how time drifts between the machines. Then normalize the times (adjust them to correct for the drift), rather than trusting each source timestamp.</p>
+<p>Unless you use specialized high-precision time sources, do not rely on timestamps for synchronization or ordering.</p>
+<p>This does not mean we should ignore time. A synchronous system (one that makes timing promises) uses local clocks for its timeouts (limits on how long to wait). We must always account for time differences, and for the time messages need to be delivered and processed.</p>
+
+<h3 class="q" data-step="how">How does a clock reading work?</h3>
+<p>The current time keeps changing. We can ask the operating system (the core software of the computer) for a POSIX timestamp, the number of seconds since 1 January 1970.</p>
+<p>If we ask again after a few steps, the two values are different. Understanding where the time comes from, and exactly when the timestamp was taken, is crucial.</p>
+<p>A monotonic clock never goes backward, so it suits measuring how long something takes. We should also know how far scheduled, time-based operations might drift from their planned times.</p>
+
+<h3 class="q" data-step="example">Example: how does Spanner handle time?</h3>
+<div class="example book" data-title="Spanner’s time API (from the book)">
+<p><a data-ref="spanner">Spanner</a> uses a special time API (a set of functions that give the time). The API returns a timestamp with uncertainty bounds (the possible error range of the time).</p>
+<p>The system uses those bounds to impose a strict transaction order. That means putting transactions (groups of database changes) in one exact order. The book covers this in “Distributed Transactions with Spanner” on page 268.</p>
+</div>
+<p>Some failure-detection algorithms also need a shared notion of time. They need clock drift to stay within allowed bounds.</p>
+<div class="example illustrative" data-title="Two clocks disagree (illustrative)"><p>Two machines record the same event. One stamps it 10:00:00.000, and the other stamps it 10:00:00.180.</p><p>If we sort events by these stamps, we may put them in the wrong order. Without a special high-precision time source, we should not rely on such stamps to order events.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of timestamps from each machine’s clock?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Easy to store, read, and compare on one machine.</li><li>Good enough for local timeouts, which use one machine’s clock.</li><li>Needs no extra hardware or service.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Clocks on different machines disagree and drift.</li><li>Timestamps cannot safely order events from different machines.</li><li>A clock can be corrected and jump backward.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to plain timestamps?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Normalized timestamps</td><td>Adjust each timestamp for known drift before ordering events.</td><td>Data comes from machines with different clocks.</td></tr>
+<tr><td>Monotonic clock</td><td>Never goes backward. Measures elapsed time on one machine.</td><td>You measure how long something takes.</td></tr>
+<tr><td>High-precision time API</td><td>Returns a time with uncertainty bounds, as Spanner does.</td><td>Events on different machines need a strict order.</td></tr>
+<tr><td><a data-ref="vector-clock">Vector clocks</a></td><td>Counters that track which event came before which, without wall-clock time.</td><td>The order of related events matters more than exact times.</td></tr>
+</tbody></table>
+
+<h2 id="state-consistency">State consistency</h2>
+<div class="tldr"><p>Some assumptions are almost always false. Others are only sometimes true, and they hide subtle bugs (hard-to-spot errors). Replicas (copies of the same data) can be temporarily different from each other.</p></div>
+
+<h3 class="q" data-step="what">What is state consistency?</h3>
+<p>State consistency means that all copies of the data hold the same values. Copies of the same data are called replicas.</p>
+<p>Replicas can be temporarily different from each other. Some designs allow this on purpose, while they work toward agreement.</p>
+
+<h3 class="q" data-step="why">Why do hidden assumptions about state cause bugs?</h3>
+<p>Most of the earlier assumptions are almost always false. Some are only sometimes true.</p>
+<p>These shortcuts simplify our model (our picture of the system). They hide tricky edge cases (rare, unusual situations).</p>
+<p>Assuming that the state is fully consistent across nodes may lead to subtle bugs.</p>
+
+<h3 class="q" data-step="problem">Can an eventually consistent database still rely on strong assumptions?</h3>
+<p>Yes. An <a data-ref="eventual-consistency">eventually consistent</a> database (its copies agree after some time) may handle disagreement by asking a <a data-ref="quorum">quorum</a> of nodes during reads. A quorum is the minimum number of nodes that must answer.</p>
+<p>But it may still assume that the database schema and the view of the cluster are strongly consistent. The schema is the structure that defines the data. The view of the cluster is what each node believes about the other nodes.</p>
+<p>Unless we enforce that consistency (make sure every node really agrees), the assumption can cause serious problems.</p>
+
+<h3 class="q" data-step="solution">How do distributed algorithms handle replicas that differ?</h3>
+<p>Some approaches have looser rules. They allow replicas to diverge (become different from each other). They rely on two ideas:</p>
+<ul class="points">
+<li><b>Conflict resolution.</b> The system can detect diverged (different) states and resolve them.</li>
+<li><b><a data-ref="read-repair">Read-time data repair</a>.</b> Replicas are brought back in sync during reads, when they answer with different results.</li>
+</ul>
+<p>Chapter 12 explains these ideas in more detail. It is better to think about possible problems in advance. A complete solution may be costly, but safeguards can make the design more natural.</p>
+
+<h3 class="q" data-step="how">How does an eventually consistent read work?</h3>
+<p>The node that handles the read asks a quorum of replicas for their values. The replicas may disagree with each other.</p>
+<p>The schema and the view of the cluster are assumed to agree. If that assumption fails, the read can go wrong.</p>
+
+<figure class="diagram arch" id="dg-arch-eventual-replicas">
+<svg class="dg" viewBox="0 0 720 326" role="img" aria-label="A client sends a request to node 1. Node 1 asks a quorum of replicas during a read, and the replicas can disagree. The schema and the view of the cluster are assumed to be strongly consistent, which must be enforced.">
+  <rect class="zone" x="200" y="20" width="500" height="230" rx="12"/>
+  <text class="t-sm t-mute t-b" x="216" y="42">CLUSTER</text>
+  <rect class="b1" x="24" y="100" width="140" height="110" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="72" y="112" width="44" height="44"/>
+  <text class="mid t-b" x="94" y="180">Client</text><text class="mid t-sm t-mute" x="94" y="198">reads or writes</text>
+  <rect class="b4" x="236" y="100" width="160" height="110" rx="10"/>
+  <use href="#ic-node" class="ic i4" x="294" y="112" width="44" height="44"/>
+  <text class="mid t-b" x="316" y="180">Node 1</text><text class="mid t-sm t-mute" x="316" y="198">handles the read</text>
+  <rect class="b2" x="460" y="40" width="200" height="76" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="476" y="60" width="36" height="36"/>
+  <text class="t-b" x="524" y="80">Replica A</text><text class="t-sm t-mute" x="524" y="100">copy may differ</text>
+  <rect class="b2" x="460" y="164" width="200" height="76" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="476" y="184" width="36" height="36"/>
+  <text class="t-b" x="524" y="204">Replica B</text><text class="t-sm t-mute" x="524" y="224">copy may differ</text>
+  <path class="ln1 arr1" d="M164 155 H236"/>
+  <text class="mid t-sm" x="200" y="146">request</text>
+  <path class="ln1 arr1" d="M396 140 H428 V78 H460"/>
+  <path class="ln1 arr1" d="M396 180 H428 V202 H460"/>
+  <text class="mid t-sm" x="316" y="236">quorum read</text>
+  <rect class="b3" x="200" y="266" width="500" height="46" rx="10"/>
+  <use href="#ic-lock" class="ic i3" x="222" y="273" width="32" height="32"/>
+  <text class="mid t-b" x="478" y="286">Assumed strongly consistent</text>
+  <text class="mid t-sm" x="478" y="304">database schema and view of the cluster</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Replicas can disagree, but some facts must hold.</b> Node 1 asks a quorum (the minimum number of replicas that must answer) during a read. The schema and the view of the cluster are assumed to be consistent. If that assumption fails, reads can go wrong.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Node that handles the read</span><span><i class="l2"></i>Replica</span><span><i class="l3"></i>Assumed, must be enforced</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: two bugs caused by inconsistent state</h3>
+<div class="example book" data-title="Two bugs caused by inconsistent state (from the book)">
+<p><b>Schema changes.</b> In Apache Cassandra, schema changes reach servers at different times.</p>
+<p>If you read while the schema is still spreading, the result can be corrupted. One server packed results with one schema. The other unpacked them with a different schema.</p>
+<p><b>A divergent view of the ring.</b> The ring is the map that says which node holds which data.</p>
+<p>One node assumes that another node holds the data records for a key. But that node has a different view of the cluster. Reads or writes can then misplace records, or return an empty response while the records exist on the other node.</p>
+</div>
+
+<figure class="diagram" id="dg-schema-mismatch">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="A schema change reaches two servers at different times. Server 1 packs results with schema A. Server 2 unpacks the same bytes with schema B. The mismatch produces a corrupted read.">
+  <rect class="b3" x="150" y="16" width="420" height="36" rx="8"/>
+  <text class="mid t-sm" x="360" y="39">schema change reaches the servers at different times</text>
+  <rect class="b1" x="24" y="84" width="240" height="170" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="122" y="96" width="44" height="44"/>
+  <text class="mid t-b" x="144" y="164">Server 1</text>
+  <rect class="b0" x="54" y="178" width="180" height="30" rx="8"/>
+  <text class="mid t-sm" x="144" y="197">schema A</text>
+  <text class="mid t-sm t-mute" x="144" y="236">packs results with A</text>
+  <rect class="b2" x="456" y="84" width="240" height="170" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="554" y="96" width="44" height="44"/>
+  <text class="mid t-b" x="576" y="164">Server 2</text>
+  <rect class="b0" x="486" y="178" width="180" height="30" rx="8"/>
+  <text class="mid t-sm" x="576" y="197">schema B</text>
+  <text class="mid t-sm t-mute" x="576" y="236">unpacks results with B</text>
+  <path class="ln1 arr1" d="M268 150 H452"/>
+  <text class="mid t-sm" x="360" y="142">encoded results</text>
+  <rect class="b1" x="275" y="164" width="170" height="26" rx="8"/>
+  <text class="mid t-sm" x="360" y="181">bytes packed with A</text>
+  <path class="ln5 arr5" d="M576 254 V282"/>
+  <rect class="b5" x="440" y="284" width="252" height="46" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="456" y="293" width="28" height="28"/>
+  <text class="t-b" x="496" y="313">Corrupted read</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A read during a schema change.</b> One server packs results with schema A. The other unpacks the same bytes with schema B. The result is corrupted. Schema A and B are generic labels.</figcaption>
+<div class="legend"><span><i class="l3"></i>Schema change</span><span><i class="l1"></i>Server 1</span><span><i class="l2"></i>Server 2</span><span><i class="l5"></i>Corrupted read</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of letting replicas diverge?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>The system can keep answering while some copies are out of date.</li><li>Any replica can answer a read, which can be faster.</li><li>Differences can be fixed later with conflict resolution.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Readers may see old or different values for a while.</li><li>Conflicts need a rule to choose which value wins.</li><li>Hidden assumptions can cause subtle bugs.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to letting replicas diverge?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Keep all replicas in strict agreement</td><td>Replicas agree before an answer is sent. Each answer is trustworthy.</td><td>A stale answer would cause real harm.</td></tr>
+<tr class="this"><td>Diverge, then resolve</td><td>Allow differences, detect them, and repair them with conflict resolution and read repair.</td><td>The system must stay up and can handle short differences.</td></tr>
+<tr><td>Enforce the schema and cluster view</td><td>Make sure every node agrees on the schema and the view of the cluster.</td><td>Always, with any eventually consistent system, so its assumptions hold.</td></tr>
+</tbody></table>
+
+<h2 id="local-and-remote-execution">Local and remote execution</h2>
+<div class="tldr"><p>A remote call (a request sent to another computer) looks like a local call, but it is far slower and can fail in more ways. Hiding the difference behind one API (a set of functions a program calls) can mislead us.</p></div>
+
+<h3 class="q" data-step="what">What is a remote call?</h3>
+<p>A remote call is a request sent over the network to another computer. That computer does the work and sends a reply.</p>
+<p>An API (a set of functions that a program can call) can hide whether a call is local or remote.</p>
+
+<h3 class="q" data-step="why">Why do we hide remote calls behind an API?</h3>
+<p>Hiding complexity behind one API makes the code look simple. A program can call remote data in the same way as local data.</p>
+<p>However, hiding complexity behind an API can be dangerous.</p>
+
+<h3 class="q" data-step="problem">What is the problem with hiding a remote call?</h3>
+<p>An iterator (a tool that goes through items one by one) over a local dataset is easy to predict. Even if the storage engine (the part that stores and reads the data) is unfamiliar, we can reasonably predict what happens.</p>
+<p>An iterator over a remote dataset is a different problem. We need to understand the following:</p>
+<ul class="points">
+<li><b>Consistency.</b> Whether the copies of the data agree.</li>
+<li><b>Delivery semantics.</b> The rules for how many times a message can arrive.</li>
+<li><b>Data reconciliation.</b> How to merge different versions of the data into one.</li>
+<li><b>Paging.</b> How results are split into pages.</li>
+<li><b>Merges.</b> How results from several places are combined.</li>
+<li><b>Concurrent access.</b> What happens when many users read and write at the same time.</li>
+</ul>
+<p>Hiding both behind the same interface can be misleading, however useful it is.</p>
+
+<figure class="diagram arch" id="dg-arch-local-remote">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Application code calls one API. A local call stays on the same machine and reaches local storage. A remote call crosses the network to a remote server on another machine.">
+  <rect class="b1" x="230" y="14" width="260" height="60" rx="10"/>
+  <use href="#ic-api" class="ic i1" x="250" y="26" width="36" height="36"/>
+  <text class="t-b" x="300" y="42">Application code</text><text class="t-sm t-mute" x="300" y="60">calls one API</text>
+  <path class="ln1 arr1" d="M300 74 L170 130"/>
+  <text class="end t-sm" x="214" y="92">local call</text>
+  <path class="ln6 arr6" d="M420 74 L560 130"/>
+  <text class="t-sm" x="486" y="90">remote call</text>
+  <rect class="zone" x="20" y="130" width="290" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="152">ON THIS MACHINE</text>
+  <rect class="b2" x="50" y="166" width="230" height="94" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="66" y="180" width="40" height="40"/>
+  <text class="t-b" x="120" y="200">Local storage</text><text class="t-sm t-mute" x="120" y="218">same process,</text><text class="t-sm t-mute" x="120" y="236">no network</text>
+  <rect class="zone" x="410" y="130" width="290" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="426" y="152">ON ANOTHER MACHINE</text>
+  <rect class="b6" x="440" y="166" width="230" height="34" rx="10"/>
+  <use href="#ic-network" class="ic i6" x="452" y="171" width="24" height="24"/>
+  <text class="t-b" x="484" y="188">Network</text>
+  <path class="ln arr" d="M555 200 V218"/>
+  <rect class="b2" x="440" y="218" width="230" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="452" y="225" width="30" height="30"/>
+  <text class="t-b" x="490" y="245">Remote server</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One API, two very different paths.</b> A local call stays on one machine. A remote call crosses the network, converts data, and can fail in more ways. The API hides the difference, but the cost and the risks remain.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l2"></i>Storage or server</span><span><i class="l6"></i>Network</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How do we avoid the problem?</h3>
+<p>Treat a remote call as a different kind of operation from a local one. The API can hide the difference, but the cost and the ways it can fail do not disappear.</p>
+<p>Extra API parameters may help with debugging, configuration, and observability (seeing what the system is doing). The book cites WALDO96 for the point that local and remote execution are not the same.</p>
+
+<h3 class="q" data-step="how">How does a remote call work, step by step?</h3>
+<p>The most obvious problem is latency (the delay before the reply). A remote call is many times more costly than a local one.</p>
+<p>It involves a two-way network trip, so data travels to the server and back. It also involves serialization (turning data into bytes to send) and deserialization (turning the bytes back into data). Many other steps are involved too.</p>
+
+<figure class="diagram seq" id="dg-remote-steps" data-seq-why="A request path: the order of steps shows where the time goes.">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Sequence of one remote call, top to bottom. The client serializes the request. The request crosses the network. The server deserializes it, runs the operation, and serializes the reply. The reply crosses the network back. The client deserializes the reply.">
+  <rect class="b1" x="40" y="18" width="200" height="50" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="56" y="28" width="30" height="30"/>
+  <text class="t-b" x="98" y="48">Client</text>
+  <rect class="b2" x="480" y="18" width="200" height="50" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="496" y="28" width="30" height="30"/>
+  <text class="t-b" x="538" y="48">Server</text>
+  <path class="life" d="M140 68 V404"/><path class="life" d="M580 68 V404"/>
+  <rect class="b1" x="40" y="86" width="200" height="36" rx="8"/><text class="mid t-sm" x="140" y="108">serialize the request</text>
+  <path class="ln6 arr6" d="M142 150 H578"/><text class="mid t-sm" x="360" y="142">send request over the network</text>
+  <rect class="b2" x="480" y="190" width="200" height="36" rx="8"/><text class="mid t-sm" x="580" y="212">deserialize the request</text>
+  <rect class="b2" x="480" y="236" width="200" height="36" rx="8"/><text class="mid t-sm" x="580" y="258">run the operation</text>
+  <rect class="b2" x="480" y="282" width="200" height="36" rx="8"/><text class="mid t-sm" x="580" y="304">serialize the reply</text>
+  <path class="ln6 dash arr6" d="M578 340 H142"/><text class="mid t-sm" x="360" y="332">send reply over the network</text>
+  <rect class="b1" x="40" y="356" width="200" height="36" rx="8"/><text class="mid t-sm" x="140" y="378">deserialize the reply</text>
+  <circle class="step" cx="20" cy="104" r="11"/><text class="step-t" x="20" y="108">1</text>
+  <circle class="step" cx="20" cy="150" r="11"/><text class="step-t" x="20" y="154">2</text>
+  <circle class="step" cx="20" cy="208" r="11"/><text class="step-t" x="20" y="212">3</text>
+  <circle class="step" cx="20" cy="254" r="11"/><text class="step-t" x="20" y="258">4</text>
+  <circle class="step" cx="20" cy="300" r="11"/><text class="step-t" x="20" y="304">5</text>
+  <circle class="step" cx="20" cy="340" r="11"/><text class="step-t" x="20" y="344">6</text>
+  <circle class="step" cx="20" cy="374" r="11"/><text class="step-t" x="20" y="378">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One remote call, step by step.</b> Serialize means turning data into bytes. Deserialize means turning bytes back into data. The network carries the data twice. This breakdown is illustrative, not a fixed list from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client side</span><span><i class="l6"></i>Network</span><span><i class="l2"></i>Server side</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: reading a product price, locally and remotely</h3>
+<div class="example illustrative" data-title="Local and remote price reads (illustrative)"><p>A shop app keeps product prices in its own memory. Reading a price is one function call inside the program.</p><p>Later, the app reads the price from a pricing service on another machine. Now it must send a request, wait, and receive the reply. If that service is down, the second read fails, but the first read would have worked.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of hiding remote calls behind one API?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>The code is shorter and easier to read.</li><li>Developers can reuse familiar functions for remote data.</li><li>One interface covers both local and remote data.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Latency is hidden, so calls look cheaper than they are.</li><li>Failures are hidden, so the code may not handle them.</li><li>Mixing local work with blocking remote calls can slow the program down and cause side effects (changes nobody planned).</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to one hidden API?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Hide local and remote behind one API</td><td>Code looks simple. Cost and failures are hidden.</td><td>The data is always local.</td></tr>
+<tr class="this"><td>Separate remote API</td><td>Makes the remote call explicit, so its cost and failures show in the code.</td><td>A call crosses the network.</td></tr>
+<tr><td>Batch calls</td><td>Sends several requests in one trip, so there are fewer trips across the network.</td><td>Many small calls are needed.</td></tr>
+</tbody></table>
+
+<h2 id="need-to-handle-failures">Need to handle failures</h2>
+<div class="tldr"><p>Nodes fail, even though most of the time they work. When a remote server does not answer, we rarely know the reason.</p></div>
+
+<h3 class="q" data-step="what">What is a node failure?</h3>
+<p>A node is one computer or process in a system. A node failure happens when it stops working or stops answering.</p>
+<p>Nodes can be taken down for maintenance, or they can crash.</p>
+
+<h3 class="q" data-step="why">Why do nodes fail?</h3>
+<p>In a long-running system, nodes are taken down for maintenance. This usually involves a graceful shutdown (a planned, clean stop).</p>
+<p>Nodes can also crash for many reasons. Processes do fail, so the best we can do is prepare and know how to handle failures.</p>
+<ul class="points">
+<li><b>Software problems.</b> A process can stop because of a bug in its software.</li>
+<li><b>Out-of-memory killer.</b> When memory runs out, the operating system can kill a process.</li>
+<li><b>Runtime bugs.</b> Bugs that show up only while the program runs can crash a process.</li>
+<li><b>Hardware issues.</b> A failing part of the machine can stop a node.</li>
+</ul>
+
+<h3 class="q" data-step="problem">Why is a missing response hard to explain?</h3>
+<p>If a remote server does not respond, we do not always know why. The cause could be a crash, a network failure, a problem in the remote process, or a slow link.</p>
+<h3 class="q">Is it fine to assume that all nodes are up?</h3>
+<p>It is fine to start building a system that way. But thinking that all nodes are always up is dangerous.</p>
+
+<h3 class="q" data-step="solution">How do systems detect failures?</h3>
+<p>Some distributed algorithms use <a data-ref="heartbeat">heartbeat</a> protocols and <a data-ref="failure-detector">failure detectors</a>. They form a hypothesis (a best guess) about which participants are alive and reachable.</p>
+<p>A missing answer is a hypothesis, not a fact. The system should react carefully and be ready for failures.</p>
+
+<h3 class="q" data-step="how">How does a heartbeat work?</h3>
+<p>A heartbeat is a short message that a node sends regularly to say it is alive. A failure detector watches for these heartbeats.</p>
+<p>While heartbeats keep arriving, the node is alive. After a long silence, the detector suspects the node.</p>
+<p>Silence is not proof. The node may be slow instead of down, and the detector cannot tell which.</p>
+
+<figure class="diagram seq" id="dg-heartbeat" data-seq-why="A timeout over time: silence becomes a suspicion only after a wait.">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Sequence: node B sends three heartbeats to the failure detector. Then no heartbeat arrives for a long time. After a timeout, the detector suspects the node. The node may be slow instead of down.">
+  <rect class="b2" x="60" y="20" width="160" height="50" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="76" y="30" width="30" height="30"/>
+  <text class="t-b" x="114" y="50">Node B</text>
+  <rect class="b4" x="500" y="20" width="190" height="50" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="516" y="30" width="30" height="30"/>
+  <text class="t-b" x="554" y="50">Failure detector</text>
+  <path class="life" d="M140 70 V296"/><path class="life" d="M595 70 V296"/>
+  <path class="ln2 arr2" d="M142 110 H593"/><text class="mid t-sm" x="367" y="102">heartbeat</text>
+  <path class="ln2 arr2" d="M142 150 H593"/><text class="mid t-sm" x="367" y="142">heartbeat</text>
+  <path class="ln2 arr2" d="M142 190 H593"/><text class="mid t-sm" x="367" y="182">heartbeat</text>
+  <rect class="b3" x="230" y="226" width="270" height="40" rx="8"/><text class="mid t-sm" x="365" y="250">no heartbeat for a long time</text>
+  <use href="#ic-clock" class="ic i3" x="506" y="258" width="22" height="22"/>
+  <text class="t-sm" x="536" y="274">timeout</text>
+  <rect class="b5" x="490" y="300" width="200" height="50" rx="8"/>
+  <text class="mid t-b" x="590" y="321">Suspected</text><text class="mid t-sm" x="590" y="339">maybe down, maybe slow</text>
+  <circle class="step" cx="24" cy="110" r="11"/><text class="step-t" x="24" y="114">1</text>
+  <circle class="step" cx="24" cy="150" r="11"/><text class="step-t" x="24" y="154">2</text>
+  <circle class="step" cx="24" cy="190" r="11"/><text class="step-t" x="24" y="194">3</text>
+  <circle class="step" cx="24" cy="246" r="11"/><text class="step-t" x="24" y="250">4</text>
+  <circle class="step" cx="24" cy="325" r="11"/><text class="step-t" x="24" y="329">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Silence is not proof.</b> Node B sends heartbeats. When they stop, the detector waits for a timeout (a set wait time), then suspects the node. The node may be slow instead of down, and the detector cannot tell which. The timing is illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Heartbeat</span><span><i class="l3"></i>No heartbeat</span><span><i class="l5"></i>Suspected</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a node that goes silent</h3>
+<div class="example illustrative" data-title="A silent node (illustrative)"><p>Node B sends a heartbeat every few seconds. Then its heartbeats stop. The detector waits longer than usual and marks Node B as suspected.</p><p>Node B may have crashed. It may also be busy or on a slow link, and still be alive.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of heartbeats with a timeout?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Failures are found automatically, without a person watching.</li><li>Heartbeats are small, so they add little load.</li><li>Simple to build and to understand.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>A slow node can look dead, which causes false alarms.</li><li>The timeout is a trade-off: too short gives false alarms, and too long finds failures late.</li><li>A suspected node is not proven dead, so actions taken on it can be wrong.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to heartbeats with a timeout?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Heartbeats and a failure detector</td><td>Nodes send regular messages. Silence leads to suspicion.</td><td>Nodes must keep track of which peers are alive.</td></tr>
+<tr><td>Ask the node directly</td><td>Send a request (a ping) and wait for a reply.</td><td>A check is needed now, not all the time.</td></tr>
+<tr><td><a data-ref="phi-accrual-failure-detector">Phi-accrual failure detector</a></td><td>Scores how late a heartbeat is, based on past arrival times, instead of one fixed timeout.</td><td>Delays vary a lot, and a fixed timeout gives many false alarms.</td></tr>
+<tr><td>Assume all nodes are up</td><td>No checks at all.</td><td>Only as a starting assumption, never for good.</td></tr>
+</tbody></table>
+
+<h2 id="network-partitions-and-partial-failures">Network partitions and partial failures</h2>
+<div class="tldr"><p>A network partition splits a cluster (a group of servers that work together) into groups that cannot talk to each other. A partial failure leaves part of the system working while another part fails.</p></div>
+
+<h3 class="q" data-step="what">What is a network partition?</h3>
+<p id="c-network-partition" data-def="A network partition happens when two or more servers cannot communicate with each other, so the cluster splits into isolated groups.">When two or more servers cannot communicate with each other, we call the situation a <b>network partition</b>. For example, a cut cable can split a cluster into two groups that cannot talk.</p>
+<p>Seth Gilbert and Nancy Lynch, in “Perspectives on the CAP Theorem,” separate two cases.</p>
+<p>In one case, two participants cannot talk to each other. In the other, several groups are isolated from each other, and each group keeps running the algorithm.</p>
+<p>The <a data-ref="cap-theorem">CAP theorem</a> (about the trade-off between consistency and availability during a partition) is covered in Chapter 11.</p>
+
+<h3 class="q" data-step="why">Why are partitions worse than packet loss?</h3>
+<p>General network unreliability is annoying, but tolerable. Packet loss (some data packets never arrive), retransmission (sending lost data again), and hard-to-predict latency belong to this group.</p>
+<p>Network partitions cause much more trouble. Independent groups can keep running and produce conflicting results.</p>
+
+<h3 class="q" data-step="problem">What problem does a partition create?</h3>
+<p>A partition lets both sides keep working. Each side may change the same data in a different way.</p>
+<p>When the network is repaired, the two sides must agree on one value. That can be hard.</p>
+
+<h3 class="q">Can a network link fail in one direction only?</h3>
+<p>Yes. A link can fail in one direction only, which is called asymmetric failure. Messages can still reach the other process, but not the reverse.</p>
+
+<figure class="diagram" id="dg-asymmetric">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Process A sends a message that arrives at process B. The reply from B back to A is lost, so A never hears back. The link works in one direction only.">
+  <rect class="b1" x="40" y="60" width="180" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="108" y="70" width="44" height="44"/>
+  <text class="mid t-b" x="130" y="136">Process A</text><text class="mid t-sm t-mute" x="130" y="156">sends, then waits</text>
+  <rect class="b2" x="500" y="60" width="180" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="568" y="70" width="44" height="44"/>
+  <text class="mid t-b" x="590" y="136">Process B</text><text class="mid t-sm t-mute" x="590" y="156">receives the message</text>
+  <path class="ln2 arr2" d="M222 110 H496"/>
+  <text class="mid t-sm" x="360" y="100">delivered</text>
+  <path class="ln5 dash arr5" d="M498 170 H222"/>
+  <circle class="b0" cx="360" cy="170" r="16"/>
+  <use href="#ic-cross" class="ic i5" x="349" y="159" width="22" height="22"/>
+  <text class="mid t-sm" x="360" y="200">reply lost</text>
+  <rect class="b3" x="200" y="212" width="320" height="28" rx="8"/>
+  <text class="mid t-sm" x="360" y="231">A never hears back, so it cannot tell why</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One way works, the other does not.</b> A’s message reaches B. B’s reply is lost on the way back, so A never hears back. The link is broken in one direction only.</figcaption>
+<div class="legend"><span><i class="l1"></i>Process A</span><span><i class="l2"></i>Process B</span><span><i class="l5"></i>Lost direction</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How should we handle partial failures?</h3>
+<p id="c-partial-failure" data-def="A partial failure happens when some parts of a system fail or misbehave while the rest keeps running.">To build a robust system (one that handles problems well), we must consider partial failures. A partial failure is when one part fails, but the rest keeps running. Failures are hard to detect, and they are not always visible in the same way from every part of the system.</p>
+<p>When designing a highly available system (one that stays up for users most of the time), think about edge cases (rare, unusual situations). For example:</p>
+<ul class="points">
+<li>We replicated the data, but received no acknowledgments (replies that confirm a write). Do we need to retry?</li>
+<li>Is the data still available for reads on the nodes that sent acknowledgments?</li>
+</ul>
+<p>Murphy’s Law says that failures do happen.<sup>2</sup> Programming folklore adds that they happen in the worst way possible. Our job is to reduce the scenarios where things go wrong, and to limit the damage they cause.</p>
+<details class="deep"><summary>Deep dive: Murphy’s Law</summary><div><p>Murphy’s Law is an adage (a short, well-known saying): “Anything that can go wrong, will go wrong.” It became popular, and people often use it in popular culture.</p></div></details>
+
+<h3 class="q">How do we test for failures?</h3>
+<p>We cannot prevent all failures. But we can build a resilient system (one that recovers from failures) that works correctly while failures happen. The best way to design for failures is to test for them.</p>
+<p>It is close to impossible to think through every failure scenario. Test harnesses (test setups that cause failures on purpose) can create partitions, simulate bit rot, increase latencies, diverge clocks, and change relative processing speeds.</p>
+<p>Bit rot means data slowly gets damaged over time. Relative processing speeds means how fast each process runs compared with the others.</p>
+<p>Several open source projects help to recreate failure scenarios:</p>
+<ul class="points">
+<li><b>Toxiproxy</b> simulates network problems. It can limit bandwidth, add latency, cause timeouts, and more.</li>
+<li><b>Chaos Monkey</b> exposes engineers to failures in production by randomly shutting down services.</li>
+<li><b>CharybdeFS</b> simulates filesystem (the way files are stored) and hardware errors and failures.</li>
+<li><b>CrashMonkey</b> is a filesystem-agnostic record-replay-and-test framework (it works with any filesystem). It helps test whether data and metadata (information about files, such as their sizes) stay consistent in files that persist on disk.</li>
+</ul>
+<p>Real-world setups can be adversarial (hostile to the system), unfriendly, and creative in how they cause harm. So the testing effort should cover as many scenarios as possible.</p>
+<p>The saying “given enough eyeballs, all bugs are shallow” means that many people reviewing code find bugs quickly. In the same way, a large enough cluster will eventually hit every possible issue.</p>
+
+<h3 class="q" data-step="how">How does a partition split a cluster?</h3>
+<ol class="steps">
+<li>A network cut separates the servers into groups.</li>
+<li>The groups cannot exchange messages with each other.</li>
+<li>Each group keeps running the algorithm on its own.</li>
+<li>When the network is repaired, the groups may hold conflicting values.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-partition">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Four servers split into two groups by a network cut. Group 1 nodes A and B store x equals 1. Group 2 nodes C and D store x equals 2. Both groups keep running alone.">
+  <rect class="zone" x="40" y="50" width="260" height="230" rx="12"/>
+  <text class="mid t-b" x="170" y="78">Group 1</text>
+  <rect class="b1" x="58" y="96" width="100" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="88" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="108" y="170">Node A</text><text class="mid t-mono" x="108" y="194">x = 1</text>
+  <rect class="b1" x="182" y="96" width="100" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="212" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="232" y="170">Node B</text><text class="mid t-mono" x="232" y="194">x = 1</text>
+  <text class="mid t-sm t-mute" x="170" y="252">keeps running alone</text>
+  <rect class="zone" x="420" y="50" width="260" height="230" rx="12"/>
+  <text class="mid t-b" x="550" y="78">Group 2</text>
+  <rect class="b2" x="438" y="96" width="100" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="468" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="488" y="170">Node C</text><text class="mid t-mono" x="488" y="194">x = 2</text>
+  <rect class="b2" x="562" y="96" width="100" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="592" y="106" width="40" height="40"/>
+  <text class="mid t-b" x="612" y="170">Node D</text><text class="mid t-mono" x="612" y="194">x = 2</text>
+  <text class="mid t-sm t-mute" x="550" y="252">keeps running alone</text>
+  <path class="ln5 dash" d="M360 44 V286"/>
+  <circle class="b0" cx="360" cy="150" r="17"/>
+  <use href="#ic-cross" class="ic i5" x="349" y="139" width="22" height="22"/>
+  <text class="mid t-sm" x="360" y="36">network cut</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A partition lets both sides write.</b> Neither group can reach the other. Each one keeps running, so the two groups can end up with different values for x. The values are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Group 1</span><span><i class="l2"></i>Group 2</span><span><i class="l5"></i>Network cut</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: two groups, two values</h3>
+<div class="example illustrative" data-title="Two groups, two values (illustrative)"><p>Four nodes, A, B, C and D, are split by a network cut into two groups. Group 1 (A and B) sets x to 1. Group 2 (C and D) sets x to 2.</p><p>Neither group can reach the other, so each keeps its own value. Once the network cut is repaired, the cluster holds two conflicting values for x.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of letting each side of a partition keep working?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Users on each side keep getting service.</li><li>The system stays available during the split.</li><li>No group has to wait for the other to answer.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Each group may change the same data in a different way.</li><li>Conflicting values must be fixed after the network is repaired.</li><li>Someone or something must decide which value wins.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to letting each side keep working?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Keep both sides writing</td><td>Favors availability. Each group serves users during the split.</td><td>Users must get answers, and conflicts can be fixed later.</td></tr>
+<tr><td>Stop writes on the side without enough nodes</td><td>Favors consistency. Only a group with enough nodes can accept writes.</td><td>A wrong answer would cause more harm than waiting.</td></tr>
+<tr class="this"><td>Design and test for partial failure</td><td>Expect partitions and partial failures. Add checks, replicas, and failure tests.</td><td>The system runs across several machines.</td></tr>
+</tbody></table>
+<p>The <a data-ref="cap-theorem">CAP theorem</a> describes this choice between consistency and availability during a partition.</p>
+
+<h2 id="cascading-failures">Cascading failures</h2>
+<div class="tldr"><p>One failure can add load (extra work) to other parts of the system, and the damage spreads. Circuit breakers, backoff, jitter, validation, and coordination help to stop the spread.</p></div>
+
+<h3 class="q" data-step="what">What is a cascading failure?</h3>
+<p id="c-cascading-failure" data-def="A cascading failure is a failure that spreads from one part of a system to other parts, making the problem bigger.">A <b>cascading failure</b> is a failure that spreads from one part of a system to other parts, which makes the problem bigger. For example, one crashed server can push its work onto the others.</p>
+
+<h3 class="q" data-step="why">Why can’t we keep failures apart?</h3>
+<p>We cannot always fully isolate failures. A process that crashes under high load adds load to the rest of the cluster.</p>
+<p>That makes it more likely that other nodes fail too. The domino effect below shows how one failure can lead to the next.</p>
+
+<figure class="diagram seq" id="dg-cascade" data-seq-why="A failure over time: each node fails after the load from the node before it.">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Sequence: node 1 fails under load and its load moves to node 2. Node 2 takes extra load and passes load on to node 3. Node 3 takes more load and passes load on to node 4, which fails too.">
+  <rect class="b5" x="50" y="20" width="120" height="50" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="62" y="31" width="28" height="28"/>
+  <text class="t-b" x="98" y="51">Node 1</text>
+  <rect class="b3" x="230" y="20" width="120" height="50" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="242" y="31" width="28" height="28"/>
+  <text class="t-b" x="278" y="51">Node 2</text>
+  <rect class="b3" x="410" y="20" width="120" height="50" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="422" y="31" width="28" height="28"/>
+  <text class="t-b" x="458" y="51">Node 3</text>
+  <rect class="b5" x="590" y="20" width="120" height="50" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="602" y="31" width="28" height="28"/>
+  <text class="t-b" x="638" y="51">Node 4</text>
+  <path class="life" d="M110 70 V392"/><path class="life" d="M290 70 V392"/><path class="life" d="M470 70 V392"/><path class="life" d="M650 70 V392"/>
+  <rect class="b5" x="40" y="96" width="140" height="36" rx="8"/><text class="mid t-sm" x="110" y="118">fails under load</text>
+  <path class="ln3 arr3" d="M112 168 H288"/><text class="mid t-sm" x="200" y="160">load moves on</text>
+  <rect class="b3" x="220" y="200" width="140" height="32" rx="8"/><text class="mid t-sm" x="290" y="221">takes extra load</text>
+  <path class="ln3 arr3" d="M292 252 H468"/><text class="mid t-sm" x="380" y="244">load moves on</text>
+  <rect class="b3" x="400" y="280" width="140" height="32" rx="8"/><text class="mid t-sm" x="470" y="301">takes more load</text>
+  <path class="ln3 arr3" d="M472 332 H648"/><text class="mid t-sm" x="560" y="324">load moves on</text>
+  <rect class="b5" x="530" y="352" width="140" height="32" rx="8"/><text class="mid t-sm" x="600" y="373">fails too</text>
+  <circle class="step" cx="24" cy="114" r="11"/><text class="step-t" x="24" y="118">1</text>
+  <circle class="step" cx="24" cy="168" r="11"/><text class="step-t" x="24" y="172">2</text>
+  <circle class="step" cx="24" cy="216" r="11"/><text class="step-t" x="24" y="220">3</text>
+  <circle class="step" cx="24" cy="252" r="11"/><text class="step-t" x="24" y="256">4</text>
+  <circle class="step" cx="24" cy="296" r="11"/><text class="step-t" x="24" y="300">5</text>
+  <circle class="step" cx="24" cy="332" r="11"/><text class="step-t" x="24" y="336">6</text>
+  <circle class="step" cx="24" cy="368" r="11"/><text class="step-t" x="24" y="372">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A domino effect (illustrative).</b> Each failed node pushes its load onto the next one. The problem grows with every step, until the last node fails too.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failed node</span><span><i class="l3"></i>Node under extra load</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Can good intentions cause cascading failures?</h3>
+<p>Yes. Suppose a node was offline for a while and missed the most recent updates. When it comes back, helpful peers (other nodes) may want to catch it up.</p>
+<div class="example book" data-title="A helpful catch-up that breaks the node (from the book)">
+<p>The peers start streaming all the data the node is missing. This can use up all the network resources. It can also cause the node to fail shortly after it starts up.</p>
+</div>
+
+<h3 class="q" data-step="solution">How do we stop a failure from spreading?</h3>
+<p>Equip the system with circuit breakers, backoff, validation, and coordination. Each one limits the damage in a different way.</p>
+<ul class="points">
+<li><b>Circuit breakers</b> stop calls to a failing service for a while.</li>
+<li><b>Backoff</b> makes clients wait before they retry.</li>
+<li><b>Jitter</b> adds a random delay, so clients do not all retry at once.</li>
+<li><b>Validation</b> checks data before it spreads to other nodes.</li>
+<li><b>Coordination</b> plans the work, so one part does not get all the load.</li>
+</ul>
+<p>Handling small, isolated problems is easier than recovering from a large outage (a long time when the service is down).</p>
+
+<h3 class="q" data-step="how">How does a circuit breaker work?</h3>
+<p id="c-circuit-breaker" data-def="A circuit breaker is a software guard that watches for failures and steers calls away from a failing service, so the service gets time to recover.">In electrical engineering, a circuit breaker protects expensive parts from overload. In software, a circuit breaker monitors failures. It steers calls away from a failing service, so the service gets time to recover.</p>
+
+<figure class="diagram arch" id="dg-circuit-breaker">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A caller sends calls to a circuit breaker. The breaker does not send calls to the failing service, drawn as a dashed line with a cross. It sends calls to a fallback instead.">
+  <rect class="b1" x="24" y="95" width="150" height="120" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="77" y="107" width="44" height="44"/>
+  <text class="mid t-b" x="99" y="180">Caller</text><text class="mid t-sm t-mute" x="99" y="198">sends calls</text>
+  <path class="ln arr" d="M174 155 H236"/>
+  <rect class="b4" x="236" y="95" width="160" height="120" rx="10"/>
+  <use href="#ic-power" class="ic i4" x="294" y="107" width="44" height="44"/>
+  <text class="mid t-b" x="316" y="180">Circuit breaker</text><text class="mid t-sm t-mute" x="316" y="198">watches for failures</text>
+  <path class="ln dash" d="M396 130 L490 74"/>
+  <use href="#ic-cross" class="ic i5" x="432" y="91" width="22" height="22"/>
+  <rect class="b5" x="490" y="24" width="206" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i5" x="506" y="60" width="36" height="36"/>
+  <text class="t-b" x="552" y="74">Failing service</text><text class="t-sm" x="552" y="92">needs time</text><text class="t-sm" x="552" y="108">to recover</text>
+  <path class="ln3 arr3" d="M396 180 L490 216"/>
+  <rect class="b3" x="490" y="166" width="206" height="100" rx="10"/>
+  <use href="#ic-cache" class="ic i3" x="506" y="202" width="36" height="36"/>
+  <text class="t-b" x="552" y="216">Fallback</text><text class="t-sm t-mute" x="552" y="236">handles failed calls</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The breaker steers calls away.</b> Calls to the failing service are not sent there. They go to a fallback (a backup action), while the service recovers. The dashed line marks the path that is avoided.</figcaption>
+<div class="legend"><span><i class="l1"></i>Caller</span><span><i class="l4"></i>Circuit breaker</span><span><i class="l5"></i>Failing service</span><span><i class="l3"></i>Fallback</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a checkout page and a circuit breaker</h3>
+<div class="example illustrative" data-title="A checkout page and a breaker (illustrative)"><p>A checkout page calls a payment service. The payment service fails again and again.</p><p>After enough failures, the breaker stops sending calls to the payment service. The page shows a fallback message, such as “Payment is busy, please try again later.” The payment service gets time to recover.</p></div>
+
+<h3 class="q">Why should clients wait before they retry?</h3>
+<p>When a connection to a server fails, the client starts a reconnection loop (it keeps trying to connect). An overloaded server already has trouble with new connection requests.</p>
+<p>Retrying in a tight loop (again and again, with no pause) does not help. Instead, use a backoff strategy. Clients wait for some time before they retry, which makes the gap between requests longer.</p>
+<p id="c-backoff" data-def="Backoff means waiting longer before each retry, so a client does not flood a server that is already overloaded.">Backoff can help us avoid making problems worse, because it spaces retries further apart.</p>
+<div class="example illustrative" data-title="Backoff in steps (illustrative)"><p>A client's first retry waits 1 second. The second retry waits 2 seconds, and the third retry waits 4 seconds.</p><p>Each wait is longer than the one before. The overloaded server gets more time to recover.</p></div>
+<p>Backoff applies to a single client. But many clients using the same backoff can still create a large load. They all wake up and retry at the same time.</p>
+<p id="c-jitter" data-def="Jitter adds a small random delay to backoff, so clients do not all retry at the same moment.">To prevent this, we can add jitter (a small random delay added to each backoff). This spreads the retries out, so fewer clients retry together.</p>
+
+<figure class="diagram" id="dg-jitter">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Two panels with three clients each. Top panel: all clients retry at the same two moments. Bottom panel: with jitter, the same clients retry at different moments. A server icon at the right shows where the retries go.">
+  <text class="t-b" x="24" y="30">Same backoff, no jitter</text>
+  <use href="#ic-laptop" class="ic i1" x="24" y="58" width="28" height="28"/><text class="t-sm" x="62" y="77">Client 1</text>
+  <path class="ln" d="M150 72 H640"/>
+  <use href="#ic-laptop" class="ic i2" x="24" y="98" width="28" height="28"/><text class="t-sm" x="62" y="117">Client 2</text>
+  <path class="ln" d="M150 112 H640"/>
+  <use href="#ic-laptop" class="ic i4" x="24" y="138" width="28" height="28"/><text class="t-sm" x="62" y="157">Client 3</text>
+  <path class="ln" d="M150 152 H640"/>
+  <use href="#ic-sync" class="ic i1" x="287" y="59" width="26" height="26"/><use href="#ic-sync" class="ic i1" x="487" y="59" width="26" height="26"/>
+  <use href="#ic-sync" class="ic i2" x="287" y="99" width="26" height="26"/><use href="#ic-sync" class="ic i2" x="487" y="99" width="26" height="26"/>
+  <use href="#ic-sync" class="ic i4" x="287" y="139" width="26" height="26"/><use href="#ic-sync" class="ic i4" x="487" y="139" width="26" height="26"/>
+  <use href="#ic-server" class="ic i7" x="652" y="92" width="40" height="40"/>
+  <text class="t-b" x="24" y="200">With jitter</text>
+  <use href="#ic-laptop" class="ic i1" x="24" y="228" width="28" height="28"/><text class="t-sm" x="62" y="247">Client 1</text>
+  <path class="ln" d="M150 242 H640"/>
+  <use href="#ic-laptop" class="ic i2" x="24" y="268" width="28" height="28"/><text class="t-sm" x="62" y="287">Client 2</text>
+  <path class="ln" d="M150 282 H640"/>
+  <use href="#ic-laptop" class="ic i4" x="24" y="308" width="28" height="28"/><text class="t-sm" x="62" y="327">Client 3</text>
+  <path class="ln" d="M150 322 H640"/>
+  <use href="#ic-sync" class="ic i1" x="267" y="229" width="26" height="26"/><use href="#ic-sync" class="ic i1" x="467" y="229" width="26" height="26"/>
+  <use href="#ic-sync" class="ic i2" x="317" y="269" width="26" height="26"/><use href="#ic-sync" class="ic i2" x="527" y="269" width="26" height="26"/>
+  <use href="#ic-sync" class="ic i4" x="227" y="309" width="26" height="26"/><use href="#ic-sync" class="ic i4" x="597" y="309" width="26" height="26"/>
+  <use href="#ic-server" class="ic i7" x="652" y="262" width="40" height="40"/>
+  <text class="end t-sm t-mute" x="640" y="344">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Jitter spreads out the retries.</b> Each arrow icon is one retry. Without jitter, the clients retry at the same moments. With jitter, the same clients retry at different times. Times are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client 1</span><span><i class="l2"></i>Client 2</span><span><i class="l4"></i>Client 3</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Jitter in practice (illustrative)"><p>Three clients all lose their connection at the same moment. Each one waits 2 seconds, so all three retry at the same instant.</p><p>With jitter, each client adds a random extra delay. Their retries now arrive at different times, which is easier on the server.</p></div>
+
+<h3 class="q">How do validation and coordination limit the damage?</h3>
+<p>Hardware failures, bit rot, and software errors can corrupt data (damage it). Corruption can then travel through normal delivery mechanisms, such as the usual ways data moves between nodes.</p>
+<p>Corrupted data records can get replicated to other nodes if they are not validated. They can even overwrite data records that were not corrupted.</p>
+<p>To avoid this, use <a data-ref="checksum">checksumming</a> and validation. Checksumming computes a short code (a checksum) from the data, so any change can be detected.</p>
+<p>Overload and hotspotting (one part getting far too much work) can be avoided by planning and coordinating execution. A coordinator is a component that decides who does what.</p>
+<p>It prepares an execution plan based on the available resources. It predicts the load from past execution data.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of circuit breakers?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Calls to a failing service stop, so it gets time to recover.</li><li>Failures are handled gracefully with a fallback.</li><li>Callers fail fast instead of waiting on a service that is down.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>A fallback may give a weaker answer.</li><li>The breaker needs tuning: how many failures open it, and how long it waits.</li><li>A breaker can hide a real problem if nobody watches it.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a circuit breaker?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Retry in a tight loop</td><td>Retries again and again with no pause. The book says this does not help.</td><td>Almost never.</td></tr>
+<tr><td>Backoff only</td><td>Waits longer between retries of one client. Many clients can still retry together.</td><td>One client retries against a service.</td></tr>
+<tr><td>Backoff with jitter</td><td>Adds a random delay, so clients do not retry at the same moment.</td><td>Many clients share one service.</td></tr>
+<tr class="this"><td>Circuit breaker</td><td>Stops calls to a failing service for a while, and uses a fallback.</td><td>A service is failing and needs time to recover.</td></tr>
+<tr><td>Coordinated plan</td><td>A coordinator plans the work from resources and past load, to avoid hotspots.</td><td>Past load data helps predict the next load.</td></tr>
+</tbody></table>
+
+<h3 class="q">What is the main lesson?</h3>
+<p>Always consider cases in which a failure in one part of the system causes problems elsewhere. Equip the system with circuit breakers, backoff, validation, and coordination.</p>
+<p>This section is a warning, not a reason to give up on distributed systems. Understanding what can go wrong helps us design and test systems to be more robust.</p>
+
+<div class="takeaways"><h4>Key takeaways</h4><ul>
+<li>A successful connection does not guarantee a stable link. Messages and replies can be lost.</li>
+<li>Latency is never zero, and bandwidth is never infinite.</li>
+<li>Processing takes time, and the slowest server sets the pace of a parallel task.</li>
+<li>Backpressure slows producers down when consumers fall behind. Queues cannot absorb an unlimited load.</li>
+<li>Clocks on different machines disagree. Do not order events by timestamps unless you have a high-precision time source.</li>
+<li>Replicas can diverge. Read-time repair and conflict resolution bring them back in sync.</li>
+<li>A remote call is far more costly and can fail in more ways than a local call.</li>
+<li>A missing reply can mean a crash, a network failure, or a slow node. Heartbeats only form a hypothesis.</li>
+<li>A network partition lets separate groups keep running, and they can produce conflicting results.</li>
+<li>Failures can cascade. Circuit breakers, backoff with jitter, checksums, and coordination limit the damage.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="fallacies-of-distributed-computing">Fallacies of distributed computing</a> · <a data-ref="clock-synchronization">Clock synchronization</a> · <a data-ref="network-partition">Network partition</a> · <a data-ref="partial-failure">Partial failure</a> · <a data-ref="cascading-failure">Cascading failure</a> · <a data-ref="backpressure">Backpressure</a> · <a data-ref="circuit-breaker">Circuit breaker</a> · <a data-ref="backoff">Backoff</a> · <a data-ref="jitter">Jitter</a></p></div>

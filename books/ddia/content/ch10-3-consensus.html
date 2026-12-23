@@ -1,0 +1,839 @@
+<h1>Consensus</h1>
+<p class="lead">Consensus means getting several nodes to agree on one value and never change their minds. Leader election, locks, uniqueness and atomic commits all reduce to this one problem. This section shows the forms consensus takes, how Raft, Paxos and Zab solve it, and how coordination services package it.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why are things that are easy on one node hard with faults?</li>
+<li>What exactly does consensus require?</li>
+<li>Why are locks, CAS, logs and commits all forms of one problem?</li>
+<li>How do Raft, Paxos and Zab use epochs and quorums?</li>
+<li>What do coordination services such as ZooKeeper and etcd offer?</li>
+</ul></div>
+
+<h2 id="why-consensus">Why consensus is hard</h2>
+<div class="tldr"><p>Many things are easy on one node but hard once nodes can fail. All of these hard cases are one problem in disguise: consensus.</p></div>
+
+<h3 class="q" id="c-consensus" data-step="what" data-def="The problem of getting several nodes to agree on a single value, so that all of them decide the same thing, no node changes its decision, the decided value was proposed by some node, and every non-crashed node eventually decides.">What does consensus mean?</h3>
+<p>In consensus, several nodes propose values. The system must decide on one of them. Every node must end up with the same decision, and no node may change it later.</p>
+<p>For example, three nodes propose a name for a new account. Nodes A and C propose “Alice”, and node B proposes “Bob”. The algorithm picks one name, and all three nodes then store that same name.</p>
+<p>The best-known consensus algorithms are Viewstamped Replication, Paxos, Raft and Zab. They share many ideas, but they are not the same.</p>
+
+<figure class="diagram arch" id="dg-consensus-meaning">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three nodes propose values, a consensus algorithm in the middle decides one value, and every node agrees on that decision">
+  <use href="#ic-user" class="ic i1" x="26" y="50" width="40" height="40"/>
+  <rect class="b1" x="90" y="40" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="190" y="70">Node A proposes “Alice”</text>
+  <use href="#ic-user" class="ic i1" x="26" y="130" width="40" height="40"/>
+  <rect class="b1" x="90" y="120" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="190" y="150">Node B proposes “Bob”</text>
+  <use href="#ic-user" class="ic i1" x="26" y="210" width="40" height="40"/>
+  <rect class="b1" x="90" y="200" width="200" height="50" rx="10"/>
+  <text class="mid t-b" x="190" y="230">Node C proposes “Alice”</text>
+  <path class="ln arr" d="M290 65 L338 128"/>
+  <path class="ln arr" d="M290 145 H338"/>
+  <path class="ln arr" d="M290 225 L338 172"/>
+  <rect class="b4" x="340" y="100" width="150" height="100" rx="12"/>
+  <text class="mid t-b" x="415" y="134">Consensus</text>
+  <text class="mid t-sm" x="415" y="156">algorithm</text>
+  <text class="mid t-sm" x="415" y="178">decides one value</text>
+  <path class="ln2 arr2" d="M490 150 H528"/>
+  <rect class="b2" x="530" y="100" width="170" height="100" rx="12"/>
+  <text class="mid t-b" x="615" y="134">One decision</text>
+  <text class="mid t-sm" x="615" y="156">“Alice” for all nodes</text>
+  <text class="mid t-sm" x="615" y="178">never changed later</text>
+  <text class="t-sm t-mute" x="20" y="286">Illustrative values</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Proposals</span><span><i class="l4"></i>Algorithm</span><span><i class="l2"></i>Decision</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Propose many, decide one.</b> Proposals can differ. The algorithm picks one proposed value, and all nodes then hold that same decision.</figcaption>
+</figure>
+
+<h3 class="q" data-step="why">Why is fault tolerance hard?</h3>
+<p>Fault tolerance means a system keeps working when some parts fail. Some tasks are simple on one machine, but fault tolerance makes them much harder. Consider these questions:</p>
+<ul class="points">
+<li><b>Failover</b>A single leader can make a database linearizable. But how do you fail over when it dies, without split brain? Failover means a backup takes over. Split brain means two nodes both think they are the leader.</li>
+<li><b>Paused leaders</b>How does a node that thinks it is still leader learn it was voted out while it was paused?</li>
+<li><b>Crashing ID generators</b>A linearizable ID generator is just a counter. What happens if its node crashes?</li>
+<li><b>Locks and uniqueness</b>An atomic compare-and-set (CAS) decides who gets a lock. On one machine, it may be one CPU instruction. How do you make it fault tolerant?</li>
+</ul>
+<figure class="diagram seq" id="dg-seq-paused-leader" data-seq-why="A paused leader wakes up late, so the failure only shows over time.">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Sequence: leader A pauses. Node B sees no heartbeat and asks Node C for a vote. B becomes leader. When A wakes up, it still thinks it is leader and sends a write. Two leaders exist at once.">
+  <rect class="b1" x="60" y="20" width="160" height="44" rx="10"/><use href="#ic-leader" class="ic i1" x="68" y="30" width="24" height="24"/><text class="mid t-b" x="142" y="47">Leader A</text>
+  <rect class="b1" x="280" y="20" width="160" height="44" rx="10"/><use href="#ic-node" class="ic i1" x="288" y="30" width="24" height="24"/><text class="mid t-b" x="362" y="47">Node B</text>
+  <rect class="b1" x="500" y="20" width="160" height="44" rx="10"/><use href="#ic-node" class="ic i1" x="508" y="30" width="24" height="24"/><text class="mid t-b" x="582" y="47">Node C</text>
+  <path class="life" d="M140 64 V400"/><path class="life" d="M360 64 V400"/><path class="life" d="M580 64 V400"/>
+  <path class="ln1 arr1" d="M146 110 H354"/><text class="mid t-sm" x="250" y="102">heartbeat</text>
+  <rect class="b3" x="60" y="134" width="160" height="32" rx="8"/><text class="mid t-sm" x="140" y="154">A is paused</text>
+  <path class="ln1 arr1" d="M366 190 H574"/><text class="mid t-sm" x="470" y="182">no heartbeat, request vote</text>
+  <path class="ln2 dash arr2" d="M574 230 H366"/><text class="mid t-sm" x="470" y="222">vote for B</text>
+  <rect class="b4" x="280" y="252" width="160" height="30" rx="8"/><text class="mid t-sm" x="360" y="272">B is the new leader</text>
+  <rect class="b3" x="60" y="300" width="230" height="30" rx="8"/><text class="mid t-sm" x="175" y="320">A wakes up, thinks it leads</text>
+  <path class="ln1 arr1" d="M146 350 H354"/><text class="mid t-sm" x="250" y="342">write x = 5</text>
+  <rect class="b5" x="80" y="390" width="560" height="34" rx="8"/><text class="mid t-sm" x="360" y="412">Two nodes believe they lead: split brain</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">3</text>
+  <circle class="step" cx="34" cy="315" r="11"/><text class="step-t" x="34" y="319">4</text>
+  <circle class="step" cx="34" cy="350" r="11"/><text class="step-t" x="34" y="354">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A paused leader wakes up late.</b> While A is paused, B takes over. When A resumes, it may still believe it is the leader. The question is how the system stops A from acting.</figcaption>
+<div class="legend"><span><i class="l1"></i>Message</span><span><i class="l2"></i>Vote</span><span><i class="l3"></i>Paused or waiting</span><span><i class="l5"></i>Split brain</span></div>
+</figure>
+
+<p>All of these are instances of one fundamental problem: <dfn>consensus</dfn>. It is one of the most important problems in distributed computing.</p>
+<p>It is also notoriously hard to get right, and many systems have failed at it. Earlier chapters prepared the ground for it. They covered <a data-ref="replication">replication</a>, <a data-ref="transaction">transactions</a>, system models and <a data-ref="linearizability">linearizability</a>.</p>
+
+<p>These algorithms work in a <strong>non-Byzantine</strong> system model. In plain words, nodes follow the rules, even when they fail. Network messages may be delayed or dropped, and nodes may crash, restart or become disconnected.</p>
+<p>The algorithms assume that nodes otherwise follow the protocol and do not act maliciously.</p>
+<p>Some consensus algorithms tolerate <strong>Byzantine</strong> nodes. These nodes break the protocol, for example by sending contradictory messages to different peers. A common assumption is that fewer than one-third of nodes are Byzantine.</p>
+<p>Such algorithms are used in blockchains, for example. They are beyond the scope of this chapter, as discussed in the section on <a data-ref="byzantine-fault">Byzantine faults</a>.</p>
+
+<h3 class="q" id="c-raft" data-step="how" data-def="Raft, Paxos and Zab are the best-known consensus algorithms. Each elects a leader using an epoch number, and each appends log entries only after a quorum of nodes has accepted them, so they tolerate crashes and partitions without split brain.">How do Raft, Paxos and Zab solve it?</h3>
+<p>These protocols are the practical face of consensus. Most of them share one structure, which is described later in this section.</p>
+<p>Viewstamped Replication belongs to the same family.</p>
+<div class="example illustrative" data-title="Kubernetes and etcd">
+<p>Kubernetes relies on etcd, and etcd uses Raft. So a Kubernetes cluster depends on Raft to pick one etcd leader safely.</p>
+</div>
+<table>
+<thead><tr><th>Algorithm</th><th>Name for the epoch number</th><th>Where it is used</th></tr></thead>
+<tbody>
+<tr><td>Raft</td><td>Term number</td><td>etcd</td></tr>
+<tr><td>Paxos</td><td>Ballot number</td><td>Most systems use Multi-Paxos, an extension</td></tr>
+<tr><td>Viewstamped Replication</td><td>View number</td><td>Same family of protocols</td></tr>
+<tr><td>Zab</td><td>Epoch</td><td>ZooKeeper</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" id="impossibility-of-consensus">Is consensus even possible?</h3>
+<p>You may have heard of the FLP result, named after its authors Fischer, Lynch and Paterson. It proves that no algorithm can always reach consensus if a node may crash.</p>
+<p>In a distributed system, nodes may crash. So reliable consensus seems impossible, yet this chapter discusses algorithms that achieve it. What is going on?</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-clock"/></svg>No clocks or timeouts<small>a pure asynchronous model</small></div>
+<div class="arrow">→</div>
+<div class="node n5">FLP: may never decide<small>termination is not guaranteed</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Add timeouts or random numbers<small>nodes can suspect crashes</small></div>
+<div class="arrow">→</div>
+<div class="node n6">Consensus is solvable<small>in practice</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The loophole in FLP.</b> FLP assumes no clocks or timeouts. Allowing timeouts, or even random numbers, makes consensus solvable.</figcaption>
+</figure>
+
+<p>First, FLP does not say that consensus can never be reached. It says that you cannot guarantee that a consensus algorithm always terminates, which means always finishes with a decision.</p>
+<p>Second, FLP assumes a deterministic algorithm (one that always does the same thing for the same input) in the asynchronous model. In that model, the algorithm cannot use clocks or timeouts.</p>
+<p>If the algorithm can use timeouts to suspect a crashed node, consensus becomes solvable. The suspicion can be wrong sometimes. Random numbers are also enough.</p>
+<p>So FLP is of great theoretical importance. In practice, distributed systems can usually achieve consensus.</p>
+<p>The cost is that progress depends on timeouts. A bad enough set of faults can stop them from deciding for a while.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of using timeouts?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A timeout lets the system suspect a crashed node, so it can keep deciding.</li>
+<li>Random numbers can also make consensus solvable, as the text above shows.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The suspicion can be wrong, so a live node may be treated as dead.</li>
+<li>Progress depends on timeouts. A bad enough set of faults can stop decisions for a while.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to crash-fault consensus?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Raft, Paxos, Zab</td><td>Nodes follow the protocol but may crash, restart or be cut off</td><td>Nodes sit inside one trusted system, such as a database cluster</td></tr>
+<tr><td>Byzantine-tolerant algorithms</td><td>Some nodes may break the protocol, for example by sending contradictory messages</td><td>Participants may be malicious, as in blockchains</td></tr>
+</tbody></table>
+<p>Byzantine-tolerant algorithms cost more, and this chapter does not cover them. Use the simpler crash-fault algorithms when you trust the nodes.</p>
+
+<h2 id="the-many-faces-of-consensus">The many faces of consensus</h2>
+<div class="tldr"><p>Consensus can be written in four forms: single-value decisions, shared logs, fetch-and-add and atomic commit. A solution to one form gives a solution to all the others.</p></div>
+
+<h3 class="q" data-step="what">What forms can consensus take?</h3>
+<p>Four forms matter in this chapter:</p>
+<ul class="points">
+<li><b>Single-value consensus</b>Very similar to an atomic CAS. It can implement locks, leases and uniqueness constraints.</li>
+<li><b>A shared log</b>An append-only log also needs consensus. Append-only means new entries are added only at the end. The log is usually formalized as total order broadcast, which delivers messages to all nodes in the same order. A log supports state machine replication, leader-based replication and event sourcing.</li>
+<li><b>Atomic fetch-and-add</b>An atomic increment is closely related to consensus, with a limit discussed below.</li>
+<li><b>Atomic commitment</b>All participants of a multi-database or multi-shard transaction must agree to commit or abort. To commit means to keep the changes. To abort means to undo them.</li>
+</ul>
+<p>These problems are all equivalent. If you have an algorithm for one, you can convert it into a solution for any other.</p>
+<p>This is a profound and surprising insight. It is why they all fall under “consensus.”</p>
+
+<figure class="diagram arch" id="dg-consensus-hub">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Consensus at the centre, connected to six related problems">
+  <rect class="b1" x="20" y="20" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="120" y="42">Single-value consensus</text>
+  <text class="mid t-sm" x="120" y="62">like a linearizable CAS</text>
+  <rect class="b1" x="260" y="20" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="360" y="42">Shared log</text>
+  <text class="mid t-sm" x="360" y="62">total order broadcast</text>
+  <rect class="b3" x="500" y="20" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="600" y="42">Fetch-and-add</text>
+  <text class="mid t-sm" x="600" y="62">atomic counter (2 nodes)</text>
+  <rect class="b1" x="20" y="286" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="120" y="308">Atomic commitment</text>
+  <text class="mid t-sm" x="120" y="328">all participants agree</text>
+  <rect class="b2" x="260" y="286" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="360" y="308">Locks and leases</text>
+  <text class="mid t-sm" x="360" y="328">one holder wins</text>
+  <rect class="b2" x="500" y="286" width="200" height="54" rx="10"/>
+  <text class="mid t-b" x="600" y="308">Uniqueness constraints</text>
+  <text class="mid t-sm" x="600" y="328">one winner per key</text>
+  <rect class="b0" x="270" y="130" width="180" height="110" rx="12"/>
+  <use href="#ic-cluster" class="ic i7" x="282" y="168" width="24" height="24"/>
+  <text class="mid t-b t-lg" x="362" y="186">Consensus</text>
+  <text class="mid t-sm" x="360" y="210">every spoke reduces to it</text>
+  <path class="ln" d="M270 150 L140 74"/>
+  <path class="ln" d="M360 130 V74"/>
+  <path class="ln dash" d="M450 150 L580 74"/>
+  <path class="ln" d="M270 215 L140 286"/>
+  <path class="ln" d="M360 240 V286"/>
+  <path class="ln" d="M450 215 L580 286"/>
+</svg>
+<div class="legend"><span><i class="l1"></i>Equivalent to consensus</span><span><i class="l3"></i>Equivalent for two nodes only</span><span><i class="l2"></i>Application that needs consensus</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One problem in several disguises.</b> A solution to any spoke can be converted into a solution to the others. The fetch-and-add link is dashed because that equivalence holds only for two nodes.</figcaption>
+</figure>
+
+<h3 class="q" id="single-value-consensus" data-step="example">Example: where do we need one agreed value?</h3>
+<p>Getting several nodes to agree on one value is very useful. Some common cases are these:</p>
+<ul>
+<li>A database with single-leader replication starts up, or the leader fails. Several nodes may try to become leader at the same time.</li>
+<li>Several nodes race to acquire a lock or a lease. Consensus lets them decide which one wins.</li>
+<li>Several people try to book the last seat on a plane or in a theater, or register the same username. Consensus decides which request succeeds.</li>
+</ul>
+<p>More generally, one or more nodes propose values, and the algorithm decides on one of them. In the examples, each node could propose its own ID.</p>
+<p>The decision then picks the new leader, the lease holder or the seat buyer.</p>
+
+<h4 class="q">What four properties must an algorithm satisfy?</h4>
+<ol class="steps">
+<li><b>Uniform agreement.</b> No two nodes decide differently.</li>
+<li><b>Integrity.</b> After a node decides one value, it cannot change its mind and decide another.</li>
+<li><b>Validity.</b> If a node decides value v, then v was proposed by some node.</li>
+<li><b>Termination.</b> Every node that does not crash eventually decides a value.</li>
+</ol>
+<p>To decide several values, run a separate instance of the algorithm for each one. A theater could run one consensus instance per bookable seat. Each seat then gets exactly one buyer.</p>
+
+<h4 class="q">Why are the first two properties the core?</h4>
+<p>Uniform agreement and integrity define the core idea. Everyone decides the same outcome, and once decided, nobody changes their mind.</p>
+<p>Validity rules out trivial answers. An algorithm that always decides null would satisfy agreement and integrity, but not validity.</p>
+
+<h4 class="q">Why is fault tolerance the hard part?</h4>
+<p>Without fault tolerance, the first three properties are easy. You can make one node a dictator that makes all the decisions.</p>
+<p>But if that node fails, the system can decide nothing. This is single-leader replication without failover. All the difficulty comes from fault tolerance.</p>
+<p>The termination property captures fault tolerance. The algorithm must make progress, even when some nodes fail.</p>
+<p>Termination is a liveness property. A liveness property says that something good eventually happens. The other three are safety properties, which say that nothing bad happens (see <a data-ref="safety-liveness">safety and liveness</a>).</p>
+<p>A consensus algorithm must decide even if a crashed node never comes back. Imagine an earthquake that buries your data center under 30 feet of mud.</p>
+
+<h4 class="q">How many failures can an algorithm tolerate?</h4>
+<p>If every node crashes, no algorithm can decide anything. It can be proved that any consensus algorithm needs a majority of nodes working correctly to guarantee termination. That majority can safely form a <a data-ref="quorum">quorum</a>, which is the smallest group of nodes that must agree.</p>
+<p>So termination holds only while fewer than half of the nodes are unreachable. Most algorithms still keep the safety properties when a majority fails or a severe network problem occurs.</p>
+<p>A large outage can stop requests, but it cannot make the system decide inconsistently.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-cluster"/></svg>5 nodes in total<small>a majority is 3</small></div>
+<div class="arrow">→</div>
+<div class="node n2">2 nodes fail<small>3 still work, so it decides</small></div>
+<div class="arrow">→</div>
+<div class="node n5">3 nodes fail<small>only 2 work: no decision</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A majority keeps deciding.</b> With 5 nodes, the system tolerates 2 failures. A third failure stops decisions, but safety is still kept.</figcaption>
+</figure>
+
+<h3 class="q" id="compare-and-set-as-consensus" data-step="how">How can CAS and consensus be built from each other?</h3>
+<p>A CAS operation checks whether an object's current value equals an expected value. If it does, the object is atomically set to a new value.</p>
+<p>If not, the object is unchanged and an error is returned.</p>
+<p>Given a fault-tolerant, linearizable CAS, consensus is easy. Start with the object set to null. Each node that wants to propose a value runs a CAS with expected value null and its proposed value.</p>
+<p>The decided value is whatever the object holds afterward.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n7">Object starts as null<small>no decision yet</small></div>
+<div class="arrow">→</div>
+<div class="node n1"><svg class="ni"><use href="#ic-node"/></svg>Each node runs CAS<small>expected: null</small></div>
+<div class="arrow">→</div>
+<div class="node n2">First CAS succeeds<small>its value is stored</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Others fail<small>they read the decided value</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>CAS as consensus.</b> The first successful compare-and-set fixes the value. Every later attempt sees that value and does not replace it.</figcaption>
+</figure>
+
+<p>The reverse also works. If you have a consensus solution, you can implement CAS. When nodes want to CAS with the same expected value, you propose the new values through consensus.</p>
+<p>Then you set the object to the decided value. Any CAS whose proposed value was not decided returns an error. CAS operations with different expected values use separate runs of the protocol.</p>
+<p>So CAS and consensus are equivalent. Both are straightforward on one node but challenging to make fault tolerant.</p>
+<p>As a distributed example, object stores offer conditional writes. A write happens only if no other client has created or modified the object since the current client last read it.</p>
+
+<h3 class="q" id="c-atomic-broadcast" data-def="Shared log or total order broadcast: a protocol that delivers the same messages to every node in the same order. A shared log built on it lets several nodes append entries, and every reader sees the same entries in the same order.">What is a shared log, and why is it consensus?</h3>
+<p>Logs appear everywhere: replication logs, transaction logs and write-ahead logs. A log stores a sequence of entries. Everyone who reads it sees the same entries in the same order.</p>
+<p>Sometimes a log has one writer. A <dfn>shared log</dfn> lets many nodes request that entries be appended.</p>
+<p>Single-leader replication is an example. Any client can ask the leader to write, and followers apply the writes in the leader's order.</p>
+
+<h4 class="q">What properties must a shared log have?</h4>
+<p>A shared log supports two operations: request that a value be added, and read the entries. It must satisfy five properties:</p>
+<ul class="points">
+<li><b>Eventual append</b>If a node requests an append and does not crash, it eventually reads that value in a log entry.</li>
+<li><b>Reliable delivery</b>No entries are lost. If one node reads an entry, every non-crashed node eventually reads it too.</li>
+<li><b>Append-only</b>Once read, an entry cannot change (it is immutable). New entries can only be added after it. A reread after a crash shows the same order.</li>
+<li><b>Agreement</b>If two nodes read entry e, they read exactly the same entries before e, in the same order.</li>
+<li><b>Validity</b>If a node reads a value, some node earlier asked for that value to be added.</li>
+</ul>
+
+<h4 class="q">How is a shared log built?</h4>
+<p>A shared log can be implemented with a <dfn>total order broadcast</dfn> protocol, also called atomic broadcast or total order multicast. To add a value, you broadcast it, which means sending it to all nodes. When the protocol delivers it (hands it to the nodes), the value becomes a log entry that can be read.</p>
+<p>If you already have a shared log, consensus is easy. Every node requests that its value be added. The value in the first log entry is the decided value.</p>
+<p>Since all nodes read the same order, they agree on what was delivered first.</p>
+
+<h4 class="q">How does consensus build a shared log?</h4>
+<p>The reverse also works, although the details are more complicated. The basic idea is this:</p>
+<ol class="steps">
+<li><b>Make a slot for each future entry.</b> Run a separate consensus instance for each slot to decide what goes into it.</li>
+<li><b>Propose into an open slot.</b> A node that wants to add a value proposes it for a slot that is not yet decided.</li>
+<li><b>Append in order.</b> When a slot is decided and all earlier slots are decided, its value is appended. Consecutive decided slots are appended too.</li>
+<li><b>Retry if you lose.</b> If your value was not chosen for its slot, propose it for a later slot.</li>
+</ol>
+
+<p>For example, slot 1 is decided as A and slot 2 as C. Node B proposes its value for slot 3, which is the next open slot.</p>
+
+<figure class="diagram" id="dg-log-slots">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Four log slots. Slots 1 and 2 are decided. Slot 3 is open, and Node B proposes value B for it. Slot 4 is still undecided.">
+  <text class="mid t-sm t-mute" x="90" y="34">Slot 1</text>
+  <text class="mid t-sm t-mute" x="270" y="34">Slot 2</text>
+  <text class="mid t-sm t-mute" x="450" y="34">Slot 3</text>
+  <text class="mid t-sm t-mute" x="630" y="34">Slot 4</text>
+  <rect class="b2" x="20" y="44" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="90" y="70">Decided: A</text>
+  <text class="mid t-sm" x="90" y="92">appended</text>
+  <rect class="b2" x="200" y="44" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="270" y="70">Decided: C</text>
+  <text class="mid t-sm" x="270" y="92">appended</text>
+  <rect class="b0 dash" x="380" y="44" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="450" y="70">Open</text>
+  <text class="mid t-sm" x="450" y="92">not yet decided</text>
+  <rect class="b0 dash" x="560" y="44" width="140" height="60" rx="10"/>
+  <text class="mid t-b" x="630" y="70">Open</text>
+  <text class="mid t-sm" x="630" y="92">not yet decided</text>
+  <path class="ln arr" d="M160 74 H196"/>
+  <path class="ln arr" d="M340 74 H376"/>
+  <path class="ln arr" d="M520 74 H556"/>
+  <rect class="b1" x="380" y="176" width="140" height="56" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="388" y="180" width="22" height="22"/>
+  <text class="mid t-b" x="452" y="200">Node B</text>
+  <text class="mid t-sm" x="450" y="220">proposes value B</text>
+  <path class="ln1 arr1" d="M450 176 V110"/>
+  <circle class="step" cx="450" cy="150" r="12"/><text class="step-t" x="450" y="154">1</text>
+  <text class="mid t-sm t-mute" x="450" y="256">Slot 3 is the next open slot</text>
+</svg>
+<div class="legend"><span><i class="l2"></i>Decided and appended</span><span><i class="l7"></i>Open slot</span><span><i class="l1"></i>Proposal</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Slots decided in order.</b> Each slot has its own consensus run. Decided values are appended in slot order. A value that loses a slot moves on to a later one.</figcaption>
+</figure>
+
+<p>This shows that consensus is equivalent to total order broadcast and to shared logs. Single-leader replication without failover does not meet the liveness requirement.</p>
+<p>It stops delivering messages when the leader crashes. The challenge is to fail over safely and automatically.</p>
+
+<h3 class="q" id="fetch-and-add-as-consensus">Is fetch-and-add the same as consensus?</h3>
+<p>The linearizable ID generator from the previous section comes close to solving consensus, but it falls slightly short. A fetch-and-add operation atomically increments a counter and returns the old value.</p>
+<p>If you have CAS, fetch-and-add is easy. Read the counter, then run a CAS that sets it to the value you read plus 1. If the CAS fails, retry.</p>
+<p>This is slower than a native fetch-and-add when many nodes compete at once (contention), but it is functionally the same. Since CAS can be built from consensus, fetch-and-add can be too.</p>
+<p>The reverse is trickier. Suppose the counter starts at 0 and every node calls fetch-and-add.</p>
+<p>One node reads 0, and every other node reads a larger value. Let the node that read 0 win.</p>
+<p>The losers know they lost, but not who won. The winner could tell them, but if it crashes first, they wait forever. They cannot fall back to another node, because the winner may come back and decide its own value.</p>
+<p>There is one exception. If you know that no more than two nodes will propose, they can exchange their proposed values first. Then each runs fetch-and-add.</p>
+<p>The node that reads 0 decides its own value. The node that reads 1 decides the other node's value. This solves consensus for two nodes.</p>
+
+<p>The consensus number is how many nodes a primitive can solve consensus for. Fetch-and-add has consensus number 2. CAS and shared logs have an infinite consensus number.</p>
+
+<table>
+<thead><tr><th>Primitive</th><th>Consensus number</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>Fetch-and-add</td><td>2</td><td>Solves consensus only for two nodes</td></tr>
+<tr><td>CAS</td><td>Infinity</td><td>Solves consensus for any number of nodes</td></tr>
+<tr><td>Shared log</td><td>Infinity</td><td>Solves consensus for any number of nodes</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" id="atomic-commitment-as-consensus">How is atomic commitment related to consensus?</h3>
+<p>The section on distributed transactions described atomic commitment. The databases or shards in a transaction must all commit or all abort.</p>
+<p>It also described <a data-ref="two-phase-commit">two-phase commit</a>, which relies on a coordinator that is a single point of failure.</p>
+<p>Consensus and atomic commitment look alike, because both need agreement. There is one important difference. In consensus, deciding any proposed value is fine.</p>
+<p>In atomic commitment, the outcome must be abort if any participant votes to abort. For example, if one shard votes abort, the whole transaction must abort, even if all other shards vote commit.</p>
+
+<table>
+<thead><tr><th>Property</th><th>Consensus</th><th>Atomic commitment</th></tr></thead>
+<tbody>
+<tr><td>Uniform agreement</td><td>No two nodes decide differently</td><td>No node commits while another aborts</td></tr>
+<tr><td>Integrity</td><td>No changing the decision</td><td>No changing between commit and abort</td></tr>
+<tr><td>Validity</td><td>The decided value was proposed</td><td>Commit only if all voted commit; abort if any voted abort</td></tr>
+<tr><td>Nontriviality</td><td>Not required</td><td>If all vote commit and no timeouts occur, all must commit</td></tr>
+<tr><td>Termination</td><td>Every non-crashed node decides</td><td>Every non-crashed node commits or aborts</td></tr>
+</tbody>
+</table>
+
+<p>The nontriviality property stops the algorithm from always aborting. It still allows an abort if communication times out. The other properties are basically the same as for consensus.</p>
+<p>If you have a consensus solution, you can solve atomic commitment. Each node sends its vote to every other node.</p>
+<p>Nodes that see only commit votes propose “commit” through consensus. Nodes that see an abort vote, or time out, propose “abort.” Each node then commits or aborts to match the decision.</p>
+<p>The reverse also works. Each proposing node starts a transaction on a quorum of nodes. At each node, it runs a single-node CAS that sets a register to the proposed value, if the register is still empty.</p>
+<p>The node votes commit if the CAS succeeds, and abort otherwise. Atomic commit and consensus are therefore equivalent.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-node"/></svg>Each node votes<small>commit or abort</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Abort vote or timeout<small>that node proposes abort</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Consensus decides<small>one value for all nodes</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Every node follows it<small>commit or abort</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Atomic commit built on consensus.</b> Nodes that see only commit votes propose commit. Any abort vote, or a timeout, leads to a proposal to abort.</figcaption>
+</figure>
+
+<h2 id="consensus-in-practice">Consensus in practice</h2>
+<div class="tldr"><p>Most real consensus systems provide a shared log. A shared log lets them replicate data, elect leaders automatically and keep safety under faults.</p></div>
+
+<figure class="diagram arch" id="dg-arch-consensus-stack">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: applications write entries to a shared log. A consensus algorithm runs on a small group of replica nodes, which copy the log in the same order.">
+  <rect class="zone" x="20" y="20" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">APPLICATIONS</text>
+  <rect class="b1" x="40" y="50" width="190" height="54" rx="10"/><text class="mid t-b" x="135" y="74">Replicated database</text><text class="mid t-sm t-mute" x="135" y="92">writes become entries</text>
+  <rect class="b1" x="265" y="50" width="190" height="54" rx="10"/><text class="mid t-b" x="360" y="74">Locks and leases</text><text class="mid t-sm t-mute" x="360" y="92">one winner per lock</text>
+  <rect class="b1" x="490" y="50" width="190" height="54" rx="10"/><text class="mid t-b" x="585" y="74">Uniqueness checks</text><text class="mid t-sm t-mute" x="585" y="92">first entry wins</text>
+  <path class="ln arr" d="M135 104 V168"/>
+  <path class="ln arr" d="M360 104 V168"/>
+  <path class="ln arr" d="M585 104 V168"/>
+  <rect class="b4" x="60" y="170" width="600" height="56" rx="10"/>
+  <use href="#ic-log" class="ic i4" x="84" y="180" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="194">Shared log</text>
+  <text class="mid t-sm" x="360" y="214">total order broadcast: same entries, same order</text>
+  <rect class="zone" x="20" y="244" width="680" height="96" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="266">CONSENSUS GROUP (3 OR 5 NODES)</text>
+  <path class="ln4 arr4" d="M150 226 V282"/>
+  <path class="ln4 arr4" d="M360 226 V282"/>
+  <path class="ln4 arr4" d="M570 226 V282"/>
+  <rect class="b2" x="60" y="282" width="180" height="46" rx="10"/><use href="#ic-replica" class="ic i2" x="68" y="290" width="26" height="26"/><text class="mid t-b" x="154" y="302">Replica 1</text><text class="mid t-sm t-mute" x="154" y="319">applies in order</text>
+  <rect class="b2" x="270" y="282" width="180" height="46" rx="10"/><use href="#ic-replica" class="ic i2" x="278" y="290" width="26" height="26"/><text class="mid t-b" x="364" y="302">Replica 2</text><text class="mid t-sm t-mute" x="364" y="319">applies in order</text>
+  <rect class="b2" x="480" y="282" width="180" height="46" rx="10"/><use href="#ic-replica" class="ic i2" x="488" y="290" width="26" height="26"/><text class="mid t-b" x="574" y="302">Replica 3</text><text class="mid t-sm t-mute" x="574" y="319">applies in order</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>How the layers stack.</b> Applications write entries to a shared log. A consensus algorithm (Raft, Zab or Multi-Paxos) orders those entries across a small group of replicas.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Shared log</span><span><i class="l2"></i>Replica (consensus node)</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What form do real systems use?</h3>
+<p>We have seen that single-value consensus, CAS, shared logs and atomic commitment are equivalent. That is a valuable insight, but it does not tell us which form is most useful.</p>
+<p>Most consensus systems provide shared logs. Raft, Viewstamped Replication and Zab provide shared logs out of the box.</p>
+<p>Paxos provides single-value consensus. But most systems that use Paxos use an extension called Multi-Paxos, which also provides a shared log.</p>
+
+<h3 class="q" id="using-shared-logs" data-step="why">Why is a shared log useful?</h3>
+<p>A shared log is a good fit for database replication. Suppose every log entry is a write. If every replica applies the same writes in the same order, all replicas end up in the same state.</p>
+<p>This is called <dfn>state machine replication</dfn>. It works only if each replica runs the same deterministic logic. Deterministic means the same input always gives the same result.</p>
+<p>It is the idea behind event sourcing, which stores every change as an event. Event sourcing is discussed in the chapter on data models.</p>
+
+<figure class="diagram arch" id="dg-state-machine">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A shared log of three entries is sent in the same order to three replicas. Each replica applies the entries and ends in the same state, with x equal to 5 and key y deleted.">
+  <text class="mid t-sm t-mute" x="360" y="24">Illustrative log entries</text>
+  <rect class="b4" x="40" y="40" width="180" height="56" rx="10"/>
+  <text class="mid t-b" x="130" y="64">1 · set x = 3</text>
+  <text class="mid t-sm" x="130" y="84">first entry</text>
+  <rect class="b4" x="270" y="40" width="180" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="64">2 · add 2 to x</text>
+  <text class="mid t-sm" x="360" y="84">second entry</text>
+  <rect class="b4" x="500" y="40" width="180" height="56" rx="10"/>
+  <text class="mid t-b" x="590" y="64">3 · delete key y</text>
+  <text class="mid t-sm" x="590" y="84">third entry</text>
+  <path class="ln" d="M130 96 V146"/>
+  <path class="ln" d="M360 96 V146"/>
+  <path class="ln" d="M590 96 V146"/>
+  <path class="ln" d="M130 146 H590"/>
+  <path class="ln arr" d="M130 146 V180"/>
+  <path class="ln arr" d="M360 146 V180"/>
+  <path class="ln arr" d="M590 146 V180"/>
+  <text class="mid t-sm" x="520" y="140">same order on every replica</text>
+  <rect class="b2" x="40" y="182" width="180" height="76" rx="10"/><use href="#ic-server" class="ic i2" x="48" y="190" width="22" height="22"/>
+  <text class="mid t-b" x="130" y="210">Replica 1</text>
+  <text class="mid t-sm" x="130" y="232">ends with x = 5</text>
+  <text class="mid t-sm" x="130" y="250">y is gone</text>
+  <rect class="b2" x="270" y="182" width="180" height="76" rx="10"/><use href="#ic-server" class="ic i2" x="278" y="190" width="22" height="22"/>
+  <text class="mid t-b" x="360" y="210">Replica 2</text>
+  <text class="mid t-sm" x="360" y="232">ends with x = 5</text>
+  <text class="mid t-sm" x="360" y="250">y is gone</text>
+  <rect class="b2" x="500" y="182" width="180" height="76" rx="10"/><use href="#ic-server" class="ic i2" x="508" y="190" width="22" height="22"/>
+  <text class="mid t-b" x="590" y="210">Replica 3</text>
+  <text class="mid t-sm" x="590" y="232">ends with x = 5</text>
+  <text class="mid t-sm" x="590" y="250">y is gone</text>
+</svg>
+<div class="legend"><span><i class="l4"></i>Shared log entries</span><span><i class="l2"></i>Replicas with the same state</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>State machine replication.</b> The same deterministic steps, in the same order, give the same result on every replica. The entries are illustrative.</figcaption>
+</figure>
+
+<p>A shared log can also give serializable transactions. Serializable means the result matches running the transactions one at a time.</p>
+<p>Suppose each log entry is a deterministic transaction, run as a stored procedure (code that runs inside the database). If every node runs them in the same order, the transactions are serializable.</p>
+<p>This is the approach behind <a data-ref="serial-execution">actual serial execution</a>, which runs one transaction at a time. Shared logs are also useful for stream processing.</p>
+<p>Sharded databases with strong consistency often keep a separate log per shard. That improves scalability, but it limits the guarantees across shards.</p>
+<p>Consistent snapshots and foreign-key references are examples. Serializable transactions across shards are possible, but they need extra coordination.</p>
+
+<h3 class="q" id="deriving-other-forms-from-a-log" data-step="example">Example: how do the other forms come from a log?</h3>
+<p>A shared log is powerful because it can be adapted to the other forms of consensus:</p>
+<ul class="points">
+<li><b>Single-value consensus and CAS</b>Decide the value that appears first in the log.</li>
+<li><b>Many single-value decisions</b>For a theater with many seat bookings, put the seat number in each entry. Decide the first entry that contains a given seat number.</li>
+<li><b>Atomic fetch-and-add</b>Put the amount to add in an entry. The counter is the sum of all entries so far. For example, the entries +5, +2 and +1 give a counter of 8. A simple counter over log entries can also generate <a data-ref="fencing-token">fencing tokens</a>, which are numbers that only go up. In ZooKeeper, this sequence number is called the zxid.</li>
+</ul>
+
+<h3 class="q" id="single-leader-to-consensus">Why not just use a single leader?</h3>
+<p>Single-value consensus is easy if one “dictator” node makes the decision. A shared log is easy if one leader is the only node allowed to append. The question is how to stay fault tolerant when that node fails.</p>
+<p>Traditionally, databases with single-leader replication left failover to a human administrator. This causes significant downtime, because humans react slowly. It also fails the termination property, so the system stops making progress.</p>
+<p>Consensus requires the algorithm to choose a new leader automatically. Not every consensus algorithm has a leader, but the commonly used ones do.</p>
+<p>This is not straightforward. Split brain must be avoided, so all nodes must agree on who the leader is. That seems to need consensus to elect a leader, and a leader to reach consensus.</p>
+<p>How do we break out of this circle?</p>
+
+<h3 class="q" id="c-epoch" data-step="how" data-def="A number that consensus algorithms attach to each leader election (a ballot, view or term number). Within one epoch there is at most one leader, every new election gets a larger epoch, and a higher epoch always prevails over a lower one.">What is an epoch, and how does it help?</h3>
+<p>Consensus algorithms do not promise that only one leader exists at every moment. They make a weaker promise, using an <dfn>epoch</dfn> number.</p>
+<p>It is called a ballot number in Paxos, a view number in Viewstamped Replication and a term number in Raft. Within each epoch, there is a unique leader.</p>
+<p>When a node believes the leader is dead, because it has not heard from it for a timeout, it may start an election. The election gets a new epoch number, greater than any before. If two leaders conflict, the one with the higher epoch prevails.</p>
+<p>For example, leader A is in epoch 1, and then it pauses. Node B starts an election in epoch 2 and wins. When A wakes up, it sees that epoch 2 is higher, so it stops acting as leader.</p>
+<p>Before a leader appends the next entry, it must check that no leader with a higher epoch might append a different entry. It does this by collecting votes from a quorum, usually a majority.</p>
+<p>A node votes yes only if it knows of no higher-epoch leader.</p>
+
+<h4 class="q">How do the two rounds of voting work?</h4>
+<p>There are two rounds of voting. The first chooses a leader.</p>
+<p>The second approves the leader's proposal for the next entry. The quorums for the two votes must overlap, which means they share at least one node.</p>
+<p>If a proposal succeeds, at least one node that voted for it also took part in the latest successful election. If the vote passes without revealing a higher epoch, the leader can conclude that no higher-epoch leader exists.</p>
+<p>It can then safely append the entry.</p>
+
+<figure class="diagram" id="dg-two-rounds">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Six-step flow of leader election and entry proposal using two quorum votes">
+  <rect class="b0" x="20" y="36" width="200" height="118" rx="10"/>
+  <use href="#ic-clock" class="ic i7" x="106" y="44" width="28" height="28"/>
+  <text class="mid t-b" x="120" y="94">1. Timeout</text>
+  <text class="mid t-sm" x="120" y="116">no heartbeat from leader</text>
+  <text class="mid t-sm" x="120" y="134">a node may start an election</text>
+  <rect class="b1" x="260" y="36" width="200" height="118" rx="10"/>
+  <use href="#ic-version" class="ic i1" x="346" y="44" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="94">2. Pick a new epoch</text>
+  <text class="mid t-sm" x="360" y="116">a number greater than</text>
+  <text class="mid t-sm" x="360" y="134">all earlier epochs</text>
+  <rect class="b1" x="500" y="36" width="200" height="118" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="586" y="44" width="28" height="28"/>
+  <text class="mid t-b" x="600" y="94">3. Vote for leader</text>
+  <text class="mid t-sm" x="600" y="116">a voter says yes only if</text>
+  <text class="mid t-sm" x="600" y="134">it knows no higher epoch</text>
+  <rect class="b1" x="500" y="186" width="200" height="118" rx="10"/>
+  <use href="#ic-leader" class="ic i1" x="586" y="194" width="28" height="28"/>
+  <text class="mid t-b" x="600" y="244">4. Leader in charge</text>
+  <text class="mid t-sm" x="600" y="266">it may now propose</text>
+  <text class="mid t-sm" x="600" y="284">the next log entry</text>
+  <rect class="b2" x="260" y="186" width="200" height="118" rx="10"/>
+  <use href="#ic-user" class="ic i2" x="346" y="194" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="244">5. Vote for entry</text>
+  <text class="mid t-sm" x="360" y="266">no higher epoch revealed</text>
+  <text class="mid t-sm" x="360" y="284">by any voter</text>
+  <rect class="b2" x="20" y="186" width="200" height="118" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="106" y="194" width="28" height="28"/>
+  <text class="mid t-b" x="120" y="244">6. Append and confirm</text>
+  <text class="mid t-sm" x="120" y="266">stored on a quorum</text>
+  <text class="mid t-sm" x="120" y="284">before the client hears OK</text>
+  <path class="ln arr" d="M222 95 H256"/>
+  <path class="ln arr" d="M462 95 H496"/>
+  <path class="ln arr" d="M600 156 V182"/>
+  <path class="ln arr" d="M496 245 H464"/>
+  <path class="ln arr" d="M256 245 H224"/>
+</svg>
+<div class="legend"><span><i class="l1"></i>Round 1: elect a leader</span><span><i class="l2"></i>Round 2: approve an entry</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two rounds of quorum voting.</b> Any node can start an election, and it needs only a quorum to answer. Each proposed entry needs a second quorum vote. The two quorums overlap, so a passing entry vote includes a node that saw the latest election.</figcaption>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-entry-quorum" data-seq-why="The client's OK depends on when a quorum has stored the entry, which is a timing rule.">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: after a quorum elects a leader, the client writes x equal to 5. The leader sends the entry to two followers. The client gets OK once one follower acknowledges, which makes a quorum. The second follower acknowledges later.">
+  <rect class="b0" x="60" y="80" width="600" height="28" rx="8"/><text class="mid t-sm" x="360" y="99">Round 1: a quorum elected this leader (epoch 2)</text>
+  <rect class="b1" x="60" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="66" y="30" width="22" height="22"/><text class="mid t-b" x="136" y="47">Client</text>
+  <rect class="b4" x="220" y="20" width="140" height="44" rx="10"/><use href="#ic-leader" class="ic i4" x="226" y="30" width="22" height="22"/><text class="mid t-b" x="296" y="47">Leader</text>
+  <rect class="b2" x="380" y="20" width="140" height="44" rx="10"/><use href="#ic-replica" class="ic i2" x="386" y="30" width="22" height="22"/><text class="mid t-b" x="458" y="47">Follower 1</text>
+  <rect class="b2" x="540" y="20" width="140" height="44" rx="10"/><use href="#ic-replica" class="ic i2" x="546" y="30" width="22" height="22"/><text class="mid t-b" x="618" y="47">Follower 2</text>
+  <path class="life" d="M130 64 V370"/><path class="life" d="M290 64 V370"/><path class="life" d="M450 64 V370"/><path class="life" d="M610 64 V370"/>
+  <path class="ln1 arr1" d="M136 150 H284"/><text class="mid t-sm" x="210" y="142">write x = 5</text>
+  <path class="ln4 arr4" d="M296 190 H444"/><text class="mid t-sm" x="370" y="182">append (epoch 2)</text>
+  <path class="ln4 arr4" d="M296 230 H604"/><text class="mid t-sm" x="530" y="222">append (epoch 2)</text>
+  <path class="ln2 dash arr2" d="M444 270 H296"/><text class="mid t-sm" x="370" y="262">ack</text>
+  <path class="ln2 arr2" d="M284 305 H136"/><text class="mid t-sm" x="210" y="297">OK after quorum</text>
+  <path class="ln2 dash arr2" d="M604 345 H296"/><text class="mid t-sm" x="530" y="337">ack (later)</text>
+  <rect class="b2" x="60" y="380" width="600" height="32" rx="8"/><text class="mid t-sm" x="360" y="400">Confirmed only after a quorum stores the entry</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">3</text>
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">4</text>
+  <circle class="step" cx="34" cy="305" r="11"/><text class="step-t" x="34" y="309">5</text>
+  <circle class="step" cx="34" cy="345" r="11"/><text class="step-t" x="34" y="349">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Each new entry needs a quorum.</b> The leader sends each entry to the followers. The client gets OK once a quorum has stored it. The last follower may answer later.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l4"></i>Append in epoch 2</span><span><i class="l2"></i>Reply or ack</span></div>
+</figure>
+
+<div class="block note" data-label="Compared with two-phase commit">
+<p>The two rounds look like two-phase commit, but they are very different. In consensus, any node can start an election, and only a quorum needs to respond.</p>
+<p>In two-phase commit, only the coordinator asks for votes, and it needs a yes from every participant before committing.</p>
+</div>
+
+<h3 class="q" id="subtleties-of-consensus">What details make the algorithms different?</h3>
+<p>This basic structure is common to Raft, Multi-Paxos, Viewstamped Replication and Zab. A quorum elects a leader. Then another quorum vote is needed for every entry the leader appends.</p>
+<p>Each new entry is replicated to a quorum before the client that requested the write is told it succeeded. This keeps the entry safe if the leader fails.</p>
+<p>The details are where the algorithms differ. When a new leader is elected, it must keep the log entries that the old leader already appended. Raft lets a node become leader only if its log is at least as up to date as a majority of its followers.</p>
+<p>Paxos lets any node become leader, but it must first bring its log up to date before appending its own entries. Entries proposed by the old leader, whose vote has not finished, also need careful handling. The references for this chapter discuss these details.</p>
+
+<h3 class="q" id="consistency-versus-availability" data-step="alternatives">What are the alternatives to the strict leader rules?</h3>
+<p>Relaxing the rules trades safety for speed. Three options are compared below.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Strict rule (consensus)</td><td>The new leader must have every confirmed entry before it writes</td><td>Committed data must never be lost, even if recovery is slower</td></tr>
+<tr><td>Unclean leader election (Kafka)</td><td>Any replica can become leader, even if it is out of date</td><td>Availability matters more than the newest data</td></tr>
+<tr><td>Asynchronous replication</td><td>The leader does not wait for followers, so none is known to be up to date</td><td>Write speed matters more than a known follower state</td></tr>
+</tbody></table>
+<p>Only relax these rules when you accept the risk. The consensus guarantees no longer apply.</p>
+<p>If you want strict guarantees, the new leader must be up to date with every confirmed entry. It must be up to date before it processes any writes or linearizable reads.</p>
+<p>Otherwise it could write new values into entries the old leader already wrote. That would break the append-only property.</p>
+<p>In some cases, you might weaken these rules to recover faster, or to recover at all. Kafka, for example, offers unclean leader election. It lets any replica (a copy of the data on another node) become leader, even if it is not up to date.</p>
+<p>In databases with asynchronous replication, the leader does not wait for followers to confirm a write. So you cannot guarantee that any follower is up to date when the leader fails.</p>
+<p>Dropping the up-to-date requirement may improve performance and availability. But you are on thin ice, because the theory of consensus no longer applies.</p>
+<p>Everything works while there are no faults. Under the faults discussed in Chapter 9, data loss or corruption can happen easily.</p>
+
+<h3 class="q" id="linearizable-reads-through-quorums">What about linearizable reads?</h3>
+<p>For a database that uses consensus, turning writes into log entries is not enough. Linearizable reads must also go through a quorum vote, like a write.</p>
+<p>This confirms that the node believing it is leader is still up to date. Linearizable reads in etcd work this way.</p>
+<p>Standard consensus algorithms also assume a fixed set of voting nodes. Nodes may go down and return, but the voting set is set when the cluster is created.</p>
+<p>In practice, you often need to add or remove nodes. Reconfiguration features make this possible, by changing the set of voting nodes while the system runs. They are useful when adding a region, or moving to a new location by adding new nodes and then removing the old ones.</p>
+
+<h3 class="q" id="pros-and-cons-of-consensus" data-step="proscons">What are the advantages and disadvantages of consensus?</h3>
+<p>Consensus algorithms are complex and subtle. But they are a huge breakthrough for distributed systems. Consensus is essentially “single-leader replication done right,” with automatic failover.</p>
+<p>It makes sure no committed data is lost and split brain cannot happen, even with the faults of Chapter 9.</p>
+<p>Any system that offers automatic failover without a proven consensus algorithm is likely to be unsafe. A proven algorithm does not make the whole system correct, because bugs can hide elsewhere. But it is a good start.</p>
+
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Automatic failover with no committed data lost.</li>
+<li>No split brain, provided the majority rule holds.</li>
+<li>A proven body of theory that tolerates the faults of Chapter 9 without corrupting data.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A strict majority is required. Three nodes tolerate one failure, and five tolerate two.</li>
+<li>Every operation needs a quorum. Adding nodes does not add throughput, and each extra node makes the algorithm slower.</li>
+<li>A partition leaves only the majority side able to make progress. The other nodes are blocked.</li>
+<li>Timeouts are hard to tune. Too long means slow recovery. Too short means needless elections that waste time.</li>
+</ul></div></div>
+
+<h4 class="q">Why can consensus be sensitive to network problems?</h4>
+<p>Raft has been shown to have unpleasant edge cases, which are rare, unusual situations. If the network works except for one consistently unreliable link, leadership can keep bouncing between two nodes.</p>
+<p>Or the leader can be forced to resign again and again, so the system makes no progress. The original Raft algorithm was extended with a pre-vote phase to address this. In a pre-vote, a node first asks whether others would vote for it, before it starts a real election.</p>
+<p>Paxos also depends on leaders, which can cause similar performance problems. Egalitarian Paxos (EPaxos) and its variants use a leaderless protocol, which means no single node must lead every request. It is more robust against poorly performing nodes or connections.</p>
+
+<h2 id="coordination-services">Coordination services</h2>
+<div class="tldr"><p>Coordination services such as ZooKeeper and etcd use consensus on a small cluster. They give other distributed systems locks, leases, fencing, failure detection and notifications.</p></div>
+
+<p>Consensus is useful in any distributed database that wants linearizable operations. Many modern databases use it for replication.</p>
+<p>One family of systems uses consensus very heavily: <dfn>coordination services</dfn>, such as ZooKeeper, etcd and Consul. These systems look like key-value stores, which save data as pairs of a key and a value.</p>
+<p>But they are not built for high write volumes or general data storage.</p>
+<p>They exist to coordinate the nodes of another distributed system. Kubernetes relies on etcd. Spark and Flink in high availability mode rely on ZooKeeper.</p>
+<p>Coordination services hold small amounts of data that fit in memory. They still write to disk for durability, which means data survives a crash. A fault-tolerant consensus algorithm replicates the data across several nodes.</p>
+
+<h3 class="q" id="c-coordination-service" data-step="what" data-def="A small, highly available key-value service, such as ZooKeeper, etcd or Consul, that uses consensus internally to offer locks, leases, fencing tokens, failure detection, change notifications and configuration storage to other distributed systems.">What do coordination services provide?</h3>
+<p>Coordination services are modeled after Google's Chubby lock service. They combine a consensus algorithm with other features. These features are useful for building distributed systems.</p>
+<div class="example illustrative" data-title="Three workers, one lease">
+<p>Three workers race for the “leader” lease. The service grants it to one worker, and the other two get nothing.</p>
+</div>
+
+<figure class="diagram arch" id="dg-coord-architecture">
+<svg class="dg" viewBox="0 0 740 300" role="img" aria-label="Application workers connect to a coordination service ensemble of three nodes, which provides locks, fencing tokens, ephemeral nodes, watches and a service registry">
+  <rect class="b0" x="20" y="44" width="170" height="52" rx="10"/>
+  <use href="#ic-node" class="ic i7" x="30" y="58" width="24" height="24"/>
+  <text class="mid t-b" x="107" y="75">Worker A</text>
+  <rect class="b0" x="20" y="124" width="170" height="52" rx="10"/>
+  <use href="#ic-node" class="ic i7" x="30" y="138" width="24" height="24"/>
+  <text class="mid t-b" x="107" y="155">Worker B</text>
+  <rect class="b0" x="20" y="204" width="170" height="52" rx="10"/>
+  <use href="#ic-node" class="ic i7" x="30" y="218" width="24" height="24"/>
+  <text class="mid t-b" x="107" y="235">Worker C</text>
+  <path class="ln" d="M190 70 L270 150"/>
+  <path class="ln" d="M190 150 H270"/>
+  <path class="ln" d="M190 230 L270 150"/>
+  <rect class="b1" x="270" y="20" width="250" height="262" rx="12"/>
+  <text class="mid t-b" x="395" y="44">Coordination service</text>
+  <text class="mid t-sm" x="395" y="64">3 or 5 nodes, one consensus group</text>
+  <rect class="b2" x="300" y="84" width="190" height="40" rx="8"/>
+  <use href="#ic-leader" class="ic i2" x="308" y="92" width="24" height="24"/>
+  <text class="mid t-sm" x="398" y="108">Node 1 (leader)</text>
+  <rect class="b7" x="300" y="144" width="190" height="40" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="308" y="152" width="24" height="24"/>
+  <text class="mid t-sm" x="398" y="168">Node 2 (follower)</text>
+  <rect class="b7" x="300" y="204" width="190" height="40" rx="8"/>
+  <use href="#ic-replica" class="ic i7" x="308" y="212" width="24" height="24"/>
+  <text class="mid t-sm" x="398" y="228">Node 3 (follower)</text>
+  <text class="mid t-sm t-mute" x="395" y="266">replicated with consensus</text>
+  <path class="ln arr" d="M520 150 H556"/>
+  <rect class="b3" x="560" y="44" width="160" height="212" rx="10"/>
+  <text class="mid t-b" x="640" y="70">Provides</text>
+  <text class="mid t-sm" x="640" y="100">locks and leases</text>
+  <text class="mid t-sm" x="640" y="124">fencing tokens</text>
+  <text class="mid t-sm" x="640" y="148">ephemeral nodes</text>
+  <text class="mid t-sm" x="640" y="172">watch notifications</text>
+  <text class="mid t-sm" x="640" y="196">leader election</text>
+  <text class="mid t-sm" x="640" y="220">service registry</text>
+  <text class="mid t-sm" x="640" y="244">configuration keys</text>
+</svg>
+<div class="legend"><span><i class="l2"></i>Leader</span><span><i class="l7"></i>Follower</span><span><i class="l3"></i>Offered to workers</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a coordination service sits.</b> Workers in another system talk to a small group of nodes. That group runs consensus internally and offers coordination features. The workers do not implement consensus themselves.</figcaption>
+</figure>
+
+<h3 class="q" id="coord-locks-and-leases" data-step="how">How do locks and leases work?</h3>
+<p>Consensus systems can implement an atomic, fault-tolerant CAS. Coordination services use this to build locks and leases. A lease is a lock that expires after a set time.</p>
+<p>If several nodes try to acquire the same lease at once, only one succeeds. The service grants it to one worker, and the other nodes get nothing.</p>
+
+<h3 class="q" id="coord-fencing" data-step="why">Why is fencing needed?</h3>
+<p>As discussed in the section on <a data-ref="lease">distributed locks and leases</a>, a lease alone is not enough. A process pause or a long network delay can let an old holder interfere. Fencing, which uses a number that marks each new holder, prevents this.</p>
+<p>Consensus systems can make fencing tokens. Each log entry gets an ID that only goes up. Examples are the zxid and cversion in ZooKeeper, and the revision number in etcd.</p>
+
+<figure class="diagram seq" id="dg-fencing-coord" data-seq-why="The stale write is rejected only because of when it arrives, so the order of events matters.">
+<svg class="dg" viewBox="0 0 720 530" role="img" aria-label="Sequence of a lease with fencing tokens: client 1 gets token 33 and pauses. Its lease expires, client 2 gets token 34 and writes to storage. When client 1 wakes up, storage rejects its write with token 33.">
+  <rect class="b1" x="40" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="46" y="30" width="22" height="22"/><text class="mid t-b" x="116" y="47">Client 1</text>
+  <rect class="b4" x="230" y="20" width="140" height="44" rx="10"/><text class="mid t-b" x="300" y="47">Lock service</text>
+  <rect class="b1" x="420" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="426" y="30" width="22" height="22"/><text class="mid t-b" x="496" y="47">Client 2</text>
+  <rect class="b2" x="580" y="20" width="120" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="586" y="30" width="22" height="22"/><text class="mid t-b" x="646" y="47">Storage</text>
+  <path class="life" d="M110 64 V510"/><path class="life" d="M300 64 V510"/><path class="life" d="M490 64 V510"/><path class="life" d="M640 64 V510"/>
+  <path class="ln1 arr1" d="M116 110 H294"/><text class="mid t-sm" x="205" y="102">acquire lease</text>
+  <path class="ln2 dash arr2" d="M294 150 H116"/><text class="mid t-sm" x="205" y="142">token 33</text>
+  <rect class="b3" x="50" y="186" width="130" height="28" rx="8"/><text class="mid t-sm" x="115" y="204">Client 1 pauses</text>
+  <rect class="b3" x="230" y="226" width="140" height="28" rx="8"/><text class="mid t-sm" x="300" y="244">lease expires</text>
+  <path class="ln1 arr1" d="M484 290 H306"/><text class="mid t-sm" x="395" y="282">acquire lease</text>
+  <path class="ln2 dash arr2" d="M306 330 H484"/><text class="mid t-sm" x="395" y="322">token 34</text>
+  <path class="ln1 arr1" d="M496 370 H634"/><text class="mid t-sm" x="565" y="362">write, token 34</text>
+  <path class="ln2 dash arr2" d="M634 410 H496"/><text class="mid t-sm" x="565" y="402">accepted</text>
+  <path class="ln1 arr1" d="M116 450 H634"/><text class="mid t-sm" x="395" y="442">write, token 33</text>
+  <path class="ln5 dash arr5" d="M634 490 H116"/><text class="mid t-sm" x="395" y="482">rejected: stale token</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">4</text>
+  <circle class="step" cx="34" cy="290" r="11"/><text class="step-t" x="34" y="294">5</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">6</text>
+  <circle class="step" cx="34" cy="370" r="11"/><text class="step-t" x="34" y="374">7</text>
+  <circle class="step" cx="34" cy="410" r="11"/><text class="step-t" x="34" y="414">8</text>
+  <circle class="step" cx="34" cy="450" r="11"/><text class="step-t" x="34" y="454">9</text>
+  <circle class="step" cx="34" cy="490" r="11"/><text class="step-t" x="34" y="494">10</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Fencing a paused client.</b> Client 1 holds the lease with token 33, then pauses. Its lease expires, and Client 2 takes over with token 34. When Client 1 wakes up, storage rejects its stale write, because it has already seen token 34. Token numbers are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Token or accept</span><span><i class="l3"></i>Paused or expired</span><span><i class="l5"></i>Rejected write</span></div>
+</figure>
+
+<h3 class="q" id="coord-failure-detection" data-step="how">How does failure detection work?</h3>
+<p>Clients keep a long-lived session with the coordination service. They exchange heartbeats, which are short “I am alive” messages. A brief interruption does not drop the leases a client holds.</p>
+<p>But if no heartbeat arrives for longer than the session timeout, the service assumes the client is dead. It releases the client's leases.</p>
+<p>ZooKeeper calls the nodes that disappear this way ephemeral nodes. An ephemeral node exists only while its owner's session is alive.</p>
+
+<figure class="diagram seq" id="dg-seq-failure-detection" data-seq-why="Heartbeats and a timeout show a failure over time, which a list cannot show.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: a worker sends heartbeats to the coordination service, then crashes. The session times out, its ephemeral node disappears, and a watcher is notified.">
+  <rect class="b1" x="50" y="20" width="160" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="58" y="30" width="22" height="22"/><text class="mid t-sm t-b" x="136" y="46">Worker</text>
+  <rect class="b4" x="280" y="20" width="160" height="44" rx="10"/><text class="mid t-sm t-b" x="360" y="46">Coordination service</text>
+  <rect class="b1" x="510" y="20" width="160" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="518" y="30" width="22" height="22"/><text class="mid t-sm t-b" x="596" y="46">Watcher</text>
+  <path class="life" d="M130 64 V380"/><path class="life" d="M360 64 V380"/><path class="life" d="M590 64 V380"/>
+  <path class="ln1 arr1" d="M136 110 H354"/><text class="mid t-sm" x="245" y="102">heartbeat</text>
+  <path class="ln1 arr1" d="M136 150 H354"/><text class="mid t-sm" x="245" y="142">heartbeat</text>
+  <rect class="b3" x="50" y="176" width="160" height="30" rx="8"/><text class="mid t-sm" x="130" y="196">worker crashes</text>
+  <rect class="b3" x="220" y="226" width="280" height="30" rx="8"/><text class="mid t-sm" x="360" y="246">no heartbeat: session times out</text>
+  <path class="ln2 arr2" d="M354 290 H596"/><text class="mid t-sm" x="475" y="282">notify: node gone</text>
+  <rect class="b2" x="60" y="330" width="600" height="34" rx="8"/><text class="mid t-sm" x="360" y="352">Watcher learns of the failure without polling</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">3</text>
+  <circle class="step" cx="34" cy="290" r="11"/><text class="step-t" x="34" y="294">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A failed worker is noticed.</b> The worker stops sending heartbeats. When its session times out, its ephemeral node disappears and the watcher is told. The watcher never has to poll.</figcaption>
+<div class="legend"><span><i class="l1"></i>Heartbeat</span><span><i class="l3"></i>Failure</span><span><i class="l2"></i>Notification</span></div>
+</figure>
+
+<h4 class="q" id="coord-change-notifications">How do change notifications help?</h4>
+<p>A client can ask the service to notify it when certain keys change. This tells a client when another client joins the cluster, based on the value it wrote. It also tells a client when another client fails, because its session ends and its ephemeral nodes disappear.</p>
+<p>These notifications save clients from polling (asking again and again) the service often. Failure detection and notifications do not need consensus themselves. They are useful alongside the atomic operations and fencing that do need it.</p>
+
+<h3 class="q" id="managing-configuration">Can coordination services store configuration?</h3>
+<p>Applications often have settings such as timeouts and thread pool sizes (how many worker threads run at once). Coordination services are sometimes used to store these settings as key-value pairs.</p>
+<p>Processes load the latest settings at startup and subscribe to change notifications. When a setting changes, a process can use the new value at once, or restart to load it.</p>
+<p>Configuration does not need the consensus part of the service. But it is convenient to use the notifications if you already run the service. A process could also poll a file or URL instead, which avoids a specialized service.</p>
+
+<h3 class="q" id="allocating-work-to-nodes">How are work and shards assigned to nodes?</h3>
+<p>A coordination service helps when several instances exist and one must be chosen as leader or primary. If the leader fails, another node should take over.</p>
+<p>This is needed for single-leader databases. It is also useful for job schedulers and similar stateful systems.</p>
+<p>Another case is a sharded resource, such as a database, a message stream or file storage. You must decide which shard goes to which node. For example, shard 7 might live on node 3.</p>
+<p>When nodes join, some shards move to them to balance the load. When nodes fail, others take over their work.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-crash"/></svg>Leader stops<small>heartbeats end</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Ephemeral node disappears<small>session times out</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Watchers are notified<small>change event fires</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Another node takes over<small>becomes leader or owner</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Automatic recovery.</b> Ephemeral nodes and notifications let the application recover without a human. Each step follows from the one before.</figcaption>
+</figure>
+
+<p>These tasks can be done with careful use of atomic operations, ephemeral nodes and notifications. Done correctly, the application recovers from faults automatically.</p>
+<p>It is not easy, even with libraries such as Apache Curator, which add higher-level tools on top of the ZooKeeper client. It is still much better than building consensus from scratch, which is very prone to bugs.</p>
+<p>A dedicated coordination service runs on a fixed set of nodes, usually three or five. The size does not depend on how many nodes use it. A storage system with thousands of shards should not run consensus across thousands of nodes.</p>
+<p>It is far better to outsource consensus to a few coordination nodes.</p>
+<p>The data in a coordination service changes slowly. It records facts such as “the node at IP address 10.1.1.23 is the leader for shard 7.” These assignments change on a scale of minutes or hours.</p>
+<p>Coordination services are not for data that changes thousands of times per second. For that, use a conventional database, or tools such as Apache BookKeeper, a log storage system that can replicate fast-changing state.</p>
+
+<h3 class="q" id="service-discovery">Can coordination services help find services?</h3>
+<p>ZooKeeper, etcd and Consul are often used for service discovery. This means finding the IP address you must connect to in order to reach a service. In the cloud, virtual machines come and go, so addresses are not known in advance.</p>
+<p>Services register their endpoints in a service registry when they start. A coordination service suits this well. Its failure detection and notifications let clients track instances as they come and go.</p>
+<p>If you already use it for leases or leader election, it makes sense to use it for discovery too.</p>
+<p>But consensus is often overkill for discovery. This job rarely needs linearizability. It matters more that discovery is highly available and fast, because without it everything stops.</p>
+<p>So it is usually better to cache discovery results. For example, a client stores the last address it found for “payments”. It uses that address until the connection fails.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-user"/></svg>Client checks cache<small>uses the last known address</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Connection works<small>keep using the cache</small></div>
+<div class="arrow">→</div>
+<div class="node n5">Connection fails<small>bypass the cache</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Fetch latest from registry<small>update the cache</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Cache first, registry second.</b> Clients rely on a cache for speed. When a connection fails, they go to the registry and refresh the cache.</figcaption>
+</figure>
+
+<p>Caches may also be refreshed on a schedule, using a time-to-live (TTL) setting. A TTL is how long a cached answer may be used. DNS-based discovery uses several layers of caching for good performance and availability.</p>
+<p>ZooKeeper also supports <em>observers</em>. These replicas receive the log and keep a copy of the data. They do not take part in the consensus voting.</p>
+<p>Reads from an observer are not linearizable, because they can be stale (out of date). But observers stay available when the network is interrupted, and they increase the read throughput of the system.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a coordination service?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Other systems get locks, leases, fencing and notifications without writing consensus themselves.</li>
+<li>It runs on a fixed set of nodes, usually three or five, whatever the number of clients.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It is not for data that changes thousands of times per second, or for large data sets.</li>
+<li>Observer reads are fast, but they may be stale and are not linearizable.</li>
+<li>Consensus is often overkill for service discovery.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a coordination service?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Coordination service (ZooKeeper, etcd)</td><td>Consensus on a small cluster, with locks, leases and notifications</td><td>You need strict, shared decisions such as who is leader</td></tr>
+<tr><td>Cached discovery</td><td>Clients keep the last address they found and refresh it when a connection fails</td><td>Stale answers are acceptable, and lookups must stay fast</td></tr>
+<tr><td>Polling a file or URL</td><td>Processes read settings from a file or URL instead of a service</td><td>Settings change rarely, and no decisions must be shared</td></tr>
+</tbody></table>
+<p>Choose the simpler option unless you need strict, shared decisions.</p>
+
+<div class="block when">
+<p><strong>When to use a coordination service.</strong> Use one when you need a small amount of strongly consistent coordination. Examples are who is leader, who holds a lock, which shard goes where, or which configuration is current.</p>
+<p>Do not use it as a general database, for high-volume writes, or as the only path for every service lookup. Cache lookups, and fall back to the registry when needed.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>Consensus means nodes agree on one value, never change their decision, decide only proposed values, and eventually decide. Leader election, locks, uniqueness, shared logs and atomic commit all reduce to it.</li>
+<li>FLP says consensus cannot be guaranteed to terminate in a purely asynchronous system with crashes. Practical algorithms use timeouts, and they keep their safety properties under failures.</li>
+<li>CAS, shared logs (total order broadcast), atomic commitment and fetch-and-add are interchangeable forms of consensus. Fetch-and-add works only for two nodes.</li>
+<li>Consensus systems usually provide a shared log. Raft, Multi-Paxos and Zab elect a leader with an epoch number, then confirm each entry with a quorum vote.</li>
+<li>Two quorums overlap, so a newer leader is always visible to a proposal that tries to commit under an older one.</li>
+<li>Consensus costs majority round trips and blocks the minority side of a partition. It is a good trade for leader election and correctness, but not for every read.</li>
+<li>Coordination services such as ZooKeeper and etcd give other systems locks, leases, fencing tokens, failure detection, change notifications and configuration. They run consensus on a small fixed set of nodes.</li>
+<li>Use fencing tokens with leases, because a paused client may still believe it holds the lock.</li>
+<li>Service discovery usually needs availability and caching more than linearizability.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="linearizability">Linearizability</a> · <a data-ref="cap-theorem">CAP theorem</a> · <a data-ref="atomic-broadcast">Shared logs</a> · <a data-ref="epoch">Epochs</a> · <a data-ref="raft">Raft</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="lease">Leases</a> · <a data-ref="fencing-token">Fencing tokens</a> · <a data-ref="system-model">System models</a> · <a data-ref="split-brain">Split brain</a> · <a data-ref="logical-clock">Logical clocks</a></p></div>

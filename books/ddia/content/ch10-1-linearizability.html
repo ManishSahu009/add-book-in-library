@@ -1,0 +1,826 @@
+<h1>Linearizability</h1>
+<p class="lead">Linearizability is the strongest consistency guarantee that most replicated systems offer. Replicated means the same data is copied to several machines. Linearizability makes those copies act like one copy, so every read sees the newest write.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does it mean for a system to be linearizable?</li>
+<li>How do reads, writes and compare-and-set (CAS) behave on one register?</li>
+<li>How is linearizability different from serializability?</li>
+<li>Where is linearizability needed, for example in leader election and unique usernames?</li>
+<li>Which replication methods can offer it?</li>
+<li>What does it cost, and what is the CAP theorem?</li>
+</ul></div>
+
+<h2 id="the-big-idea">The big idea</h2>
+<div class="tldr"><p>A replicated database should act like one consistent copy. Then developers do not have to think about the replicas.</p></div>
+
+<h3 class="q" id="c-linearizability" data-step="what" data-def="A recency guarantee that makes replicas act like one copy: after a write completes, every later read returns that value or a newer one.">What is linearizability?</h3>
+<p>Linearizability is the exact name for this idea. Other names for it are atomic consistency, strong consistency, immediate consistency and external consistency.</p>
+<p>The basic idea is to make the system look like it has one copy of the data. Every operation on that copy is atomic. Atomic means the operation happens as one step that cannot be split.</p>
+<div class="block what">
+<p>A client is a program or person that sends requests to the database. In a linearizable system, once one client finishes a write, every client that reads afterwards must see that value.</p>
+<p>The value must be the most recent one. It cannot come from an old cache (a temporary copy kept for speed) or from a lagging replica.</p>
+<p>So linearizability is a <strong>recency guarantee</strong>. Recency means how new a value is.</p>
+</div>
+
+<h3 class="q" data-step="why">Why should a replicated database act like one copy?</h3>
+<p>Replicas give fault tolerance. Fault tolerance means the system keeps working when a machine fails. But replicas also create problems.</p>
+<p>Replication lag, conflicting writes and old copies all make applications harder to write. Replication lag means a copy is behind the latest write. A conflicting write is two different changes to the same data, made on different copies.</p>
+<p>If the database hides these problems, developers get fault tolerance without thinking about replicas. That is the simplest model to use.</p>
+<p>The topics in this chapter are hard to get right. A system can work well when nothing fails, then break after an unlucky mix of failures.</p>
+<p>Later parts of the chapter cover ID generators, timestamps and consensus algorithms. Consensus algorithms let machines agree on one value, even when some of them fail.</p>
+<div class="example illustrative" data-title="A shop app with several replicas">
+<p>A shop app saves a new delivery address. The app then reads the address from a different replica. With linearizable behavior, the app shows the new address, just as if only one copy existed.</p>
+</div>
+
+<h3 class="q" data-step="how">How does one copy stay true across replicas?</h3>
+<p>Two rules make the replicas look like one copy. Both rules are explained in detail in the sections below.</p>
+<ol class="steps">
+<li>After a write completes, every later read must return the new value or a newer one.</li>
+<li>Once any read returns the new value, every later read must return it too, even while the write is still running.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-one-copy">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Architecture: three replicas feed one linearizable layer, which hides them from the application">
+  <rect class="b2" x="20" y="22" width="200" height="52" rx="10"/><use href="#ic-database" class="ic i2" x="34" y="28" width="40" height="40"/><text class="t-b" x="86" y="46">Replica 1</text><text class="t-sm" x="86" y="64">copy of the data</text>
+  <rect class="b2" x="20" y="102" width="200" height="52" rx="10"/><use href="#ic-database" class="ic i2" x="34" y="108" width="40" height="40"/><text class="t-b" x="86" y="126">Replica 2</text><text class="t-sm" x="86" y="144">copy of the data</text>
+  <rect class="b2" x="20" y="182" width="200" height="52" rx="10"/><use href="#ic-database" class="ic i2" x="34" y="188" width="40" height="40"/><text class="t-b" x="86" y="206">Replica 3</text><text class="t-sm" x="86" y="224">copy of the data</text>
+  <path class="ln arr" d="M220 48 L280 90"/>
+  <path class="ln arr" d="M220 128 H280"/>
+  <path class="ln arr" d="M220 208 L280 166"/>
+  <rect class="b4" x="280" y="62" width="160" height="132" rx="10"/>
+  <use href="#ic-shield" class="ic i4" x="338" y="76" width="44" height="44"/>
+  <text class="mid t-b" x="360" y="144">Linearizable</text>
+  <text class="mid t-b" x="360" y="162">system</text>
+  <text class="mid t-sm" x="360" y="184">one-copy illusion</text>
+  <path class="ln arr" d="M440 128 H500"/>
+  <rect class="b1" x="500" y="62" width="200" height="132" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="580" y="76" width="40" height="40"/>
+  <text class="mid t-b" x="600" y="144">Application</text>
+  <text class="mid t-sm" x="600" y="162">reads one</text>
+  <text class="mid t-sm" x="600" y="180">up-to-date value</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One copy, many replicas.</b> Each replica is one copy of the data, and replicas can fall behind each other. The linearizable layer hides this, so the application sees one up-to-date value.</figcaption>
+<div class="legend"><span><i class="l2"></i>Replicas</span><span><i class="l4"></i>Linearizable layer</span><span><i class="l1"></i>Application</span></div>
+</figure>
+
+<div class="block what">
+<p>The rule is easy to test. Ask: did this read start after the write finished? If yes, it must return the new value.</p>
+</div>
+
+<div class="example book" data-title="Aaliyah, Bryce and the final score">
+<h4 class="q" data-step="example">What goes wrong in this sports example?</h4>
+<p>Aaliyah and Bryce sit in the same room. Both check their phones for the result of their team's game.</p>
+<p>Just after the final score is announced, Aaliyah refreshes and sees the winner. She excitedly tells Bryce, who reloads his own phone.</p>
+<p>His request goes to a replica that has not caught up yet. So his phone still shows the game in progress.</p>
+
+<figure class="book-fig" id="fig-10-1" data-viz="seq" data-seq-why="shows the order of one write and two reads, so the stale read is visible in time" ><div class="fig-frame"><img src="assets/figures/fig-10-1.png" alt="Sequence diagram with time running left to right. A referee's insert of the final score goes to the leader, then to Follower 1 and later to Follower 2. Aaliyah's query on Follower 1 shows the final score, but Bryce's query on Follower 2 still shows the game in progress. Two speech bubbles sit below." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-1</span><b>Aaliyah sees the score, Bryce does not.</b> The score reaches Follower 1 first, so Aaliyah reads it. Bryce reads from Follower 2 before the update arrives there.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the rows from top to bottom. Each row is one machine or person. Time runs from left to right.</li>
+<li>The top row is the referee. The SQL text at the top is the insert of the final score. The leader replies OK.</li>
+<li>The two Insert arrows carry the change to Follower 1 first. Followers are copies that apply the leader's changes. Follower 2 gets the change much later.</li>
+<li>Aaliyah's select on Follower 1 happens after the change arrives, so she sees the score.</li>
+<li>Bryce's select on Follower 2 happens before the change arrives. The speech bubbles show what each one says.</li>
+</ol></div>
+</figure>
+
+<h4 class="q">Why is Bryce's result a violation?</h4>
+<p>Bryce's query started after Aaliyah had already seen the final score. So he expects a result that is at least as new as hers.</p>
+<p>The old answer breaks that expectation. That is a linearizability violation.</p>
+<p>If both had reloaded at the same moment, different answers would be less surprising. Nobody knows exactly when the server handled each request.</p>
+</div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to linearizability?</h3>
+<p>Strong consistency is a vague term for keeping copies in agreement. Linearizability is one precise version of it. Other choices give up some of that agreement.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Linearizability</td><td>Every read sees the newest completed write, as if there were one copy</td><td>Replicas sit in data centers with fast, reliable links, so the cost is acceptable</td></tr>
+<tr><td>Eventual consistency</td><td>Copies agree again after some time, once no new writes arrive</td><td>Users change data while offline, so copies must differ for a while</td></tr>
+</tbody></table>
+<p>If users can change data while offline, eventual consistency cannot be avoided. See <a href="ch06-2-multi-leader-replication.html#sync-engines-and-local-first-software">sync engines and local-first software</a>. Eventual consistency can be hard for applications to handle.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of linearizability?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Developers can ignore the replicas, their lag and their conflicts.</li>
+<li>The system keeps fault tolerance without the complexity of many copies.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Replicas must coordinate, which adds delay to each request.</li>
+<li>The cost grows when the network between replicas is slow or unreliable.</li>
+</ul></div></div>
+
+<h2 id="what-makes-a-system-linearizable">What makes a system linearizable?</h2>
+<div class="tldr"><p>To check linearizability, look at reads and writes of one object. Each one takes effect at a single point in time. Those points must line up in time order.</p></div>
+
+<figure class="diagram arch" id="dg-arch-register">
+<svg class="dg" viewBox="0 0 720 396" role="img" aria-label="Architecture: clients A and B read register x and client C writes it. The register can be one key, one row or one document">
+  <rect class="zone" x="20" y="14" width="680" height="112" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="36">CLIENTS</text>
+  <rect class="b1" x="60" y="46" width="170" height="66" rx="10"/><use href="#ic-user" class="ic i1" x="72" y="57" width="40" height="40"/><text class="t-b" x="124" y="78">Client A</text><text class="t-sm t-mute" x="124" y="98">reads x</text>
+  <rect class="b1" x="275" y="46" width="170" height="66" rx="10"/><use href="#ic-user" class="ic i1" x="287" y="57" width="40" height="40"/><text class="t-b" x="339" y="78">Client B</text><text class="t-sm t-mute" x="339" y="98">reads x</text>
+  <rect class="b1" x="490" y="46" width="170" height="66" rx="10"/><use href="#ic-user" class="ic i1" x="502" y="57" width="40" height="40"/><text class="t-b" x="554" y="78">Client C</text><text class="t-sm t-mute" x="554" y="98">writes x</text>
+  <path class="ln1 arr1" d="M145 112 L255 170"/>
+  <path class="ln1 arr1" d="M360 112 V170"/>
+  <path class="ln1 arr1" d="M575 112 L465 170"/>
+  <text class="t-sm end" x="180" y="146">Read(x)</text>
+  <text class="t-sm" x="372" y="146">Read(x)</text>
+  <text class="t-sm" x="532" y="146">Write(x, v)</text>
+  <rect class="b2" x="230" y="170" width="260" height="62" rx="10"/><use href="#ic-memory" class="ic i2" x="244" y="179" width="44" height="44"/><text class="t-b" x="300" y="196">Register x</text><text class="t-sm" x="300" y="216">one value all clients share</text>
+  <rect class="zone" x="20" y="250" width="680" height="134" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="272">IN PRACTICE, A REGISTER IS</text>
+  <rect class="b0" x="40" y="284" width="200" height="90" rx="10"/><use href="#ic-key" class="ic i7" x="122" y="292" width="36" height="36"/><text class="mid t-b" x="140" y="346">Key</text><text class="mid t-sm t-mute" x="140" y="364">in a key-value store</text>
+  <rect class="b0" x="260" y="284" width="200" height="90" rx="10"/><use href="#ic-table" class="ic i7" x="342" y="292" width="36" height="36"/><text class="mid t-b" x="360" y="346">Row</text><text class="mid t-sm t-mute" x="360" y="364">in a relational database</text>
+  <rect class="b0" x="480" y="284" width="200" height="90" rx="10"/><use href="#ic-file" class="ic i7" x="562" y="292" width="36" height="36"/><text class="mid t-b" x="580" y="346">Document</text><text class="mid t-sm t-mute" x="580" y="364">in a document database</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One register, many clients.</b> Clients A and B read x, and client C writes it. In practice, x can be one key, one row or one document.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Register</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a register?</h3>
+<p>In distributed systems theory, a single object like this is called a <dfn>register</dfn>. A register holds one value that clients can read and write. The examples on this page use a register named <code>x</code>.</p>
+<p>In practice, a register can be one key in a key-value store (a simple database of key and value pairs). It can also be one row in a relational database (a database that stores data in tables). It can also be one document in a document database.</p>
+
+<h3 class="q" id="register-operations" data-step="how">How can clients read and write a register?</h3>
+<ul class="points">
+<li><b>Read(x) ⇒ v</b>The client asks to read register x. The database returns the value v.</li>
+<li><b>Write(x, v) ⇒ r</b>The client asks to set x to v. The database returns r, which is either OK or Error.</li>
+<li><b>CAS(x, v_old, v_new) ⇒ r</b><a data-ref="compare-and-set">Compare-and-set</a> (CAS) runs as one atomic step, so it cannot be split. The database checks whether x equals v_old. If so, x becomes v_new. If not, x stays the same and the response is an error.</li>
+</ul>
+<div class="example illustrative" data-title="A register in action">
+<p>Suppose x starts at 0. Write(x, 5) ⇒ OK sets x to 5. Read(x) ⇒ 5 returns 5.</p>
+<p>CAS(x, 5, 6) ⇒ OK succeeds, because x equals 5, so x becomes 6. A second CAS(x, 5, 7) ⇒ Error fails, because x is 6 now.</p>
+</div>
+
+<h3 class="q">How does a compare-and-set work?</h3>
+<p>A CAS first checks the current value. Then it changes the value, all in one step. No other write can slip in between the check and the change.</p>
+<figure class="diagram" id="dg-cas-semantics">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Decision flow for a compare-and-set operation">
+  <rect class="b0" x="230" y="14" width="260" height="50" rx="10"/>
+  <text class="mid t-b" x="360" y="36">CAS(x, v_old, v_new)</text>
+  <text class="mid t-sm" x="360" y="54">a single atomic step</text>
+  <path class="ln arr" d="M360 64 V106"/>
+  <rect class="b3" x="210" y="106" width="300" height="50" rx="10"/>
+  <text class="mid t-b" x="360" y="128">Is the current value of x</text>
+  <text class="mid t-b" x="360" y="148">equal to v_old?</text>
+  <path class="ln arr" d="M300 156 V176 H150 V196"/>
+  <path class="ln arr" d="M420 156 V176 H570 V196"/>
+  <text class="t-sm t-b" x="222" y="170">yes</text>
+  <text class="t-sm t-b" x="496" y="170">no</text>
+  <rect class="b2" x="30" y="196" width="240" height="66" rx="10"/>
+  <text class="mid t-b" x="150" y="222">Set x to v_new</text>
+  <text class="mid t-sm" x="150" y="244">Return OK</text>
+  <rect class="b5" x="450" y="196" width="240" height="66" rx="10"/>
+  <text class="mid t-b" x="570" y="222">Leave x unchanged</text>
+  <text class="mid t-sm" x="570" y="244">Return Error</text>
+  <text class="t-sm t-mute" x="30" y="284">One atomic step</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>What a CAS does.</b> The comparison and the update happen as one step that cannot be split. A client that loses the race gets an error. It can then read the new value and try again.</figcaption>
+</figure>
+
+<h3 class="q" data-step="why">Why do reads during a write need rules?</h3>
+<p>Figure 10-2 shows only what the clients see, not the inside of the database. Each bar is one request. Its left end is when the client sent it, and its right end is when the response arrived.</p>
+<p>Network delays vary. A client never knows exactly when the database handled its request. It only knows the handling happened between sending and receiving.</p>
+
+<figure class="book-fig" id="fig-10-2"><div class="fig-frame"><img src="assets/figures/fig-10-2.png" alt="Timeline with three clients. Client C's long write of x to 1 sits in the lower row. Client A's first read returns 0, its middle read returns 0 or 1, and its last read returns 1. A curved arrow runs from the end of the write up to A's last read." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-2</span><b>Reads during a write.</b> A read that overlaps the write may return either value. A read that starts after the write ends must return the new value.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the bottom row. Client C's long box is Write(x, 1) ⇒ OK. The register starts at 0, and the write takes a long time.</li>
+<li>Client A's first box, on the left, reads 0. It finishes before the write starts, so it must return the old value.</li>
+<li>The boxes in the middle read "0 or 1". These reads are concurrent with the write, meaning they overlap in time, so either value is allowed.</li>
+<li>The curved arrow runs from the end of the write to Client A's last box. That read starts after the write ends, so it returns 1.</li>
+</ol></div>
+</figure>
+<p>For example, if a write takes 2 seconds, a read sent during those 2 seconds may return either value. A read that starts after the 2 seconds must return the new value.</p>
+
+<h3 class="q" data-step="problem">Can the value flip back and forth during a write?</h3>
+<p>These rules are not enough yet. Suppose concurrent reads could return either value freely. Then a reader could see the value flip between old and new several times during one write.</p>
+<p>That does not match a system that acts like a single copy. So linearizability adds one more rule.</p>
+
+<h3 class="q" id="no-flip-flopping" data-step="solution">Once a new value is seen, does it stay seen?</h3>
+<p>Imagine a moment, between the start and end of the write, when x flips from 0 to 1. Once any read returns the new value, every later read must return it too.</p>
+<p>This holds on the same client or on another client. It holds even if the write has not finished yet.</p>
+
+<figure class="book-fig" id="fig-10-3"><div class="fig-frame"><img src="assets/figures/fig-10-3.png" alt="Timeline with three clients. Client A reads 0, then reads 1 while client C's write is still running. An arrow points from A's read of 1 down to a later read by client B, which also returns 1." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-3</span><b>Once new, always new.</b> After one read returns 1, every later read on any client must also return 1, even while the write is still running.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find Client A's first read. It returns 0 and finishes before the write begins.</li>
+<li>Find the first box that returns 1. It is Client A's middle read, and the long Write(x, 1) box is still running.</li>
+<li>The arrow runs from that box down to a later read by Client B. B starts after A's read has finished.</li>
+<li>B's read also returns 1. The rule holds, even though the write has not ended.</li>
+</ol></div>
+</figure>
+<p>This is the same rule as Aaliyah and Bryce. Once Aaliyah has seen the new score, Bryce must see it too.</p>
+
+<h3 class="q" id="linearization-points" data-step="how">Where does each operation take effect?</h3>
+<p>Figure 10-4 goes one step further. It adds a CAS operation and marks the moment each operation appears to take effect. These marks are called points of effect.</p>
+<p>Joined in order, the marks must always move forward in time. They must also form a valid sequence for a register. Each read returns the value set by the most recent write before it.</p>
+<p>Together, these two rules give the recency guarantee. Once a new value is written or read, later reads see it until it is overwritten.</p>
+<div class="example illustrative" data-title="Reading a point of effect">
+<p>For example, Write(x, 1) is marked at time 3, and Read(x) is marked at time 7. Unless another write comes between those two marks, the read must return 1.</p>
+</div>
+
+<figure class="book-fig" id="fig-10-4"><div class="fig-frame"><img src="assets/figures/fig-10-4.png" alt="Timelines for clients A, B, C and D above a database row. Each request is a bar. Grey ticks inside the bars mark when each request appears to take effect, and grey lines join the ticks in time order. A yellow read by client B, with a warning triangle, returns 2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-4</span><b>Points of effect on one register.</b> Each grey tick inside a bar shows when that request appears to take effect. The grey line joins the ticks in time order. The yellow read by client B is not linearizable.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the Database row at the bottom. It lists the value of x at each point, such as x = 0, x = 1 and x = 4.</li>
+<li>Client B's first read returns 1 even though it was sent first. The grey line shows the database handled D's write, then A's write, then B's read.</li>
+<li>B's read returns 1 before A gets its OK. A's reply was only delayed in the network, which is allowed.</li>
+<li>C reads 1 and then 2, because B's CAS changed x in between. B's and C's CAS succeed, but D's CAS fails, since x is no longer 0.</li>
+<li>The grey line never moves backward. Client A read 4 and finished before B's last read began.</li>
+<li>The yellow box with the warning triangle is client B's last read. It returns 2, which is older than A's 4, so it is not linearizable.</li>
+</ol></div>
+</figure>
+
+<div class="block key" data-label="Key idea">
+<p>Linearizability means the operations on a register look as if they happened one at a time. The order never goes backward in real time. Real time is the actual clock time at which things happen.</p>
+<p>If one operation finishes before another starts, the later one must see a state at least as new as the earlier one.</p>
+</div>
+
+<p>That is the intuition behind linearizability. The formal definition describes it more precisely.</p>
+<p>You can test a real system in this way. First, record the start and end times of all requests.</p>
+<p>Then check whether they can be arranged into a valid order. The test is possible, but it needs a lot of computing work.</p>
+
+<h3 class="q" data-step="proscons">What are the strengths and limits of linearizability?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Reasoning is simple. A register behaves like one variable that runs one step at a time.</li>
+<li>Once a write completes, every later read sees it, so the recency rule is strict.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Checking a real system needs recorded timings and heavy computing work.</li>
+<li>It covers one object at a time, so it does not stop write skew across objects.</li>
+</ul></div></div>
+
+<h3 class="q" id="weaker-consistency-models" data-step="alternatives">Are there weaker consistency models?</h3>
+<p>Yes. Transactions can use weaker isolation levels. In the same way, replicated systems can use weaker consistency models. The guarantees below came up in the discussion of <a data-ref="replication-lag">replication lag</a>.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Linearizability</td><td>Every read sees the newest completed write, for one register</td><td>One up-to-date answer must be shared by all nodes</td></tr>
+<tr><td><a data-ref="read-your-writes">Read-after-write consistency</a></td><td>After you make a write, your later reads show it</td><td>You must see your own updates, even if others lag</td></tr>
+<tr><td><a data-ref="monotonic-reads">Monotonic reads</a></td><td>Once you have seen a new value, a later read never returns an older one</td><td>A value must never appear to go backward for one user</td></tr>
+<tr><td><a data-ref="consistent-prefix">Consistent prefix reads</a></td><td>You see a series of writes in the order they happened</td><td>The order of events matters, such as in a conversation</td></tr>
+</tbody></table>
+<p>Linearizability includes all of these guarantees and more. That makes it the strongest consistency model in common use. Choose the weaker models when a slightly old answer is acceptable.</p>
+
+<h3 class="q" id="linearizability-vs-serializability">How is linearizability different from serializability?</h3>
+<p>The two are easy to confuse. Both words seem to mean that operations can be put in one order. They are different guarantees, though, and the difference matters.</p>
+<div class="block definition" data-label="Serializability">
+<p><strong>Serializability</strong> is an isolation level for transactions. A transaction is a group of reads and writes that the database treats as one unit. A transaction can read and write many objects, such as rows, documents or records.</p>
+<p>The transactions behave as if they ran one after another, in some order. That order does not have to match the real order in which they ran.</p>
+</div>
+<div class="block definition" data-label="Linearizability">
+<p><strong>Linearizability</strong> is a guarantee about reads and writes of one register, which is one single object. It does not group operations into transactions. So it does not prevent problems that involve several objects, such as <a data-ref="write-skew">write skew</a>.</p>
+<p>Write skew happens when two transactions read the same data. Each one then changes a different part of it. Together, the changes break a rule.</p>
+<p>Its strength is recency. If one operation finishes before another starts, the later one must see a state that is at least as new.</p>
+<p>Serializability has no such rule. So stale (old) reads are allowed under serializability.</p>
+</div>
+
+<table>
+<thead><tr><th>Property</th><th>Serializability</th><th>Linearizability</th></tr></thead>
+<tbody>
+<tr><td>Unit of guarantee</td><td>Transactions over multiple objects</td><td>Reads and writes of one register</td></tr>
+<tr><td>Ordering requirement</td><td>Same result as some one-after-another order, which need not match real time</td><td>One order that keeps the real-time order of operations that do not overlap</td></tr>
+<tr><td>Stale reads</td><td>Allowed</td><td>Not allowed once a write has completed</td></tr>
+<tr><td>Write skew and other multi-object problems</td><td>Prevented</td><td>Not addressed</td></tr>
+</tbody>
+</table>
+<div class="example illustrative" data-title="Bank transfers and one balance">
+<p>Two transactions each move money between accounts. Serializability makes sure that the transfers behave as if they ran one after another.</p>
+<p>Linearizability is about one value, such as one account balance. Once a write updates that balance, every later read of it must show the new value.</p>
+</div>
+
+<h4 class="q">Can a database offer both guarantees?</h4>
+<p>Yes. A database may provide both serializability and linearizability. This combination is called <dfn>strict serializability</dfn>, or strong one-copy serializability (strong-1SR).</p>
+<p>Sequential consistency is a related model, but it is different. This chapter does not discuss it.</p>
+
+<h4 class="q">Which real databases offer these guarantees?</h4>
+<p>Single-node databases, which run on one machine, are typically linearizable. Distributed databases are more complicated when they use optimistic methods, such as <a data-ref="ssi">serializable snapshot isolation (SSI)</a>. Optimistic methods let transactions run first and check for conflicts later.</p>
+<p>CockroachDB, a distributed database, provides serializability and some recency for reads. It does not provide strict serializability, because that would need expensive coordination between transactions. Spanner (Google's database) and FoundationDB do offer strict serializability.</p>
+<p>The two choices are largely independent. You can combine a weaker isolation level with linearizability. You can also combine a weaker consistency model with serializability.</p>
+
+<h3 class="q" id="when-linearizability-is-needed">Is linearizability worth its cost?</h3>
+<p>Viewing the final score of a match is a small example. A result that is a few seconds out of date rarely causes harm.</p>
+<p>However, in a few areas, linearizability is essential for a system to work correctly. The next section looks at those areas.</p>
+
+<h2 id="relying-on-linearizability">Relying on linearizability</h2>
+<div class="tldr"><p>Linearizability matters when nodes must agree on one answer. A node is one machine in the system. Examples are leader election, locks, unique names and stock counts.</p></div>
+
+<figure class="diagram arch" id="dg-arch-one-answer">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: leader election, locks, unique names and stock levels all rely on one linearizable store. The store is built on a coordination service that uses consensus">
+  <rect class="b1" x="16" y="50" width="210" height="66" rx="10"/><use href="#ic-leader" class="ic i1" x="28" y="65" width="36" height="36"/><text class="t-b" x="74" y="80">Leader election</text><text class="t-sm t-mute" x="74" y="100">one leader at a time</text>
+  <rect class="b1" x="494" y="50" width="210" height="66" rx="10"/><use href="#ic-lock" class="ic i1" x="506" y="65" width="36" height="36"/><text class="t-b" x="552" y="80">Locks and leases</text><text class="t-sm t-mute" x="552" y="100">one holder at a time</text>
+  <rect class="b1" x="16" y="170" width="210" height="66" rx="10"/><use href="#ic-key" class="ic i1" x="28" y="185" width="36" height="36"/><text class="t-b" x="74" y="200">Unique names</text><text class="t-sm t-mute" x="74" y="220">one owner per name</text>
+  <rect class="b1" x="494" y="170" width="210" height="66" rx="10"/><use href="#ic-chart" class="ic i1" x="506" y="185" width="36" height="36"/><text class="t-b" x="552" y="200">Stock levels</text><text class="t-sm t-mute" x="552" y="220">never oversold</text>
+  <path class="ln arr" d="M226 83 L262 100"/>
+  <path class="ln arr" d="M494 83 L458 100"/>
+  <path class="ln arr" d="M226 203 L262 186"/>
+  <path class="ln arr" d="M494 203 L458 186"/>
+  <rect class="b2" x="262" y="60" width="196" height="166" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="338" y="72" width="44" height="44"/>
+  <text class="mid t-b" x="360" y="146">Linearizable</text><text class="mid t-b" x="360" y="164">store</text>
+  <text class="mid t-sm" x="360" y="192">one up-to-date value</text><text class="mid t-sm" x="360" y="210">all nodes agree</text>
+  <path class="ln4 arr4" d="M360 262 V226"/>
+  <rect class="b4" x="216" y="262" width="288" height="56" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="228" y="278" width="24" height="24"/>
+  <text class="mid t-b" x="360" y="284">Coordination service</text><text class="mid t-sm" x="360" y="302">ZooKeeper, etcd: consensus</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Many rules, one shared value.</b> Leader election, locks, unique names and stock levels each need one up-to-date answer. A coordination service that uses consensus can provide it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Needs one answer</span><span><i class="l2"></i>Linearizable store</span><span><i class="l4"></i>Coordination (consensus)</span></div>
+</figure>
+
+<h3 class="q" data-step="why">In which situations is linearizability useful?</h3>
+<p>It is needed when a system must resolve a race condition correctly. A race happens when several nodes try to do the same thing at about the same time.</p>
+<p>Examples include becoming the leader, taking a lock, and creating a file with a unique name. For example, two nodes may both try to become the leader. Only one of them should succeed.</p>
+
+<h3 class="q" id="locking-and-leader-election" data-step="problem">Why do leader election and locks need it?</h3>
+<p>A system with single-leader replication must have exactly one leader. Two leaders would cause split brain. Split brain means two nodes both think they are the leader, and both accept writes.</p>
+
+<h3 class="q" data-step="what">What is a lease?</h3>
+<p>A <a data-ref="lease">lease</a> is a claim that expires after a set time. Nodes use leases to decide which node holds a role, such as leader.</p>
+
+<h3 class="q" data-step="solution">How does a lease pick one leader?</h3>
+<p>Every node that starts up tries to acquire the lease. The node that succeeds becomes the leader.</p>
+<div class="example illustrative" data-title="A lease that lasts 10 seconds">
+<p>Node A gets the lease at second 0, so it is the leader until second 10. Node B asks at second 3 and is denied, because A still holds the lease.</p>
+<p>If node A stops working, the lease expires at second 10. Then another node can acquire the lease and become the leader.</p>
+</div>
+<p>However the lease is built, it must be linearizable. Two nodes must never acquire the lease at the same time.</p>
+
+<h3 class="q" data-step="how">How does the race for a lease play out?</h3>
+<p>Two nodes can ask for the lease at about the same time. The lease service must grant it to only one of them.</p>
+<figure class="diagram seq" id="dg-seq-lease-race" data-seq-why="shows two requests racing for one lease, so the order decides the winner">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Sequence: nodes A and B both ask the lease service for the lease. The service grants it to A, so A becomes the leader. B is denied because A holds the lease">
+  <rect class="b1" x="60" y="20" width="180" height="44" rx="10"/><use href="#ic-node" class="ic i1" x="70" y="27" width="28" height="28"/><text class="mid t-b" x="164" y="39">Node A</text><text class="mid t-sm t-mute" x="164" y="56">starts up</text>
+  <rect class="b4" x="270" y="20" width="180" height="44" rx="10"/><use href="#ic-cluster" class="ic i4" x="280" y="27" width="28" height="28"/><text class="mid t-b" x="374" y="39">Lease service</text><text class="mid t-sm t-mute" x="374" y="56">ZooKeeper or etcd</text>
+  <rect class="b1" x="480" y="20" width="180" height="44" rx="10"/><use href="#ic-node" class="ic i1" x="490" y="27" width="28" height="28"/><text class="mid t-b" x="584" y="39">Node B</text><text class="mid t-sm t-mute" x="584" y="56">starts up</text>
+  <path class="life" d="M150 64 V320"/><path class="life" d="M360 64 V320"/><path class="life" d="M570 64 V320"/>
+  <rect class="act" x="354" y="112" width="12" height="124" rx="3"/>
+  <path class="ln1 arr1" d="M152 120 H352"/><text class="mid t-sm" x="255" y="112">acquire lease</text>
+  <path class="ln1 arr1" d="M568 152 H368"/><text class="mid t-sm" x="465" y="144">acquire lease</text>
+  <path class="ln2 dash arr2" d="M352 196 H154"/><text class="mid t-sm" x="255" y="188">granted: A is leader</text>
+  <path class="ln5 dash arr5" d="M368 236 H566"/><text class="mid t-sm" x="465" y="228">denied: A holds it</text>
+  <rect class="b2" x="180" y="282" width="360" height="34" rx="8"/><text class="mid t-sm" x="360" y="304">Two nodes never hold the lease at once</text>
+  <circle class="step" cx="34" cy="120" r="11"/><text class="step-t" x="34" y="124">1</text>
+  <circle class="step" cx="34" cy="152" r="11"/><text class="step-t" x="34" y="156">2</text>
+  <circle class="step" cx="34" cy="196" r="11"/><text class="step-t" x="34" y="200">3</text>
+  <circle class="step" cx="34" cy="236" r="11"/><text class="step-t" x="34" y="240">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Only one node gets the lease.</b> Node A and node B ask at about the same time. The linearizable service grants the lease to A, so A becomes the leader. B is denied.</figcaption>
+<div class="legend"><span><i class="l1"></i>Node request</span><span><i class="l2"></i>Granted</span><span><i class="l5"></i>Denied</span><span><i class="l4"></i>Lease service</span></div>
+</figure>
+
+<h3 class="q">Which tools provide leases?</h3>
+<p><a data-ref="coordination-service">Coordination services</a>, such as Apache ZooKeeper and etcd, are often used for leases and leader election. A coordination service is a tool that helps many machines agree on shared state.</p>
+<p>These services use consensus algorithms, which let nodes agree on one value. This gives linearizable operations that keep working through faults.</p>
+<p>Leases still have tricky details, such as the fencing issue. It happens when an old lease holder keeps acting after its lease has expired. Read more in <a data-ref="fencing-token">fencing tokens</a>.</p>
+<p>Libraries such as Apache Curator offer ready-made recipes on top of ZooKeeper. Even so, a linearizable storage service is the basic foundation.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of coordination services?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Consensus gives linearizable operations that keep working through some faults.</li>
+<li>Libraries such as Apache Curator give ready-made recipes for leases and locks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Leases have tricky details, such as the fencing issue, where an old holder keeps acting after expiry.</li>
+<li>ZooKeeper reads may be stale, as the note below explains.</li>
+</ul></div></div>
+<div class="block warn" data-label="Reads can be stale">
+<p>Strictly speaking, ZooKeeper provides linearizable writes. Its reads may be stale, because they are not guaranteed to come from the current leader.</p>
+<p>etcd has provided linearizable reads by default since version 3.</p>
+</div>
+
+<h4 class="q">Do databases also use distributed locks?</h4>
+<p>Yes, at a finer level. Oracle Real Application Clusters (RAC) lets several nodes share access to the same disk storage. It uses one lock per disk page.</p>
+<p>These locks must be linearizable. They sit on the critical path, which means every transaction must wait for them. So RAC systems usually have a dedicated cluster network, used only between database nodes.</p>
+
+<h3 class="q" id="constraints-and-uniqueness-guarantees">Why do uniqueness rules need linearizability?</h3>
+<p>Uniqueness rules are common. A username or email address must identify exactly one user. A file storage service cannot hold two files with the same path and file name.</p>
+<p>If two people create the same name at the same moment, one of them must get an error. To enforce this rule as data is written, you need linearizability.</p>
+
+<h4 class="q">How is claiming a username like a lock?</h4>
+<p>When a user signs up, they effectively take a lock on their chosen username. This operation is very similar to an atomic compare-and-set (CAS).</p>
+<p>It sets the username to the ID (identifier) of the user who claimed it. It does this only if the name is not already taken.</p>
+<div class="example illustrative" data-title="Two people claim one username">
+<p>Maya and Sam both try to claim the username <code>kiwi42</code>. Both CAS requests expect the name to be empty.</p>
+<p>Maya's CAS succeeds and stores her user ID. Sam's CAS finds Maya's ID instead, so it returns an error.</p>
+</div>
+
+<h4 class="q">Which other rules need one up-to-date value?</h4>
+<p>The same issue appears in other rules. Each rule needs one up-to-date value that all nodes agree on.</p>
+<ul>
+<li>A bank balance must never go negative.</li>
+<li>The system must not sell more items than the warehouse holds.</li>
+<li>Two people must not book the same seat on a flight or in a theater.</li>
+</ul>
+<p>Examples of that shared value are the account balance, the stock level and the seat occupancy.</p>
+
+<h4 class="q" data-step="alternatives">Can a rule be applied loosely?</h4>
+<p>Sometimes, yes. If a flight is overbooked, the airline can move customers to another flight and offer compensation (a payment or other benefit). In that case, linearizability may not be needed.</p>
+<p>A hard uniqueness constraint is a rule that must always hold. Relational databases often enforce this kind of rule, and it does need linearizability. Loosely interpreted rules are discussed in <a data-ref="timeliness-integrity">timeliness and integrity</a>.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Hard linearizable rule</td><td>The one up-to-date value is checked at write time</td><td>Two people must never get the same username or seat</td></tr>
+<tr><td>Loose rule with compensation</td><td>The conflict is allowed, then repaired, such as moving customers and paying them</td><td>A conflict is rare or cheap, and a later repair is acceptable</td></tr>
+<tr><td>Foreign-key and attribute constraints</td><td>Enforced without linearizability, because they check links or allowed values</td><td>The rule is about links between tables or about allowed values</td></tr>
+</tbody></table>
+
+<div class="example illustrative" data-title="ShopNow: the last unit in stock">
+<p>ShopNow stores the stock level of a headphone model in a register <code>x</code>. Two shoppers check out at the same moment. The system must sell the last unit to only one of them.</p>
+<p>Each checkout runs a CAS that lowers the stock only if the value is still 1.</p>
+<div class="io"><div><b>Input</b>Register x = 1. Shopper P sends CAS(x, 1, 0). Shopper Q sends CAS(x, 1, 0) at the same time.</div><div><b>Output</b>P's CAS returns OK and x becomes 0. Q's CAS returns Error, so ShopNow tells Q the item is sold out. x never goes negative and the unit is not sold twice.</div></div>
+<p>This works only because the register is linearizable. If the two checkouts read from old replicas, both could read 1. Then both could succeed, and the item would be oversold.</p>
+</div>
+
+<h3 class="q" id="cross-channel-timing-dependencies">What happens when two channels carry related data?</h3>
+<p>Think again about the sports example. If Aaliyah had not shouted the score, Bryce would not have known his result was old. He would have refreshed a few seconds later and seen the final score.</p>
+<p>The violation was noticed only because a second channel, Aaliyah's voice, linked the two people. A channel is any path that carries information.</p>
+
+<h4 class="q">Can the same race happen inside a computer system?</h4>
+<p>Yes. Imagine a website where users upload videos. A background process transcodes each video. Transcoding means converting it to a lower quality that streams well over slow connections.</p>
+<p>Figure 10-5 shows the architecture. The web server asks the transcoder to run a job through a message queue. A message queue is a line of small messages that another process reads later.</p>
+<p>The web server does not put the whole video on the queue. Most message brokers are built for small messages, and a video can be many megabytes. Instead, the video goes to file storage first.</p>
+
+<figure class="book-fig" id="fig-10-5"><div class="fig-frame"><img src="assets/figures/fig-10-5.png" alt="Architecture diagram with numbered arrows 1 to 6. A user uploads a video to the web server, which stores it in file storage (step 2) and sends a message through a queue drawn as a row of cells (step 3). The video transcoder receives the message, fetches the original and stores the transcoded video." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-5</span><b>Two channels, one race.</b> The web server and the transcoder talk through file storage and a message queue. The queue can overtake the storage.</figcaption>
+<div class="fig-notes"><ol>
+<li>Follow the numbers from 1 to 6. Each number labels one arrow, in the order the steps happen.</li>
+<li>Step 2 writes the original video to file storage. Step 3 sends a short message through the queue, after that write completes.</li>
+<li>Step 4 delivers the message to the video transcoder. Step 5 fetches the original video from storage.</li>
+<li>Step 6 stores the transcoded video back in file storage.</li>
+<li>The race is between steps 3 and 4 and the copy inside storage. The message can arrive before the video is ready.</li>
+</ol></div>
+</figure>
+<p>If file storage is linearizable, the transcoder always sees the finished upload in step 5. Then the system works.</p>
+<p>If it is not, the message in steps 3 and 4 can arrive before the storage finishes copying the video. The transcoder may then fetch an old version of the file, or nothing at all.</p>
+<p>If the transcoder processes an old version, the original and transcoded videos stay permanently inconsistent. The race exists because two channels carry related information.</p>
+
+<p>A mobile app can have the same problem with push notifications. A push notification is a short message that a server sends to a phone.</p>
+<p>When a notification arrives, the app fetches the data it refers to. If that fetch goes to a lagging replica, the notification can arrive before the data does.</p>
+
+<p>Linearizability is not the only fix, but it is the simplest to understand.</p>
+<p>If you control the extra channel, as with the message queue, you can use other approaches. One example is <a href="ch06-1-single-leader-replication.html#reading-your-own-writes">reading your own writes</a>, where a user always sees their own latest update. That costs extra complexity.</p>
+<p>You cannot do this with Aaliyah's voice, because you do not control it.</p>
+
+<h2 id="implementing-linearizable-systems">Implementing linearizable systems</h2>
+<div class="tldr"><p>One copy of the data is the simplest design, but it cannot survive faults. Each replication method must be checked separately to see whether it can be linearizable.</p></div>
+
+<h3 class="q" data-step="what">What are the four ways to replicate data?</h3>
+<p>Four common replication methods exist. Each one keeps copies on several nodes in a different way.</p>
+<p>Only some of them can be linearizable. The figure below shows what each method can offer.</p>
+
+<figure class="diagram arch" id="dg-arch-replication-methods">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Architecture of four replication methods. Single leader is potentially linearizable. Consensus is likely linearizable. Multi-leader is not linearizable. Leaderless quorums probably are not linearizable">
+  <rect class="zone" x="20" y="16" width="330" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="38">SINGLE LEADER</text>
+  <use href="#ic-leader" class="ic i4" x="296" y="22" width="26" height="26"/>
+  <rect class="b4" x="40" y="56" width="140" height="56" rx="10"/><use href="#ic-leader" class="ic i4" x="50" y="70" width="28" height="28"/><text class="t-b" x="88" y="82">Leader</text><text class="t-sm t-mute" x="88" y="100">takes writes</text>
+  <rect class="b2" x="214" y="50" width="120" height="36" rx="10"/><use href="#ic-replica" class="ic i2" x="222" y="58" width="20" height="20"/><text class="t-b" x="248" y="73">Follower 1</text>
+  <rect class="b2" x="214" y="96" width="120" height="36" rx="10"/><use href="#ic-replica" class="ic i2" x="222" y="104" width="20" height="20"/><text class="t-b" x="248" y="119">Follower 2</text>
+  <path class="ln4 arr4" d="M180 80 L212 68"/>
+  <path class="ln4 arr4" d="M180 94 L212 114"/>
+  <rect class="b3" x="50" y="156" width="296" height="28" rx="8"/><text class="mid t-sm t-b" x="198" y="175">Potentially linearizable</text>
+
+  <rect class="zone" x="370" y="16" width="330" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="38">CONSENSUS (RAFT, ZAB)</text>
+  <use href="#ic-cluster" class="ic i4" x="660" y="22" width="26" height="26"/>
+  <rect class="b4" x="386" y="56" width="92" height="64" rx="10"/><use href="#ic-leader" class="ic i4" x="421" y="61" width="22" height="22"/><text class="mid t-b" x="432" y="100">Node 1</text><text class="mid t-sm t-mute" x="432" y="115">leader</text>
+  <rect class="b2" x="490" y="56" width="92" height="64" rx="10"/><use href="#ic-replica" class="ic i2" x="525" y="61" width="22" height="22"/><text class="mid t-b" x="536" y="100">Node 2</text><text class="mid t-sm t-mute" x="536" y="115">follower</text>
+  <rect class="b2" x="594" y="56" width="92" height="64" rx="10"/><use href="#ic-replica" class="ic i2" x="629" y="61" width="22" height="22"/><text class="mid t-b" x="640" y="100">Node 3</text><text class="mid t-sm t-mute" x="640" y="115">follower</text>
+  <text class="mid t-sm t-mute" x="535" y="140">a new leader is elected on failure</text>
+  <rect class="b2" x="386" y="156" width="296" height="28" rx="8"/><text class="mid t-sm t-b" x="534" y="175">Likely linearizable</text>
+
+  <rect class="zone" x="20" y="216" width="330" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="238">MULTI-LEADER</text>
+  <use href="#ic-network" class="ic i6" x="296" y="222" width="26" height="26"/>
+  <text class="mid t-sm t-mute" x="185" y="278">copy writes asynchronously</text>
+  <rect class="b4" x="46" y="290" width="130" height="52" rx="10"/><use href="#ic-leader" class="ic i4" x="54" y="305" width="22" height="22"/><text class="t-b" x="84" y="311">Leader A</text><text class="t-sm t-mute" x="84" y="329">takes writes</text>
+  <rect class="b4" x="212" y="290" width="124" height="52" rx="10"/><use href="#ic-leader" class="ic i4" x="220" y="305" width="22" height="22"/><text class="t-b" x="250" y="311">Leader B</text><text class="t-sm t-mute" x="250" y="329">takes writes</text>
+  <path class="ln6 dash arr6" d="M210 310 H178"/>
+  <path class="ln6 dash arr6" d="M178 326 H210"/>
+  <rect class="b5" x="50" y="352" width="296" height="28" rx="8"/><text class="mid t-sm t-b" x="198" y="371">Not linearizable</text>
+
+  <rect class="zone" x="370" y="216" width="330" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="238">LEADERLESS (DYNAMO-STYLE)</text>
+  <use href="#ic-replica" class="ic i2" x="660" y="222" width="26" height="26"/>
+  <rect class="b2" x="386" y="258" width="92" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="421" y="263" width="22" height="22"/><text class="mid t-b" x="432" y="302">Node 1</text>
+  <rect class="b2" x="490" y="258" width="92" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="525" y="263" width="22" height="22"/><text class="mid t-b" x="536" y="302">Node 2</text>
+  <rect class="b2" x="594" y="258" width="92" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="629" y="263" width="22" height="22"/><text class="mid t-b" x="640" y="302">Node 3</text>
+  <text class="mid t-sm t-mute" x="535" y="328">quorum reads and writes</text>
+  <rect class="b3" x="386" y="352" width="296" height="28" rx="8"/><text class="mid t-sm t-b" x="534" y="371">Probably not linearizable</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Four ways to replicate.</b> Single-leader and consensus-based systems can be linearizable. Multi-leader systems cannot. Leaderless quorum systems probably cannot.</figcaption>
+<div class="legend"><span><i class="l4"></i>Leader or coordinator</span><span><i class="l2"></i>Replica</span><span><i class="l6"></i>Async copy</span><span><i class="l3"></i>Unclear</span><span><i class="l5"></i>Not linearizable</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why not just use one copy of the data?</h3>
+<p>Linearizability means behaving as if there were one copy, with atomic operations. The simplest way is to really use only one copy.</p>
+<p>That approach cannot survive faults. If the node holding the only copy fails, the data is lost. At least, it is unavailable until the node returns.</p>
+<p>So the question becomes whether the replication methods from <a href="chapter-06.html">Chapter 6</a> can be made linearizable. The answer differs for each method.</p>
+
+<h3 class="q" id="single-leader-replication" data-step="how">Can single-leader replication be linearizable?</h3>
+<p><strong>Answer: potentially.</strong> In single-leader replication, the leader holds the main copy used for writes. Followers keep backup copies on other nodes.</p>
+<p>If every read and write goes to the leader, the system is likely to be linearizable. For example, a read always returns the latest write the leader has accepted. This assumes you know for sure who the leader is.</p>
+<p>That assumption is fragile. A node can wrongly believe it is the leader, as discussed in <a data-ref="lease">distributed locks and leases</a>. Such a deluded (mistaken) leader can break linearizability if it keeps serving requests.</p>
+<p>With asynchronous replication, the leader does not wait for followers before it confirms a write. A <a data-ref="failover">failover</a> (a switch to a new leader after the old one fails) may then lose committed writes.</p>
+<p>Losing a committed (saved) write breaks both durability and linearizability. Durability means a saved write stays saved.</p>
+<p>Sharding (splitting data into parts) a single-leader database, with one leader per shard, does not affect linearizability. For example, a shop might keep users and orders on two shards.</p>
+<p>Linearizability is a guarantee about a single object. Transactions across shards are a different matter, covered in <a data-ref="distributed-transaction">distributed transactions</a>.</p>
+
+<h3 class="q" id="consensus-based-replication">Can consensus algorithms be linearizable?</h3>
+<p><strong>Answer: likely.</strong> Some consensus algorithms work like single-leader replication, with automatic leader election and failover.</p>
+<p>They are carefully designed to prevent split brain. That lets them build linearizable storage safely. ZooKeeper uses the Zab consensus algorithm, and etcd uses Raft.</p>
+<p>Using consensus does not guarantee that every operation is linearizable. If a node serves reads without checking that it is still the leader, the read may be old. This can happen right after a new leader is elected.</p>
+<p>For example, an old leader that has been replaced may still answer reads from its own memory.</p>
+
+<h3 class="q" id="multi-leader-not-linearizable">Can multi-leader replication be linearizable?</h3>
+<p><strong>Answer: generally not.</strong> Multi-leader systems accept writes on several nodes at once. They copy those writes to other nodes asynchronously, meaning later, in the background.</p>
+<p>Because of this, they can produce conflicting writes that must be resolved. For example, two users edit the same document on different leaders at the same time. The system must later decide which edit wins, as explained in <a data-ref="write-conflict">write conflicts</a>.</p>
+
+<h3 class="q" id="leaderless-replication">Can leaderless quorums be linearizable?</h3>
+<p><strong>Answer: probably not.</strong> Dynamo-style leaderless systems have no single leader. Some people claim you get "strong consistency" from quorum reads and writes.</p>
+<p>A <a data-ref="quorum">quorum</a> is a minimum number of nodes that must respond. Here, n is the number of replicas.</p>
+<p>The letter w counts the nodes that must confirm a write. The letter r counts the nodes that must answer a read. The claim is that w + r &gt; n guarantees strong consistency.</p>
+<p>For example, take n = 3, w = 2 and r = 2. Then w + r is 4, which is greater than n = 3.</p>
+<p>Depending on the exact algorithm, and on how you define strong consistency, that claim is not quite true.</p>
+
+<h4 class="q">Why do time-of-day clocks break the order?</h4>
+<p>Last-write-wins (LWW) resolves conflicts by keeping the write with the newest timestamp. Cassandra and ScyllaDB use LWW with time-of-day clocks. Such a system is almost certainly not linearizable.</p>
+<p>A timestamp is a number that records when a write happened. Clock timestamps cannot be guaranteed to match the real order of events. The reason is clock skew, which means the clocks on different machines disagree.</p>
+
+<figure class="diagram" id="dg-lww-skew">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Illustrative example: node 1 has a clock that runs 5 seconds fast, so its earlier write is stamped 10:00:05. Node 2 writes later with the correct stamp 10:00:01. Last-write-wins keeps the first write, so the final value is 1">
+  <rect class="b0" x="20" y="46" width="170" height="52" rx="10"/><use href="#ic-node" class="ic i7" x="30" y="57" width="30" height="30"/><text class="t-b" x="72" y="68">Node 1</text><text class="t-sm t-mute" x="72" y="86">clock 5 s fast</text>
+  <rect class="b0" x="20" y="144" width="170" height="52" rx="10"/><use href="#ic-node" class="ic i7" x="30" y="155" width="30" height="30"/><text class="t-b" x="72" y="166">Node 2</text><text class="t-sm t-mute" x="72" y="184">clock is correct</text>
+  <rect class="b2" x="230" y="46" width="200" height="52" rx="10"/><use href="#ic-clock" class="ic i2" x="240" y="58" width="24" height="24"/><text class="mid t-b" x="330" y="68">Write x = 1</text><text class="mid t-sm" x="330" y="86">stamp 10:00:05</text>
+  <rect class="b7" x="430" y="144" width="200" height="52" rx="10"/><use href="#ic-clock" class="ic i7" x="440" y="156" width="24" height="24"/><text class="mid t-b" x="530" y="166">Write x = 2</text><text class="mid t-sm" x="530" y="184">stamp 10:00:01</text>
+  <rect class="b2" x="20" y="214" width="170" height="52" rx="10"/><text class="mid t-b" x="105" y="236">Final value</text><text class="mid t-sm" x="105" y="254">x = 1</text>
+  <path class="ln dash" d="M330 98 V262"/>
+  <path class="ln dash" d="M530 196 V262"/>
+  <path class="ln arr" d="M230 262 H700"/>
+  <text class="mid t-sm" x="330" y="284">1st write</text>
+  <text class="mid t-sm" x="530" y="284">2nd write</text>
+  <text class="t-sm t-mute end" x="700" y="284">real time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Clock skew breaks the order.</b> Node 1's clock runs 5 seconds fast, so its earlier write gets a later stamp. Last-write-wins keeps write 1, even though write 2 happened later in real time.</figcaption>
+<div class="legend"><span><i class="l2"></i>Kept (newest stamp)</span><span><i class="l7"></i>Lost (older stamp)</span></div>
+</figure>
+<p>Even with quorums, behavior that is not linearizable is possible. Figure 10-6 shows how.</p>
+
+<h4 class="q">How can a quorum still return an old value?</h4>
+<p>Intuitively, quorum reads and writes in a Dynamo-style model should be linearizable. However, when network delays vary, race conditions appear.</p>
+
+<div class="example book" data-title="Reader A and reader B during one write">
+<p>In Figure 10-6, x starts at 0. A writer sends x = 1 to all three replicas, so n = 3 and w = 3.</p>
+
+<figure class="book-fig" id="fig-10-6"><div class="fig-frame"><img src="assets/figures/fig-10-6.png" alt="Timelines for a writer, three replicas, Reader A and Reader B. The writer's set x = 1 reaches replica 3 first. Reader A reads replicas 2 and 3 and returns 1. Reader B starts after A finishes, reads replicas 1 and 2, gets 0 from both and returns 0." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-6</span><b>Quorums that overlap still race.</b> The write reaches replica 3 first, so reader A's quorum {2, 3} sees the new value on one node and returns 1. Reader B starts later and reads {1, 2}, which still hold the old value, so it returns 0. The quorum condition w + r &gt; n holds, but the execution is not linearizable.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the Writer row first. It sends set x = 1 to all three replicas, and replica 3 receives it first.</li>
+<li>Reader A's get x goes to replicas 2 and 3. Replica 3 gives 1 and replica 2 gives 0, so A returns 1.</li>
+<li>Reader B starts after A has finished. Its get x goes to replicas 1 and 2, which both still hold 0, so B returns 0.</li>
+<li>Replicas 1 and 2 receive the write late. So B returns an older value than A, even though B started later.</li>
+</ol></div>
+</figure>
+</div>
+
+<h4 class="q">Can Dynamo-style quorums be made linearizable?</h4>
+<p>It is possible, but it costs performance. A reader must perform read repair synchronously, meaning it waits for the repair to finish before returning results. Read repair copies the newest value back to nodes that have an old one.</p>
+<p>A writer must also read the latest state from a quorum first. It needs the newest timestamp of any earlier write, so that its own write gets a later timestamp.</p>
+
+<p>The sequence below shows the key step: the repair happens before the reply.</p>
+
+<figure class="diagram seq" id="dg-seq-read-repair" data-seq-why="the order matters: the reader repairs the old replica before it replies">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: the application asks a reader node for x. The reader reads replica 1, which has the old value 0, and replica 2, which has the newer value 1. The reader repairs replica 1 with 1, then returns 1 to the application">
+  <rect class="b1" x="70" y="20" width="120" height="44" rx="10"/><text class="mid t-b" x="130" y="39">Application</text><text class="mid t-sm t-mute" x="130" y="56">reads x</text>
+  <rect class="b4" x="230" y="20" width="120" height="44" rx="10"/><text class="mid t-b" x="290" y="39">Reader node</text><text class="mid t-sm t-mute" x="290" y="56">coordinates</text>
+  <rect class="b2" x="400" y="20" width="120" height="44" rx="10"/><use href="#ic-replica" class="ic i2" x="404" y="30" width="22" height="22"/><text class="mid t-b" x="466" y="39">Replica 1</text><text class="mid t-sm t-mute" x="466" y="56">copy of x</text>
+  <rect class="b2" x="570" y="20" width="120" height="44" rx="10"/><use href="#ic-replica" class="ic i2" x="574" y="30" width="22" height="22"/><text class="mid t-b" x="636" y="39">Replica 2</text><text class="mid t-sm t-mute" x="636" y="56">copy of x</text>
+  <path class="life" d="M130 64 V410"/><path class="life" d="M290 64 V410"/><path class="life" d="M460 64 V410"/><path class="life" d="M630 64 V410"/>
+  <path class="ln1 arr1" d="M132 110 H288"/><text class="mid t-sm" x="210" y="102">read x</text>
+  <path class="ln1 arr1" d="M292 150 H458"/><text class="mid t-sm" x="375" y="142">read x</text>
+  <path class="ln5 dash arr5" d="M458 180 H292"/><text class="mid t-sm" x="375" y="172">0 (old)</text>
+  <path class="ln1 arr1" d="M292 220 H628"/><text class="mid t-sm" x="545" y="212">read x</text>
+  <path class="ln2 dash arr2" d="M628 250 H292"/><text class="mid t-sm" x="545" y="242">1 (newest)</text>
+  <rect class="b2" x="236" y="268" width="108" height="30" rx="8"/><text class="mid t-sm" x="290" y="287">newest is 1</text>
+  <path class="ln3 arr3" d="M292 330 H458"/><text class="mid t-sm" x="375" y="322">write x = 1</text>
+  <path class="ln2 dash arr2" d="M458 362 H292"/><text class="mid t-sm" x="375" y="354">OK</text>
+  <path class="ln2 dash arr2" d="M288 394 H132"/><text class="mid t-sm" x="210" y="386">returns 1</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">3</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">4</text>
+  <circle class="step" cx="34" cy="394" r="11"/><text class="step-t" x="34" y="398">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Read repair happens before the reply.</b> The reader sees an old value on replica 1 and a newer value on replica 2. It repairs replica 1 with the newest value, then returns that value.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Newest value or OK</span><span><i class="l5"></i>Old value</span><span><i class="l3"></i>Repair write</span></div>
+</figure>
+<p>Riak does not do synchronous read repair, because of the performance penalty. Cassandra waits for read repair to complete on quorum reads, but it still loses linearizability. Its timestamps come from time-of-day clocks.</p>
+
+<h4 class="q">Which operations can use this method?</h4>
+<p>Only linearizable reads and writes can be built this way. A linearizable CAS cannot, because a CAS must check and change a value as one step. Several nodes must agree on that, which needs a consensus algorithm.</p>
+<p>So it is safest to assume that a leaderless Dynamo-style system is not linearizable. This is true even with quorum reads and writes.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of linearizable quorums?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Reads and writes can be linearizable without a single leader.</li>
+<li>The newest value is written back before the reply, so later reads see it.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Reads wait for synchronous repair, and writes first read a quorum. Both are slower.</li>
+<li>CAS cannot be built this way. Cassandra still loses linearizability because of its clocks.</li>
+</ul></div></div>
+
+<h3 class="q" id="replication-methods-summary" data-step="alternatives">Which replication method can give linearizability?</h3>
+<p>The four methods differ in how close they come to linearizability. The table compares them and shows when each one fits.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Single-leader</td><td>Potentially linearizable. Correct only if the leader knows it is still the leader</td><td>One known leader can take all reads and writes, with careful failover</td></tr>
+<tr class="this"><td>Consensus-based (for example Raft or Zab)</td><td>Likely linearizable. Failover avoids split brain, but reads must still check the leader</td><td>Coordination must stay correct through faults, such as leader election</td></tr>
+<tr><td>Multi-leader</td><td>Not linearizable. Concurrent writes, asynchronous copies and conflicts</td><td>Several regions must accept writes, and conflicts can be resolved</td></tr>
+<tr><td>Leaderless (Dynamo-style)</td><td>Probably not linearizable. Quorums alone can race, and time-of-day timestamps break the order</td><td>Availability matters more, and a slightly old answer is acceptable</td></tr>
+</tbody></table>
+
+<div class="block key" data-label="Takeaway">
+<p>Single-leader and consensus-based systems can be linearizable. Dynamo-style quorums can be made linearizable only with extra, slower steps.</p>
+<p>A linearizable CAS always needs consensus.</p>
+</div>
+
+<h2 id="the-cost-of-linearizability">The cost of linearizability</h2>
+<div class="tldr"><p>Linearizability can make some replicas unavailable during a network partition, which is a break that splits the network. It also adds delay all the time, even when the network works.</p></div>
+
+<h3 class="q" data-step="what">What is the cost of linearizability?</h3>
+<p>Some replication methods can provide linearizability, and others cannot. So it is worth looking at the pros and cons in more depth.</p>
+<p>Linearizability has two costs. Some replicas become unavailable during a network partition. Requests also take longer all the time, even when no fault happens.</p>
+
+<h3 class="q" data-step="why">Why does a cut between regions force a choice?</h3>
+<p><a href="chapter-06.html">Chapter 6</a> showed that multi-leader replication is often a good choice for replicating across regions. A region is a large geographic area with its own data centers. Figure 10-7 shows a typical setup.</p>
+<p>Assume the network inside each region works. Clients can reach their own region, but the two regions cannot reach each other.</p>
+<p>This is called a <a data-ref="network-partition">network partition</a>. It is a normal fault in a wide-area network, not a rare disaster.</p>
+
+<figure class="book-fig" id="fig-10-7" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-10-7.png" alt="Two regions side by side, each with an application box, a database cylinder and clients below. The replication connection between the two databases is broken by a double slash labelled Network interruption, which is also called a network partition." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-7</span><b>A network cut forces a choice.</b> Multi-leader regions keep working and sync later. With a single leader, the region without the leader cannot write or read linearizably.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the two green boxes. Region 1 is on the left and Region 2 is on the right.</li>
+<li>Each region has an Application box and a DB cylinder. Clients reach the application in their own region.</li>
+<li>The curved line labelled Replication connection joins the two DBs. The double slash marks the break.</li>
+<li>The label Network interruption, also called a network partition, names the cut. Each side must now work alone.</li>
+</ol></div>
+</figure>
+
+<h3 class="q" data-step="how">What does multi-leader replication do during the cut?</h3>
+<p>Each region can keep operating normally. Writes from one region are replicated asynchronously to the other.</p>
+<p>During the cut, those writes wait in a queue. They are exchanged after the network connection is restored.</p>
+
+<h3 class="q">What does single-leader replication do during the cut?</h3>
+<p>The leader must be in one of the regions. Every write, and every linearizable read, must go to that leader.</p>
+<p>Clients in the follower region must send those requests across the network to the leader's region. They must wait for a reply. If the link breaks, they cannot write or read linearizably.</p>
+<p>Clients in the follower region can still read from a local follower. Those reads may be old, so they are not linearizable.</p>
+<p>Their application becomes unavailable (it stops working) until the link is repaired. Clients that can reach the leader's region keep working normally.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of linearizable replication?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Strong guarantee: the system behaves like one up-to-date copy.</li>
+<li>Simple to reason about, like a variable in a program that runs one step at a time.</li>
+<li>Race conditions such as leader election, uniqueness and locks are handled correctly.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each operation may need a round trip (a message out and a reply back) to a quorum or leader. This adds latency, which is delay.</li>
+<li>During a network partition, the cut-off side must wait or fail.</li>
+<li>Throughput (work done per second) and latency suffer when network delays are large, even with no fault.</li>
+</ul></div></div>
+
+<h3 class="q" id="c-cap-theorem" data-def="The trade-off during a network partition: linearizable systems make some replicas unavailable, while systems that give up linearizability stay available.">What is the CAP theorem?</h3>
+<p>CAP stands for consistency, availability and partition tolerance. This issue is not caused only by single-leader or multi-leader replication.</p>
+<p>Any linearizable database has it, however it is built. It is also not specific to multi-region setups. It can happen on any unreliable network, even inside one region.</p>
+<ul class="points">
+<li><b>CP: consistent under partitions</b>If your application needs linearizability, cut-off replicas cannot process requests. They must wait for the network to be repaired, or return an error. Either way, they are unavailable.</li>
+<li><b>AP: available under partitions</b>If your application does not need linearizability, each replica can keep processing requests while disconnected. Multi-leader systems work this way. The application stays available, but its behavior is not linearizable.</li>
+</ul>
+<div class="example illustrative" data-title="ShopNow during a network cut">
+<p>Checking the last unit of stock needs linearizability, so that part is CP. If the link to the stock service breaks, that checkout must wait or fail.</p>
+<p>Showing a product page can use AP. The page loads from a local replica, even if its stock count is a little old.</p>
+</div>
+
+<figure class="diagram" id="dg-cp-ap">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="A network partition forces a choice between CP and AP behaviour">
+  <rect class="b5" x="200" y="14" width="320" height="56" rx="10"/>
+  <use href="#ic-network" class="ic i5" x="212" y="26" width="32" height="32"/>
+  <text class="mid t-b" x="360" y="40">Network partition</text>
+  <text class="mid t-sm" x="360" y="60">some replicas cannot reach others</text>
+  <path class="ln arr" d="M300 70 V100 H170 V122"/>
+  <path class="ln arr" d="M420 70 V100 H550 V122"/>
+  <rect class="b1" x="20" y="122" width="300" height="160" rx="10"/>
+  <use href="#ic-lock" class="ic i1" x="286" y="128" width="28" height="28"/>
+  <text class="t-b" x="36" y="150">CP: consistent under partitions</text>
+  <text class="t-sm" x="36" y="180">Cut-off replicas wait or fail</text>
+  <text class="t-sm" x="36" y="206">Linearizable reads and writes kept</text>
+  <text class="t-sm" x="36" y="232">Affected clients are unavailable</text>
+  <text class="t-sm t-mute" x="36" y="264">Choose when correctness matters most</text>
+  <rect class="b2" x="400" y="122" width="300" height="160" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="646" y="128" width="30" height="30"/>
+  <text class="t-b" x="416" y="150">AP: available under partitions</text>
+  <text class="t-sm" x="416" y="180">Every replica keeps serving requests</text>
+  <text class="t-sm" x="416" y="206">Writes are accepted locally</text>
+  <text class="t-sm" x="416" y="232">Results are not linearizable</text>
+  <text class="t-sm t-mute" x="416" y="264">Choose when availability matters most</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing CP or AP during a partition.</b> The partition itself is not a choice. What you choose is how the cut-off replicas behave: refuse service to keep linearizable answers, or keep serving and give up linearizability.</figcaption>
+</figure>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a linearizable system?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Linearizable (CP)</td><td>Cut-off replicas wait or return an error, so answers stay linearizable</td><td>Correctness matters most, such as stock counts or unique names</td></tr>
+<tr><td>Available (AP)</td><td>Each replica keeps serving, but results are not linearizable</td><td>Availability matters most, such as showing a product page</td></tr>
+<tr><td>Fast reads (PACELC, no partition)</td><td>Even when the network works, reads may come from a nearby replica that is a little behind</td><td>Latency matters more than the newest value</td></tr>
+</tbody></table>
+
+<p>Applications that do not require linearizability can handle network problems better. This insight is popularly called the CAP theorem.</p>
+<p>Eric Brewer named it in 2000. Designers of distributed databases had known this trade-off since the 1970s.</p>
+
+<h4 class="q">Why was CAP proposed?</h4>
+<p>CAP was first proposed as a rule of thumb, without precise definitions. The goal was to start a discussion about trade-offs in databases.</p>
+<p>At that time, many distributed databases aimed for linearizable behavior on a cluster with shared storage. CAP encouraged engineers to explore shared-nothing systems, where each machine has its own storage. These suit large web services better.</p>
+<p>CAP helped trigger the NoSQL movement, a burst of new database technologies around the mid-2000s.</p>
+
+<div class="block warn" data-label="The CAP theorem as formally defined">
+<p>The formal CAP theorem has a very narrow scope. It considers only one consistency model, which is linearizability. It also considers only one kind of fault, which is network partitions.</p>
+<p>According to data from Google, partitions cause less than 8% of incidents. The theorem says nothing about network delays, dead nodes (machines that have stopped), or other trade-offs. So CAP has little practical value for designing systems.</p>
+</div>
+
+<h4 class="q">What did later work add?</h4>
+<p>The PACELC principle extends CAP. It notes that designers may also weaken consistency when the network works fine, to reduce latency. For example, a system may serve reads from a nearby replica to be fast, even if that replica is a little behind.</p>
+<p>In short: during a partition (P), choose availability (A) or consistency (C). Otherwise (E, for "else"), choose latency (L) or consistency (C).</p>
+<p>PACELC has several of the same problems as CAP. These include unusual definitions of consistency and availability.</p>
+<p>Many other impossibility results exist in distributed systems. Newer, more precise results have replaced CAP, so it is mostly of historical interest now.</p>
+
+<h3 class="q" id="unhelpful-cap">Is CAP really "pick two out of three"?</h3>
+<p>CAP is often presented as "consistency, availability, partition tolerance: pick two out of three." This way of putting it is misleading.</p>
+<p>Network partitions are a kind of fault. You do not choose them. They will happen whether you like it or not.</p>
+<p>The only way to avoid partitions is to have no network, which means one replica. Then you do not have high availability either.</p>
+<p>When the network works, a system can provide both consistency (linearizability) and availability. When a fault occurs, you must choose between them. A better phrasing is "either consistent or available when partitioned."</p>
+<p>A more reliable network makes this choice less often. But at some point the choice is unavoidable.</p>
+
+<h4 class="q">What other flaws does the CP/AP label have?</h4>
+<ul class="points">
+<li><b>Only one model</b>Consistency is formalized as linearizability, so the theorem says nothing about weaker models.</li>
+<li><b>Unusual availability</b>The formal definition of availability differs from its usual meaning. Many highly available (fault-tolerant) systems do not meet CAP's definition.</li>
+<li><b>Neither CP nor AP</b>Some designers deliberately provide neither linearizability nor CAP's form of availability, so those systems are neither CP nor AP.</li>
+</ul>
+<p>There is a lot of confusion around CAP. It does not help us understand systems better, so it is best not to spend much time on it.</p>
+
+<h3 class="q" id="linearizability-and-network-delays">Why is linearizability slow, even inside one computer?</h3>
+<p>Linearizability is useful, but few systems provide it in practice. Even the main memory (RAM) of a modern multi-core CPU is not linearizable.</p>
+<p>A CPU is the processor chip that runs programs. A multi-core CPU has several cores, which can run tasks at the same time. A thread is one stream of work inside a program.</p>
+<p>If a thread on one core writes to memory, a thread on another core may not read that value right away. Unless a memory barrier (also called a fence) is used, there is no guarantee. A memory barrier is a special instruction that controls the order of memory operations.</p>
+<div class="example illustrative" data-title="A write that is not seen right away">
+<p>Thread 1 on core A writes x = 1. A moment later, thread 2 on core B reads x. Without a memory barrier, thread 2 may still see 0.</p>
+</div>
+
+<h4 class="q">Why do CPU cores give up linearizability?</h4>
+<p>Each CPU core has its own cache (a small, fast copy of memory) and store buffer (a queue of pending writes). Reads come from the cache by default. Changes go to main memory later, in the background.</p>
+<p>Cache access is much faster than main memory access, so this design is essential for speed. But now there are several copies of the data. They are updated at different times, so linearizability is lost.</p>
+
+<figure class="diagram" id="dg-cpu-cache">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two CPU cores, each with its own cache. Thread A's new value x = 1 waits in core 1's store buffer and reaches core 1's cache. Thread B reads core 2's cache and gets the old value 0. Main memory receives the new value later">
+  <rect class="zone" x="20" y="16" width="320" height="214" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="38">CORE 1 (THREAD A)</text>
+  <use href="#ic-cpu" class="ic i1" x="296" y="22" width="30" height="30"/>
+  <rect class="b3" x="56" y="56" width="260" height="44" rx="10"/><use href="#ic-queue" class="ic i3" x="66" y="63" width="28" height="28"/><text class="mid t-b" x="186" y="74">Store buffer</text><text class="mid t-sm" x="186" y="92">pending write: x = 1</text>
+  <rect class="b2" x="56" y="124" width="260" height="56" rx="10"/><use href="#ic-cache" class="ic i2" x="66" y="138" width="28" height="28"/><text class="mid t-b" x="186" y="146">Cache of core 1</text><text class="mid t-sm" x="186" y="164">x = 1 (new)</text>
+  <path class="ln1 arr1" d="M186 100 V124"/>
+  <circle class="step" cx="34" cy="78" r="11"/><text class="step-t" x="34" y="82">1</text>
+  <circle class="step" cx="206" cy="112" r="11"/><text class="step-t" x="206" y="116">2</text>
+  <path class="ln3 dash arr3" d="M186 180 V262"/>
+  <circle class="step" cx="206" cy="216" r="11"/><text class="step-t" x="206" y="220">4</text>
+  <text class="t-sm" x="222" y="220">copied later</text>
+
+  <rect class="zone" x="380" y="16" width="320" height="214" rx="12"/>
+  <text class="t-sm t-mute t-b" x="396" y="38">CORE 2 (THREAD B)</text>
+  <use href="#ic-cpu" class="ic i1" x="656" y="22" width="30" height="30"/>
+  <rect class="b1" x="416" y="56" width="260" height="44" rx="10"/><use href="#ic-gear" class="ic i1" x="426" y="63" width="28" height="28"/><text class="mid t-b" x="546" y="74">Thread B reads x</text><text class="mid t-sm" x="546" y="92">a moment later</text>
+  <path class="ln5 arr5" d="M546 100 V124"/>
+  <circle class="step" cx="564" cy="112" r="11"/><text class="step-t" x="564" y="116">3</text>
+  <text class="t-sm" x="584" y="116">gets 0</text>
+  <rect class="b5" x="416" y="124" width="260" height="56" rx="10"/><use href="#ic-cache" class="ic i5" x="426" y="138" width="28" height="28"/><text class="mid t-b" x="546" y="146">Cache of core 2</text><text class="mid t-sm" x="546" y="164">x = 0 (old)</text>
+
+  <rect class="b2" x="160" y="262" width="400" height="56" rx="10"/><use href="#ic-memory" class="ic i2" x="176" y="276" width="28" height="28"/><text class="mid t-b" x="360" y="284">Main memory</text><text class="mid t-sm" x="360" y="304">holds x = 0 until the copy arrives</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Several copies, updated at different times.</b> Core 1's write waits in its store buffer, then reaches core 1's cache. Thread B reads its own cache and gets the old value 0. Main memory receives the new value later.</figcaption>
+<div class="legend"><span><i class="l1"></i>Thread</span><span><i class="l2"></i>Cache or memory</span><span><i class="l3"></i>Pending write</span><span><i class="l5"></i>Old value</span></div>
+</figure>
+
+<h4 class="q">Can linearizable storage be made faster?</h4>
+<p>It seems not. Attiya and Welch prove a limit. For linearizability, the response time of reads and writes is at least proportional to the uncertainty of network delays.</p>
+<p>Uncertainty here means how much delays vary. For example, if network delays range from 1 ms to 100 ms, the uncertainty is large. Linearizable requests then become slow, and a bigger spread of delays makes them slower.</p>
+<p>Most computer networks have highly variable delays. So linearizable reads and writes are unavoidably slow. No faster linearizable algorithm exists, but weaker models can be much faster.</p>
+<p>This trade-off matters for latency-sensitive systems, which must respond quickly. <a href="chapter-13.html">Chapter 13</a> discusses approaches that avoid linearizability without sacrificing correctness.</p>
+
+<div class="block when">
+<p><strong>When to pay for linearizability.</strong> Use it when correctness depends on one up-to-date answer that all nodes must agree on. Examples are leader election, locks and leases, hard uniqueness constraints, and balances or stock levels that must never be exceeded.</p>
+<p>Avoid it for data where a slightly old answer is acceptable, such as a product page, a feed or a dashboard. Weaker models are faster and stay available during partitions.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>Linearizability makes a replicated register behave like one copy. It is a recency guarantee: once a write completes, later reads must see it.</li>
+<li>It is stronger than read-after-write, monotonic and consistent prefix reads. It differs from serializability, which concerns transactions across many objects.</li>
+<li>Leader election, locks, leases and hard uniqueness constraints all need linearizability. It is usually built with a consensus-based coordination service.</li>
+<li>Races between two channels, such as a message queue overtaking replicated storage, are another reason linearizability matters.</li>
+<li>Single-leader and consensus-based replication can be linearizable. Multi-leader and Dynamo-style leaderless replication generally cannot.</li>
+<li>Linearizability needs coordination between replicas, so it adds latency. During a network partition, CP systems refuse service on the cut-off side. AP systems keep serving, without linearizability.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="serializability">Serializability</a> · <a data-ref="replication">Replication</a> · <a data-ref="split-brain">Split brain</a> · <a data-ref="lease">Leases</a> · <a data-ref="fencing-token">Fencing tokens</a> · <a data-ref="network-partition">Network partitions</a> · <a data-ref="quorum">Quorums</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="coordination-service">Coordination services</a></p></div>

@@ -1,0 +1,1048 @@
+<h1>LSM Trees</h1>
+<p class="lead">LSM trees take a different path from <a data-ref="b-tree">B-trees</a>. They collect writes in memory and store data in immutable files (files never changed once written) that are merged over time. This page explains how an LSM tree is built, how it handles updates and deletes, and how it stays healthy.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How does an LSM tree differ from a B-tree?</li>
+<li>What are the memtable and the disk-resident tables?</li>
+<li>How are deletes recorded when files cannot be changed?</li>
+<li>How do lookups and merges combine several sorted sources?</li>
+<li>How does reconciliation pick the newest record?</li>
+<li>What are compaction, leveled compaction, and size-tiered compaction?</li>
+</ul></div>
+
+<h2 id="lsm-trees-intro">Why LSM trees exist</h2>
+<div class="tldr"><p>An LSM tree collects writes in memory and writes them to disk in sorted batches, which are groups of records in key order. A file on disk is never changed after it is written. Writes are fast, but a read may have to check several files.</p></div>
+
+<figure class="diagram arch" id="dg-arch-storage-styles">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Two storage styles. A B-tree changes a page in place in one disk file. An LSM tree adds each update to a memtable in memory, then flushes sorted tables to disk.">
+  <rect class="zone" x="20" y="16" width="680" height="184" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">B-TREE: UPDATES IN PLACE</text>
+  <rect class="b1" x="40" y="66" width="150" height="64" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="52" y="78" width="40" height="40"/>
+  <text class="mid t-b" x="140" y="96">Client</text>
+  <text class="mid t-sm t-mute" x="140" y="114">sends update</text>
+  <path class="ln1 arr1" d="M192 98 H266"/>
+  <text class="mid t-sm" x="229" y="90">find page</text>
+  <rect class="ln dash" x="270" y="50" width="420" height="126" rx="10"/>
+  <text class="t-sm t-mute" x="286" y="72">Disk file: pages at fixed offsets</text>
+  <use href="#ic-page" class="ic i3" x="305" y="84" width="40" height="40"/>
+  <use href="#ic-page" class="ic i7" x="410" y="84" width="40" height="40"/>
+  <use href="#ic-page" class="ic i7" x="515" y="84" width="40" height="40"/>
+  <use href="#ic-page" class="ic i7" x="620" y="84" width="40" height="40"/>
+  <text class="mid t-b" x="325" y="146">Page 1</text>
+  <text class="mid t-sm" x="325" y="164">holds x</text>
+  <text class="mid t-b" x="430" y="146">Page 2</text>
+  <text class="mid t-sm" x="430" y="164">other data</text>
+  <text class="mid t-b" x="535" y="146">Page 3</text>
+  <text class="mid t-sm" x="535" y="164">other data</text>
+  <text class="mid t-b" x="640" y="146">Page 4</text>
+  <text class="mid t-sm" x="640" y="164">other data</text>
+  <text class="t-sm t-mute" x="36" y="194">random reads, whole-page rewrites</text>
+  <rect class="zone" x="20" y="216" width="680" height="170" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="240">LSM TREE: APPEND-ONLY</text>
+  <rect class="b1" x="40" y="262" width="150" height="64" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="52" y="274" width="40" height="40"/>
+  <text class="mid t-b" x="140" y="292">Client</text>
+  <text class="mid t-sm t-mute" x="140" y="310">sends update</text>
+  <path class="ln1 arr1" d="M192 294 H266"/>
+  <text class="mid t-sm" x="229" y="286">add record</text>
+  <rect class="b1" x="270" y="258" width="200" height="72" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="282" y="274" width="40" height="40"/>
+  <text class="mid t-b" x="391" y="292">Memtable</text>
+  <text class="mid t-sm t-mute" x="391" y="312">sorted, in memory</text>
+  <path class="ln3 dash arr3" d="M472 294 H510"/>
+  <text class="mid t-sm" x="491" y="286">flush</text>
+  <rect class="ln dash" x="514" y="236" width="186" height="142" rx="10"/>
+  <text class="t-sm t-mute" x="528" y="258">Disk: immutable tables</text>
+  <rect class="b2" x="530" y="272" width="154" height="44" rx="8"/>
+  <use href="#ic-table" class="ic i2" x="538" y="278" width="32" height="32"/>
+  <text class="mid t-b" x="627" y="299">Table 1</text>
+  <rect class="b2" x="530" y="326" width="154" height="44" rx="8"/>
+  <use href="#ic-table" class="ic i2" x="538" y="332" width="32" height="32"/>
+  <text class="mid t-b" x="627" y="353">Table 2</text>
+  <text class="t-sm t-mute" x="36" y="372">sequential writes, no page rewrites</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two storage styles.</b> A B-tree changes a page where it sits on disk. An LSM tree adds the update to a memtable in memory, then later flushes it into a new immutable table.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client or memory</span><span><i class="l2"></i>Disk page or table</span><span><i class="l3"></i>Random access or background flush</span></div>
+</figure>
+
+<h3 class="q" id="c-lsm-tree" data-step="what" data-def="An LSM tree (log-structured merge tree) buffers writes in memory and stores sorted, immutable files on disk. The files are merged over time.">What is an LSM tree?</h3>
+<p>An <b>LSM tree</b> (log-structured merge tree) is a storage structure. It holds writes in memory for a while, which is called buffering. Then it stores them on disk as sorted, immutable files that are merged over time.</p>
+<p>LSM trees are one of the most popular <a data-ref="immutability">immutable</a> on-disk storage structures. They use <a data-ref="buffering">buffering</a> and append-only storage, where new data goes only at the end of a file. Both ideas make writes sequential, which means one after another on disk.</p>
+<p>Changes go into a table kept in memory. Later, that table is written to immutable disk files. Every record stays readable from memory until those files are fully saved to disk.</p>
+<div class="example illustrative" data-title="Illustrative: one write, step by step"><p>An app writes the name “Ana” for user 7. The LSM tree stores this record in a table kept in memory. Later, that table is written to disk as one immutable file.</p><p>Reads can find “Ana” in memory before the flush, and in the disk file after it. The disk file is never changed.</p></div>
+
+<h3 class="q" data-step="why">Why do we need LSM trees?</h3>
+<p>LSM trees suit workloads where writes are far more common than reads. This is often true for modern data-intensive systems, which handle very large amounts of data.</p>
+<p>Such systems need fast writes, even as the data keeps growing. Writes that jump between random places on disk are slow.</p>
+
+<h3 class="q" data-step="problem">What problem do B-trees have with writes?</h3>
+<p>A B-tree updates a record in place. That means it changes the record where it already sits on disk.</p>
+<p>It first finds the <a data-ref="page">page</a> that holds the record. A page is a fixed-size block of data. Then it changes that page at its original offset (position) in the file.</p>
+<p>Most I/O (disk reads and writes) in a B-tree is random. Random means the disk jumps to many different places. Each write must find its page before it can change it.</p>
+<p><a data-ref="node-split">Node splits</a> and <a data-ref="node-merge">merges</a> also move records that were already written. A node split divides one full node into two. A merge combines two small nodes into one.</p>
+<p>Pages have a fixed size, and some free space is kept in each page. Even a change to one cell (one value inside the page) forces the whole page to be rewritten.</p>
+<div class="example illustrative" data-title="Illustrative: changing one value"><p>Page 2 holds x = 3 and y = 9. To change x to 5, the B-tree reads page 2 from disk, changes x, and writes the whole page back.</p><p>Only x changed, but y was written again too. This is why one small change can cost a full page write.</p></div>
+
+<h3 class="q" data-step="solution">How does an LSM tree solve this problem?</h3>
+<p>An LSM tree does not look for old records on disk when it writes. It adds each write to the memtable in memory. Later, it writes many records to a new file in one pass.</p>
+<p>Immutable files lay out records one after another. This prevents fragmentation, which means small gaps of unused space spread across the file.</p>
+<p>Immutable files are also denser. They store more data in the same space, because they reserve no room for records written later.</p>
+<p>Mutable structures, such as ISAM (indexed sequential access method) files, can reserve blocks in one pass. Later accesses still need random reads and writes.</p>
+<p>Inserts, updates, and deletes do not need to find old records on disk. Duplicate copies are allowed, and conflicts are settled when the data is read.</p>
+<figure class="diagram" id="dg-update-styles">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Two rows of three steps. The B-tree row finds the page, changes it in place, and rewrites the whole page. The LSM tree row adds the change to memory, writes a sorted file in one pass, and merges files later.">
+  <use href="#ic-tree" class="ic i3" x="24" y="46" width="36" height="36"/>
+  <text class="t-b" x="24" y="104">B-tree</text>
+  <text class="t-sm t-mute" x="24" y="122">in place</text>
+  <rect class="b3" x="120" y="50" width="176" height="70" rx="10"/>
+  <use href="#ic-search" class="ic i3" x="130" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="231" y="80">Find the page</text>
+  <text class="mid t-sm" x="231" y="102">random disk read</text>
+  <rect class="b3" x="320" y="50" width="176" height="70" rx="10"/>
+  <use href="#ic-page" class="ic i3" x="330" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="431" y="80">Edit the page</text>
+  <text class="mid t-sm" x="431" y="102">same offset</text>
+  <rect class="b7" x="520" y="50" width="176" height="70" rx="10"/>
+  <use href="#ic-disk" class="ic i7" x="530" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="631" y="80">Rewrite page</text>
+  <text class="mid t-sm" x="631" y="102">even for one cell</text>
+  <path class="ln arr" d="M296 85 H320"/>
+  <path class="ln arr" d="M496 85 H520"/>
+  <path class="grid" d="M20 150 H700"/>
+  <use href="#ic-log" class="ic i2" x="24" y="166" width="36" height="36"/>
+  <text class="t-b" x="24" y="224">LSM tree</text>
+  <text class="t-sm t-mute" x="24" y="242">append-only</text>
+  <rect class="b1" x="120" y="170" width="176" height="70" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="130" y="186" width="36" height="36"/>
+  <text class="mid t-b" x="231" y="200">Add a record</text>
+  <text class="mid t-sm" x="231" y="222">in memory only</text>
+  <rect class="b2" x="320" y="170" width="176" height="70" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="330" y="186" width="36" height="36"/>
+  <text class="mid t-b" x="431" y="200">Flush a file</text>
+  <text class="mid t-sm" x="431" y="222">sorted, one pass</text>
+  <rect class="b4" x="520" y="170" width="176" height="70" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="530" y="186" width="36" height="36"/>
+  <text class="mid t-b" x="631" y="200">Merge later</text>
+  <text class="mid t-sm" x="631" y="222">compaction</text>
+  <path class="ln arr" d="M296 205 H320"/>
+  <path class="ln arr" d="M496 205 H520"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to store an update.</b> A B-tree finds and changes a page in place. An LSM tree adds the change to memory, writes a sorted file in one pass, and merges files later.</figcaption>
+<div class="legend"><span><i class="l3"></i>Random disk access</span><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Sequential write</span><span><i class="l4"></i>Merge work</span><span><i class="l7"></i>Full page rewrite</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do the two storage styles compare?</h3>
+<p>The table shows how each style applies a write, reads data, and keeps its files.</p>
+<table>
+<tr><th>Question</th><th>B-tree (in place)</th><th>LSM tree (append-only)</th></tr>
+<tr><td>How is a write applied?</td><td>Locate the record, then change its page.</td><td>Add the record to the memtable.</td></tr>
+<tr><td>What is the disk access pattern?</td><td>Mostly random I/O.</td><td>Mostly sequential I/O.</td></tr>
+<tr><td>Are files changed after writing?</td><td>Yes, pages are updated in place.</td><td>No, files are immutable.</td></tr>
+<tr><td>Is free space reserved?</td><td>Yes, for future writes.</td><td>No, immutable files are dense.</td></tr>
+<tr><td>What does a read cost?</td><td>Optimized: find the record and return it.</td><td>Higher: several tables may need reconciling.</td></tr>
+<tr><td>How do readers and writers interact?</td><td>Locks and latches protect the tree.</td><td>Reads and writes do not overlap on disk.</td></tr>
+<tr><td>What housekeeping is needed?</td><td>Defragment pages and reclaim space.</td><td>Merge and rewrite files (compaction).</td></tr>
+</table>
+
+<h3 class="q">How do the two structures handle concurrency?</h3>
+<p>Concurrent access means many readers and writers work at the same time. An LSM tree keeps reads and writes apart by design.</p>
+<p>Its data on disk can be read and written without segment locking (locking a whole section of a file). This makes concurrent access simpler.</p>
+<p>A B-tree uses hierarchical locks and latches (locks set at several levels of the tree) to keep its on-disk structure intact. A lock stops others from changing the same data at once. A latch is a short lock that protects a page in memory.</p>
+<p>The B-tree allows many concurrent readers. Writers need exclusive ownership of a subtree (a branch of the tree), so no other writer can use it at the same time.</p>
+<p>An LSM-based engine (a storage engine built on LSM trees) uses linearizable views of its data and index files in memory. In plain words, each operation looks as if it happens at one exact point in time. The engine only has to protect the structures that manage those views.</p>
+
+<h3 class="q" data-step="example">What does this look like in practice?</h3>
+<div class="example illustrative" data-title="Illustrative: two writes to one user"><p>The app writes user 7 = Ana, and later writes user 7 = Ben. An append-only LSM tree adds both records. It does not look for the first one.</p><p>A read of user 7 must check both records. It returns Ben, because Ben is the newer record.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of an LSM tree?</h3>
+<p>The two styles trade read speed for write speed. An LSM tree is built for fast writes, but its reads have more work to do.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes are fast, because they go to memory and to sequential files.</li>
+<li>Each disk file is written in one pass and never changed.</li>
+<li>Files are dense, with no reserved free space.</li>
+<li>Reads and writes on disk do not overlap, so no segment locking is needed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A read may check several files, which costs more I/O.</li>
+<li>Old copies take disk space until compaction removes them.</li>
+<li>Background merges rewrite the same data again and again.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an LSM tree?</h3>
+<p>LSM trees are often presented as an alternative to B-trees. Even so, B-trees are often used as the index inside an LSM tree’s immutable files. Each immutable file usually has an index of its own.</p>
+<p>Other designs also reduce the cost of random writes. Buffering can postpone writes to pages on disk, as <a data-ref="fd-tree">FD-trees</a> and WiredTiger do. Immutable B-tree designs, such as <a data-ref="copy-on-write">copy-on-write B-trees</a>, write new copies of pages instead.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>LSM tree</td><td>Buffers writes in memory, then writes sorted immutable files.</td><td>Writes are far more common than reads.</td></tr>
+<tr><td>B-tree</td><td>Updates a page in place, so a read finds the record fast.</td><td>Reads are common, and random writes are acceptable.</td></tr>
+<tr><td>Copy-on-write B-tree</td><td>Writes a new copy of each changed page. Its nodes are not full.</td><td>You want immutable pages, and you accept copying the path to the root.</td></tr>
+<tr><td>FD-tree or WiredTiger</td><td>Postpones writes to pages that stay on disk.</td><td>You want fewer random writes, but keep pages on disk.</td></tr>
+</tbody></table>
+<p>Choose an LSM tree when writes dominate. Accept that reads may need to check several files.</p>
+
+<h2 id="lsm-tree-structure">LSM tree structure</h2>
+<div class="tldr"><p>An LSM tree has a small, changeable memory table and larger, unchangeable disk tables. Writes go to the memory table. A full memory table is written to disk (this is called a flush) as a new sorted table.</p></div>
+
+<h3 class="q" data-step="what">What are the parts of an LSM tree?</h3>
+<p>We start with ordered LSM trees, where files hold records in sorted key order. <a data-ref="unordered-lsm">Unordered LSM storage</a> keeps records in the order they were inserted instead. That design is covered later in this chapter.</p>
+<p>An LSM tree has a small part kept in memory and a larger set of parts kept on disk. It also uses a log file to protect new writes.</p>
+<ul class="points">
+<li id="c-memtable" data-def="A memtable is a mutable, memory-resident table that buffers recent writes and serves reads until it is flushed to disk."><b>Memtable</b>A component kept in memory, often called a memtable. It is mutable, which means it can change. It is the target for all reads and writes.</li>
+<li><b>Disk-resident tables</b>Built by flushing (writing out) memtable contents to disk. They are used only for reads, and their files are never changed.</li>
+<li><b>Write-ahead log</b>A separate log file that keeps records safe (durable), even after a crash. It works like the log from the recovery chapter.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative: three writes in no particular order"><p>The client writes c = 3, then a = 1, then b = 2. Each write is first added to the log on disk, and then to the memtable in memory.</p><p>The memtable keeps its keys in sorted order, so it holds a = 1, b = 2, and c = 3. The writes arrived in no particular order, but the memtable is sorted.</p></div>
+
+<h3 class="q" data-step="why">Why is the memtable kept sorted?</h3>
+<p>To write an immutable file, its contents must first be held in memory and sorted. The memtable is usually a sorted tree kept in memory.</p>
+<p>Any other structure with similar speed can also work. It must allow many readers and writers at once.</p>
+<p>A sorted memtable makes each flush simple. The data is already in order, so it can be written to disk in one pass.</p>
+
+<h3 class="q" data-step="how">How does a write move through the tree?</h3>
+<p>A memtable update causes no disk access. So it has no I/O cost of its own (I/O means disk reads and writes). The write still has to be safe if the machine crashes.</p>
+<ol class="steps">
+<li>Append the record to the write-ahead log, a log file on disk.</li>
+<li>Commit (save) the record in the memtable, which is in memory.</li>
+<li>Reply to the client with success. Only after both steps does the client get that reply.</li>
+<li>When the memtable grows past a configurable size limit, flush it to a new disk table.</li>
+</ol>
+<figure class="diagram arch" id="dg-write-path">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Four cards from left to right: client write, write-ahead log append, memtable insert, and acknowledgement. Below the memtable, a flush leads to a disk table.">
+  <rect class="b0" x="28" y="44" width="136" height="112" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="76" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="96" y="118">Client write</text>
+  <text class="mid t-sm" x="96" y="138">a new record</text>
+  <rect class="b6" x="204" y="44" width="136" height="112" rx="10"/>
+  <use href="#ic-log" class="ic i6" x="252" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="272" y="118">Write-ahead log</text>
+  <text class="mid t-sm" x="272" y="138">appended on disk</text>
+  <rect class="b1" x="380" y="44" width="136" height="112" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="428" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="448" y="118">Memtable</text>
+  <text class="mid t-sm" x="448" y="138">sorted, in memory</text>
+  <rect class="b0" x="556" y="44" width="136" height="112" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="604" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="624" y="118">Acknowledge</text>
+  <text class="mid t-sm" x="624" y="138">reply to client</text>
+  <path class="ln arr" d="M164 100 H204"/>
+  <path class="ln arr" d="M340 100 H380"/>
+  <path class="ln arr" d="M516 100 H556"/>
+  <circle class="step" cx="184" cy="78" r="11"/><text class="step-t" x="184" y="82">1</text>
+  <circle class="step" cx="360" cy="78" r="11"/><text class="step-t" x="360" y="82">2</text>
+  <circle class="step" cx="536" cy="78" r="11"/><text class="step-t" x="536" y="82">3</text>
+  <path class="ln3 arr3" d="M448 156 V196"/>
+  <rect class="b3" x="380" y="196" width="136" height="112" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="428" y="206" width="40" height="40"/>
+  <text class="mid t-b" x="448" y="270">Flush to disk</text>
+  <text class="mid t-sm" x="448" y="290">when too large</text>
+  <path class="ln3 arr3" d="M516 252 H556"/>
+  <rect class="b2" x="556" y="196" width="136" height="112" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="604" y="206" width="40" height="40"/>
+  <text class="mid t-b" x="624" y="270">Disk table</text>
+  <text class="mid t-sm" x="624" y="290">sorted, immutable</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The write path.</b> The log is written first, then the memtable is updated. The client is acknowledged last. Later, a full memtable is flushed to a new disk table.</figcaption>
+<div class="legend"><span><i class="l6"></i>Log on disk</span><span><i class="l1"></i>Memory</span><span><i class="l3"></i>Flush in progress</span><span><i class="l2"></i>Disk table</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: flushing the memtable</h3>
+<div class="example illustrative" data-title="Illustrative: flushing the memtable"><p>The memtable from the example above holds a = 1, b = 2, and c = 3. A flush writes these three records to one new file, in sorted order, in one pass.</p><p>The new file is never changed after this. Reads can now find a, b, and c on disk, so the memtable is no longer needed for them.</p></div>
+
+<h3 class="q">How is a disk table built?</h3>
+<p><a data-ref="memtable-flush">Flushing</a> writes the contents of the memtable to disk. Disk-resident components are built this way. After that, they are only read, never changed.</p>
+<p>Because files are never changed, the storage engine needs only four simple operations:</p>
+<ul>
+<li>Write to the memtable.</li>
+<li>Read from memory and disk tables.</li>
+<li>Merge tables.</li>
+<li>Remove files.</li>
+</ul>
+<div class="block note" data-label="Terminology used here"><p>In this chapter, “table” means a disk-resident table. The book uses the word only in the storage engine sense. It does not mean a table in the wider database sense.</p></div>
+
+<h3 class="q">What is a two-component LSM tree?</h3>
+<p>The book describes two kinds of LSM tree: two-component and multicomponent. A two-component tree has one disk component. That component is made of immutable segments, which are smaller sections that never change.</p>
+<p>The disk component is organized as a B-tree whose nodes are 100% full, with read-only pages. Memory contents are flushed to disk in parts, one subtree at a time. A subtree is a branch of the tree.</p>
+<p>This extends the idea of immutable B-trees. A <a data-ref="copy-on-write">copy-on-write B-tree</a> (a B-tree that writes a new copy of changed pages) does not fill its nodes completely.</p>
+<p>To update it, the tree must copy every page on the path from the root (the top node) to a leaf (a bottom node). It must also build a parallel tree, which is a second tree next to the first.</p>
+<p>An LSM tree collects writes in memory first. So one disk tree update covers many writes, and the cost of that update is shared by all of them.</p>
+
+<figure class="book-fig" id="fig-7-1"><div class="fig-frame"><img src="assets/figures/fig-7-1.png" alt="Two tree drawings side by side. The left panel, labelled Disk, shows the disk tree with a shaded right-hand branch marked (a). The right panel, labelled Memory, shows the memory tree with a shaded branch marked (b) in the same position." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-1</span><b>Before a flush.</b> The disk tree (a) and the memory tree (b) sit side by side. Only the shaded branch in each tree is merged in this flush.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the left panel, labelled Disk. It shows the tree stored on disk.</li>
+<li>Look at the right panel, labelled Memory. It shows the tree held in memory.</li>
+<li>Find the shaded branch marked (a). It is the right-hand branch below the top node.</li>
+<li>The shaded branch marked (b) sits in the same position in memory. It is the part to flush.</li>
+<li>The unshaded parts stay as they are. Only the two shaded branches are merged.</li>
+</ol></div></figure>
+
+<h3 class="q">What happens during a flush?</h3>
+<ol class="steps">
+<li>For each flushed in-memory subtree, find the matching subtree on disk.</li>
+<li>Write the merged contents of the memory segment and the disk subtree into a new segment on disk.</li>
+<li>Discard the old memory and disk subtrees. Replace them with the merge result, which is linked to the untouched parts of the disk tree.</li>
+</ol>
+<p>The merge can use two iterators. An iterator is a pointer that steps through data one item at a time. The two iterators move forward together, in lockstep.</p>
+<p>One reads the disk leaf nodes (the bottom nodes of the disk tree). The other reads the in-memory tree. Both sources are sorted, so each step only needs the current value of each iterator.</p>
+<div class="example illustrative" data-title="Illustrative: flushing one branch"><p>The disk tree has a branch for keys 50 to 99. It holds keys 52, 70, and 88. The memtable has new keys 60, 75, and 90 in the same range.</p><p>The flush merges these six keys into one new segment. The old branch on disk is then discarded. The rest of the disk tree stays as it was.</p></div>
+
+<figure class="book-fig" id="fig-7-2"><div class="fig-frame"><img src="assets/figures/fig-7-2.png" alt="One wide box labelled Disk holds the tree. The left subtree is unchanged. The middle subtree has dashed outlines, which mark the discarded old segment. The shaded subtree on the right, marked (c), is the merged result." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-2</span><b>After the flush.</b> The merged subtree, marked (c), is now part of the disk tree. The dashed boxes in the middle are the old segment, which is discarded. The left part did not change.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left part of the disk tree is the same as before the flush.</li>
+<li>The dashed boxes in the middle are the old disk segment. The flush discards them.</li>
+<li>The shaded subtree on the right, marked (c), is the merge result.</li>
+<li>The merge result attaches to the untouched parts of the tree, so reads can reach it.</li>
+</ol></div></figure>
+
+<p>A flush must guarantee three things:</p>
+<ol class="steps">
+<li>As soon as the flush starts, all new writes go to the new memtable.</li>
+<li>While a subtree is flushed, both the disk subtree and the flushing memory subtree stay readable.</li>
+<li>After the flush, the switch to the merged contents and the discarding of the old contents happen together, as one step (atomically). No reader sees a half-finished change.</li>
+</ol>
+
+<div class="block note" data-label="Why two-component trees are rare"><p>The book says two-component LSM trees can be useful for maintaining index files. When the book was written, the author knew of no implementations.</p><p>The reason is <a data-ref="write-amplification">write amplification</a>, which is extra writing caused by repeated rewrites. Merges run after every memtable flush, so they happen often.</p></div>
+
+<h3 class="q">What is a multicomponent LSM tree?</h3>
+<p>A multicomponent LSM tree has more than one disk table. Each flush writes the entire memtable contents in one run, which creates a new table.</p>
+<p>Tables keep building up over time. A read may have to open several files, because it does not always know which table holds a key.</p>
+<div class="example illustrative" data-title="Illustrative: two flushes, two tables"><p>Flush 1 writes table T1 with a = 1 and c = 3. Flush 2 writes table T2 with a = 2 and b = 5. Now the tree has two disk tables.</p><p>A read of key a does not know which table holds it. It checks both tables, sees a = 1 and a = 2, and returns the newer value, a = 2.</p></div>
+<p id="c-compaction" data-def="Compaction is a periodic merge of several disk tables into one new table. It reduces the number of tables and drops records that newer records shadow.">To keep the number of tables low, the engine runs a periodic merge. This merge is called <b>compaction</b>.</p>
+<p>Compaction picks several tables, reads them, and writes the merged result to a new combined file. Old tables are discarded at the same moment the merged table appears.</p>
+<div class="example illustrative" data-title="Illustrative: compacting T1 and T2"><p>T1 holds a = 1 and c = 3. T2 holds a = 2 and b = 5, and T2 is newer than T1.</p><p>Compaction merges them into T3, which holds a = 2, b = 5, and c = 3. The old value a = 1 is dropped, because a newer value for a exists.</p></div>
+<figure class="diagram" id="dg-compact-example">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two tables on the left are merged into one table on the right. Table T1 has a = 1 and c = 3. Table T2 has a = 2 and b = 5. The merged table has a = 2, b = 5 and c = 3. The old a = 1 is dropped.">
+  <rect class="b3" x="40" y="40" width="220" height="120" rx="12"/>
+  <use href="#ic-table" class="ic i3" x="54" y="50" width="28" height="28"/>
+  <text class="t-b" x="92" y="70">Table T1 (older)</text>
+  <rect class="b7 dash" x="60" y="84" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="150" y="104">a = 1 (dropped)</text>
+  <use href="#ic-cross" class="ic i5" x="218" y="88" width="22" height="22"/>
+  <rect class="b0" x="60" y="122" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="150" y="142">c = 3</text>
+  <rect class="b3" x="40" y="180" width="220" height="120" rx="12"/>
+  <use href="#ic-table" class="ic i3" x="54" y="190" width="28" height="28"/>
+  <text class="t-b" x="92" y="210">Table T2 (newer)</text>
+  <rect class="b0" x="60" y="224" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="150" y="244">a = 2</text>
+  <rect class="b0" x="60" y="262" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="150" y="282">b = 5</text>
+  <path class="ln arr" d="M260 100 H360 V160 H460"/>
+  <path class="ln arr" d="M260 240 H360 V200 H460"/>
+  <text class="mid t-sm" x="310" y="92">merge</text>
+  <use href="#ic-sync" class="ic i4" x="326" y="120" width="24" height="24"/>
+  <rect class="b2" x="460" y="100" width="220" height="156" rx="12"/>
+  <use href="#ic-table" class="ic i2" x="472" y="110" width="28" height="28"/>
+  <text class="t-b" x="510" y="130">Merged table T3</text>
+  <rect class="b0" x="480" y="140" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="570" y="160">a = 2</text>
+  <rect class="b0" x="480" y="178" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="570" y="198">b = 5</text>
+  <rect class="b0" x="480" y="216" width="180" height="30" rx="6"/>
+  <text class="mid t-mono" x="570" y="236">c = 3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Compacting two tables.</b> T1 is older and T2 is newer. The merged table keeps the newest value for each key, so the old a = 1 is dropped.</figcaption>
+<div class="legend"><span><i class="l3"></i>Table being compacted</span><span><i class="l7"></i>Old copy, dropped</span><span><i class="l2"></i>Merged result</span></div>
+</figure>
+
+<figure class="book-fig" id="fig-7-3"><div class="fig-frame"><img src="assets/figures/fig-7-3.png" alt="Three stages from left to right. A memtable tree in a dashed box, then a Flush arrow to two disk-resident tables, then a Compaction arrow to one larger compacted table. Each table has a tree on top and a bar below." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-3</span><b>The data life cycle.</b> Data is buffered in a memtable, flushed to disk as tables, and later compacted into one larger table.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The memtable holds new data in memory.</li>
+<li>The Flush arrow writes the memtable to disk as a new table. Here it makes two tables.</li>
+<li>In each disk table, the tree at the top stands for its index. The bar below stands for its data.</li>
+<li>The Compaction arrow merges the tables into one larger compacted table.</li>
+</ol></div></figure>
+
+<h3 class="q">How does a memtable flush work?</h3>
+<p>A memtable flush can be triggered periodically (at fixed times) or by a size threshold (a size limit). Before the flush, the memtable is switched.</p>
+<p>A new memtable is created, and it becomes the target for all new writes. The old one moves to the <a data-ref="memtable-flush">flushing</a> state, which means it is being written to disk.</p>
+<p>The two switch steps must happen atomically, as one step. The flushing memtable stays available for reads until all of its contents are flushed. Then it is discarded, and the new disk table becomes available for reads.</p>
+<p>Memtable data is already sorted. So the disk table can be made by writing the memory contents out in order. During a flush, reads can use both the flushing memtable and the current memtable.</p>
+<p>Until the memtable is fully flushed, its only copy on disk is in the write-ahead log. When the flush finishes, the log can be trimmed (cut down). The part of the log that held operations for the flushed memtable can then be thrown away.</p>
+<div class="example illustrative" data-title="Illustrative: a flush while writes continue"><p>The memtable holds a = 1, b = 2, and c = 3. The engine switches to a new memtable. A new write, d = 4, goes into the new memtable.</p><p>While the flush runs, a read of a checks the flushing memtable and gets 1. A read of d checks the current memtable and gets 4. When the flush ends, the old memtable is discarded, and a, b, and c live in a disk table.</p></div>
+<p>The sequence below shows the switch and the flush in order.</p>
+
+<figure class="diagram seq" id="dg-seq-memtable-flush" data-seq-why="Each step must finish in this order, so a read never misses data during the switch and flush.">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Sequence: a write goes to the current memtable. The memtable is switched atomically, so the old one becomes the flushing memtable. New writes go to a new current memtable, and the flushing memtable is written to a disk table in sorted order.">
+  <rect class="b0" x="40" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="48" y="28" width="28" height="28"/><text class="t-b" x="82" y="39">Client</text><text class="t-sm t-mute" x="82" y="56">sends writes</text>
+  <rect class="b1" x="220" y="20" width="140" height="44" rx="10"/><use href="#ic-memory" class="ic i1" x="228" y="28" width="28" height="28"/><text class="t-b" x="262" y="39">Memtable</text><text class="t-sm t-mute" x="262" y="56">current</text>
+  <rect class="b1" x="400" y="20" width="140" height="44" rx="10"/><use href="#ic-memory" class="ic i1" x="408" y="28" width="28" height="28"/><text class="t-b" x="442" y="39">Memtable</text><text class="t-sm t-mute" x="442" y="56">flushing</text>
+  <rect class="b2" x="560" y="20" width="140" height="44" rx="10"/><use href="#ic-table" class="ic i2" x="568" y="28" width="28" height="28"/><text class="t-b" x="602" y="39">Disk table</text><text class="t-sm t-mute" x="602" y="56">immutable</text>
+  <path class="life" d="M110 64 V366"/><path class="life" d="M290 64 V366"/><path class="life" d="M470 64 V366"/><path class="life" d="M630 64 V366"/>
+  <rect class="act" x="284" y="96" width="12" height="110" rx="3"/>
+  <rect class="act" x="464" y="146" width="12" height="140" rx="3"/>
+  <path class="ln1 arr1" d="M118 108 H282"/><text class="mid t-sm" x="200" y="100">write k = v</text>
+  <path class="ln4 arr4" d="M296 150 H462"/><text class="mid t-sm" x="380" y="142">switch (atomic)</text>
+  <path class="ln1 arr1" d="M118 190 H282"/><text class="mid t-sm" x="200" y="182">new writes go here</text>
+  <path class="ln3 arr3" d="M476 236 H622"/><text class="mid t-sm" x="550" y="228">write sorted entries</text>
+  <path class="ln2 dash arr2" d="M622 280 H478"/><text class="mid t-sm" x="550" y="272">flush done</text>
+  <rect class="b4" x="380" y="312" width="240" height="46" rx="8"/><text class="mid t-sm" x="500" y="331">old memtable discarded</text><text class="mid t-sm" x="500" y="347">WAL can now be trimmed</text>
+  <circle class="step" cx="34" cy="108" r="11"/><text class="step-t" x="34" y="112">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="236" r="11"/><text class="step-t" x="34" y="240">4</text>
+  <circle class="step" cx="34" cy="280" r="11"/><text class="step-t" x="34" y="284">5</text>
+  <circle class="step" cx="34" cy="335" r="11"/><text class="step-t" x="34" y="339">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Memtable flush.</b> A switch makes a new memtable the target for writes, and the old one starts flushing. The flushing memtable is written to disk in sorted order, then discarded.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l3"></i>Flush write</span><span><i class="l4"></i>Switch</span></div>
+</figure>
+
+<h3 class="q">Which states does an LSM component pass through?</h3>
+<p>Figure 7-4 shows the components of the LSM tree, how they relate, and which operations move data between them.</p>
+<figure class="book-fig" id="fig-7-4"><div class="fig-frame"><img src="assets/figures/fig-7-4.png" alt="Diagram of LSM component states. In the Memory box, writes enter the Current Memtable, which can be switched to the Flushing Memtable. In the Disk box, a Flush moves data to a Flush Target, then to a Flushed Table, then to Compacting Tables, then to a Compacted Table. Read arrows show which states can be read." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-4</span><b>Components and transitions.</b> Writes enter the current memtable. A switch makes it a flushing memtable, which is then flushed to a disk target. Only the boxes with a Read arrow can serve reads.</figcaption>
+<div class="fig-notes"><ol>
+<li>Writes arrive at the Current Memtable, in the top right of the Memory box.</li>
+<li>The Switch arrow moves the current memtable to the Flushing Memtable.</li>
+<li>The Flush arrow writes it to a Flush Target on disk. The Flush Target has no Read arrow.</li>
+<li>When the flush finishes, the result becomes a Flushed Table, which can be read.</li>
+<li>Compacting Tables are stacked boxes that merge into a Compacted Table.</li>
+</ol></div></figure>
+<ul class="points">
+<li><b>Current memtable</b>Receives writes and serves reads.</li>
+<li><b>Flushing memtable</b>Available for reads while its contents are written to disk.</li>
+<li><b>On-disk flush target</b>Does not take part in reads, because its contents are incomplete.</li>
+<li><b>Flushed tables</b>Available for reads as soon as the flushed memtable is discarded.</li>
+<li><b>Compacting tables</b>Disk tables that are currently being merged.</li>
+<li><b>Compacted tables</b>Created from flushed tables or from other compacted tables.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative: one memtable through its states"><p>The memtable with a, b, and c starts a flush. It becomes the flushing memtable, and reads can still use it. The new disk file is the flush target, and reads skip it.</p><p>When the file is complete, the old memtable is discarded. The file becomes a flushed table, and reads can use it.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of buffering writes in memory?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The memtable update itself causes no disk access.</li>
+<li>Many writes are saved together in one sequential flush.</li>
+<li>The memtable keeps keys sorted, so a flush needs no extra sort.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Data in memory can be lost in a crash, so the write-ahead log is still needed.</li>
+<li>The memtable uses memory, so its size limit must be chosen with care.</li>
+<li>A read may have to check the memtable and several disk tables.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a multicomponent LSM tree?</h3>
+<p>The two-component design, described above, is the other option in the book. The table compares the two designs.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Multicomponent LSM tree</td><td>Each flush makes a new disk table. Compaction merges the tables later.</td><td>Flushes must stay cheap, and you accept merging later.</td></tr>
+<tr><td>Two-component LSM tree</td><td>One disk B-tree of immutable segments. Each flush merges into it.</td><td>You maintain index files. Merges run often, so write amplification is high.</td></tr>
+</tbody></table>
+
+<h2 id="updates-and-deletes">Updates and deletes</h2>
+<div class="tldr"><p>An LSM tree writes an update or a delete as a new record. It does not find and change the old record. A delete needs a special marker, called a tombstone, so that older copies stay hidden.</p></div>
+
+<h3 class="q" data-step="what">What happens when a record is updated or deleted?</h3>
+<p>Inserts, updates, and deletes do not look for old records on disk. Instead, extra copies of a record are reconciled (sorted out) during the read.</p>
+<p>The new value goes into the memtable. Older values stay in the disk tables until compaction removes them.</p>
+<div class="example illustrative" data-title="Illustrative: updating k1"><p>A disk table holds k1 = v1. The client updates k1 to v2. The new value goes into the memtable, and the disk table is not touched.</p><p>Now two copies of k1 exist. A read of k1 returns v2, the newer copy. The old v1 is removed later, during compaction.</p></div>
+
+<h3 class="q" data-step="why">Why can’t a delete just remove the key from the memtable?</h3>
+<p>Removing a record from the memtable is not enough. Other disk or memory tables may still hold a record for the same key.</p>
+<p>If a delete only removed the item from the memtable, it would either do nothing or bring old values back.</p>
+<div class="example book" data-title="Removing a value from the memtable (from the book)">
+<p>A flushed disk table holds record v1 for key k1. The memtable holds a newer value, v2, for the same key.</p>
+<p>If v2 is just removed from the memtable and the memtable is flushed, v1 is resurrected (it comes back to life). It becomes the only value associated with k1.</p>
+</div>
+<figure class="diagram" id="dg-delete-resurrect">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two columns. The wrong way removes v2 from the memtable, which leaves v1 on disk, so v1 comes back. The right way writes a tombstone, which hides v1, so key k1 is deleted.">
+<text class="mid t-b" x="180" y="46">Wrong: remove v2 only</text>
+<text class="mid t-b" x="540" y="46">Right: write a tombstone</text>
+<rect class="b2" x="30" y="60" width="300" height="56" rx="10"/>
+<use href="#ic-table" class="ic i2" x="44" y="70" width="36" height="36"/>
+<text class="mid t-b" x="180" y="84">Disk table</text>
+<text class="mid t-sm" x="180" y="104">k1 = v1</text>
+<rect class="b0 dash" x="30" y="140" width="300" height="56" rx="10"/>
+<use href="#ic-memory" class="ic i7" x="44" y="150" width="36" height="36"/>
+<text class="mid t-b" x="180" y="164">Memtable</text>
+<text class="mid t-sm" x="180" y="184">no k1 record (v2 removed)</text>
+<rect class="b5" x="30" y="220" width="300" height="56" rx="10"/>
+<use href="#ic-warning" class="ic i5" x="44" y="230" width="36" height="36"/>
+<text class="mid t-b" x="180" y="244">v1 is resurrected</text>
+<text class="mid t-sm" x="180" y="264">the delete had no effect</text>
+<path class="ln arr" d="M180 116 V140"/>
+<path class="ln arr" d="M180 196 V220"/>
+<rect class="b2" x="390" y="60" width="300" height="56" rx="10"/>
+<use href="#ic-table" class="ic i2" x="404" y="70" width="36" height="36"/>
+<text class="mid t-b" x="540" y="84">Disk table</text>
+<text class="mid t-sm" x="540" y="104">k1 = v1</text>
+<rect class="b5" x="390" y="140" width="300" height="56" rx="10"/>
+<use href="#ic-cross" class="ic i5" x="404" y="150" width="36" height="36"/>
+<text class="mid t-b" x="540" y="164">Memtable</text>
+<text class="mid t-sm" x="540" y="184">k1 = tombstone</text>
+<rect class="b7" x="390" y="220" width="300" height="56" rx="10"/>
+<use href="#ic-cross" class="ic i7" x="404" y="230" width="36" height="36"/>
+<text class="mid t-b" x="540" y="244">Key k1 is deleted</text>
+<text class="mid t-sm" x="540" y="264">v1 is filtered out</text>
+<path class="ln arr" d="M540 116 V140"/>
+<path class="ln arr" d="M540 196 V220"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why a tombstone is needed.</b> Removing v2 alone lets v1 come back. A tombstone for k1 hides v1 during reconciliation, so the key stays deleted.</figcaption>
+<div class="legend"><span><i class="l2"></i>Disk table</span><span><i class="l5"></i>Delete marker or wrong result</span><span><i class="l7"></i>Correct result</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How does a tombstone fix this?</h3>
+<p id="c-tombstone" data-def="A tombstone is a special entry that marks a key as deleted, so that older copies of the key stay hidden.">The fix is to record the delete explicitly. A <b>tombstone</b> is a special entry that marks the removal of a key’s record. The book also calls it a dormant certificate.</p>
+<div class="example illustrative" data-title="Illustrative: deleting user 7"><p>Disk table T1 holds user 7 = Ana. The client deletes user 7. The memtable gets a tombstone for key 7, and no disk read is needed.</p><p>A read of user 7 finds the tombstone as the newest entry. Reconciliation hides Ana, so the read returns “not found”.</p></div>
+<p>Reconciliation finds tombstones and hides the values they shadow (cover up). Compaction keeps a tombstone until no older copy of the key can remain.</p>
+
+<h3 class="q" data-step="how">How does a delete move through the tree?</h3>
+<ol class="steps">
+<li>The client sends a delete for key k1.</li>
+<li>The memtable stores a tombstone for k1. No disk read is needed.</li>
+<li>When the memtable is flushed, the tombstone is written to a new disk table.</li>
+<li>A later read of k1 meets the tombstone first. Reconciliation hides the older value.</li>
+</ol>
+<figure class="diagram arch" id="dg-arch-delete">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="A delete is written as a tombstone in the memtable. A read checks the memtable and the older disk table. Reconcile lets the tombstone hide the old value, so the result is deleted.">
+  <rect class="b1" x="30" y="150" width="150" height="96" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="85" y="158" width="40" height="40"/>
+  <text class="mid t-b" x="105" y="222">Client</text>
+  <text class="mid t-sm t-mute" x="105" y="238">writes and reads</text>
+  <rect class="zone" x="220" y="20" width="240" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="236" y="42">MEMORY</text>
+  <rect class="b5" x="250" y="54" width="180" height="72" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="262" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="364" y="84">Memtable</text>
+  <text class="mid t-sm" x="364" y="106">k1 = tombstone</text>
+  <rect class="zone" x="220" y="200" width="240" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="236" y="222">DISK</text>
+  <rect class="b2" x="250" y="236" width="180" height="72" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="262" y="248" width="36" height="36"/>
+  <text class="mid t-b" x="364" y="266">Older table</text>
+  <text class="mid t-sm" x="364" y="290">k1 = v1</text>
+  <rect class="b4" x="520" y="150" width="170" height="70" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="532" y="160" width="36" height="36"/>
+  <text class="mid t-b" x="630" y="184">Reconcile</text>
+  <text class="mid t-sm" x="630" y="204">tombstone wins</text>
+  <rect class="b7" x="520" y="250" width="170" height="72" rx="10"/>
+  <use href="#ic-cross" class="ic i7" x="532" y="266" width="36" height="36"/>
+  <text class="mid t-b" x="630" y="290">k1 is deleted</text>
+  <text class="mid t-sm" x="630" y="310">not found</text>
+  <path class="ln1 arr1" d="M105 150 V84 H248"/>
+  <text class="mid t-sm" x="176" y="76">delete k1</text>
+  <path class="ln1 arr1" d="M180 186 H518"/>
+  <text class="mid t-sm" x="350" y="178">read k1</text>
+  <path class="ln5 arr5" d="M430 90 H605 V148"/>
+  <text class="mid t-sm" x="520" y="82">tombstone</text>
+  <path class="ln2 arr2" d="M430 272 H480 V206 H518"/>
+  <path class="ln arr" d="M605 220 V248"/>
+  <circle class="step" cx="118" cy="62" r="11"/><text class="step-t" x="118" y="66">1</text>
+  <circle class="step" cx="200" cy="166" r="11"/><text class="step-t" x="200" y="170">2</text>
+  <circle class="step" cx="446" cy="36" r="11"/><text class="step-t" x="446" y="40">3</text>
+  <circle class="step" cx="575" cy="234" r="11"/><text class="step-t" x="575" y="238">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a delete lives.</b> A delete writes a tombstone into the memtable. Reconcile finds the tombstone and hides the older value in the disk table, so the key reads as deleted.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l5"></i>Tombstone (delete marker)</span><span><i class="l2"></i>Disk table</span><span><i class="l4"></i>Reconcile step</span></div>
+</figure>
+
+<h3 class="q">How can a whole range of keys be deleted?</h3>
+<p>Sometimes a whole range of consecutive keys must be removed. A <b>predicate delete</b> does this. A predicate is a rule that says which keys match.</p>
+<p>The engine appends a delete entry that holds the predicate. It sorts this entry with the normal record-sorting rules.</p>
+<pre><code class="lang-sql">DELETE FROM table WHERE key &gt;= "k2" AND key &lt; "k4"</code></pre>
+<p>In plain words, this deletes every key from k2 up to, but not including, k4. In the book’s example keys, it deletes k2 and k3 and keeps k4.</p>
+<p>During reconciliation, records that match the predicate are skipped. They are never returned to the client.</p>
+<p>A predicate can take this form, or it can be any rule that matches a range. Apache Cassandra, a distributed database, uses this approach and calls it a <b>range tombstone</b>. A range tombstone covers a range of keys instead of a single key.</p>
+<p>Deciding which record wins is harder for ranges. Ranges can overlap, and they can cross the edges of disk tables. The figure below shows one range tombstone hiding records in another table.</p>
+<figure class="diagram" id="dg-range-tombstone">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Disk table 1 holds k1 to k4. Disk table 2 holds a range start tombstone at k2 that is inclusive and a range end tombstone at k4 that is exclusive. The records k2 and k3 are hidden, while k1 and k4 stay visible.">
+<use href="#ic-table" class="ic i2" x="52" y="30" width="26" height="26"/>
+<text class="t-b" x="86" y="50">Disk table 1</text>
+<use href="#ic-table" class="ic i2" x="432" y="30" width="26" height="26"/>
+<text class="t-b" x="466" y="50">Disk table 2</text>
+<rect class="b0" x="40" y="66" width="260" height="192" rx="10"/>
+<rect class="b2" x="60" y="86" width="220" height="34" rx="6"/>
+<use href="#ic-check" class="ic i2" x="68" y="94" width="18" height="18"/>
+<text class="mid t-mono" x="170" y="108">k1 = v1</text>
+<rect class="b5" x="60" y="128" width="220" height="34" rx="6"/>
+<use href="#ic-cross" class="ic i5" x="68" y="136" width="18" height="18"/>
+<text class="mid t-mono" x="170" y="150">k2 = v2</text>
+<rect class="b5" x="60" y="170" width="220" height="34" rx="6"/>
+<use href="#ic-cross" class="ic i5" x="68" y="178" width="18" height="18"/>
+<text class="mid t-mono" x="170" y="192">k3 = v3</text>
+<rect class="b2" x="60" y="212" width="220" height="34" rx="6"/>
+<use href="#ic-check" class="ic i2" x="68" y="220" width="18" height="18"/>
+<text class="mid t-mono" x="170" y="234">k4 = v4</text>
+<rect class="b0" x="420" y="66" width="260" height="192" rx="10"/>
+<rect class="b5" x="440" y="86" width="220" height="50" rx="6"/>
+<use href="#ic-filter" class="ic i5" x="452" y="98" width="22" height="22"/>
+<text class="mid t-b" x="552" y="108">k2 · range start</text>
+<text class="mid t-sm" x="552" y="126">tombstone, inclusive</text>
+<rect class="b5" x="440" y="146" width="220" height="50" rx="6"/>
+<use href="#ic-filter" class="ic i5" x="452" y="158" width="22" height="22"/>
+<text class="mid t-b" x="552" y="168">k4 · range end</text>
+<text class="mid t-sm" x="552" y="186">tombstone, exclusive</text>
+<rect class="b2" x="40" y="280" width="300" height="48" rx="10"/>
+<use href="#ic-check" class="ic i2" x="56" y="292" width="24" height="24"/>
+<text class="mid t-b" x="200" y="309">Still visible: k1 and k4</text>
+<rect class="b5" x="380" y="280" width="300" height="48" rx="10"/>
+<use href="#ic-cross" class="ic i5" x="396" y="292" width="24" height="24"/>
+<text class="mid t-b" x="540" y="309">Hidden by the range: k2 and k3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A range tombstone across two tables.</b> The tombstone in Disk Table 2 covers keys from k2 (inclusive) to k4 (exclusive). It hides k2 and k3 in Disk Table 1, so k1 and k4 remain.</figcaption>
+<div class="legend"><span><i class="l2"></i>Visible</span><span><i class="l5"></i>Tombstone, or hidden by it</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of tombstones?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A delete needs no disk read, so it is fast.</li>
+<li>Older copies stay hidden without being changed on disk.</li>
+<li>One range tombstone can delete many keys at once.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Tombstones take space until compaction removes them.</li>
+<li>Every read must skip hidden values, which costs extra work.</li>
+<li>Range tombstones are harder to resolve, because ranges can overlap.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to tombstones?</h3>
+<p>The table compares the ways to delete a record when files cannot change.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Tombstone</td><td>Writes a delete marker. Reads and merges hide older copies.</td><td>Files are immutable, and deletes must be fast.</td></tr>
+<tr><td>Remove from memtable only</td><td>Drops the new value, so an old copy on disk comes back.</td><td>Never. It brings old values back.</td></tr>
+<tr><td>In-place delete (B-tree)</td><td>Finds the record on disk and removes it.</td><td>Reads matter more, and random writes are acceptable.</td></tr>
+<tr><td>Range tombstone</td><td>One marker covers a whole key range.</td><td>You must delete many consecutive keys together.</td></tr>
+</tbody></table>
+
+<h2 id="lsm-tree-lookups">LSM tree lookups</h2>
+<div class="tldr"><p>A lookup can read several components at once. Their results must be merged and reconciled before one answer goes back to the client.</p></div>
+<p>An LSM tree has many components. A lookup usually reads more than one of them.</p>
+<p>Their results must be merged and reconciled before the client gets an answer. The next parts show which components are read, and how conflicting records are combined.</p>
+
+<h3 class="q" data-step="what">Which components can a lookup read?</h3>
+<p>From the component list above, a lookup can read the current memtable and the flushing memtable. It can also read flushed tables, compacting tables, and compacted tables.</p>
+<p>The flush target is not read until its contents are complete. Each readable component may hold a version of the key. The newest version is the one returned.</p>
+
+<h3 class="q" data-step="why">Why does a lookup read several components?</h3>
+<p>A key can be in any component. The memtable may hold the newest value, while older tables hold older values.</p>
+<p>The lookup cannot know which component holds the newest version without checking. So it reads every readable component, and then it compares the results.</p>
+
+<h3 class="q" data-step="how">How does a lookup combine the results?</h3>
+<ol class="steps">
+<li>Ask each readable component for the key.</li>
+<li>Collect every version of the key that comes back.</li>
+<li>Reconcile the versions and keep the newest one.</li>
+<li>Return that one answer to the client.</li>
+</ol>
+<p>To see how several sources are read together, the next section covers merge-iteration.</p>
+<figure class="diagram arch" id="dg-lookup">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="A lookup reads five components: current memtable, flushing memtable, flushed table, compacting tables, and compacted table. Their results go into a reconcile step that keeps the latest record.">
+<rect class="b0" x="20" y="172" width="150" height="96" rx="10"/>
+<use href="#ic-search" class="ic i1" x="75" y="184" width="40" height="40"/>
+<text class="mid t-b" x="95" y="246">Lookup</text>
+<text class="mid t-sm" x="95" y="262">one key</text>
+<path class="ln" d="M170 220 H200 M200 80 V360"/>
+<path class="ln arr" d="M200 80 H230"/>
+<path class="ln arr" d="M200 150 H230"/>
+<path class="ln arr" d="M200 220 H230"/>
+<path class="ln arr" d="M200 290 H230"/>
+<path class="ln arr" d="M200 360 H230"/>
+<rect class="b1" x="230" y="52" width="220" height="56" rx="10"/>
+<use href="#ic-memory" class="ic i1" x="242" y="62" width="36" height="36"/>
+<text class="mid t-b" x="362" y="76">Current memtable</text>
+<text class="mid t-sm" x="362" y="94">writes and reads</text>
+<rect class="b1" x="230" y="122" width="220" height="56" rx="10"/>
+<use href="#ic-memory" class="ic i1" x="242" y="132" width="36" height="36"/>
+<text class="mid t-b" x="362" y="146">Flushing memtable</text>
+<text class="mid t-sm" x="362" y="164">reads, being flushed</text>
+<rect class="b2" x="230" y="192" width="220" height="56" rx="10"/>
+<use href="#ic-table" class="ic i2" x="242" y="202" width="36" height="36"/>
+<text class="mid t-b" x="362" y="216">Flushed table</text>
+<text class="mid t-sm" x="362" y="234">on disk, readable</text>
+<rect class="b3" x="230" y="262" width="220" height="56" rx="10"/>
+<use href="#ic-files" class="ic i3" x="242" y="272" width="36" height="36"/>
+<text class="mid t-b" x="362" y="286">Compacting tables</text>
+<text class="mid t-sm" x="362" y="304">on disk, being merged</text>
+<rect class="b2" x="230" y="332" width="220" height="56" rx="10"/>
+<use href="#ic-table" class="ic i2" x="242" y="342" width="36" height="36"/>
+<text class="mid t-b" x="362" y="356">Compacted table</text>
+<text class="mid t-sm" x="362" y="374">on disk, merged result</text>
+<path class="ln" d="M450 80 H470 V360 M450 150 H470 M450 220 H470 M450 290 H470 M450 360 H470"/>
+<path class="ln arr" d="M470 220 H490"/>
+<rect class="b4" x="490" y="190" width="200" height="60" rx="10"/>
+<use href="#ic-filter" class="ic i4" x="502" y="200" width="40" height="40"/>
+<text class="mid t-b" x="616" y="216">Reconcile</text>
+<text class="mid t-sm" x="616" y="234">latest record wins</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One lookup, many components.</b> The lookup reads every component that can hold the key. The reconcile step then keeps the latest record, and that answer goes to the client.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memtable</span><span><i class="l2"></i>Disk table</span><span><i class="l3"></i>Being compacted</span><span><i class="l4"></i>Reconcile</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: one lookup of key 5</h3>
+<div class="example illustrative" data-title="Illustrative: one lookup of key 5"><p>The current memtable has key 5 = 9. The flushing memtable has nothing for key 5. A flushed table has key 5 = 4, and an older compacted table has key 5 = 2.</p><p>The lookup reads each readable component and gets three versions. It returns 9, the newest one.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of reading every component?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The answer is correct, because every version of the key is checked.</li>
+<li>Disk tables never change, so reads never wait for a file to be rewritten.</li>
+<li>Reads and writes do not overlap on disk, so readers need no segment locks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>More tables mean more files to read, which costs I/O.</li>
+<li>The cost grows as tables build up, until compaction reduces their number.</li>
+<li>Each result must be merged and reconciled before the answer is ready.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to checking every component?</h3>
+<p>A lookup can avoid some reads. Key ranges and compaction both help. The table compares the options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Check every component</td><td>Reads each component that may hold the key, then reconciles.</td><td>Tables may overlap, as they do on level 0.</td></tr>
+<tr><td>Skip tables by key range</td><td>Reads each table’s metadata, and skips tables whose key range misses the key.</td><td>Tables are split into non-overlapping key ranges, as on higher levels.</td></tr>
+<tr><td>Compact often</td><td>Merges tables so fewer files remain to check.</td><td>Read speed matters more than the cost of extra merges.</td></tr>
+<tr><td>B-tree lookup</td><td>Follows one path through one tree to the record.</td><td>Reads are the main job, and writes can be slower.</td></tr>
+</tbody></table>
+
+<h2 id="merge-iteration">Merge-iteration</h2>
+<div class="tldr"><p>Merge-iteration combines several sorted sources into one sorted list of records. A priority queue always holds the smallest next record from each source.</p></div>
+
+<h3 class="q" data-step="what">What is merge-iteration?</h3>
+<p>Merge-iteration reads several sorted sources, and it outputs one sorted list. It uses the same idea as merge sort, a sorting method that merges sorted lists into one.</p>
+<p>Each source has a cursor, also called an iterator. A cursor is a pointer that moves through the source one record at a time.</p>
+<p>The cursor remembers the offset (position) of the last record it used. It can tell when it has finished, and it can return the next record.</p>
+
+<h3 class="q" data-step="why">Why does an LSM tree need merges?</h3>
+<p>Immutable files cannot be edited, so their contents are combined by merging. The word “merge” in the name comes from this step.</p>
+<p>Merging happens in two places. The first is maintenance, which frees space used by extra copies of records. The second is during reads, before the results go back to the user.</p>
+<p>The name also comes from log-structured filesystems. These file systems write every change to disk in a log-like file, meaning a file where changes are added one after another.</p>
+
+<h3 class="q" data-step="how">How does a merge read several sorted tables?</h3>
+<p>Disk table contents are sorted. So the tables can be combined with a multiway merge-sort, which merges many sorted lists at once. The book’s example has three sources: two disk tables and one memtable.</p>
+<p>A multiway merge-sort uses a priority queue, such as a min-heap. A min-heap is a structure where the smallest item is always at the top.</p>
+<p>The queue holds up to N elements, where N is the number of iterators. The head (next record) of each iterator is placed in the queue.</p>
+<p>The item at the head of the queue is now the smallest of all iterators. That item is the next record to output.</p>
+<div class="block definition" data-label="Priority queue"><p>A regular queue keeps items in the order they were added (first in, first out). A priority queue re-sorts itself when an item is added. The item with the highest, or lowest, priority sits at the head.</p><p>This is useful for merge-iteration, which must output records in sorted order.</p></div>
+<div class="example illustrative" data-title="Illustrative: the smallest item leaves first"><p>The queue holds 7, 3, and 5, one head from each of three iterators. The smallest, 3, leaves the head of the queue first.</p><p>Its iterator then gives the next item, 4. The queue now holds 4, 5, and 7, so 4 is the next item out.</p></div>
+
+<h3 class="q">How does the merge step through the sources?</h3>
+<ol class="steps">
+<li>Put the first item of each iterator into the priority queue.</li>
+<li>Remove the smallest item from the head of the queue and send it to the output.</li>
+<li>Refill the queue from the iterator that item came from, unless that iterator has no items left (it is exhausted).</li>
+<li>Repeat until the query is satisfied, or all iterators are empty.</li>
+</ol>
+<p>When the smallest element leaves the queue, its iterator supplies the next value. That value enters the queue, and the queue re-sorts itself. Refilling from the same iterator keeps the queue holding the smallest element from every iterator.</p>
+<p>When an iterator runs out, the algorithm carries on without reinserting it. The merge stops when the query is satisfied or every iterator is empty.</p>
+
+<figure class="book-fig" id="fig-7-5" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-5.png" alt="Three source tables, each with rows of key and value. The first row of each table is greyed out. Those three heads feed a priority queue that holds key1, key2 and key3. The queue writes a sorted output table with key1 to key4 and dots." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-5</span><b>Merge mechanics.</b> The first item of each source enters the priority queue. The smallest item goes to the sorted output, and its source is refilled.</figcaption>
+<div class="fig-notes"><ol>
+<li>The three Source Table boxes at the top are the sorted inputs.</li>
+<li>The greyed first row of each source is its head. Heads enter the priority queue.</li>
+<li>The queue holds key1, key2, and key3. The smallest, key1, comes out first.</li>
+<li>The Sorted Output at the bottom grows as items come out in key order.</li>
+<li>Each time an item leaves, its source table supplies the next row to the queue.</li>
+</ol></div></figure>
+
+<p>If each iterator holds only one record per key, two records with the same key in the queue must come from different iterators. The merge then hands those records to reconciliation, which picks the right one.</p>
+
+<h3 class="q" data-step="example">Can a merge be followed step by step?</h3>
+<div class="example book" data-title="Merging two disk tables (from the book)">
+<p>The inputs are two sorted disk tables. Iterator 1 holds {k2: v1} and {k4: v2}. Iterator 2 holds {k1: v3}, {k2: v4}, and {k3: v5}.</p>
+<table>
+<tr><th>Step</th><th>Iterator 1 (remaining)</th><th>Iterator 2 (remaining)</th><th>Priority queue</th><th>Merged result</th></tr>
+<tr><td>Fill the queue from the heads</td><td>{k4: v2}</td><td>{k2: v4} {k3: v5}</td><td>{k1: v3} {k2: v1}</td><td>(empty)</td></tr>
+<tr><td>k1 is smallest. Refill from Iterator 2</td><td>{k4: v2}</td><td>{k3: v5}</td><td>{k2: v1} {k2: v4}</td><td>{k1: v3}</td></tr>
+<tr><td>Two k2 records. Reconcile them, then refill from both</td><td>(empty)</td><td>(empty)</td><td>{k3: v5} {k4: v2}</td><td>{k1: v3} {k2: v4}</td></tr>
+<tr><td>All iterators are empty. Append the queue</td><td>(empty)</td><td>(empty)</td><td>(empty)</td><td>{k1: v3} {k2: v4} {k3: v5} {k4: v2}</td></tr>
+</table>
+<p>The two k2 records become one result, v4. This example does not show timestamps. The next subsection explains how the database decides which version wins.</p>
+</div>
+
+<p>The sequence below follows the book's example, step by step.</p>
+<figure class="diagram seq" id="dg-seq-merge" data-seq-why="Merging is a loop over time: each step outputs the smallest key and refills its own source.">
+<svg class="dg" viewBox="0 0 720 460" role="img" aria-label="Sequence: two iterators feed their heads into the priority queue. The queue outputs the smallest key, refills from its iterator, reconciles the two k2 records, refills from both iterators, and finally appends the rest in order.">
+  <rect class="b2" x="30" y="20" width="160" height="44" rx="10"/><use href="#ic-table" class="ic i2" x="38" y="28" width="28" height="28"/><text class="t-b" x="72" y="39">Iterator 1</text><text class="t-sm t-mute" x="72" y="56">k2, k4</text>
+  <rect class="b4" x="280" y="20" width="160" height="44" rx="10"/><use href="#ic-queue" class="ic i4" x="288" y="28" width="28" height="28"/><text class="t-b" x="322" y="39">Priority queue</text><text class="t-sm t-mute" x="322" y="56">smallest first</text>
+  <rect class="b2" x="530" y="20" width="160" height="44" rx="10"/><use href="#ic-table" class="ic i2" x="538" y="28" width="28" height="28"/><text class="t-b" x="572" y="39">Iterator 2</text><text class="t-sm t-mute" x="572" y="56">k1, k2, k3</text>
+  <path class="life" d="M110 64 V400"/><path class="life" d="M360 64 V400"/><path class="life" d="M610 64 V400"/>
+  <rect class="act" x="354" y="96" width="12" height="256" rx="3"/>
+  <path class="ln1 arr1" d="M118 104 H352"/><text class="mid t-sm" x="235" y="96">head k2 : v1</text>
+  <path class="ln2 arr2" d="M602 140 H368"/><text class="mid t-sm" x="485" y="132">head k1 : v3</text>
+  <rect class="b6" x="380" y="160" width="180" height="28" rx="8"/><text class="mid t-sm" x="470" y="179">output k1 : v3</text>
+  <path class="ln2 arr2" d="M602 222 H368"/><text class="mid t-sm" x="485" y="214">refill k2 : v4</text>
+  <rect class="b4" x="380" y="240" width="220" height="28" rx="8"/><text class="mid t-sm" x="490" y="259">two k2 records: keep v4</text>
+  <path class="ln1 arr1" d="M118 294 H352"/><text class="mid t-sm" x="235" y="286">refill k4 : v2</text>
+  <path class="ln2 arr2" d="M602 330 H368"/><text class="mid t-sm" x="485" y="322">refill k3 : v5</text>
+  <rect class="b6" x="380" y="350" width="220" height="28" rx="8"/><text class="mid t-sm" x="490" y="369">iterators empty: append rest</text>
+  <rect class="b6" x="30" y="400" width="660" height="40" rx="10"/><use href="#ic-table" class="ic i6" x="46" y="406" width="28" height="28"/><text class="mid t-b" x="370" y="425">Result: k1:v3 · k2:v4 · k3:v5 · k4:v2</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">2</text>
+  <circle class="step" cx="34" cy="174" r="11"/><text class="step-t" x="34" y="178">3</text>
+  <circle class="step" cx="34" cy="222" r="11"/><text class="step-t" x="34" y="226">4</text>
+  <circle class="step" cx="34" cy="254" r="11"/><text class="step-t" x="34" y="258">5</text>
+  <circle class="step" cx="34" cy="294" r="11"/><text class="step-t" x="34" y="298">6</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">7</text>
+  <circle class="step" cx="34" cy="364" r="11"/><text class="step-t" x="34" y="368">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Merging two sorted tables.</b> Each iterator's head enters the priority queue. The smallest item goes to the output, and its iterator is refilled. The two k2 records become one result.</figcaption>
+<div class="legend"><span><i class="l2"></i>Iterator</span><span><i class="l4"></i>Priority queue</span><span><i class="l6"></i>Output</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of merge-iteration?</h3>
+<p>Merging iterators costs about the same as merging sorted collections. It needs O(N) memory overhead, where N is the number of iterators. O(N) means memory grows in step with N.</p>
+<p>The sorted collection of iterator heads is kept up to date in O(log N) time, on average. O(log N) means the work grows slowly as N grows.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The output comes out sorted, in one pass over the sources.</li>
+<li>Only one head per source is held in memory.</li>
+<li>Equal keys meet in the queue, so reconciliation can handle them.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each step re-sorts the queue, which costs O(log N) on average.</li>
+<li>A full merge reads every record in every source, which costs I/O.</li>
+<li>Duplicate keys must be reconciled after they are merged.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a priority-queue merge?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Priority-queue merge</td><td>Reads all sources together, one smallest item at a time.</td><td>Many sorted sources need one sorted output, with little memory.</td></tr>
+<tr><td>Sort everything at once</td><td>Loads every record, then sorts them in one step.</td><td>The data fits in memory, and sorting it is fast enough.</td></tr>
+<tr><td>Merge two tables at a time</td><td>Merges a pair, then merges the result with the next table. Each step writes an extra copy.</td><td>You have only two sources to combine at a time.</td></tr>
+</tbody></table>
+
+<h2 id="reconciliation">Reconciliation</h2>
+<div class="tldr"><p>Reconciliation picks the correct record when several sources hold the same key. The record with the highest timestamp wins, and the older copies are not returned.</p></div>
+
+<h3 class="q" data-step="what">What is reconciliation?</h3>
+<p>Merge-iteration is only one part of merging data from several sources. The other part is reconciliation, which means resolving conflicts (choosing a winner) for records that share a key.</p>
+<p>Different tables may hold records for the same key, such as updates and deletes. Their contents have to be reconciled. The priority queue must allow several values for one key, and it must trigger reconciliation.</p>
+
+<h3 class="q" data-step="why">Why do several copies of one key exist?</h3>
+<p>An LSM tree never looks for the old copy before it writes. So an insert, an update, and a delete all add a new record.</p>
+<p>An operation that inserts a record if it does not exist, and updates it otherwise, is called an upsert. In LSM trees, insert and update look the same, so the tree upserts records by default.</p>
+<div class="example illustrative" data-title="Illustrative: an upsert in an LSM tree"><p>A disk table holds user 7 = Ana. The app upserts user 7 = Ben.</p><p>The LSM tree does not check the old value. It writes user 7 = Ben as a new record. Later, reconciliation picks Ben, because it is the newer record.</p></div>
+
+<h3 class="q" id="c-reconciliation" data-step="how" data-def="Reconciliation picks the correct record when several sources hold the same key. It compares timestamps, and the record with the highest timestamp wins.">How does the database decide which record is newer?</h3>
+<p>Each data record holds metadata (extra information about the record), such as a timestamp. A timestamp is the time the record was written.</p>
+<p>To order items from several sources, the engine compares their timestamps. The record with the highest timestamp is the newest.</p>
+<ol class="steps">
+<li>Gather every copy of the key from memory and from each disk table.</li>
+<li>Compare the timestamps of the copies.</li>
+<li>Keep the copy with the highest timestamp.</li>
+<li>Hide the older copies. They are not returned, and compaction drops them.</li>
+</ol>
+<p>Records hidden (shadowed) by records with higher timestamps are not returned to the client. They are not written during compaction either.</p>
+<figure class="diagram arch" id="dg-reconcile">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three copies of key k2 with timestamps 1, 2 and 3 feed a reconcile step. The copies with timestamps 1 and 2 are shadowed and drawn dashed. The copy with timestamp 3 is returned.">
+<rect class="b7 dash" x="40" y="56" width="260" height="60" rx="10"/>
+<use href="#ic-table" class="ic i7" x="52" y="68" width="32" height="32"/>
+<text class="mid t-b" x="192" y="84">Disk table 1</text>
+<text class="mid t-sm" x="192" y="104">k2 = v1 · timestamp 1</text>
+<rect class="b7 dash" x="40" y="126" width="260" height="60" rx="10"/>
+<use href="#ic-table" class="ic i7" x="52" y="138" width="32" height="32"/>
+<text class="mid t-b" x="192" y="154">Disk table 2</text>
+<text class="mid t-sm" x="192" y="174">k2 = v3 · timestamp 2</text>
+<rect class="b2" x="40" y="196" width="260" height="60" rx="10"/>
+<use href="#ic-memory" class="ic i1" x="52" y="208" width="32" height="32"/>
+<text class="mid t-b" x="192" y="224">Memtable</text>
+<text class="mid t-sm" x="192" y="244">k2 = v4 · timestamp 3</text>
+<path class="ln dash arr" d="M300 86 H330 V132 H360"/>
+<path class="ln dash arr" d="M300 156 H360"/>
+<path class="ln2 arr2" d="M300 226 H330 V186 H360"/>
+<rect class="b4" x="360" y="104" width="160" height="110" rx="10"/>
+<use href="#ic-filter" class="ic i4" x="420" y="116" width="40" height="40"/>
+<text class="mid t-b" x="440" y="184">Reconcile</text>
+<text class="mid t-sm" x="440" y="202">highest timestamp</text>
+<path class="ln2 arr2" d="M520 158 H560"/>
+<rect class="b2" x="560" y="116" width="140" height="86" rx="10"/>
+<use href="#ic-check" class="ic i2" x="614" y="124" width="32" height="32"/>
+<text class="mid t-b" x="630" y="178">Returned: v4</text>
+<text class="mid t-sm" x="630" y="195">newest record</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture · illustrative values</span><b>Three copies of one key.</b> The memtable copy has the highest timestamp, so reconciliation returns it. The two older copies are shadowed and are not returned or written during compaction.</figcaption>
+<div class="legend"><span><i class="l2"></i>Newest record</span><span><i class="l7"></i>Shadowed (older)</span><span><i class="l4"></i>Reconcile step</span></div>
+</figure>
+<div class="block note" data-label="Reading the merge example"><p>The merge example above does not show timestamps. The rule in this subsection says the record with the higher timestamp wins.</p></div>
+
+<h3 class="q" data-step="example">Example: three copies of key k2</h3>
+<div class="example illustrative" data-title="Illustrative: three copies of key k2"><p>Disk table 1 holds k2 = v1 with timestamp 1. Disk table 2 holds k2 = v3 with timestamp 2. The memtable holds k2 = v4 with timestamp 3.</p><p>Reconciliation compares the timestamps and picks timestamp 3. A read of k2 returns v4. The copies v1 and v3 are hidden, and compaction will drop them.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of choosing by timestamp?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The rule is simple: the newest record always wins.</li>
+<li>Writes do not need to find the old copy first.</li>
+<li>Hidden copies are dropped during compaction, which frees space.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The result is only as good as the timestamps.</li>
+<li>A read must check every copy of the key, which costs I/O.</li>
+<li>Old copies take disk space until compaction runs.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to timestamp reconciliation?</h3>
+<p>The table compares timestamp reconciliation with two other ways to keep one current value for a key.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Timestamp reconciliation</td><td>Keeps every copy. The highest timestamp wins at read or merge time.</td><td>Writes must stay fast, and reads can check several copies.</td></tr>
+<tr><td>In-place update (B-tree)</td><td>Finds the record and overwrites it. Only one copy exists.</td><td>Reads matter most, and random writes are acceptable.</td></tr>
+<tr><td>Read-before-write upsert</td><td>Looks up the old value before writing the new one.</td><td>You need only one current copy, and slower writes are acceptable.</td></tr>
+</tbody></table>
+
+<h2 id="maintenance-in-lsm-trees">Maintenance in LSM trees</h2>
+<div class="tldr"><p>Compaction merges disk tables to keep their number low. Leveled and size-tiered compaction are two common strategies for choosing which tables to merge.</p></div>
+
+<h3 class="q" data-step="what">What is maintenance in an LSM tree?</h3>
+<p>Maintenance is the background work that keeps files tidy and reads fast. In an LSM tree, the main job is <a data-ref="compaction">compaction</a>. It merges disk tables, so their number stays low.</p>
+<p>Compaction picks several tables, reads them, and writes one new table. Records that newer records hide are not written to the new table.</p>
+
+<h3 class="q" data-step="why">Why do LSM trees need maintenance?</h3>
+<p>Like mutable B-trees, LSM trees require maintenance. The rules that each algorithm always keeps true (its invariants) shape the maintenance work.</p>
+<p>A B-tree collects unused cells (cells that nothing points to) and <a data-ref="defragmentation">defragments</a> its pages. Defragmenting moves data together to close gaps. This frees the space held by removed and hidden records.</p>
+<p>In an LSM tree, the number of disk tables keeps growing. Periodic compaction reduces that number.</p>
+<p>Mutable files may have to be rewritten in part or in full. This reduces fragmentation (small gaps of wasted space) and frees space held by updated or deleted records. The exact work depends on the concrete implementation (the actual software).</p>
+
+<h3 class="q" data-step="how">How does compaction work, step by step?</h3>
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-search"/></svg>Pick tables<small>several disk tables</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-sync"/></svg>Merge<small>merge and reconcile</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-table"/></svg>Write new table<small>written sequentially</small></div>
+<div class="arrow">→</div>
+<div class="node n5"><svg class="ni"><use href="#ic-cross"/></svg>Discard old tables<small>when the new table appears</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The compaction cycle.</b> Compacting tables stay readable until compaction finishes. The old tables are discarded at the same moment the merged table appears.</figcaption>
+</figure>
+<p>Compaction picks several disk tables. It reads all of their contents with the merge and reconciliation steps. It writes the results into a new table.</p>
+<p>Disk table contents are sorted. Because of how merge sort works, compaction has a theoretical upper limit on memory use. It holds only the iterator heads in memory, and it reads all table contents one after another.</p>
+<p>The merged data is also written out in order, one piece after another. Real systems may vary, because they add extra optimizations.</p>
+<p>Compacting tables stay available for reads until compaction finishes. So there must be enough free disk space for the new table while it is written. Both copies exist for a while.</p>
+<p>Several compactions can run at once. They usually work on sets of tables that do not overlap.</p>
+<p>One compaction can merge several tables into one. Another can split one table into several.</p>
+
+<h3 class="q">Why must tombstones survive compaction?</h3>
+<p>Tombstones are needed for correct reconciliation. Another table may still hold an outdated record that the tombstone hides.</p>
+<p>So compaction does not drop tombstones right away. It keeps them until the storage engine is sure that no older record for the same key exists in any other table.</p>
+<ul class="points">
+<li><b>RocksDB</b>A storage engine. It keeps tombstones until they reach the bottommost (lowest) level.</li>
+<li><b>Apache Cassandra</b>A distributed database. It keeps tombstones until the GC (garbage collection) grace period ends. This waiting time lets other nodes see the tombstone. Cassandra is eventually consistent, meaning copies on other nodes can be out of date for a while.</li>
+</ul>
+<p>Preserving tombstones during compaction avoids data resurrection, where a deleted value comes back.</p>
+
+<h3 class="q" data-step="example">Example: why the tombstone must stay</h3>
+<div class="example illustrative" data-title="Illustrative: why the tombstone stays"><p>Table T0 is the oldest table, and it holds k1 = Ana. Table T1 is newer, and it holds a tombstone for k1.</p><p>If compaction dropped the tombstone while T0 still existed, Ana would come back. The tombstone can go only when no older table holds k1.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of compaction?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Fewer tables mean fewer files to read on each lookup.</li>
+<li>Duplicate and deleted records are removed, which frees disk space.</li>
+<li>Each new table is written in sorted order, in one pass.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Records are written again each time they are merged. This is <a data-ref="write-amplification">write amplification</a>.</li>
+<li>The new table needs free disk space while it is written.</li>
+<li>Merging uses disk and CPU time, which can slow other work.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to plain compaction?</h3>
+<p>Compaction strategies decide which tables to merge. Each one suits a different kind of workload.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Plain compaction</td><td>Merges any chosen set of tables into one new table.</td><td>You want a simple rule for picking tables.</td></tr>
+<tr><td>Leveled compaction</td><td>Sorts tables into levels. Tables on level 1 and higher do not overlap in key range.</td><td>Reads must check as few tables as possible.</td></tr>
+<tr><td>Size-tiered compaction</td><td>Groups tables by size. Tables of similar size merge together.</td><td>Writes arrive as many tables of similar size.</td></tr>
+<tr><td>Time window compaction</td><td>Groups files by time window. Whole expired files are dropped.</td><td>The data is time-series, and records have a time-to-live.</td></tr>
+</tbody></table>
+
+<h3 class="q">What is leveled compaction?</h3>
+<p>Leveled compaction is a common strategy, and RocksDB uses it. It sorts disk tables into levels. Each level has a target table size and an index number.</p>
+<p>It may seem odd, but the level with the highest index is the bottommost level. The book uses “previous” and “next” in the same order as the index numbers. So level 2 is the next level after level 1.</p>
+<ol class="steps">
+<li>Level 0 tables are made by flushing memtables. Their key ranges (the lowest to highest keys in each table) may overlap.</li>
+<li>When the number of level-0 tables reaches a threshold, their contents are merged into new tables for level 1.</li>
+<li>Key ranges on level 1 and higher do not overlap. So level-0 tables are split into ranges, and each range is merged with the tables that hold it. Another option: compaction takes all level-0 and level-1 tables and writes new level-1 tables, split into parts.</li>
+<li>Compactions on higher levels take tables from two neighboring levels whose key ranges overlap. They write a new table on the higher level.</li>
+</ol>
+<p>Each level has a limit on its table size and on its number of tables. When level 1 or a higher level reaches its count threshold, its tables merge with the next level’s overlapping tables.</p>
+
+<figure class="book-fig" id="fig-7-6" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-7-6.png" alt="Four rows labelled Level 0 to Level 3, each showing boxes for tables. Level 0 has three tables and Level 1 has five. Dashed grey outlines show each level's size limit. Dotted outlines mark the tables being compacted now, in two groups that each span two neighbouring levels." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-6</span><b>Leveled compaction.</b> Dashed grey boxes show each level’s size limit. Level 1 is over its limit. The dotted outlines mark the tables being compacted now, in two groups.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each row is one level. Level 0 is the top row, and higher levels sit lower down.</li>
+<li>Level 1 holds more tables than its dashed grey limit allows. It is over its limit.</li>
+<li>The dotted outlines show the tables being compacted now. Each group spans two neighbouring levels.</li>
+<li>Each lower level holds larger tables, so older data sits lower down.</li>
+<li>A compaction takes tables from two neighbouring levels. It writes the new table on the lower of the two rows.</li>
+</ol></div></figure>
+
+<p>Keeping different key ranges in separate tables cuts the number of tables a read must check. The read looks at each table’s metadata (its summary information). It skips tables whose range does not contain the key it wants.</p>
+<p>Sizes grow exponentially between levels. This means each level’s tables are much larger than the previous level’s. So the freshest data sits on the lowest level, and older data slowly moves to higher levels.</p>
+<div class="example illustrative" data-title="Illustrative: leveled compaction"><p>Level 0 gets a new table after every flush. Suppose the threshold is four tables (an illustrative number). Tables on level 0 may cover keys from a to z, and their key ranges can overlap.</p><p>When the fourth table arrives, the four merge. The result is split into two level-1 tables: keys a to m, and keys n to z. These two do not overlap, so a read checks only one of them.</p></div>
+
+<h3 class="q">What is size-tiered compaction?</h3>
+<p>Size-tiered compaction groups disk tables by size, not by level. Smaller tables are grouped with smaller ones, and bigger tables are grouped with bigger ones.</p>
+<p>Level 0 holds the smallest tables. They were either flushed from memtables or created by compaction. When tables are compacted, the merged table is written to the level that holds tables of similar size.</p>
+<p>The process repeats. Bigger tables are compacted and moved up (promoted) to higher levels. Smaller tables are moved down (demoted) to lower levels.</p>
+
+<figure class="diagram" id="dg-size-tiered">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Four small tables on level 0 are compacted into one medium table on level 1. That medium table and another medium table are then compacted into one large table on level 2.">
+<text class="t-b" x="24" y="76">Level 0</text>
+<text class="t-sm t-mute" x="24" y="94">smallest tables</text>
+<rect class="ln3 dash" x="150" y="40" width="300" height="70" rx="10"/>
+<use href="#ic-table" class="ic i2" x="170" y="54" width="32" height="32"/>
+<use href="#ic-table" class="ic i2" x="220" y="54" width="32" height="32"/>
+<use href="#ic-table" class="ic i2" x="270" y="54" width="32" height="32"/>
+<use href="#ic-table" class="ic i2" x="320" y="54" width="32" height="32"/>
+<path class="ln arr" d="M223 112 V146"/>
+<text class="t-b" x="24" y="186">Level 1</text>
+<text class="t-sm t-mute" x="24" y="204">medium tables</text>
+<use href="#ic-table" class="ic i2" x="200" y="150" width="46" height="46"/>
+<text class="mid t-sm" x="223" y="214">merged result</text>
+<use href="#ic-table" class="ic i2" x="330" y="150" width="46" height="46"/>
+<text class="mid t-sm" x="353" y="214">existing table</text>
+<path class="ln arr" d="M223 222 V244 H276 V262"/>
+<path class="ln" d="M353 222 V244 H276"/>
+<text class="t-b" x="24" y="300">Level 2</text>
+<text class="t-sm t-mute" x="24" y="318">large tables</text>
+<use href="#ic-table" class="ic i3" x="240" y="262" width="72" height="72"/>
+<text class="mid t-sm" x="276" y="352">larger table</text>
+<path class="ln arr" d="M650 56 V330"/>
+<text class="mid t-sm t-mute" x="650" y="44">size grows</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Tables are grouped by size.</b> Small tables are merged first, and the result moves to the level with tables of similar size. Medium tables are later merged into a large table. The number of tables shown is illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Disk table</span><span><i class="l3"></i>Compacting group</span></div>
+</figure>
+
+<div class="block warn" data-label="Table starvation"><p>Table starvation happens when compacted tables stay small. Higher levels then get little or no compaction. For example, records hidden by tombstones may not make it into the merged table.</p><p>The tombstones on higher levels are then not taken into account. This makes reads more expensive. The engine must force a compaction on that level, even if it does not hold enough tables.</p></div>
+<div class="example illustrative" data-title="Illustrative: size-tiered steps"><p>Level 0 has four small tables. They are merged into one medium table on level 1.</p><p>Later, two medium tables are merged into one large table on level 2. Each step merges tables of similar size.</p></div>
+
+<h3 class="q">Are there other compaction strategies?</h3>
+<p>Yes. Many strategies are tuned for different workloads (kinds of work). Apache Cassandra, for example, has a time window compaction strategy.</p>
+<p>Time window compaction suits time-series data, which is data recorded over time, such as logs. Such records often have a time-to-live (TTL), which means they expire after a set period.</p>
+<p>This strategy uses write timestamps. It can drop whole files of expired data, without rewriting their contents.</p>
+<div class="example illustrative" data-title="Illustrative: a week of log files"><p>Each file holds one week of log writes, and each record expires 7 days after it is written. Today is day 15.</p><p>The file for days 1 to 7 has only expired records, so the engine drops the whole file. The file for days 8 to 14 still has live records, so it stays. No data is rewritten.</p></div>
+<figure class="diagram" id="dg-time-window">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Three files, one per time window. The oldest file, days 1 to 7, has only expired records and is dropped whole. The next file, days 8 to 14, still has live records and is kept. The newest file is still being written.">
+<rect class="b7 dash" x="40" y="50" width="180" height="110" rx="12"/>
+<use href="#ic-file" class="ic i7" x="110" y="60" width="40" height="40"/>
+<use href="#ic-cross" class="ic i5" x="194" y="56" width="22" height="22"/>
+<text class="mid t-b" x="130" y="124">Days 1 to 7</text>
+<text class="mid t-sm" x="130" y="144">all records expired</text>
+<rect class="b2" x="270" y="50" width="180" height="110" rx="12"/>
+<use href="#ic-file" class="ic i2" x="340" y="60" width="40" height="40"/>
+<use href="#ic-check" class="ic i2" x="424" y="56" width="22" height="22"/>
+<text class="mid t-b" x="360" y="124">Days 8 to 14</text>
+<text class="mid t-sm" x="360" y="144">some records live</text>
+<rect class="b1" x="500" y="50" width="180" height="110" rx="12"/>
+<use href="#ic-file" class="ic i1" x="570" y="60" width="40" height="40"/>
+<use href="#ic-clock" class="ic i1" x="654" y="56" width="22" height="22"/>
+<text class="mid t-b" x="590" y="124">Day 15 onward</text>
+<text class="mid t-sm" x="590" y="144">new writes</text>
+<path class="ln arr" d="M130 160 V196"/>
+<text class="mid t-sm" x="130" y="214">dropped whole</text>
+<text class="mid t-sm t-mute" x="130" y="232">no rewrite needed</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Time window compaction.</b> Each file covers one time window. A file whose records have all expired is removed as one piece, with no rewriting.</figcaption>
+<div class="legend"><span><i class="l7"></i>Expired, dropped whole</span><span><i class="l2"></i>Kept, still has live records</span><span><i class="l1"></i>Being written</span></div>
+</figure>
+
+<div class="takeaways"><ul>
+<li>An LSM tree buffers writes in a memtable and writes sorted, immutable disk tables.</li>
+<li>Writes do not locate old records, so they are sequential and cheap. Reads may need to check several tables.</li>
+<li>Deletes are written as tombstones. Removing a key from the memtable alone can resurrect an old value.</li>
+<li>A merge reads several sorted sources through a priority queue that always holds the smallest next record.</li>
+<li>Reconciliation keeps the record with the highest timestamp. Shadowed copies are not returned or written during compaction.</li>
+<li>Compaction merges tables to reduce their number. Tombstones are kept until no older copy can remain.</li>
+<li>Leveled compaction keeps key ranges apart on each level. Size-tiered compaction groups tables by size.</li>
+<li>Size-tiered compaction can starve higher levels, so the engine may have to force a compaction.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="lsm-tree">LSM tree</a> · <a data-ref="memtable">Memtable</a> · <a data-ref="tombstone">Tombstone</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="reconciliation">Reconciliation</a> · <a data-ref="memtable-flush">Memtable flush</a> · <a data-ref="unordered-lsm">Unordered LSM storage</a> · <a data-ref="wal">Write-ahead log</a> · <a data-ref="b-tree">B-tree</a> · <a data-ref="rum-conjecture">RUM conjecture</a></p></div>

@@ -1,0 +1,182 @@
+<h1>Distributed Transactions</h1>
+<p class="lead">A transaction must be all or nothing, even when its changes span several nodes. This chapter shows how distributed systems reach that goal with atomic commit, deterministic ordering, Spanner, Percolator, and coordination avoidance. Each approach trades simplicity, availability, and coordination cost in a different way.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why must changes on several nodes commit together, or not at all?</li>
+<li>How do two-phase and three-phase commit work, and where do they fail?</li>
+<li>How do Calvin and Spanner order and execute distributed transactions?</li>
+<li>How does partitioning spread data across nodes?</li>
+<li>How do Percolator and coordination avoidance reduce the cost of coordination?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>A transaction is one atomic unit of work. In a distributed system, every node involved must reach the same outcome, so a change either lands everywhere or nowhere.</p></div>
+
+<h3 class="q">What is a transaction?</h3>
+<p>A transaction is a set of operations that runs as one atomic unit. Atomic means that all of its results become visible, or none of them do. This property is called <a data-ref="atomicity">atomicity</a>.</p>
+<p>The database is in state A before a transaction starts. When the transaction finishes, the state has moved from A to B.</p>
+
+<figure class="diagram html-dg" id="dg-state-transition">
+<div class="flow">
+<div class="node n1">State A<small>before the transaction</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Transaction<small>all results or none</small></div>
+<div class="arrow">→</div>
+<div class="node n3">State B<small>after it commits</small></div>
+</div>
+<div class="flow">
+<div class="node n5">Transaction fails<small>cannot complete or aborts</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Roll back<small>results are undone</small></div>
+<div class="arrow">→</div>
+<div class="node n1">State A again<small>as if it never ran</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Atomic transactions.</b> A committed transaction moves the database from state A to state B. A failed one is rolled back, so the database returns to state A.</figcaption>
+</figure>
+
+<h3 class="q">Can transactions be reordered or retried?</h3>
+<p>A transaction does not carry a fixed order with it. It applies its operations to data records from a starting point in time.</p>
+<p>This gives the system room to reorder transactions, and even to retry them.</p>
+
+<h3 class="q">What is a history, and when is it serializable?</h3>
+<p>A history is a dependency graph. It shows which transactions ran before the current one.</p>
+<p>A history is <a data-ref="serializability">serializable</a> when it is equivalent to some history that runs the same transactions one after another.</p>
+
+<h3 class="q">How does this chapter relate to Chapter 5?</h3>
+<p>Chapter 5 covered transaction processing inside one node. This chapter is its distributed counterpart.</p>
+<p>Single-partition transactions can use lock-based (pessimistic) or <a data-ref="optimistic-concurrency-control">optimistic</a> concurrency control. Neither approach solves multipartition transactions.</p>
+<p>Multipartition transactions need coordination between servers, a distributed commit, and rollback protocols.</p>
+<p>Chapter 11 covered consistency models for single objects and single operations. Databases often need several operations to execute atomically.</p>
+
+<h3 class="q">What does atomicity require?</h3>
+<p>Transactions must be recoverable. If a transaction cannot complete, is aborted, or times out, all of its results are rolled back.</p>
+<p>A partly executed transaction that is not recoverable can leave the database in an inconsistent state.</p>
+
+<div class="example book" data-title="A money transfer">
+<p>Moving money from one account to another should credit one account and debit the other at the same time. Even debiting or crediting one account takes several steps: read the old balance, add or subtract the amount, and save the result.</p>
+<p>Each of those steps involves several operations, such as receiving a request, locating the data on disk, and acknowledging the write. A simple write takes hundreds of small steps. So the transaction must execute first, and only then make its results visible.</p>
+<p>If the transfer fails halfway, the results must be rolled back as if it never ran.</p>
+</div>
+
+<p>A transaction can touch several rows, or even several tables. If it does, either all of the modifications are applied, or none of them are.</p>
+
+<h3 class="q">Why are node failures a problem for atomicity?</h3>
+<p>Nodes fail and recover independently, but their states must stay consistent. So atomicity must hold for operations on other nodes too.</p>
+<p>Changes must be durably propagated to all nodes involved in the transaction, or to none of them.</p>
+
+<h3 class="q">How can several operations appear atomic?</h3>
+<p>A class of algorithms called atomic commitment makes operations on several nodes appear atomic. The problem it solves is reaching agreement on whether to execute the proposed transaction.</p>
+<p>A transaction does not commit if even one participant votes against it.</p>
+<p>Failed processes must reach the same conclusion as the rest of the <a data-ref="cohort">cohort</a>. These algorithms cannot tolerate <a data-ref="byzantine-fault">Byzantine failures</a>, where a process lies or decides an arbitrary value.</p>
+<p>Cohorts cannot propose alternatives. They can only vote on whether they are willing to execute the proposed transaction.</p>
+
+<figure class="diagram arch" id="dg-ch13-map">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: distributed transactions at the centre. Three approaches on the left: atomic commit, partitioning, and coordination avoidance. On the right: Calvin and Spanner, Percolator, and consensus in the next chapter.">
+<rect class="b0" x="270" y="130" width="180" height="80" rx="10"/>
+<text class="mid t-b" x="360" y="162">Distributed</text>
+<text class="mid t-b" x="360" y="186">transactions</text>
+<path class="ln" d="M230 72 L270 160"/>
+<path class="ln" d="M230 182 H270"/>
+<path class="ln" d="M230 292 L270 200"/>
+<path class="ln" d="M490 72 L450 160"/>
+<path class="ln" d="M490 182 H450"/>
+<path class="ln" d="M490 292 L450 200"/>
+<rect class="b4" x="20" y="40" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="125" y="66">Atomic commit</text>
+<text class="mid t-sm" x="125" y="88">2PC and 3PC, 13.1 to 13.3</text>
+<rect class="b2" x="20" y="150" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="125" y="176">Partitioning</text>
+<text class="mid t-sm" x="125" y="198">where the data lives, 13.6</text>
+<rect class="b3" x="20" y="260" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="125" y="286">Coordination avoidance</text>
+<text class="mid t-sm" x="125" y="308">fewer rounds, 13.8</text>
+<rect class="b4" x="490" y="34" width="210" height="72" rx="10"/>
+<text class="mid t-b" x="595" y="58">Calvin and Spanner</text>
+<text class="mid t-sm" x="595" y="78">sequencers and Paxos groups</text>
+<text class="mid t-sm" x="595" y="97">13.4 and 13.5</text>
+<rect class="b4" x="490" y="150" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="595" y="176">Percolator</text>
+<text class="mid t-sm" x="595" y="198">snapshots and locks, 13.7</text>
+<rect class="b7" x="490" y="260" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="595" y="286">Consensus</text>
+<text class="mid t-sm" x="595" y="308">next chapter, 14</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter map.</b> Atomic commit, partitioning, and coordination avoidance are on the left. Calvin, Spanner, Percolator, and consensus are on the right.</figcaption>
+<div class="legend"><span><i class="l4"></i>Commit protocols</span><span><i class="l2"></i>Data placement</span><span><i class="l3"></i>Fewer coordination rounds</span><span><i class="l7"></i>Next chapter</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The first sections cover atomic commit and its failure modes. Next come Calvin and Spanner, then partitioning. The last two sections cover Percolator and coordination avoidance.</p></div>
+
+<figure class="diagram html-dg" id="dg-ch13-path">
+<div class="flow">
+<div class="node n1">Atomic commit<small>13.1 to 13.3</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Calvin and Spanner<small>13.4 and 13.5</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Partitioning<small>13.6</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Percolator and avoidance<small>13.7 and 13.8</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading order.</b> Work through the sections from left to right.</figcaption>
+</figure>
+
+<div class="card-grid">
+<a class="sec-card" href="ch13-1-making-operations-appear-atomic.html"><span class="num">13.1</span><span class="title">Making Operations Appear Atomic</span><span class="desc">Atomic commitment makes changes on several nodes commit together, or not at all.</span><span class="subs">Atomicity · Recoverability · Cohorts</span></a>
+<a class="sec-card" href="ch13-2-two-phase-commit.html"><span class="num">13.2</span><span class="title">Two-Phase Commit</span><span class="desc">A coordinator collects votes, then commits only if every cohort voted yes.</span><span class="subs">Cohort failures · Coordinator failures</span></a>
+<a class="sec-card" href="ch13-3-three-phase-commit.html"><span class="num">13.3</span><span class="title">Three-Phase Commit</span><span class="desc">An extra phase lets cohorts move on after a coordinator failure, with a split-brain risk.</span><span class="subs">Coordinator failures in 3PC</span></a>
+<a class="sec-card" href="ch13-4-distributed-transactions-with-calvin.html"><span class="num">13.4</span><span class="title">Distributed Transactions with Calvin</span><span class="desc">Agree on the execution order first, so replicas need no coordination while executing.</span><span class="subs">Sequencer · Epochs · Read and write sets</span></a>
+<a class="sec-card" href="ch13-5-distributed-transactions-with-spanner.html"><span class="num">13.5</span><span class="title">Distributed Transactions with Spanner</span><span class="desc">Two-phase commit over Paxos groups, with TrueTime timestamps for ordering.</span><span class="subs">TrueTime · Paxos groups · External consistency</span></a>
+<a class="sec-card" href="ch13-6-database-partitioning.html"><span class="num">13.6</span><span class="title">Database Partitioning</span><span class="desc">Split data into partitions, and map routing keys to nodes with hashing.</span><span class="subs">Sharding · Consistent hashing</span></a>
+<a class="sec-card" href="ch13-7-distributed-transactions-with-percolator.html"><span class="num">13.7</span><span class="title">Distributed Transactions with Percolator</span><span class="desc">Snapshot isolation and a lock-based two-phase commit, built on Bigtable.</span><span class="subs">Snapshot isolation · Primary lock · Timestamps</span></a>
+<a class="sec-card" href="ch13-8-coordination-avoidance.html"><span class="num">13.8</span><span class="title">Coordination Avoidance</span><span class="desc">Skip coordination for invariant confluent operations, using merge functions and RAMP.</span><span class="subs">I-confluence · Merge functions · RAMP</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Atomic commit is easy to understand, but it limits availability. Modern systems often build distributed transactions on consensus, and coordination avoidance cuts coordination where invariants allow it.</p></div>
+
+<h3 class="q">What do 2PC and 3PC get right, and where do they fall short?</h3>
+<ul class="points">
+<li><b>Two-phase commit.</b> It is easy to understand and implement. The coordinator, or its substitute, must stay alive for the whole commit, which significantly reduces availability.</li>
+<li><b>Three-phase commit.</b> It lifts the coordinator requirement in some cases. It is prone to split brain when a network partition occurs.</li>
+</ul>
+
+<h3 class="q">Why do modern systems use consensus?</h3>
+<p>Many modern databases implement distributed transactions with consensus algorithms, which the next chapter covers. Calvin and Spanner, both discussed here, use Paxos.</p>
+<p>Consensus is more involved than atomic commit. It has much better fault-tolerance properties, and it decouples decisions from their initiators. Participants decide on a value, not on whether or not to accept it.</p>
+
+<h3 class="q">How does coordination avoidance fit in?</h3>
+<p>Making distributed transactions fast and scalable is hard, because coordination overhead grows with the system and its load. Coordination avoidance uses invariants to find where coordination can be skipped.</p>
+<p>It pays the full price of coordination only when it is absolutely necessary.</p>
+
+<h3 class="q">Where can I read more?</h3>
+<p>The book's further reading lists two database textbooks. It also lists recent work on distributed transactions, such as Granola, Tango, and Centiman.</p>
+
+<section class="revision" id="revision">
+<h2>Quick revision</h2>
+<ul>
+<li>A transaction is one atomic unit: all of its results become visible, or none do.</li>
+<li>A recoverable transaction rolls back completely when it cannot complete, is aborted, or times out.</li>
+<li>Atomic commitment does not commit if even one participant votes no.</li>
+<li>Atomic commitment algorithms do not work with Byzantine failures.</li>
+<li>Two-phase commit needs the coordinator, or its substitute, alive for the whole commit.</li>
+<li>Three-phase commit lifts the coordinator requirement in some cases, but can split brain during a partition.</li>
+<li>Calvin fixes the transaction order with a sequencer, which removes coordination during execution.</li>
+<li>Spanner runs two-phase commit over Paxos groups and orders transactions with TrueTime.</li>
+<li>Partitioning splits data into ranges, and consistent hashing reduces the data moved when nodes change.</li>
+<li>Snapshot isolation prevents read skew, but it allows write skew.</li>
+<li>Percolator stores data, write metadata, and locks in Bigtable, and commits with a client-driven two-phase commit.</li>
+<li>Coordination avoidance skips coordination for invariant confluent operations.</li>
+<li>RAMP gives read atomic isolation, which rules out fractured reads.</li>
+</ul>
+<h4>Key terms</h4>
+<p><a data-ref="atomicity">Atomicity</a> · <a data-ref="distributed-transaction">Distributed transaction</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="three-phase-commit">Three-phase commit</a> · <a data-ref="calvin">Calvin</a> · <a data-ref="spanner">Spanner</a> · <a data-ref="truetime">TrueTime</a> · <a data-ref="database-partitioning">Database partitioning</a> · <a data-ref="consistent-hashing">Consistent hashing</a> · <a data-ref="percolator">Percolator</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="coordination-avoidance">Coordination avoidance</a></p>
+<h4>Check yourself</h4>
+<div class="quiz">
+<details class="deep"><summary>When is a history serializable?</summary><div><p>When it is equivalent to some history that executes the same transactions sequentially, with the same dependency graph.</p></div></details>
+<details class="deep"><summary>Why can two-phase commit block?</summary><div><p>The coordinator, or its substitute, must be alive for the whole commit. If it fails before the decision is shared, cohorts stay undecided.</p></div></details>
+<details class="deep"><summary>What risk does three-phase commit add?</summary><div><p>Split brain during a network partition. Some nodes commit and others abort, all according to the protocol.</p></div></details>
+<details class="deep"><summary>What does a sequencer do in Calvin?</summary><div><p>It determines the global order in which transactions execute, so replicas do not need to coordinate during execution.</p></div></details>
+<details class="deep"><summary>Why does snapshot isolation allow write skew?</summary><div><p>Two transactions can write disjoint values and each keep its own invariant, so both commit and the combined writes break an invariant.</p></div></details>
+<details class="deep"><summary>When can coordination be avoided safely?</summary><div><p>When the operations are invariant confluent, so any two valid diverged states can be merged into one valid final state.</p></div></details>
+</div>
+</section>

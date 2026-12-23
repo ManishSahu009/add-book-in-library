@@ -1,0 +1,837 @@
+<h1>Data Storage for Analytics</h1>
+<p class="lead">Analytics queries read millions or billions of rows, but they usually use only a few columns. This section explains how column storage, compression, sort order, vectorized execution, and precomputed totals make these reads fast. It also shows how cloud warehouses keep storage and compute apart.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does an analytics engine need different storage from an OLTP engine?</li>
+<li>How do cloud warehouses and open data-lake stacks split their work?</li>
+<li>How does column-oriented storage avoid reading unused columns?</li>
+<li>How do bitmap encoding and sort order shrink the data?</li>
+<li>How do compilation and vectorized execution speed up scans?</li>
+<li>When do materialized views and data cubes help, and what do they cost?</li>
+</ul></div>
+
+<h2 id="why-analytics-needs-its-own-storage">Why analytics needs its own storage</h2>
+<div class="tldr"><p>Analytics and transactions can share the same SQL, but the engines underneath are built for different jobs.</p></div>
+
+<h3 class="q" data-step="what">What do OLTP and analytics engines have in common?</h3>
+<p>A data warehouse usually uses the relational model, which stores data in tables of rows and columns. SQL (the standard language for asking a database questions) suits analytics queries well.</p>
+<p>Many graphical tools write SQL for the user and draw charts of the results. Analysts use them to drill down (zoom from totals to details) or to slice and dice (view the totals by one field at a time).</p>
+<p>On the surface, a <a data-ref="data-warehouse">data warehouse</a> and a relational <a data-ref="oltp">OLTP</a> database look alike. Both let you ask questions in SQL. OLTP (online transaction processing) means many small reads and writes, such as one order or one payment.</p>
+
+<h3 class="q" data-step="why">Why are the engines so different inside?</h3>
+<p>Inside, the two are tuned for very different query patterns. A query pattern is the usual shape of the questions a system gets.</p>
+<p>An OLTP query might read one order by its ID. An analytics query might add up the sales of all orders in 2024.</p>
+<p>For this reason, many database vendors focus on either transaction processing or analytics, but not both.</p>
+
+<h3 class="q" data-step="what">What is HTAP?</h3>
+<p>Some databases, such as Microsoft SQL Server, SAP HANA, and SingleStore, do both kinds of work in one product. Such systems are called <a data-ref="htap">hybrid transactional and analytical processing (HTAP)</a> systems. The word hybrid means they mix the two jobs.</p>
+<p>Increasingly, HTAP systems are two separate storage and query engines. Users reach both engines through one common SQL interface.</p>
+
+<h3 class="q" data-step="how">How does one SQL interface reach two engines?</h3>
+<p>Users reach both engines through one common SQL interface. The two engines sit behind it.</p>
+
+<figure class="diagram arch" id="dg-two-engines">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: an analyst writes SQL. One SQL interface sends queries to two engines. The OLTP engine stores whole rows for small writes. The analytics engine stores whole columns for big scans.">
+  <use href="#ic-user" class="ic i1" x="336" y="6" width="48" height="48"/>
+  <text class="t-sm t-mute" x="396" y="36">writes SQL</text>
+  <path class="ln arr" d="M360 56 V 74"/>
+  <rect class="b0" x="230" y="76" width="260" height="50" rx="10"/>
+  <use href="#ic-code" class="ic i7" x="244" y="85" width="32" height="32"/>
+  <text class="mid t-b" x="372" y="106">One SQL interface</text>
+  <path class="ln arr" d="M300 126 V 142 H 180 V 160"/>
+  <path class="ln arr" d="M420 126 V 142 H 540 V 160"/>
+  <rect class="b1" x="30" y="160" width="300" height="150" rx="10"/>
+  <text class="mid t-b" x="180" y="184">OLTP engine</text>
+  <text class="mid t-sm" x="180" y="204">row layout: whole rows together</text>
+  <rect class="b0" x="103" y="220" width="26" height="18" rx="3"/><rect class="b0" x="135" y="220" width="26" height="18" rx="3"/><rect class="b0" x="167" y="220" width="26" height="18" rx="3"/><rect class="b0" x="199" y="220" width="26" height="18" rx="3"/><rect class="b0" x="231" y="220" width="26" height="18" rx="3"/>
+  <rect class="b3" x="103" y="242" width="26" height="18" rx="3"/><rect class="b3" x="135" y="242" width="26" height="18" rx="3"/><rect class="b3" x="167" y="242" width="26" height="18" rx="3"/><rect class="b3" x="199" y="242" width="26" height="18" rx="3"/><rect class="b3" x="231" y="242" width="26" height="18" rx="3"/>
+  <rect class="b0" x="103" y="264" width="26" height="18" rx="3"/><rect class="b0" x="135" y="264" width="26" height="18" rx="3"/><rect class="b0" x="167" y="264" width="26" height="18" rx="3"/><rect class="b0" x="199" y="264" width="26" height="18" rx="3"/><rect class="b0" x="231" y="264" width="26" height="18" rx="3"/>
+  <text class="mid t-sm" x="180" y="300">One order: one row, one write</text>
+  <rect class="b4" x="390" y="160" width="300" height="150" rx="10"/>
+  <text class="mid t-b" x="540" y="184">Analytics engine</text>
+  <text class="mid t-sm" x="540" y="204">column layout: whole columns together</text>
+  <rect class="b2" x="463" y="220" width="26" height="18" rx="3"/><rect class="b2" x="495" y="220" width="26" height="18" rx="3"/><rect class="b0" x="527" y="220" width="26" height="18" rx="3"/><rect class="b2" x="559" y="220" width="26" height="18" rx="3"/><rect class="b0" x="591" y="220" width="26" height="18" rx="3"/>
+  <rect class="b2" x="463" y="242" width="26" height="18" rx="3"/><rect class="b2" x="495" y="242" width="26" height="18" rx="3"/><rect class="b0" x="527" y="242" width="26" height="18" rx="3"/><rect class="b2" x="559" y="242" width="26" height="18" rx="3"/><rect class="b0" x="591" y="242" width="26" height="18" rx="3"/>
+  <rect class="b2" x="463" y="264" width="26" height="18" rx="3"/><rect class="b2" x="495" y="264" width="26" height="18" rx="3"/><rect class="b0" x="527" y="264" width="26" height="18" rx="3"/><rect class="b2" x="559" y="264" width="26" height="18" rx="3"/><rect class="b0" x="591" y="264" width="26" height="18" rx="3"/>
+  <text class="mid t-sm" x="540" y="300">Report: few columns, many rows</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Same SQL, two engines.</b> The OLTP engine keeps whole rows, so one order is one quick write. The analytics engine keeps whole columns, so a report reads only the columns it needs. Some HTAP products bundle both engines.</figcaption>
+<div class="legend"><span><i class="l3"></i>Touched by one order</span><span><i class="l2"></i>Read by one report</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a small write or a big report look like?</h3>
+<p>A shop saves one new order. The OLTP engine writes one row, so the write is quick.</p>
+<p>A yearly sales report reads three columns of millions of rows. The analytics engine suits that job.</p>
+<div class="example illustrative" data-title="One order and one yearly report"><div class="io"><div><b>Input</b>Request 1: save one order. Request 2: total the 2024 sales.</div>
+<div><b>Output</b>Request 1 touches one row in the OLTP engine. Request 2 scans only the needed columns, across many rows, in the analytics engine.</div></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of separate engines?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each engine is tuned for its own kind of query.</li>
+<li>Small writes stay fast, and big reports stay fast.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Data must be kept in step between the two engines.</li>
+<li>Two engines mean more to run and to understand.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to separate engines?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Separate OLTP and analytics engines</td><td>Each job runs in its own engine, behind one SQL interface.</td><td>Both small writes and big reports matter.</td></tr>
+<tr><td>HTAP product</td><td>One product runs both jobs. It has two engines behind one SQL interface.</td><td>You want one product to handle both kinds of work.</td></tr>
+<tr><td>One OLTP database for all</td><td>One row-based engine also runs the reports.</td><td>Reports are few, and the data is small.</td></tr>
+</tbody></table>
+<p>Use separate engines when reports must scan large data. Use one database only when the reports are small.</p>
+
+<h2 id="cloud-data-warehouses">Cloud Data Warehouses</h2>
+<div class="tldr"><p>Cloud warehouses keep data in object storage (cloud file storage) and scale compute separately. Open formats split a warehouse into parts that you can swap.</p></div>
+
+<h3 class="q" data-step="what">How are cloud data warehouses different?</h3>
+<p>Established vendors such as Teradata, Vertica, and SAP HANA sell warehouses that run on-premises. On-premises means in the customer's own data center.</p>
+<p>They are sold under commercial licenses, which are paid software contracts. They also offer cloud versions.</p>
+<p>Newer cloud-only warehouses, such as Google Cloud's BigQuery, Amazon Redshift, and Snowflake, are now widely used. They can use scalable cloud infrastructure. Examples are object storage and serverless computation, where the cloud provider runs the compute for you.</p>
+
+<h3 class="q" data-step="why">Why do cloud warehouses fit cloud services well?</h3>
+<p>Cloud warehouses work well with other cloud services. Many load logs automatically, which is called log ingestion. They also connect easily to data processing frameworks, such as Google Cloud's Dataflow or AWS Kinesis.</p>
+<p>They are also more elastic. Elastic means they can grow or shrink to fit the load.</p>
+<p>This is because they separate query computation from the storage layer. Data sits in object storage, not on local disks.</p>
+<p>So storage capacity and compute can be adjusted independently for each query. This is called the <a data-ref="separation-storage-compute">separation of storage and compute</a>.</p>
+<p>Storage is where the data sits. Compute is the processing that runs queries. The book describes this in <a href="ch01-2-cloud-versus-self-hosting.html#cloud-native-system-architecture">Cloud Native System Architecture</a>.</p>
+
+<h3 class="q" data-step="example">What does scaling look like for one holiday report?</h3>
+<div class="example illustrative" data-title="Scaling compute for a holiday report at ShopNow"><div class="io"><div><b>Input</b>ShopNow stores five years of sales in object storage. In December, analysts need a large report on the holiday sales.</div>
+<div><b>Output</b>The warehouse starts many compute workers for that one report and stops them afterwards. The stored sales data stays the same size. Storage and compute were scaled separately.</div></div></div>
+
+<figure class="diagram" id="dg-scale-compute">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Illustration: the same cloud storage holds five years of sales. In a normal month the warehouse runs 2 compute workers. For the December report it runs 8 workers, then stops them again.">
+  <rect class="b1" x="20" y="16" width="330" height="190" rx="12"/>
+  <text class="mid t-b" x="185" y="44">Normal month</text>
+  <use href="#ic-cpu" class="ic i1" x="135" y="90" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i1" x="191" y="90" width="44" height="44"/>
+  <text class="mid t-sm" x="185" y="186">2 workers</text>
+  <rect class="b4" x="370" y="16" width="330" height="190" rx="12"/>
+  <text class="mid t-b" x="535" y="44">December report</text>
+  <use href="#ic-cpu" class="ic i4" x="429" y="60" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="485" y="60" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="541" y="60" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="597" y="60" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="429" y="112" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="485" y="112" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="541" y="112" width="44" height="44"/>
+  <use href="#ic-cpu" class="ic i4" x="597" y="112" width="44" height="44"/>
+  <text class="mid t-sm" x="535" y="186">8 workers</text>
+  <rect class="b2" x="20" y="226" width="680" height="44" rx="10"/>
+  <use href="#ic-cloud" class="ic i2" x="34" y="230" width="36" height="36"/>
+  <text class="t-b" x="82" y="253">Object storage: five years of sales</text>
+  <text class="end t-sm t-mute" x="686" y="253">same size in both months</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Storage stays fixed, compute grows.</b> This pictures the ShopNow example. The stored sales never change size. Only the number of workers changes: up for the report, then down again.</figcaption>
+<div class="legend"><span><i class="l1"></i>Normal month: 2 workers</span><span><i class="l4"></i>December: 8 workers</span><span><i class="l2"></i>Storage: same data</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do open warehouses break into parts?</h3>
+<p>Open source warehouses, such as Apache Hive, Trino, and Apache Spark, have also changed for the cloud. Analytics data now often sits in data lakes (large stores of files) on object storage. These warehouses are starting to break apart into separate parts.</p>
+<p>Parts that Hive used to combine are now often separate. You can use them together, or swap one part for another.</p>
+<ul class="points">
+<li><b>Query engine.</b> Trino, Apache DataFusion, and Presto parse SQL (read and check it), optimize it into an execution plan (a step-by-step recipe), and run it. Running a query usually needs many parallel tasks on several machines. Some engines bring their own task runner. Others use Spark or Flink.</li>
+<li><b>Storage format.</b> It decides how the rows of a table are turned into bytes in a file. Files usually sit in object storage or a distributed filesystem (files spread across many machines). Parquet, ORC, Lance, and Nimble are examples. Any application that knows the format can read the data.</li>
+<li><b>Table format.</b> A Parquet file cannot be changed after it is written. It is immutable. A table format, such as Apache Iceberg or Databricks' Delta format, lists the files that make up a table. It also records the table's schema (the column names and types). It lets you insert and delete rows. It also offers time travel (querying a table as it was earlier). It offers garbage collection (GC), which deletes old files the table no longer uses. It also offers transactions, which are groups of changes that succeed or fail together.</li>
+<li><b>Data catalog.</b> It lists the tables that a database contains. People use it to create, rename, and drop (delete) tables. Snowflake's Polaris and Databricks' Unity Catalog usually run as a separate service with a REST interface (a web-style API). Apache Iceberg also has a catalog. It can run inside a client program or as its own process.</li>
+</ul>
+
+<h3 class="q">Why does the catalog matter?</h3>
+<p>Query engines read the catalog when they read or write tables. Traditionally, the catalog and the query engine were built into one system.</p>
+<p>Separating them made two new kinds of tools possible. Data discovery tools help people find which data exists. Data governance tools control who may use the data.</p>
+<p>Both can read a catalog's metadata (the information that describes the tables) without going through the query engine. See <a href="ch01-4-data-systems-law-and.html">Data Systems, Law, and Society</a>.</p>
+
+<figure class="diagram arch" id="dg-warehouse-stack">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: layers of an open data lake warehouse, from top to bottom: data catalog, query engine, table format, storage format, and object storage.">
+  <rect class="b6" x="20" y="18" width="420" height="46" rx="10"/>
+  <use href="#ic-table" class="ic i6" x="34" y="26" width="30" height="30"/>
+  <text class="mid t-b" x="255" y="38">Data catalog</text>
+  <text class="mid t-sm" x="255" y="54">Polaris, Unity Catalog, Iceberg catalog</text>
+  <rect class="b1" x="20" y="78" width="420" height="46" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="34" y="86" width="30" height="30"/>
+  <text class="mid t-b" x="255" y="98">Query engine</text>
+  <text class="mid t-sm" x="255" y="114">Trino, DataFusion, Presto, Spark</text>
+  <rect class="b2" x="20" y="138" width="420" height="46" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="34" y="146" width="30" height="30"/>
+  <text class="mid t-b" x="255" y="158">Table format</text>
+  <text class="mid t-sm" x="255" y="174">Apache Iceberg, Delta Lake</text>
+  <rect class="b4" x="20" y="198" width="420" height="46" rx="10"/>
+  <use href="#ic-file" class="ic i4" x="34" y="206" width="30" height="30"/>
+  <text class="mid t-b" x="255" y="218">Storage format</text>
+  <text class="mid t-sm" x="255" y="234">Parquet, ORC, Lance, Nimble</text>
+  <rect class="b7" x="20" y="258" width="420" height="34" rx="10"/>
+  <use href="#ic-cloud" class="ic i7" x="30" y="260" width="30" height="30"/>
+  <text class="mid t-b" x="255" y="280">Object storage or distributed filesystem</text>
+
+  <text class="t-sm t-mute" x="452" y="40">Which tables exist, and where</text>
+  <text class="t-sm t-mute" x="452" y="100">Parses, optimizes, runs queries</text>
+  <text class="t-sm t-mute" x="452" y="160">Which files form a table</text>
+  <text class="t-sm t-mute" x="452" y="220">How rows are encoded in each file</text>
+  <text class="t-sm t-mute" x="452" y="280">Durable, cheap, shared by all layers</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A warehouse split into layers.</b> Each layer is a separate component with its own interface. So one data lake can be read by several query engines. A query starts at the engine. It asks the catalog and table format which files to read. Then it reads column-based files from object storage.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">What happens when an analyst runs a query?</h3>
+<p>The engine uses the catalog and the table format to find the table's files. It then reads only the columns it needs from object storage. The sequence below follows one query through these layers.</p>
+
+<figure class="diagram seq" id="dg-seq-warehouse-query" data-seq-why="The order matters: the engine asks the catalog first, then reads only the needed files.">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Sequence: an analyst sends a SQL query to the query engine. The engine looks up the table in the catalog and gets its file list from the table format. It reads the needed column files from object storage and returns the rows.">
+  <rect class="b1" x="20" y="16" width="170" height="60" rx="10"/><use href="#ic-user" class="ic i1" x="30" y="30" width="32" height="32"/><text class="t-b" x="72" y="40">Analyst</text><text class="t-sm t-mute" x="72" y="60">writes SQL</text>
+  <rect class="b4" x="190" y="16" width="170" height="60" rx="10"/><use href="#ic-gear" class="ic i4" x="200" y="30" width="32" height="32"/><text class="t-b" x="242" y="40">Query engine</text><text class="t-sm t-mute" x="242" y="60">parses and runs</text>
+  <rect class="b6" x="360" y="16" width="170" height="60" rx="10"/><use href="#ic-table" class="ic i6" x="370" y="30" width="32" height="32"/><text class="t-b" x="412" y="40">Catalog</text><text class="t-sm t-mute" x="412" y="60">and table format</text>
+  <rect class="b2" x="530" y="16" width="170" height="60" rx="10"/><use href="#ic-cloud" class="ic i2" x="540" y="30" width="32" height="32"/><text class="t-b" x="582" y="40">Storage</text><text class="t-sm t-mute" x="582" y="60">object storage</text>
+  <path class="life" d="M105 76 V 326"/><path class="life" d="M275 76 V 326"/><path class="life" d="M445 76 V 326"/><path class="life" d="M615 76 V 326"/>
+  <path class="ln1 arr1" d="M107 110 H 273"/><text class="mid t-sm" x="190" y="102">SQL: sales in 2024</text>
+  <path class="ln4 arr4" d="M277 150 H 443"/><text class="mid t-sm" x="360" y="142">look up table sales</text>
+  <path class="ln2 dash arr2" d="M443 190 H 277"/><text class="mid t-sm" x="360" y="182">file list and schema</text>
+  <path class="ln4 arr4" d="M277 230 H 613"/><text class="mid t-sm" x="445" y="222">read needed columns</text>
+  <path class="ln2 dash arr2" d="M613 270 H 277"/><text class="mid t-sm" x="445" y="262">column data</text>
+  <path class="ln2 dash arr2" d="M273 310 H 107"/><text class="mid t-sm" x="190" y="302">result rows</text>
+  <rect class="b3" x="40" y="336" width="640" height="34" rx="8"/><text class="mid t-sm" x="360" y="358">Storage and compute scale separately</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">4</text>
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">5</text>
+  <circle class="step" cx="34" cy="310" r="11"/><text class="step-t" x="34" y="314">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One query through the layers.</b> The engine asks the catalog for the table and its file list. It then reads only the needed column files from object storage and returns the rows. Storage and compute stay separate.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Engine work</span><span><i class="l6"></i>Catalog lookup</span><span><i class="l2"></i>Storage read</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of cloud warehouses?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Compute scales separately from storage, so a heavy query does not need more disk.</li>
+<li>Data is stored once, in open formats, and many engines can read it.</li>
+<li>Integration with ingestion and streaming services is straightforward.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>More components means more moving parts to choose, configure, and operate.</li>
+<li>Remote object storage has higher latency (a longer wait before data arrives) than local disks. So caching and file layout matter.</li>
+<li>Table formats add metadata (extra information about the files) that must stay in step with the files on disk.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a cloud-only warehouse?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Cloud-only warehouse</td><td>BigQuery, Redshift, or Snowflake. Data sits in object storage, and compute scales separately.</td><td>You want elastic scale and little to run yourself.</td></tr>
+<tr><td>On-premises warehouse</td><td>Teradata, Vertica, or SAP HANA in your own data center, under commercial licenses.</td><td>Your data must stay in your own data center.</td></tr>
+<tr><td>Open data-lake stack</td><td>Trino, Spark, or Hive query files on object storage. Each part can be swapped.</td><td>You want several engines to read the same files.</td></tr>
+</tbody></table>
+<p>Choose a cloud-only warehouse for elastic scale. Choose an open stack when you want to swap parts.</p>
+
+<h2 id="column-oriented-storage">Column-Oriented Storage</h2>
+<div class="tldr"><p>Column-oriented storage keeps all values of one column together. A query then reads only the columns it uses.</p></div>
+
+<h3 class="q" data-step="why">Why are fact tables so large?</h3>
+<p>As explained in <a href="ch03-1-relational-versus-document-models.html#stars-and-snowflakes-schemas-for-analytics">Stars and Snowflakes: Schemas for Analytics</a>, warehouses often use a relational schema (tables linked by keys). Its center is a big fact table. A fact table records events, such as sales.</p>
+<p>A fact table has foreign keys. A foreign key is a column that holds the ID of a row in another table.</p>
+<p>Those other tables are dimension tables. They describe the things in each event, such as products, stores and dates.</p>
+<p>With trillions of rows and petabytes (millions of gigabytes) of data, fact tables are hard to store and query well. Dimension tables are much smaller, with millions of rows. So this section focuses on how to store facts.</p>
+<p>Fact tables are often over one hundred columns wide. A typical query uses only four or five of those columns, because analysts rarely need every column. (<code>SELECT *</code> means "select all columns".)</p>
+
+<h3 class="q" data-step="example">What does a typical analytics query look like?</h3>
+<p>Example 4-1 asks a simple question. Do people buy more fresh fruit or candy on different weekdays?</p>
+<p>The query reads many rows: every purchase of fruit or candy in 2024. It needs only three columns of <code>fact_sales</code>: <code>date_key</code>, <code>product_sk</code>, and <code>quantity</code>. It ignores all other columns.</p>
+
+<div class="example book" data-title="Example 4-1: Are people more inclined to buy fresh fruit or candy, depending on the day of the week?">
+<pre><code class="lang-sql">SELECT
+  dim_date.weekday, dim_product.category,
+  SUM(fact_sales.quantity) AS quantity_sold
+FROM fact_sales
+  JOIN dim_date    ON fact_sales.date_key   = dim_date.date_key
+  JOIN dim_product ON fact_sales.product_sk = dim_product.product_sk
+WHERE
+  dim_date.year = 2024 AND
+  dim_product.category IN ('Fresh fruit', 'Candy')
+GROUP BY
+  dim_date.weekday, dim_product.category;</code></pre>
+<p>How can we execute this query efficiently?</p>
+</div>
+
+<p>The query does four things, in this order:</p>
+<ol class="steps">
+<li><b>Join.</b> <code>JOIN</code> connects each sale to its date and product, using the key columns.</li>
+<li><b>Filter.</b> <code>WHERE</code> keeps only the sales from 2024 and the two categories.</li>
+<li><b>Group.</b> <code>GROUP BY</code> makes one group for each pair of weekday and category.</li>
+<li><b>Add up.</b> <code>SUM</code> adds the quantity sold in each group.</li>
+</ol>
+
+<h3 class="q" data-step="problem">What is the problem with row storage for this query?</h3>
+<p>In most OLTP databases, storage is row-oriented. This means all the values from one row sit next to each other on disk.</p>
+<p>Document databases work in a similar way. They store a whole document as one continuous block of bytes.</p>
+<p>An index on <code>date_key</code> or <code>product_sk</code> can find the matching sales. But the engine must still load every full row from disk. Each row has over 100 attributes (columns).</p>
+<p>The engine then parses each row (decodes its bytes into values). It filters out the rows that do not match. This can take a long time.</p>
+
+<h3 class="q" data-step="what">What is column-oriented storage?</h3>
+<div class="block definition" id="c-column-storage" data-def="Column-oriented storage keeps all the values of each column together, so a query reads only the columns it uses.">
+<b>Column-oriented storage.</b> The idea is simple. Instead of keeping all the values of one row together, <dfn>column-oriented</dfn> (or columnar) storage keeps all the values of each column together. A query then reads and decodes only the columns it uses. This can save a lot of work.</div>
+
+<div class="example illustrative" data-title="Example 4-1 on column storage"><div class="io"><div><b>Input</b>Example 4-1 on a <code>fact_sales</code> table with over 100 columns.</div>
+<div><b>Output</b>The engine reads only three column lists: <code>date_key</code>, <code>product_sk</code>, and <code>quantity</code>. It skips all the other columns.</div></div></div>
+
+<figure class="book-fig" id="fig-4-7"><div class="fig-frame"><img src="assets/figures/fig-4-7.png" alt="The fact_sales table with eight columns and eight rows at the top. Below it, the same data as one list per column. The date_key list reads 260102 four times, then 260103 four times." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-7</span><b>The same table, stored by column.</b> Each column of <code>fact_sales</code> is one list, in row order. Entry 3 of every list belongs to row 3 of the table.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top: the <code>fact_sales</code> table, with eight rows and eight columns, from <code>date_key</code> to <code>discount_price</code>.</li>
+<li>Bottom: the same data as one list per column. The <code>date_key</code> list reads 260102 four times, then 260103 four times.</li>
+<li>Entry 3 of each list is row 3: 260102, 69, 5, NULL, 191, 1, 14.99, 14.99.</li>
+<li>A query that needs only <code>date_key</code>, <code>product_sk</code> and <code>quantity</code> reads three lists and skips the rest.</li>
+<li>Rebuilding a full row means reading the same position in every list. That is cheap for one row, but costly for millions.</li>
+</ol></div></figure>
+
+<figure class="diagram arch" id="dg-row-vs-column">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Architecture: row layout stores whole rows together so a query reads every cell; column layout stores each column together so a query reads only the needed columns.">
+  <text class="mid t-b" x="173" y="26">Row-oriented: whole rows are read</text>
+  <text class="mid t-sm t-mute" x="54" y="50">date</text>
+  <text class="mid t-sm t-mute" x="101" y="50">prod</text>
+  <text class="mid t-sm t-mute" x="149" y="50">store</text>
+  <text class="mid t-sm t-mute" x="197" y="50">qty</text>
+  <text class="mid t-sm t-mute" x="245" y="50">price</text>
+  <text class="mid t-sm t-mute" x="293" y="50">…</text>
+  <rect class="b2" x="30" y="64" width="46" height="32" rx="4"/><rect class="b2" x="78" y="64" width="46" height="32" rx="4"/><rect class="b0" x="126" y="64" width="46" height="32" rx="4"/><rect class="b2" x="174" y="64" width="46" height="32" rx="4"/><rect class="b0" x="222" y="64" width="46" height="32" rx="4"/><rect class="b0" x="270" y="64" width="46" height="32" rx="4"/>
+  <rect class="b2" x="30" y="104" width="46" height="32" rx="4"/><rect class="b2" x="78" y="104" width="46" height="32" rx="4"/><rect class="b0" x="126" y="104" width="46" height="32" rx="4"/><rect class="b2" x="174" y="104" width="46" height="32" rx="4"/><rect class="b0" x="222" y="104" width="46" height="32" rx="4"/><rect class="b0" x="270" y="104" width="46" height="32" rx="4"/>
+  <rect class="b2" x="30" y="144" width="46" height="32" rx="4"/><rect class="b2" x="78" y="144" width="46" height="32" rx="4"/><rect class="b0" x="126" y="144" width="46" height="32" rx="4"/><rect class="b2" x="174" y="144" width="46" height="32" rx="4"/><rect class="b0" x="222" y="144" width="46" height="32" rx="4"/><rect class="b0" x="270" y="144" width="46" height="32" rx="4"/>
+  <rect class="b2" x="30" y="184" width="46" height="32" rx="4"/><rect class="b2" x="78" y="184" width="46" height="32" rx="4"/><rect class="b0" x="126" y="184" width="46" height="32" rx="4"/><rect class="b2" x="174" y="184" width="46" height="32" rx="4"/><rect class="b0" x="222" y="184" width="46" height="32" rx="4"/><rect class="b0" x="270" y="184" width="46" height="32" rx="4"/>
+  <text class="mid t-sm" x="173" y="236">Reads every cell of each row,</text>
+  <text class="mid t-sm" x="173" y="254">including the grey ones it ignores.</text>
+
+  <text class="mid t-b" x="539" y="26">Column-oriented: only needed columns</text>
+  <text class="mid t-sm t-mute" x="413" y="50">date</text>
+  <text class="mid t-sm t-mute" x="461" y="50">prod</text>
+  <text class="mid t-sm t-mute" x="509" y="50">store</text>
+  <text class="mid t-sm t-mute" x="557" y="50">qty</text>
+  <text class="mid t-sm t-mute" x="605" y="50">price</text>
+  <text class="mid t-sm t-mute" x="653" y="50">…</text>
+  <rect class="b2" x="390" y="64" width="46" height="32" rx="4"/><rect class="b2" x="390" y="104" width="46" height="32" rx="4"/><rect class="b2" x="390" y="144" width="46" height="32" rx="4"/><rect class="b2" x="390" y="184" width="46" height="32" rx="4"/>
+  <rect class="b2" x="438" y="64" width="46" height="32" rx="4"/><rect class="b2" x="438" y="104" width="46" height="32" rx="4"/><rect class="b2" x="438" y="144" width="46" height="32" rx="4"/><rect class="b2" x="438" y="184" width="46" height="32" rx="4"/>
+  <rect class="b0" x="486" y="64" width="46" height="32" rx="4"/><rect class="b0" x="486" y="104" width="46" height="32" rx="4"/><rect class="b0" x="486" y="144" width="46" height="32" rx="4"/><rect class="b0" x="486" y="184" width="46" height="32" rx="4"/>
+  <rect class="b2" x="534" y="64" width="46" height="32" rx="4"/><rect class="b2" x="534" y="104" width="46" height="32" rx="4"/><rect class="b2" x="534" y="144" width="46" height="32" rx="4"/><rect class="b2" x="534" y="184" width="46" height="32" rx="4"/>
+  <rect class="b0" x="582" y="64" width="46" height="32" rx="4"/><rect class="b0" x="582" y="104" width="46" height="32" rx="4"/><rect class="b0" x="582" y="144" width="46" height="32" rx="4"/><rect class="b0" x="582" y="184" width="46" height="32" rx="4"/>
+  <rect class="b0" x="630" y="64" width="46" height="32" rx="4"/><rect class="b0" x="630" y="104" width="46" height="32" rx="4"/><rect class="b0" x="630" y="144" width="46" height="32" rx="4"/><rect class="b0" x="630" y="184" width="46" height="32" rx="4"/>
+  <text class="mid t-sm" x="539" y="236">Reads only the green columns.</text>
+  <text class="mid t-sm" x="539" y="254">Row k is the kth entry in each column.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Row layout versus column layout.</b> Figure 4-7 shows the same idea for <code>fact_sales</code>. This diagram applies it to Example 4-1, which needs three columns: date_key, product_sk and quantity. The three dots (…) stand for the other columns. The column layout reads only the green columns. The row layout reads every cell of each row.</figcaption>
+<div class="legend"><span><i class="l2"></i>Needed by the query</span><span>Grey: not needed</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How are whole rows put back together?</h3>
+<p>The column layout relies on each column storing its rows in the same order. To rebuild a row, take the 23rd entry from each column. Put them together, and you have the 23rd row of the table.</p>
+
+<div class="example illustrative" data-title="Rebuilding row 3 of Figure 4-7"><div class="io"><div><b>Input</b>The third entry of each list in Figure 4-7.</div>
+<div><b>Output</b>date_key 260102, product_sk 69, store_sk 5, promotion_sk NULL, customer_sk 191, quantity 1, net_price 14.99, discount_price 14.99. This is row 3 of the table.</div></div></div>
+
+<h3 class="q" data-step="how">How do engines store very large columns?</h3>
+<p>A columnar engine does not store a whole column in one piece. A column may hold trillions of rows.</p>
+<p>Instead, the engine breaks the table into blocks of thousands or millions of rows. Inside each block, it stores each column separately.</p>
+<p>Many queries look at a date range, such as last month. So each block often holds the rows for one time range. A query then loads only the needed columns, and only from the blocks that overlap its date range.</p>
+
+<figure class="diagram" id="dg-blocks">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Illustration: a fact table split into four blocks by date. Only the last block is read, and in it only the date_key, product_sk and quantity strips. The other blocks and columns are skipped.">
+  <text class="t-b" x="30" y="30">fact_sales, split into blocks by date</text>
+  <rect class="b0" x="30" y="52" width="150" height="160" rx="10"/>
+  <text class="mid t-b" x="105" y="74">Block 1: January</text>
+  <rect class="b0" x="44" y="84" width="122" height="22" rx="4"/><text class="mid t-sm" x="105" y="99">date_key</text>
+  <rect class="b0" x="44" y="112" width="122" height="22" rx="4"/><text class="mid t-sm" x="105" y="127">product_sk</text>
+  <rect class="b0" x="44" y="140" width="122" height="22" rx="4"/><text class="mid t-sm" x="105" y="155">quantity</text>
+  <rect class="b0" x="44" y="168" width="122" height="22" rx="4"/><text class="mid t-sm t-mute" x="105" y="183">other columns</text>
+  <text class="mid t-sm t-mute" x="105" y="236">skipped</text>
+  <rect class="b0" x="200" y="52" width="150" height="160" rx="10"/>
+  <text class="mid t-b" x="275" y="74">Block 2: February</text>
+  <rect class="b0" x="214" y="84" width="122" height="22" rx="4"/><text class="mid t-sm" x="275" y="99">date_key</text>
+  <rect class="b0" x="214" y="112" width="122" height="22" rx="4"/><text class="mid t-sm" x="275" y="127">product_sk</text>
+  <rect class="b0" x="214" y="140" width="122" height="22" rx="4"/><text class="mid t-sm" x="275" y="155">quantity</text>
+  <rect class="b0" x="214" y="168" width="122" height="22" rx="4"/><text class="mid t-sm t-mute" x="275" y="183">other columns</text>
+  <text class="mid t-sm t-mute" x="275" y="236">skipped</text>
+  <rect class="b0" x="370" y="52" width="150" height="160" rx="10"/>
+  <text class="mid t-b" x="445" y="74">Block 3: March</text>
+  <rect class="b0" x="384" y="84" width="122" height="22" rx="4"/><text class="mid t-sm" x="445" y="99">date_key</text>
+  <rect class="b0" x="384" y="112" width="122" height="22" rx="4"/><text class="mid t-sm" x="445" y="127">product_sk</text>
+  <rect class="b0" x="384" y="140" width="122" height="22" rx="4"/><text class="mid t-sm" x="445" y="155">quantity</text>
+  <rect class="b0" x="384" y="168" width="122" height="22" rx="4"/><text class="mid t-sm t-mute" x="445" y="183">other columns</text>
+  <text class="mid t-sm t-mute" x="445" y="236">skipped</text>
+  <rect class="b2" x="540" y="52" width="150" height="160" rx="10"/>
+  <text class="mid t-b" x="615" y="74">Block 4: April</text>
+  <rect class="b2" x="554" y="84" width="122" height="22" rx="4"/><text class="mid t-sm" x="615" y="99">date_key</text>
+  <rect class="b2" x="554" y="112" width="122" height="22" rx="4"/><text class="mid t-sm" x="615" y="127">product_sk</text>
+  <rect class="b2" x="554" y="140" width="122" height="22" rx="4"/><text class="mid t-sm" x="615" y="155">quantity</text>
+  <rect class="b0" x="554" y="168" width="122" height="22" rx="4"/><text class="mid t-sm t-mute" x="615" y="183">other columns</text>
+  <text class="mid t-b" x="615" y="236">read</text>
+  <rect class="b3" x="30" y="252" width="660" height="34" rx="8"/>
+  <text class="mid t-sm" x="360" y="274">Query: last month. Reads Block 4, three columns only</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Blocks by date, then columns.</b> This layout is illustrative, not a figure from the book. The table is cut into blocks of rows. Each block stores each column separately. A query for the last month reads one block and three columns.</figcaption>
+<div class="legend"><span><i class="l2"></i>Read by the query</span><span>Grey: skipped</span></div>
+</figure>
+
+<h3 class="q">Where is columnar storage used?</h3>
+<p>Almost all analytics databases use columnar storage today. They range from large cloud warehouses, such as Snowflake, to small databases that run inside an app on one machine, such as DuckDB. Product analytics systems, such as Pinot and Druid, use it too.</p>
+<p>File formats such as Parquet, ORC, Lance, and Nimble use it. So do in-memory formats, such as Apache Arrow and Pandas/NumPy. Time-series databases (for data recorded over time), such as InfluxDB IOx and TimescaleDB, are also based on it.</p>
+<p>Column storage is easiest to explain with tables. But it also works for data that is not relational.</p>
+<p>For example, Parquet supports a document data model (nested data, such as JSON). It does this with a technique called shredding or striping, which comes from Google's Dremel paper.</p>
+
+<div class="block note" data-label="Do not confuse with wide-column">
+<p>Do not confuse column-oriented databases with the wide-column (or column-family) data model. In a wide-column database, one row can have thousands of columns. Not every row needs the same columns.</p>
+<p>Despite the similar name, wide-column databases are row-oriented. They store all the values of one row together. Google Bigtable, Apache Accumulo, and HBase use this model.</p>
+</div>
+
+<h3 class="q" data-step="how" id="c-column-compression"data-def="Column compression makes the values in a column take less space. Bitmap encoding stores one bit per row for each distinct value, and run-length encoding shrinks bitmaps that are mostly zeros.">How does column compression shrink the data?</h3>
+<p>Loading only the needed columns is one way to save work. Compressing the data is another. Compression cuts the amount of data that moves across the disk and the network.</p>
+<p>Column storage suits compression very well. Look at the values in each column of Figure 4-7. Many values repeat, which is a good sign for compression.</p>
+<p>Different data suits different techniques. One technique that is particularly effective in data warehouses is <a data-ref="column-compression">bitmap encoding</a>. It stores a 0 or a 1 for each row.</p>
+
+<h4 class="q">When does bitmap encoding work well?</h4>
+<p>A column often has few distinct values (different values), compared with its number of rows. A retailer may have billions of sales but only 100,000 distinct products. Bitmap encoding takes advantage of this.</p>
+
+<h4 class="q">What are the steps of bitmap encoding?</h4>
+<ol class="steps">
+<li><b>Create one bitmap per value.</b> If a column has <em>n</em> distinct values, turn it into <em>n</em> separate bitmaps, one for each distinct value.</li>
+<li><b>Use one bit per row.</b> The bit is 1 if that row has the value, and 0 if it does not.</li>
+<li><b>Run-length encode sparse bitmaps.</b> A sparse bitmap has mostly 0s. Store it as counts of runs (streaks) of 0s and 1s, not as every bit.</li>
+<li><b>Choose the most compact form.</b> Roaring bitmaps are one technique. They switch between a plain bitmap and a run-length form, using whichever is smaller. The column can then be encoded very efficiently.</li>
+</ol>
+
+<figure class="book-fig" id="fig-4-8"><div class="fig-frame"><img src="assets/figures/fig-4-8.png" alt="The product_sk column for 18 rows at the top. Below it, one bitmap of 18 bits for each value: 29, 30, 31, 68, 69 and 74. At the bottom, the run-length code of each bitmap." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-8</span><b>One column as bitmaps, then as run lengths.</b> The top row is <code>product_sk</code> for 18 rows. Each distinct value gets one bitmap, with a 1 in the rows that hold it. Each bitmap is then stored as run lengths.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top row: the 18 values of <code>product_sk</code>. Values such as 69, 30 and 31 come in runs.</li>
+<li>Middle: one bitmap for each value. The bitmap for 69 is 1 in rows 1 to 4 and rows 17 and 18.</li>
+<li>Bottom: each bitmap as run lengths. For 69, the code <code>0, 4, 12, 2</code> means zero zeros, four ones, twelve zeros and two ones.</li>
+<li>Sparse bitmaps are mostly zeros, so their run lengths are short. The run-length form is what gets stored.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Run-length encodings from Figure 4-8">
+<table>
+<thead><tr><th>Value of product_sk</th><th>Run-length encoding</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>29</td><td>9, 1</td><td>9 zeros, 1 one, rest zeros</td></tr>
+<tr><td>30</td><td>5, 4, 3, 3</td><td>5 zeros, 4 ones, 3 zeros, 3 ones, rest zeros</td></tr>
+<tr><td>31</td><td>10, 2</td><td>10 zeros, 2 ones, rest zeros</td></tr>
+<tr><td>68</td><td>15, 1</td><td>15 zeros, 1 one, rest zeros</td></tr>
+<tr><td>69</td><td>0, 4, 12, 2</td><td>0 zeros, 4 ones, 12 zeros, 2 ones</td></tr>
+<tr><td>74</td><td>4, 1</td><td>4 zeros, 1 one, rest zeros</td></tr>
+</tbody>
+</table>
+</div>
+
+<h4 class="q">How do bitmaps answer warehouse filters?</h4>
+<p>Bitmap indexes like these suit the queries common in a data warehouse. Two examples show how.</p>
+<ul class="points">
+<li><b><code>WHERE product_sk IN (31, 68, 69)</code>.</b> Load the three bitmaps for <code>product_sk = 31</code>, <code>68</code>, and <code>69</code>. Compute their bitwise OR. For each row, the OR is 1 if any of the three bitmaps has a 1 there. So the result marks every row that matches any of the three products.</li>
+<li><b><code>WHERE product_sk = 30 AND store_sk = 3</code>.</b> Load the bitmaps for <code>product_sk = 30</code> and <code>store_sk = 3</code>. Compute their bitwise AND. For each row, the AND is 1 only if both bitmaps have a 1 there. This works because both columns store rows in the same order. So the k-th bit in one bitmap matches the same row as the k-th bit in the other.</li>
+</ul>
+<p>Bitmaps can also answer graph-style queries. For example, a bitmap query can find users who are followed by user X and who also follow user Y.</p>
+
+<div class="example book" data-title="Bitwise AND on compressed bitmaps">
+<div class="io"><div><b>Input</b>Bitmap for <code>product_sk = 30</code> (run-length encoded as 5, 4, 3, 3) and bitmap for <code>store_sk = 3</code> (4, 1, 1, 2, 5, 3). Both cover the same 18 rows.</div>
+<div><b>Output</b>The bitwise AND has a 1 only where both bitmaps have a 1. Those are rows 7, 8, 14, and 15, counting from 1. It is stored as the run lengths 6, 2, 5, 2: six zeros, two ones, five zeros, two ones, then zeros.</div></div>
+</div>
+
+<h3 class="q" data-step="how" id="sort-order-in-column-storage">What is sort order in a column store?</h3>
+<p>In a column store, the row order does not always matter. The easiest choice is insertion order, which is the order the rows arrive. Then a new row just adds one value to the end of each column.</p>
+<p>We can also impose a sort order, as we did with SSTables (sorted files, described earlier). We can then use that order as an index.</p>
+<p>Sorting each column alone would not work. We would lose track of which values belong to the same row.</p>
+<p>So the data is sorted one whole row at a time, even though it is stored by column. The administrator (the person who manages the database) picks the sort columns, based on common queries.</p>
+
+<h4 class="q">Why does the first sort key matter most?</h4>
+<p>If queries often look at a date range, such as the last month, make <code>date_key</code> the first sort key. The query then reads only the last month's rows. That is much faster than reading all rows.</p>
+<p>A second column sorts the rows that share the same first-column value. With <code>date_key</code> first, <code>product_sk</code> second groups all sales of one product on one day. That helps queries that group or filter by product within a date range.</p>
+
+<h4 class="q">How does sorting help compression?</h4>
+<p>If the first sort column has few distinct values, sorting creates long runs of the same value. A run is a streak of equal values in a row.</p>
+<p>Simple run-length encoding can shrink that column to a few kilobytes. This holds even when the table has billions of rows.</p>
+<p>The effect is strongest on the first sort key. The second and third keys are more jumbled, so they have shorter runs.</p>
+<p>Columns further down look almost random and compress less. Still, sorting the first few columns is a win overall.</p>
+
+<figure class="diagram" id="dg-sort-runs">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Illustrative: eight date values in insertion order are scattered. After sorting by date, equal values form three runs: three of 260101, three of 260102 and two of 260103, which run-length encoding stores as three pairs.">
+  <text class="t-b" x="20" y="34">Insertion order</text>
+  <rect class="b0" x="20" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="58" y="67">260102</text>
+  <rect class="b0" x="104" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="142" y="67">260101</text>
+  <rect class="b0" x="188" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="226" y="67">260103</text>
+  <rect class="b0" x="272" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="310" y="67">260101</text>
+  <rect class="b0" x="356" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="394" y="67">260102</text>
+  <rect class="b0" x="440" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="478" y="67">260101</text>
+  <rect class="b0" x="524" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="562" y="67">260103</text>
+  <rect class="b0" x="608" y="44" width="76" height="36" rx="6"/><text class="mid t-sm" x="646" y="67">260102</text>
+  <text class="t-b" x="20" y="130">Sorted by date_key</text>
+  <rect class="b1" x="20" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="58" y="163">260101</text>
+  <rect class="b1" x="104" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="142" y="163">260101</text>
+  <rect class="b1" x="188" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="226" y="163">260101</text>
+  <rect class="b2" x="272" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="310" y="163">260102</text>
+  <rect class="b2" x="356" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="394" y="163">260102</text>
+  <rect class="b2" x="440" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="478" y="163">260102</text>
+  <rect class="b3" x="524" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="562" y="163">260103</text>
+  <rect class="b3" x="608" y="140" width="76" height="36" rx="6"/><text class="mid t-sm" x="646" y="163">260103</text>
+  <path class="ln1 arr1" d="M360 196 V 214"/>
+  <rect class="b4" x="110" y="222" width="500" height="44" rx="10"/><text class="mid t-b" x="360" y="242">Run-length encoded: (260101, 3) (260102, 3) (260103, 2)</text><text class="mid t-sm t-mute" x="360" y="258">three pairs instead of eight values</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Sorting turns scattered values into runs.</b> This is an illustrative date column with eight rows, not a figure from the book. Sorted, the equal dates sit together, so run-length encoding needs only three pairs.</figcaption>
+<div class="legend"><span><i class="l1"></i>260101</span><span><i class="l2"></i>260102</span><span><i class="l3"></i>260103</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Run-length encoding a sorted date column at ShopNow">
+<div class="io"><div><b>Input</b>A <code>fact_sales</code> table with 3.66 million rows sorted by <code>date_key</code>. Three days: 260101 has 1,200,000 rows, 260102 has 1,150,000, and 260103 has 1,310,000.</div>
+<div><b>Output</b>Run-length encoding the date column gives three pairs: (260101, 1200000), (260102, 1150000), (260103, 1310000). Storage drops from 3.66 million date values to three pairs. A query for "the last month" reads only the blocks whose date range overlaps the query.</div></div>
+</div>
+
+<h3 class="q" data-step="how" id="writing-to-column-storage">How are writes handled in column storage?</h3>
+<p>Column storage, compression, and sorting all make read queries faster. Warehouse reads usually aggregate (add up) many rows. Writes are different.</p>
+<p>Writes in a data warehouse are usually bulk imports, often through an <a data-ref="etl">ETL</a> process. ETL stands for extract, transform, load. It copies data in batches from other systems.</p>
+<p>Writing one row into the middle of a sorted, compressed table is very slow. You would have to rewrite all the compressed columns from the insertion point onward.</p>
+<p>A bulk write of many rows spreads that cost. So a log-structured approach is often used for writes. It writes to a buffer first, then merges in batches:</p>
+
+<figure class="diagram arch" id="dg-column-writes">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Architecture: writes to column storage. Bulk imports go into a sorted in-memory row buffer; when enough rows accumulate they are merged into new immutable column files. Queries read both the buffer and the column files.">
+  <rect class="b0" x="20" y="40" width="170" height="64" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="32" y="56" width="32" height="32"/>
+  <text class="t-b" x="72" y="67">Bulk import</text>
+  <text class="t-sm t-mute" x="72" y="86">ETL batch</text>
+  <path class="ln arr" d="M192 72 H 226"/>
+  <rect class="b1" x="230" y="40" width="190" height="64" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="242" y="56" width="32" height="32"/>
+  <text class="t-b" x="282" y="67">Memory buffer</text>
+  <text class="t-sm t-mute" x="282" y="86">sorted, row layout</text>
+  <path class="ln arr" d="M422 72 H 456"/>
+  <rect class="b4" x="460" y="40" width="240" height="64" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="472" y="56" width="32" height="32"/>
+  <text class="t-b" x="512" y="67">Merge batch</text>
+  <text class="t-sm t-mute" x="512" y="86">into column files</text>
+  <path class="ln4 arr4" d="M580 104 V 146"/>
+  <rect class="b2" x="420" y="150" width="290" height="50" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="432" y="158" width="32" height="32"/>
+  <text class="t-b" x="472" y="171">New column files</text>
+  <text class="t-sm t-mute" x="472" y="190">immutable, written once</text>
+  <path class="ln3 arr3" d="M418 175 H 284"/>
+  <text class="t-sm t-mute" x="330" y="168">older data</text>
+  <rect class="b6" x="20" y="150" width="260" height="50" rx="10"/>
+  <use href="#ic-search" class="ic i6" x="32" y="158" width="32" height="32"/>
+  <text class="t-b" x="72" y="171">Query</text>
+  <text class="t-sm t-mute" x="72" y="190">reads files and buffer</text>
+  <path class="ln1 arr1" d="M325 104 V 128 H 150 V 146"/>
+  <text class="t-sm t-mute" x="190" y="122">recent rows</text>
+  <circle class="step" cx="20" cy="40" r="11"/><text class="step-t" x="20" y="44">1</text>
+  <circle class="step" cx="230" cy="40" r="11"/><text class="step-t" x="230" y="44">2</text>
+  <circle class="step" cx="460" cy="40" r="11"/><text class="step-t" x="460" y="44">3</text>
+  <circle class="step" cx="420" cy="150" r="11"/><text class="step-t" x="420" y="154">4</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Writing to column storage in batches.</b> Each import is first sorted into a row-oriented buffer in memory. When enough writes have built up, they are merged with the column files and written as new immutable files. Queries read the buffer and the column files together, so new data is visible at once.</figcaption>
+<div class="legend"><span><i class="l1"></i>Row-oriented buffer (memory)</span><span><i class="l4"></i>Merge</span><span><i class="l2"></i>Column files (disk)</span><span><i class="l6"></i>Query</span></div>
+</figure>
+
+<ol class="steps">
+<li><b>Buffer the import.</b> Bulk data first goes to a sorted buffer in memory. The buffer keeps whole rows together (row layout). Row layout makes inserts cheap.</li>
+<li><b>Accumulate.</b> Let writes pile up until there are enough to be worth a merge.</li>
+<li><b>Merge in bulk.</b> Merge the buffered rows with the column files on disk. Write the result as new files in one go. Old files are never changed. So the merge creates a new set of files.</li>
+<li><b>Query both.</b> Queries read the column data on disk and the recent writes in memory, and combine the two. The query engine hides this difference from the user.</li>
+</ol>
+
+<div class="example illustrative" data-title="A nightly sales import at ShopNow"><div class="io"><div><b>Input</b>ShopNow loads one day of sales, about 1.3 million rows, every night at 2 a.m.</div>
+<div><b>Output</b>The rows wait in the memory buffer until the merge runs. A report at 9 a.m. reads both the column files and the buffer. So it already sees the new sales.</div></div></div>
+
+<p>From an analyst's point of view, data that has been inserted, updated, or deleted shows up in later queries right away. Snowflake, Vertica, Apache Pinot, Apache Druid, and many other databases work this way.</p>
+<p>Old files never change, and new files are written in one go. That makes object storage a good place to keep them.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of column-oriented storage?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A query reads only the columns it uses, so it reads less data.</li>
+<li>Repeated values in one column compress very well.</li>
+<li>Sorted columns let a query skip whole blocks it does not need.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Rebuilding one full row means reading one value from every column.</li>
+<li>Single-row writes are slow, so writes arrive in batches.</li>
+<li>The sort order must be chosen in advance, from the common queries.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to column-oriented storage?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Column-oriented storage</td><td>All values of each column sit together. Queries read only the columns they use.</td><td>Analytics scan many rows but few columns.</td></tr>
+<tr><td>Row-oriented storage</td><td>All values of one row sit together on disk.</td><td>Many small reads and writes of whole rows, as in OLTP.</td></tr>
+<tr><td>Document storage</td><td>A whole document is stored as one continuous block of bytes.</td><td>Each record is read as a whole, such as one user profile.</td></tr>
+<tr><td>Wide-column storage</td><td>Row-oriented, but one row can have thousands of columns.</td><td>Rows differ a lot in which columns they have.</td></tr>
+</tbody></table>
+<p>Column storage suits analytic scans. Row storage suits work on single rows.</p>
+
+<h2 id="query-execution-compilation-and-vectorization">Query Execution: Compilation and Vectorization</h2>
+<div class="tldr"><p>Fast engines avoid the cost of checking each row. They either compile the query into code or process batches of values with fixed operators.</p></div>
+
+<h3 class="q" data-step="what">How does a query run inside the engine?</h3>
+<p>A complex analytics query becomes a query plan. The plan has stages called operators, such as a filter or a sum.</p>
+<p>Operators can run in parallel on several machines. The query planner chooses which operators to use, in what order, and where each one runs.</p>
+<p>Inside an operator, the engine works on column values. It might find all rows whose value is in a set, as part of a join (combining two tables). It might check whether a value is greater than 15.</p>
+<p>It often looks at several columns for the same row. For example, it finds all sales where the product is "bananas" and the store is one store of interest.</p>
+
+<figure class="diagram arch" id="dg-arch-query-plan">
+<svg class="dg" viewBox="0 0 720 464" role="img" aria-label="Architecture: a SQL query goes to the query planner, which splits it into operators. Operators run in parallel, possibly on several machines. Inside each operator, the engine either compiles the work to machine code or runs fixed operators over batches of values.">
+  <rect class="b0" x="230" y="20" width="260" height="50" rx="10"/><text class="mid t-b" x="360" y="41">SQL query</text><text class="mid t-sm t-mute" x="360" y="59">for example, Example 4-1</text>
+  <path class="ln arr" d="M360 70 V 100"/>
+  <rect class="b4" x="150" y="100" width="420" height="56" rx="10"/><text class="mid t-b" x="360" y="122">Query planner</text><text class="mid t-sm t-mute" x="360" y="142">chooses operators, their order, and where each runs</text>
+  <path class="ln arr" d="M360 156 V 186"/>
+  <rect class="zone" x="20" y="186" width="680" height="140" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="208">OPERATORS, RUN IN PARALLEL</text>
+  <rect class="b1" x="60" y="222" width="180" height="54" rx="10"/><text class="mid t-b" x="150" y="244">Operator 1</text><text class="mid t-sm t-mute" x="150" y="262">one stage of the plan</text>
+  <rect class="b1" x="270" y="222" width="180" height="54" rx="10"/><text class="mid t-b" x="360" y="244">Operator 2</text><text class="mid t-sm t-mute" x="360" y="262">one stage of the plan</text>
+  <rect class="b1" x="480" y="222" width="180" height="54" rx="10"/><text class="mid t-b" x="570" y="244">Operator 3</text><text class="mid t-sm t-mute" x="570" y="262">one stage of the plan</text>
+  <path class="ln arr" d="M242 249 H 268"/><path class="ln arr" d="M452 249 H 478"/>
+  <text class="mid t-sm t-mute" x="360" y="308">Some operators can run on several machines at once.</text>
+  <path class="ln arr" d="M360 326 V 356"/>
+  <rect class="zone" x="20" y="356" width="680" height="88" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="378">INSIDE EACH OPERATOR</text>
+  <rect class="b7" x="60" y="388" width="280" height="46" rx="10"/><text class="mid t-b" x="200" y="407">Compiled</text><text class="mid t-sm t-mute" x="200" y="424">query code compiled to machine code</text>
+  <text class="mid t-sm t-mute" x="360" y="416">or</text>
+  <rect class="b2" x="380" y="388" width="280" height="46" rx="10"/><text class="mid t-b" x="520" y="407">Vectorized</text><text class="mid t-sm t-mute" x="520" y="424">fixed operators on batches of values</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Planner, operators, and two execution styles.</b> The planner turns a SQL query into operators, which may run on several machines. Inside each operator, the engine either compiles the work to machine code or runs fixed operators over batches of values.</figcaption>
+<div class="legend"><span><i class="l4"></i>Planner</span><span><i class="l1"></i>Operator</span><span><i class="l7"></i>Compiled code</span><span><i class="l2"></i>Vectorized batches</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is row-by-row interpretation too slow?</h3>
+<p>Data warehouse queries read millions of rows. The engine must then worry about CPU time (the work the processor does), as well as disk reads.</p>
+<p>The simplest kind of operator works like an interpreter. An interpreter reads a program and runs it one step at a time.</p>
+<p>For each row, the operator checks a data structure. That structure says which comparisons to make, and on which columns. This is too slow for many analytics purposes.</p>
+
+<h3 class="q" data-step="how">What are the two faster approaches?</h3>
+<p>Two faster approaches for query execution have appeared. Both are used in practice.</p>
+<div class="compare">
+<div class="c1"><h4>Query compilation</h4><p>The engine takes the SQL query and writes code to run it. The code loops over the rows, checks the columns of interest, and copies matching values to an output buffer. For example, a filter for product = 'bananas' becomes a loop that compares each product value with the bananas ID.</p><p>The engine then compiles that code to machine code (instructions the CPU runs directly). It often uses an existing compiler, such as LLVM, a widely used compiler toolkit.</p>
+<p>The machine code runs on the column data in memory. This is similar to just-in-time (JIT) compilation, which compiles code while the program runs. The Java Virtual Machine (JVM) and similar runtimes use it.</p></div>
+<div class="c2"><h4>Vectorized processing</h4><p>The query is interpreted, not compiled. It is made fast by handling a batch (group) of column values at once, not one row at a time.</p><p>The database has a fixed set of built-in operators. You pass an operator some arguments, and it returns a batch of results.</p></div>
+</div>
+
+<div class="block definition" id="c-vectorized-processing" data-def="Vectorized processing is a query execution technique that applies predefined operators to a whole batch of column values at once, producing a batch of results rather than handling one row at a time.">
+<b>Vectorized processing.</b> In this technique, the vector is a batch of column values. A fixed set of operators runs over those batches. Each operator is a tight loop. A tight loop keeps the CPU busy and avoids a decision on every row.</div>
+
+<div class="example illustrative" data-title="An equals operator on one batch"><div class="io"><div><b>Input</b>A batch of 1,000 <code>product_sk</code> values, and the ID of bananas.</div>
+<div><b>Output</b>For example, the equals operator checks all 1,000 values in one loop. It returns 1,000 bits, one per value. A bit is 1 where the product is bananas.</div></div></div>
+
+<figure class="diagram" id="dg-vectorized">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Row-at-a-time interpretation makes a decision for each row in turn. Vectorized processing applies one operator to a whole batch of values in a tight loop and returns a bitmap.">
+  <rect class="b0" x="16" y="16" width="336" height="228" rx="12"/>
+  <text class="mid t-b" x="184" y="44">Row at a time (interpreted)</text>
+  <rect class="b0" x="36" y="58" width="296" height="28" rx="6"/><use href="#ic-table" class="ic i1" x="44" y="60" width="24" height="24"/><text class="mid t-sm" x="202" y="76">row 1: test, then keep or skip</text>
+  <path class="ln arr" d="M184 88 V 96"/>
+  <rect class="b0" x="36" y="98" width="296" height="28" rx="6"/><use href="#ic-table" class="ic i1" x="44" y="100" width="24" height="24"/><text class="mid t-sm" x="202" y="116">row 2: test, then keep or skip</text>
+  <path class="ln arr" d="M184 128 V 136"/>
+  <rect class="b0" x="36" y="138" width="296" height="28" rx="6"/><use href="#ic-table" class="ic i1" x="44" y="140" width="24" height="24"/><text class="mid t-sm" x="202" y="156">row 3: test, then keep or skip</text>
+  <use href="#ic-cpu" class="ic i7" x="164" y="176" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="184" y="234">Extra decision work on every row</text>
+
+  <rect class="b0" x="368" y="16" width="336" height="228" rx="12"/>
+  <text class="mid t-b" x="536" y="44">Batch at a time (vectorized)</text>
+  <rect class="b1" x="388" y="58" width="296" height="28" rx="6"/><use href="#ic-batch" class="ic i1" x="396" y="60" width="24" height="24"/><text class="mid t-sm" x="556" y="76">a batch of product_sk values</text>
+  <path class="ln1 arr1" d="M536 88 V 96"/>
+  <rect class="b3" x="388" y="98" width="296" height="28" rx="6"/><use href="#ic-gear" class="ic i3" x="396" y="100" width="24" height="24"/><text class="mid t-sm" x="556" y="116">equals 'bananas' in one tight loop</text>
+  <path class="ln3 arr3" d="M536 128 V 136"/>
+  <rect class="b2" x="388" y="138" width="296" height="28" rx="6"/><use href="#ic-filter" class="ic i2" x="396" y="140" width="24" height="24"/><text class="mid t-sm" x="556" y="156">output: bitmap, one bit per value</text>
+  <use href="#ic-cpu" class="ic i7" x="516" y="176" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="536" y="234">Few branches; the CPU stays busy</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Row-at-a-time versus vectorized execution.</b> The interpreter makes a decision for every row. The vectorized engine calls one operator per batch. That operator runs a simple loop over many values and produces a bitmap that later steps can combine.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input batch</span><span><i class="l3"></i>Operator</span><span><i class="l2"></i>Output bitmap</span></div>
+</figure>
+
+<h3 class="q" data-step="example">How does vectorized processing answer "bananas in one store"?</h3>
+<p>Let us look at the vectorized approach in more detail. Pass the <code>product_sk</code> column and the ID of bananas to an equality operator (a check for "equals").</p>
+<p>It returns a bitmap with one bit per value. A bit is set to 1 where the value matches.</p>
+<p>Do the same with the <code>store_sk</code> column and the ID of the store of interest. Then pass both bitmaps to a bitwise AND operator. The result has a 1 for each sale of bananas in that store.</p>
+
+<figure class="book-fig" id="fig-4-9"><div class="fig-frame"><img src="assets/figures/fig-4-9.png" alt="Two bitmaps, for product_sk = 30 and store_sk = 3, feed a circle marked AND. The result row has ones only in rows 7, 8, 14 and 15. Its compressed form is 6, 2, 5, 2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-9</span><b>A bitwise AND of two bitmaps.</b> The bitmap for <code>product_sk = 30</code> and the bitmap for <code>store_sk = 3</code> are combined. Only rows 7, 8, 14 and 15 have a 1 in both.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top two rows: the bitmaps for <code>product_sk = 30</code> (run lengths 5, 4, 3, 3) and <code>store_sk = 3</code> (run lengths 4, 1, 1, 2, 5, 3).</li>
+<li>The circle marked <code>&amp;</code> is the bitwise AND. Its two arrows are the two input bitmaps.</li>
+<li>The result row has a 1 only where both inputs have a 1: rows 7, 8, 14 and 15.</li>
+<li>The bottom line shows the result in compressed form: 6, 2, 5, 2.</li>
+</ol></div></figure>
+
+<p>The two approaches are very different to build. Both are used in practice. Both run fast on modern CPUs because they use these features:</p>
+<ul>
+<li><strong>Sequential memory access.</strong> Reading memory in order, instead of jumping around, reduces cache misses. A cache miss means the CPU must wait for data that is not in its fast cache.</li>
+<li><strong>Tight inner loops.</strong> Loops with few instructions and no function calls keep the CPU busy. They also avoid branch mispredictions (wrong guesses about which code path to take).</li>
+<li><strong>Parallelism.</strong> Many threads (workers) and SIMD instructions (one instruction that handles several values) process several values at once.</li>
+<li><strong>Operating on compressed data.</strong> The engine works on compressed data directly. It does not decode (expand) it first. This saves memory and copying.</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of vectorized processing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The extra cost of interpreting is paid once per batch, not once per row.</li>
+<li>Operators are simple loops that compilers and CPUs can optimize well.</li>
+<li>Compressed columns can be processed without first decompressing them.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The set of operators is fixed, so unusual conditions need a new operator or a fallback path.</li>
+<li>Batches must fit in cache (the CPU's fast memory) and in memory, so the batch size must be sensible.</li>
+<li>Compiled code can run faster for one query, but compiling adds time before the query starts.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these execution styles?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Vectorized processing</td><td>Fixed operators run over batches of values. No compile step is needed.</td><td>Your work fits the built-in operators.</td></tr>
+<tr><td>Query compilation</td><td>The query becomes machine code, built for that one query.</td><td>The same query runs long enough to repay the compile time.</td></tr>
+<tr><td>Row-at-a-time interpretation</td><td>The engine checks each row in turn, with a decision for each one.</td><td>Queries are small, so per-row cost does not matter much.</td></tr>
+</tbody></table>
+<p>Use vectorized processing for scans over columns. Use compilation when one heavy query runs many times.</p>
+
+<h2 id="materialized-views-and-data-cubes">Materialized Views and Data Cubes</h2>
+<div class="tldr"><p>Materialized views and data cubes store precomputed answers. Common totals then read fast, but every write must keep them up to date.</p></div>
+
+<h3 class="q" data-step="what">What is a view?</h3>
+<p>We met materialized views earlier, in <a href="ch02-1-case-study-social-network.html#materializing-and-updating-timelines">Materializing and Updating Timelines</a> in Chapter 2. In a relational model, a view is a table-like object. Its contents come from the results of a query.</p>
+<p>A <a data-ref="materialized-view">materialized view</a> is an actual copy of the query results, written to disk. A virtual view is only a saved query, a shortcut. When you read a virtual view, the SQL engine swaps in the underlying query and runs it.</p>
+
+<div class="block definition" id="c-materialized-view" data-def="A materialized view is a copy of a query's results stored on disk, which must be updated when the underlying data changes but makes repeated queries faster to read.">
+<b>Materialized view.</b> The results of a query, stored as a table on disk. Reads are fast because the work was already done. Every change to the underlying data must also be applied to the stored copy.</div>
+
+<div class="example illustrative" data-title="A materialized view of total sales per store at ShopNow"><div class="io"><div><b>Input</b>A dashboard asks for the total sales of each store. The view stores one total per store.</div>
+<div><b>Output</b>For example, when a new sale is inserted for store 3, the stored total for store 3 goes up by that sale's amount. The dashboard reads the stored totals. It does not add up the raw sales each time.</div></div></div>
+
+<figure class="diagram arch" id="dg-view-types">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Architecture: a virtual view runs its query on every read to produce a result. A materialized view runs an update step on each write and stores a copy, which reads use directly.">
+  <text class="t-b" x="20" y="28">Virtual view: a saved query</text>
+  <rect class="b0" x="20" y="40" width="180" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i7" x="32" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="130" y="63">Raw facts</text>
+  <text class="mid t-sm t-mute" x="130" y="82">stored once</text>
+  <path class="ln arr" d="M200 68 H 266"/>
+  <rect class="b1" x="270" y="40" width="180" height="56" rx="10"/>
+  <use href="#ic-search" class="ic i1" x="282" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="380" y="63">Query</text>
+  <text class="mid t-sm t-mute" x="380" y="82">runs on every read</text>
+  <path class="ln arr" d="M450 68 H 516"/>
+  <rect class="b0" x="520" y="40" width="180" height="56" rx="10"/>
+  <use href="#ic-page" class="ic i7" x="532" y="54" width="28" height="28"/>
+  <text class="mid t-b" x="630" y="63">Result</text>
+  <text class="mid t-sm t-mute" x="630" y="82">computed per read</text>
+
+  <text class="t-b" x="20" y="136">Materialized view: a stored copy</text>
+  <rect class="b0" x="20" y="148" width="180" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i7" x="32" y="162" width="28" height="28"/>
+  <text class="mid t-b" x="130" y="171">Raw facts</text>
+  <text class="mid t-sm t-mute" x="130" y="190">change on writes</text>
+  <path class="ln arr" d="M200 176 H 266"/>
+  <rect class="b4" x="270" y="148" width="180" height="56" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="282" y="162" width="28" height="28"/>
+  <text class="mid t-b" x="380" y="171">Update step</text>
+  <text class="mid t-sm t-mute" x="380" y="190">runs on each write</text>
+  <path class="ln arr" d="M450 176 H 516"/>
+  <rect class="b2" x="520" y="148" width="180" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="532" y="162" width="28" height="28"/>
+  <text class="mid t-b" x="630" y="171">Stored result</text>
+  <text class="mid t-sm t-mute" x="630" y="190">read directly, fast</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Virtual versus materialized view.</b> A virtual view does its work at read time, every time it is queried. A materialized view does the work when data changes and keeps the answer on disk, so reads are cheap.</figcaption>
+<div class="legend"><span><i class="l1"></i>Query: work at read time</span><span><i class="l4"></i>Update: work at write time</span><span><i class="l2"></i>Stored result</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens when the underlying data changes?</h3>
+<p>When the underlying data changes, the materialized view must change too. Some databases do this automatically. Systems such as Materialize focus on keeping materialized views up to date.</p>
+<p>Updates mean more work on writes. But materialized views make reads faster when the same queries run again and again. The book discusses how to keep them up to date later.</p>
+
+<p>The sequence below shows an update on write, then a fast read later.</p>
+
+<figure class="diagram seq" id="dg-seq-view-update" data-seq-why="Shows the timing: work happens at write time, so the later read is fast.">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Sequence: a sales app inserts a sale into the raw facts. The database applies the change to the stored view. A dashboard then reads the stored totals directly, without scanning raw rows.">
+  <rect class="b1" x="20" y="16" width="170" height="60" rx="10"/><use href="#ic-laptop" class="ic i1" x="30" y="30" width="32" height="32"/><text class="t-b" x="72" y="40">Sales app</text><text class="t-sm t-mute" x="72" y="60">saves sales</text>
+  <rect class="b0" x="190" y="16" width="170" height="60" rx="10"/><use href="#ic-database" class="ic i7" x="200" y="30" width="32" height="32"/><text class="t-b" x="242" y="40">Raw facts</text><text class="t-sm t-mute" x="242" y="60">every sale</text>
+  <rect class="b2" x="360" y="16" width="170" height="60" rx="10"/><use href="#ic-table" class="ic i2" x="370" y="30" width="32" height="32"/><text class="t-b" x="412" y="40">Stored view</text><text class="t-sm t-mute" x="412" y="60">materialized view</text>
+  <rect class="b1" x="530" y="16" width="170" height="60" rx="10"/><use href="#ic-chart" class="ic i1" x="540" y="30" width="32" height="32"/><text class="t-b" x="582" y="40">Dashboard</text><text class="t-sm t-mute" x="582" y="60">shows totals</text>
+  <path class="life" d="M105 76 V 316"/><path class="life" d="M275 76 V 316"/><path class="life" d="M445 76 V 316"/><path class="life" d="M615 76 V 316"/>
+  <path class="ln1 arr1" d="M107 104 H 273"/><text class="mid t-sm" x="190" y="96">insert a sale</text>
+  <path class="ln4 arr4" d="M277 144 H 443"/><text class="mid t-sm" x="360" y="136">apply the change</text>
+  <path class="ln2 dash arr2" d="M443 184 H 277"/><text class="mid t-sm" x="360" y="176">view updated</text>
+  <path class="ln1 arr1" d="M613 224 H 447"/><text class="mid t-sm" x="530" y="216">total sales, yesterday</text>
+  <path class="ln2 dash arr2" d="M447 264 H 613"/><text class="mid t-sm" x="530" y="256">totals, no raw scan</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="144" r="11"/><text class="step-t" x="34" y="148">2</text>
+  <circle class="step" cx="34" cy="184" r="11"/><text class="step-t" x="34" y="188">3</text>
+  <circle class="step" cx="34" cy="224" r="11"/><text class="step-t" x="34" y="228">4</text>
+  <circle class="step" cx="34" cy="264" r="11"/><text class="step-t" x="34" y="268">5</text>
+  <rect class="b3" x="40" y="296" width="640" height="34" rx="8"/><text class="mid t-sm" x="360" y="318">Reads skip raw rows</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Update on write, fast read later.</b> A new sale updates the stored totals inside the database. The dashboard then reads the totals directly, so it never scans the raw sales rows.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l4"></i>Update work</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What are materialized aggregates and data cubes?</h3>
+<p>A materialized aggregate is a materialized view that stores totals (aggregates). It helps data warehouses. Warehouse queries often use aggregate functions, such as COUNT, SUM, AVG, MIN, or MAX.</p>
+<ul class="points">
+<li><b>COUNT</b> counts rows.</li>
+<li><b>SUM</b> adds up values.</li>
+<li><b>AVG</b> gives the average value.</li>
+<li><b>MIN and MAX</b> give the smallest and the largest value.</li>
+</ul>
+<h3 class="q" data-step="why">Why precompute the totals?</h3>
+<p>If many queries use the same aggregates, it is wasteful to crunch the raw data every time. Why not cache the counts or sums that queries use most?</p>
+<p>A <dfn>data cube</dfn>, also known as an OLAP cube, does exactly that. OLAP means online analytical processing, the analytics side of databases. A data cube builds a grid of aggregates, grouped by different dimensions.</p>
+
+<div class="block definition" id="c-data-cube" data-def="A data cube is a grid of precomputed aggregates, such as sums, grouped by each combination of dimension values, so that queries along those dimensions can read totals instead of scanning raw facts.">
+<b>Data cube (OLAP cube).</b> A precomputed grid of aggregates. A dimension is a way to group the data, such as date, product, or store. A measure is the number being added up, such as net_price. Each cell holds the total for one combination of dimension values.</div>
+
+<figure class="book-fig" id="fig-4-10"><div class="fig-frame"><img src="assets/figures/fig-4-10.png" alt="A grid with dates 260101 to 260104 as rows and products 32 to 35 and more as columns. Each cell holds a SUM of net_price. A total column, a total row and three callouts show example queries." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-10</span><b>Two dimensions of a data cube.</b> Each cell holds the SUM of <code>net_price</code> for one date and one product. The three callouts show one cell, one row total and one column total. The plus signs mark the cells being added.</figcaption>
+<div class="fig-notes"><ol>
+<li>Rows are dates (<code>date_key</code>, 260101 to 260104). Columns are products (<code>product_sk</code>, 32 to 35 and more). Each cell is one precomputed sum.</li>
+<li>Top-left callout: the cell for date 260101 and product 32. Its sum is 149.60.</li>
+<li>Top-right callout: the total column for date 260101. Its sum is 40710.53.</li>
+<li>Bottom-left callout: the total row for product 32. Its sum is 14967.09 over the dates shown.</li>
+<li>The bottom-right corner is the grand total. The black arrows show the same sums being added up.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How does a two-dimensional cube work?</h3>
+<p>Imagine each fact has foreign keys to only two dimension tables: <code>date_key</code> and <code>product_sk</code>, as in Figure 4-10. Draw a table with dates along one side and products along the other.</p>
+<p>Each cell holds an aggregate, such as the SUM of <code>net_price</code>, over all facts with that date and product. Adding up along each row or column gives a summary with one fewer dimension.</p>
+<p>You get sales by product, regardless of date. Or you get sales by date, regardless of product.</p>
+
+<h3 class="q">What about more than two dimensions?</h3>
+<p>In general, facts often have more than two dimensions. The star schema in Figure 3-5 has five: date, product, store, promotion, and customer.</p>
+<p>A five-dimensional hypercube is hard to picture, but the principle is the same. Each cell holds the sales for one combination of the five dimensions, and you can total along each one.</p>
+
+<h3 class="q" data-step="example">What does a cube make fast in practice?</h3>
+<p>The advantage of a materialized data cube is that some queries become very fast. Their answers are precomputed.</p>
+<p>For example, to get the total sales per store for yesterday, read the totals along the store dimension. You do not need to scan millions of rows.</p>
+
+<div class="example illustrative" data-title="Total sales per store yesterday at ShopNow">
+<div class="io"><div><b>Input</b>A cube over date and store with <code>SUM(net_price)</code> as the measure. Dashboard query: total sales per store for yesterday.</div>
+<div><b>Output</b>The engine reads one row per store from the cube, a few hundred small cells, instead of scanning the tens of millions of raw sales rows for yesterday. The dashboard refreshes almost instantly, provided the cube has been maintained.</div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a data cube?</h3>
+<p>The disadvantage is that a data cube is less flexible than the raw data. For example, you cannot calculate what proportion of sales comes from items costing more than $100. Price is not one of the cube's dimensions, so the cube cannot answer that question.</p>
+<p>So most data warehouses keep as much raw data as they can. They use aggregates, such as data cubes, only as a speed boost for certain queries.</p>
+
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Common aggregate queries become almost instant because the answer is already computed.</li>
+<li>Summaries along any dimension are cheap once the cube exists.</li>
+<li>Dashboards and reports are more predictable, because their speed does not depend on how much raw data must be read.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Queries are limited to the dimensions and measures that were precomputed.</li>
+<li>Every change to the facts must also update the cube, which adds write cost.</li>
+<li>The cube can grow large when there are many dimensions.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a data cube?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Scan the raw facts</td><td>Each query adds up the raw rows when it runs.</td><td>Queries are rare, or the data is small.</td></tr>
+<tr><td>Virtual view</td><td>A saved query. It runs again on every read.</td><td>You want a shortcut, and fresh results matter more than speed.</td></tr>
+<tr><td>Materialized view</td><td>One stored query result, updated on each write.</td><td>One known query runs again and again.</td></tr>
+<tr class="this"><td>Data cube</td><td>A grid of totals, for many combinations of dimensions.</td><td>Many queries add up along the same dimensions.</td></tr>
+</tbody></table>
+<p>Use a cube for the few queries that repeat. Keep the raw data for everything else.</p>
+
+<div class="takeaways"><ul>
+<li>Analytical queries read a few columns across many rows, so column-oriented storage avoids loading the rest of each row.</li>
+<li>Cloud data warehouses separate compute from storage. Open data-lake stacks split the warehouse into a query engine, table format, storage format, and catalog.</li>
+<li>Bitmap encoding stores one bit per row per distinct value, run-length encodes sparse bitmaps, and turns filters into bitwise OR and AND operations.</li>
+<li>A sort order over the whole row makes the first sort columns compress very well and lets queries skip irrelevant blocks.</li>
+<li>Bulk writes are buffered in a sorted row store and merged in batches into new immutable column files, while queries read both.</li>
+<li>Vectorized execution runs predefined operators over batches of values in tight loops, and compilation generates code for each query. Both avoid per-row interpretation overhead.</li>
+<li>Materialized views and data cubes precompute aggregates for fast reads, at the cost of write maintenance and reduced flexibility.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="olap">OLAP</a> · <a data-ref="data-warehouse">Data warehouse</a> · <a data-ref="htap">HTAP</a> · <a data-ref="column-storage">Column-oriented storage</a> · <a data-ref="column-compression">Column compression</a> · <a data-ref="vectorized-processing">Vectorized processing</a> · <a data-ref="materialized-view">Materialized view</a> · <a data-ref="data-cube">Data cube</a> · <a data-ref="star-schema">Star schema</a> · <a data-ref="separation-storage-compute">Separation of storage and compute</a> · <a data-ref="data-lake">Data lake</a></p></div>

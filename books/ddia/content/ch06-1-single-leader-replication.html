@@ -1,0 +1,1222 @@
+<h1>Single-Leader Replication</h1>
+<p class="lead">Single-leader replication is the most common way to keep several copies of a database the same. One replica, the leader, accepts every write and sends its changes to the others. This page explains how it works, how it survives failures, and why reading from a follower can surprise you.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why do I still need backups if I have replicas?</li>
+<li>How does one leader keep its followers up to date?</li>
+<li>What is the difference between synchronous and asynchronous replication?</li>
+<li>How is a new follower set up, and what happens when a node fails?</li>
+<li>What do replication logs contain?</li>
+<li>Why can a read from a follower return old data, and how do we prevent surprises?</li>
+</ul></div>
+
+<h2 id="why-replicate">Why replicate, and what must be solved</h2>
+<div class="tldr"><p>Replication keeps the same data on several machines. Copying data that never changes is easy. The hard part is copying changes.</p></div>
+
+<h3 class="q" data-step="what">What does replication mean?</h3>
+<div class="block definition" id="c-replication" data-def="Replication means keeping a copy of the same data on multiple machines that are connected via a network, so that changes made on one machine reach all the others.">
+<p><strong>Replication</strong> means keeping a copy of the same data on multiple machines that are connected by a network. Each machine that stores a copy is called a <strong>replica</strong>.</p>
+</div>
+<div class="example illustrative" data-title="A shop copies its product list">
+<p>ShopNow keeps its product list on three machines: one in London, one in New York, and one in Tokyo. A customer in Tokyo reads from the Tokyo copy. If the New York machine fails, the other two copies still serve the list.</p>
+</div>
+
+<h3 class="q" data-step="why">Why should data be replicated?</h3>
+<p>The book gives three reasons. Each one is a goal that extra copies can help reach.</p>
+<ul class="points">
+<li><b>Be close to users.</b> Copies near users reduce access latency. Latency is the delay before a request gets an answer.</li>
+<li><b>Keep working when parts fail.</b> If some parts fail, the rest can still serve requests. This raises availability (the system stays up) and durability (data is not lost).</li>
+<li><b>Serve more reads.</b> More machines can answer read queries. This raises read throughput, which is the number of reads the system can handle each second.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch06-why-replicate"><svg class="dg" viewBox="0 0 720 306" role="img" aria-label="One dataset is copied to three servers. Each copy gives one benefit: a copy near users, a copy that keeps the system up, and more copies that can answer reads.">
+<use href="#ic-database" class="ic i1" x="328" y="10" width="64" height="64"/>
+<text class="t-b" x="404" y="34">One dataset</text><text class="t-sm t-mute" x="404" y="52">copied to three servers</text>
+<path class="ln arr" d="M360 76 V98 H130 V120"/><path class="ln arr" d="M360 98 V120"/><path class="ln arr" d="M360 98 H590 V120"/>
+<use href="#ic-server" class="ic i2" x="100" y="122" width="60" height="60"/>
+<use href="#ic-server" class="ic i2" x="330" y="122" width="60" height="60"/>
+<use href="#ic-server" class="ic i2" x="560" y="122" width="60" height="60"/>
+<text class="mid t-b" x="130" y="200">Copy 1</text><text class="mid t-b" x="360" y="200">Copy 2</text><text class="mid t-b" x="590" y="200">Copy 3</text>
+<rect class="b1" x="25" y="226" width="210" height="70" rx="10"/><use href="#ic-user" class="ic i1" x="40" y="242" width="36" height="36"/>
+<text class="t-b" x="88" y="260">Near users</text><text class="t-sm" x="88" y="278">lower latency</text>
+<rect class="b1" x="255" y="226" width="210" height="70" rx="10"/><use href="#ic-shield" class="ic i1" x="270" y="242" width="36" height="36"/>
+<text class="t-b" x="318" y="260">Keeps working</text><text class="t-sm" x="318" y="278">if one copy fails</text>
+<rect class="b1" x="485" y="226" width="210" height="70" rx="10"/><use href="#ic-users" class="ic i1" x="500" y="242" width="36" height="36"/>
+<text class="t-b" x="548" y="260">More reads</text><text class="t-sm" x="548" y="278">copies answer reads</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three reasons to copy the same data.</b> Nearby copies cut latency. Extra copies keep the system up after a failure. More copies can serve more reads.</figcaption>
+</figure>
+
+<h3 class="q" data-step="how">How do the copies share the work?</h3>
+<p>A client is any program or person that sends requests to the database. Each client reads from a nearby copy. The copies hold the same data, so any of them can answer.</p>
+
+<figure class="diagram arch" id="dg-arch-replicate-copies">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: three clients each read from their nearest of three replicas. All three replicas hold a full copy of the same dataset.">
+  <rect class="zone" x="20" y="20" width="680" height="92" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">CLIENTS</text>
+  <rect class="b1" x="60" y="50" width="160" height="46" rx="10"/><use href="#ic-laptop" class="ic i1" x="72" y="57" width="32" height="32"/><text class="t-b" x="112" y="72">Client A</text><text class="t-sm t-mute" x="112" y="89">near replica 1</text>
+  <rect class="b1" x="280" y="50" width="160" height="46" rx="10"/><use href="#ic-laptop" class="ic i1" x="292" y="57" width="32" height="32"/><text class="t-b" x="332" y="72">Client B</text><text class="t-sm t-mute" x="332" y="89">near replica 2</text>
+  <rect class="b1" x="500" y="50" width="160" height="46" rx="10"/><use href="#ic-laptop" class="ic i1" x="512" y="57" width="32" height="32"/><text class="t-b" x="552" y="72">Client C</text><text class="t-sm t-mute" x="552" y="89">near replica 3</text>
+  <rect class="zone" x="20" y="136" width="680" height="136" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="158">REPLICAS: SAME DATASET</text>
+  <rect class="b2" x="60" y="172" width="160" height="66" rx="10"/><use href="#ic-database" class="ic i2" x="72" y="187" width="36" height="36"/><text class="t-b" x="116" y="200">Replica 1</text><text class="t-sm t-mute" x="116" y="218">full copy</text>
+  <rect class="b2" x="280" y="172" width="160" height="66" rx="10"/><use href="#ic-database" class="ic i2" x="292" y="187" width="36" height="36"/><text class="t-b" x="336" y="200">Replica 2</text><text class="t-sm t-mute" x="336" y="218">full copy</text>
+  <rect class="b2" x="500" y="172" width="160" height="66" rx="10"/><use href="#ic-database" class="ic i2" x="512" y="187" width="36" height="36"/><text class="t-b" x="556" y="200">Replica 3</text><text class="t-sm t-mute" x="556" y="218">full copy</text>
+  <path class="ln1 arr1" d="M140 96 V170"/><path class="ln1 arr1" d="M360 96 V170"/><path class="ln1 arr1" d="M580 96 V170"/>
+  <path class="ln dash" d="M220 205 H278"/><path class="ln dash" d="M440 205 H498"/>
+  <text class="mid t-sm t-mute" x="360" y="256">copies kept in step by replication</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three copies, three clients.</b> Each client reads from the copy nearest to it. Every copy holds the full dataset, so one failed copy does not remove the data.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Replica (full copy)</span></div>
+</figure>
+
+<h3 class="q">What does this chapter assume?</h3>
+<p>This chapter assumes that one machine can hold a full copy of the dataset. Chapter 7 relaxes that assumption. It covers sharding, which splits a large dataset across several machines.</p>
+<p>Later chapters cover the faults that can occur in a replicated system, and how to handle them.</p>
+
+<h3 class="q" data-step="problem">Why is replication hard?</h3>
+<p>Copying data that never changes is easy. You copy it once to every node, where a node is one machine. All the difficulty comes from changes.</p>
+<p>This chapter looks at three approaches to copying changes between nodes: single-leader, multi-leader, and leaderless replication. Almost all distributed databases (databases that run on several machines) use one of these three.</p>
+<p>Each approach has pros and cons. Many trade-offs depend on whether replication is synchronous or asynchronous. A trade-off means you give up one good thing to get another.</p>
+<p>The result also depends on how the system handles failed replicas. Databases often expose these choices as settings.</p>
+
+<h3 class="q">Is replication a new idea?</h3>
+<p>No. Database replication is an old topic. Experts studied its basic ideas in the 1970s, and those ideas have not changed much.</p>
+<p>The basic limits of networks have stayed the same.</p>
+<p>Some ideas still confuse people, such as eventual consistency. Later sections define them exactly. They also explain two guarantees: read-your-writes and monotonic reads.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of replication?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Copies near users give faster answers.</li>
+<li>The system keeps working when one copy fails.</li>
+<li>More copies can serve more reads.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every change must reach every copy, which is hard.</li>
+<li>Copies can be out of date for a short time.</li>
+<li>Mistakes, such as a wrong delete, are copied too.</li>
+<li>More machines cost more money to buy and run.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to replication?</h3>
+<p>Choose replication when one machine is not enough for uptime, speed or reads.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Replication</td><td>Keeps full copies on several machines.</td><td>Data fits on one machine, and you need failover or nearby copies.</td></tr>
+<tr><td>One copy with backups</td><td>Keeps one live copy. Backups protect against loss, not downtime.</td><td>A short outage is acceptable, and you only need protection from loss.</td></tr>
+<tr><td>Sharding</td><td>Splits the data, so each machine holds only a part.</td><td>The data is too large for one machine.</td></tr>
+</tbody></table>
+
+<h2 id="backups-and-replication">Backups and replication</h2>
+<div class="tldr"><p>Replication is not a backup. It copies every change, including mistakes. A backup keeps an older snapshot (a copy of the data at one moment), so you can go back in time.</p></div>
+
+<h3 class="q" data-step="what">What is a backup?</h3>
+<p>A backup is a snapshot, which is a copy of the data at one moment. It keeps older states, so you can go back in time.</p>
+<p>A replica is different. It copies every change as it happens, so it holds the latest data.</p>
+
+<h3 class="q" data-step="why">Do I still need backups if I have replicas?</h3>
+<p>Yes. Replicas and backups do different jobs. Replicas quickly copy each write from one node to the other nodes.</p>
+<p>Backups store old snapshots of the data, so you can go back in time.</p>
+<p>If you accidentally delete data, replication does not help. The delete is sent to every replica too. You need a backup to restore the deleted data.</p>
+
+<figure class="diagram" id="dg-ch06-backup-vs-replication"><svg class="dg" viewBox="0 0 720 344" role="img" aria-label="Two panels: with replication alone, a wrong delete reaches every copy; with a backup, the old rows are restored">
+<rect class="b0" x="20" y="14" width="330" height="318" rx="12"/>
+<text class="mid t-b" x="185" y="40">Replication alone</text>
+<rect class="b1" x="45" y="58" width="280" height="48" rx="8"/><use href="#ic-user" class="ic i1" x="57" y="64" width="36" height="36"/><text class="t-b" x="107" y="80">Engineer runs DELETE</text><text class="t-sm t-mute" x="107" y="98">a filter hits live rows</text>
+<path class="ln arr" d="M185 106 V126"/>
+<rect class="b5" x="45" y="128" width="280" height="48" rx="8"/><use href="#ic-database" class="ic i5" x="57" y="134" width="36" height="36"/><text class="t-b" x="107" y="150">Leader deletes the rows</text><text class="t-sm t-mute" x="107" y="168">the mistake is now in the data</text>
+<path class="ln arr" d="M185 176 V196"/>
+<rect class="b3" x="45" y="198" width="280" height="48" rx="8"/><use href="#ic-replica" class="ic i3" x="57" y="204" width="36" height="36"/><text class="t-b" x="107" y="220">Followers copy the delete</text><text class="t-sm t-mute" x="107" y="238">usually within a second</text>
+<path class="ln arr" d="M185 246 V266"/>
+<rect class="b5" x="45" y="268" width="280" height="48" rx="8"/><use href="#ic-cross" class="ic i5" x="57" y="274" width="36" height="36"/><text class="t-b" x="107" y="290">Every copy lost the rows</text><text class="t-sm t-mute" x="107" y="308">replication cannot undo it</text>
+<rect class="b0" x="370" y="14" width="330" height="318" rx="12"/>
+<text class="mid t-b" x="535" y="40">Replication plus backup</text>
+<rect class="b2" x="395" y="58" width="280" height="48" rx="8"/><use href="#ic-disk" class="ic i2" x="407" y="64" width="36" height="36"/><text class="t-b" x="457" y="80">Backup taken earlier</text><text class="t-sm t-mute" x="457" y="98">old rows stay in backup storage</text>
+<path class="ln arr" d="M535 106 V126"/>
+<rect class="b5" x="395" y="128" width="280" height="48" rx="8"/><use href="#ic-database" class="ic i5" x="407" y="134" width="36" height="36"/><text class="t-b" x="457" y="150">Same wrong DELETE runs</text><text class="t-sm t-mute" x="457" y="168">leader and followers apply it</text>
+<path class="ln arr" d="M535 176 V196"/>
+<rect class="b2" x="395" y="198" width="280" height="48" rx="8"/><use href="#ic-sync" class="ic i2" x="407" y="204" width="36" height="36"/><text class="t-b" x="457" y="220">Restore the backup</text><text class="t-sm t-mute" x="457" y="238">the old rows are copied back</text>
+<path class="ln arr" d="M535 246 V266"/>
+<rect class="b2" x="395" y="268" width="280" height="48" rx="8"/><use href="#ic-check" class="ic i2" x="407" y="274" width="36" height="36"/><text class="t-b" x="457" y="290">Deleted rows are back</text><text class="t-sm t-mute" x="457" y="308">rows restored from the backup</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replication copies the mistake. A backup can undo it.</b> Both panels start with the same wrong delete. Only the panel with a backup gets the rows back.</figcaption>
+<div class="legend"><span><i class="l1"></i>Human action</span><span><i class="l5"></i>Data lost or mistake</span><span><i class="l3"></i>Copy in flight</span><span><i class="l2"></i>Backup or restore</span></div>
+</figure>
+
+<figure class="diagram arch" id="dg-arch-backup-copies">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: the leader and two followers form the database cluster. Snapshots and an archived replication log in backup storage keep old states that replication does not keep.">
+  <rect class="zone" x="20" y="20" width="420" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">DATABASE CLUSTER</text>
+  <rect class="b4" x="110" y="60" width="200" height="60" rx="10"/><use href="#ic-leader" class="ic i4" x="124" y="70" width="36" height="36"/><text class="t-b" x="172" y="88">Leader</text><text class="t-sm t-mute" x="172" y="106">takes writes</text>
+  <rect class="b2" x="40" y="190" width="170" height="60" rx="10"/><use href="#ic-replica" class="ic i2" x="54" y="200" width="36" height="36"/><text class="t-b" x="100" y="218">Follower 1</text><text class="t-sm t-mute" x="100" y="236">copy of data</text>
+  <rect class="b2" x="230" y="190" width="170" height="60" rx="10"/><use href="#ic-replica" class="ic i2" x="244" y="200" width="36" height="36"/><text class="t-b" x="290" y="218">Follower 2</text><text class="t-sm t-mute" x="290" y="236">copy of data</text>
+  <path class="ln4 arr4" d="M170 120 L125 188"/><path class="ln4 arr4" d="M250 120 L315 188"/>
+  <text class="mid t-sm" x="210" y="164">replication</text>
+  <rect class="zone" x="480" y="20" width="220" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="496" y="42">BACKUP STORAGE</text>
+  <rect class="b7" x="500" y="60" width="180" height="60" rx="10"/><use href="#ic-version" class="ic i7" x="514" y="70" width="36" height="36"/><text class="t-b" x="562" y="88">Snapshots</text><text class="t-sm t-mute" x="562" y="106">old data states</text>
+  <rect class="b7" x="500" y="190" width="180" height="60" rx="10"/><use href="#ic-log" class="ic i7" x="514" y="200" width="36" height="36"/><text class="t-b" x="562" y="218">Archived log</text><text class="t-sm t-mute" x="562" y="236">old changes</text>
+  <path class="ln6 dash arr6" d="M312 90 H498"/><text class="mid t-sm" x="405" y="82">backups</text>
+  <path class="ln6 dash arr6" d="M312 110 L498 220"/><text class="t-sm" x="400" y="150">archive</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Copies for failures, copies for going back in time.</b> Replication keeps the followers in step with the leader. Snapshots and archived logs in backup storage keep older states.</figcaption>
+<div class="legend"><span><i class="l4"></i>Database node</span><span><i class="l7"></i>Backup storage</span><span><i class="l6"></i>Backup or archive path</span></div>
+</figure>
+
+<table>
+<thead><tr><th>Question</th><th>Replication</th><th>Backup</th></tr></thead>
+<tbody>
+<tr><td>What does it keep?</td><td>The current data, on several nodes</td><td>Old snapshots of past states</td></tr>
+<tr><td>Does a deleted row come back?</td><td>No. The delete is copied to every replica</td><td>Yes, if the row existed in an earlier backup</td></tr>
+<tr><td>What is it for?</td><td>Failures, nearby copies, more reads</td><td>Going back in time</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="how">How do backups and replication work together?</h3>
+<p>They often work together. A backup is sometimes used to set up a new replica, as described in <a href="#setting-up-new-followers">Setting Up New Followers</a>. Archiving the replication log can also be part of a backup.</p>
+<p>Some databases keep immutable snapshots of past states, which cannot be changed after they are written. These snapshots act as an internal backup. But they sit on the same storage as the current data.</p>
+<p>With a lot of data, old backups are often cheaper to keep elsewhere. An <strong>object store</strong> is storage built for data that is rarely accessed, such as Amazon S3. You then keep only the current state in primary storage (the main, fast storage).</p>
+
+<h3 class="q" data-step="example">What does a wrong delete look like in practice?</h3>
+<div class="example illustrative" data-title="ShopNow deletes the wrong rows">
+<p>An engineer at ShopNow runs a SQL command on the live leader. SQL is the language used to query relational databases. The command is <code>DELETE FROM products WHERE category = 'discontinued'</code>.</p>
+<p>The filter also matches live products, so those rows are deleted too. The leader deletes the rows, and each follower deletes them within a second. Replication copied the mistake exactly.</p>
+<p>The only way back is a backup taken before the delete. Another option is an archived replication log. You replay it up to the moment just before the mistake.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of backups?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>You can undo a wrong delete or write.</li>
+<li>You can go back to an earlier state of the data.</li>
+<li>Old backups can be kept cheaply in object storage, such as Amazon S3.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Changes made after the last backup are lost, unless an archived log exists.</li>
+<li>A restore takes time.</li>
+<li>Snapshots kept on the same storage do not protect against a storage failure.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a plain backup?</h3>
+<p>A backup is one way to undo a mistake. The other options differ in how far back you can go.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Replication alone</td><td>Copies every change at once, including mistakes.</td><td>You only need protection from machine failures.</td></tr>
+<tr class="this"><td>Snapshot backup</td><td>Keeps a copy of the data at one moment.</td><td>You need to go back to an earlier state.</td></tr>
+<tr><td>Archived replication log</td><td>Keeps every change, so you can replay to a moment before a mistake.</td><td>You need to restore to an exact point in time.</td></tr>
+<tr><td>Immutable snapshots on the same storage</td><td>Old states are kept inside the database storage.</td><td>You want quick history, and storage failure is covered elsewhere.</td></tr>
+</tbody></table>
+
+<h2 id="single-leader-how-it-works">How single-leader replication works</h2>
+<div class="tldr"><p>One replica is the leader. It takes every write, and the other replicas copy its changes in the same order.</p></div>
+
+<h3 class="q" data-step="what">What is single-leader replication?</h3>
+<div class="block definition" id="c-leader-follower" data-def="Single-leader (leader–follower) replication sends every write to one leader. The leader streams its changes to read-only followers, which apply them in the same order.">
+<p><strong>Single-leader replication</strong> has other names: leader-based, primary-backup, or active/passive replication. It is the most common answer to a basic question. How do we make sure all the data ends up on all the replicas?</p>
+</div>
+
+<h3 class="q" data-step="why">Why do we need one leader?</h3>
+<p>Every write must be processed by every replica. Otherwise, the replicas would hold different data.</p>
+<p>One leader sets a single order for all writes. Every copy can then apply the writes in that same order.</p>
+<div class="example illustrative" data-title="ShopNow orders with one leader"><p>ShopNow keeps its orders in a database with one leader and two followers. A customer places order 88, and the leader saves it first.</p><p>The leader then sends the change to both followers. Later, a support agent opens order 88 on a follower, which should now hold the same record.</p></div>
+
+<h3 class="q" data-step="how">How does it work, step by step?</h3>
+<ol class="steps">
+<li><strong>Pick a leader.</strong> One replica is the leader. It is also called the primary or source. Clients send their writes to the leader. The leader first saves the new data to its own local storage.</li>
+<li><strong>Send changes to followers.</strong> The other replicas are followers. They are also called read replicas, secondaries, or hot standbys. The leader sends each data change to all followers. The change travels in a replication log (a list of changes) or a change stream.</li>
+<li><strong>Apply in the same order.</strong> Each follower applies the writes in the same order the leader processed them. Its copy of the database then matches the leader's copy.</li>
+<li><strong>Read from anywhere.</strong> A client can read from the leader or from any follower. Only the leader accepts writes. From the client's view, followers are read-only.</li>
+</ol>
+
+<figure class="book-fig" id="fig-6-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-6-1.png" alt="Diagram of single-leader replication. User 1234 sends an update to the leader replica. Two replication streams carry the change to two follower replicas. User 2345 sends a read-only query to a follower. A box lists the data change: table users, primary key 1234, picture_url from me-old.jpg to me-new.jpg." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-1</span><b>All writes go to the leader.</b> The leader streams each change to the followers. User 2345 reads from a follower, which may not have the newest change yet.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find User 1234 at the bottom left. The arrow from this user points to the leader replica.</li>
+<li>The two arrows from the leader are replication streams. They go to the upper follower and the lower follower.</li>
+<li>The box labelled "Data change" lists the change. It moves picture_url from me-old.jpg to me-new.jpg.</li>
+<li>On the right, User 2345 sends a read-only query to the lower follower.</li>
+<li>The follower answers from its own copy, so the read can miss a change that has not arrived yet.</li>
+</ol></div></figure>
+
+<h3 class="q">What does Figure 6-1 show?</h3>
+<ol class="steps">
+<li>User 1234 changes a profile picture. That update is a write (a change to data), so it goes to the leader.</li>
+<li>The leader applies the change and streams the same change to each follower.</li>
+<li>User 2345 views user 1234's profile. That is a read, so a follower can answer it. The follower might not have the change yet.</li>
+</ol>
+<p>The data change record names the table, the primary key (the row's unique ID), the column, and the old and new values. It also names the transaction, which is a group of changes that happen together.</p>
+<p>This is the kind of record that a <a href="#implementation-of-replication-logs">replication log</a> carries.</p>
+
+<h3 class="q">What about sharded databases?</h3>
+<p>If the database is sharded (see Chapter 7), its data is split into parts called shards. Each shard has its own leader. Different shards can have leaders on different nodes.</p>
+<p>But each shard must still have exactly one leader node. A different model lets one shard have several leaders at the same time. <a href="ch06-2-multi-leader-replication.html">Multi-Leader Replication</a> covers that model.</p>
+
+<h3 class="q">Where is single-leader replication used?</h3>
+<ul class="points">
+<li><b>Relational databases.</b> PostgreSQL, MySQL, Oracle Data Guard, and SQL Server's Always On availability groups.</li>
+<li><b>Document databases and brokers.</b> MongoDB, DynamoDB, and the Kafka message broker.</li>
+<li><b>Other systems.</b> Replicated block devices, such as DRBD, which copy disk data to another machine. Some network filesystems also use it.</li>
+<li><b>Consensus systems.</b> Consensus algorithms such as Raft (a way for nodes to agree) are used in CockroachDB, TiDB, etcd, and RabbitMQ quorum queues. They also use one leader. If the leader fails, they elect a new one automatically. Chapter 10 covers consensus.</li>
+</ul>
+
+<div class="block note" data-label="Terminology">
+<p>Older documents use the term master–slave replication. It means the same as leader-based replication. The book says to avoid it, because many people find it offensive.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of single-leader replication?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Easy to understand, and the leader gives one clear order for all writes.</li>
+<li>No write conflicts, because every write goes through one node.</li>
+<li>Read capacity grows by adding followers.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>All writes are limited by the capacity of one leader.</li>
+<li>If the leader fails, writes stop until a new leader is chosen.</li>
+<li>Reads from followers can be stale, unless the system is configured for stronger guarantees.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a single leader?</h3>
+<p>Single-leader replication suits systems with many more reads than writes. The other two approaches accept writes in more places.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Single-leader</td><td>One node takes all writes. Followers copy its changes in order.</td><td>Reads far outnumber writes, and one clear write order matters.</td></tr>
+<tr><td>Multi-leader</td><td>Several nodes accept writes, and they sync with each other.</td><td>You have several datacenters, and each needs fast local writes.</td></tr>
+<tr><td>Leaderless</td><td>Any replica accepts writes. A quorum of replicas must confirm.</td><td>You want no single node for writes, and can handle conflicts.</td></tr>
+</tbody></table>
+
+<h2 id="synchronous-versus-asynchronous-replication">Synchronous versus asynchronous replication</h2>
+<div class="tldr"><p>A synchronous follower confirms each write before the leader reports success. An asynchronous follower does not hold up the leader. Each choice trades durability (keeping data safe) against availability (staying able to accept writes).</p></div>
+
+<h3 class="q" data-step="what">What are synchronous and asynchronous replication?</h3>
+<div class="block definition" id="c-sync-async-replication" data-def="In synchronous replication, the leader waits for a follower to confirm a write. In asynchronous replication, the leader does not wait for a reply.">
+<p>The key question is whether replication is <strong>synchronous</strong> or <strong>asynchronous</strong>. In relational databases (databases that store data in tables), this is often a setting you can change. Other systems always use one mode.</p>
+</div>
+
+<h3 class="q" data-step="why">Why must we choose between the two?</h3>
+<p>A write is safe only when another copy holds it. Waiting for that copy makes each write slower.</p>
+<p>A failed copy can also block writes. So each system must choose how long to wait. For example, a bank may accept slower writes, while a game may accept a small risk of lost data.</p>
+
+<h3 class="q" data-step="how">What happens when a user updates a profile picture?</h3>
+<p>The client sends the update request to the leader. The leader receives it and forwards the data change to the followers. Then it tells the client that the update succeeded.</p>
+<p>Figure 6-2 shows one possible order for these events.</p>
+
+<figure class="book-fig" id="fig-6-2" data-viz="seq" data-seq-why="The order of replies over time is the point: the leader waits for one follower but not the other."><div class="fig-frame"><img src="assets/figures/fig-6-2.png" alt="Sequence diagram with four timelines: User 1234, Leader, Follower 1 and Follower 2. The leader sends the change to Follower 1 and waits for its OK before replying to the user. It sends the change to Follower 2 without waiting, and that OK arrives much later." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-2</span><b>One synchronous and one asynchronous follower.</b> The leader waits for follower 1 before it answers the user. Follower 2 gets the change without a wait, so its OK arrives much later.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the four timelines from top to bottom. Time runs from left to right along the dashed lines.</li>
+<li>The user's update goes to the leader. The leader sends the change to Follower 1.</li>
+<li>The flat line marked "Waiting for follower's OK" shows the leader pausing until Follower 1 answers.</li>
+<li>Only then does the leader send OK to the user.</li>
+<li>The change to Follower 2 is sent without a pause. Its OK comes back far to the right, after the user's OK.</li>
+</ol></div></figure>
+
+<p>Replication to follower 1 is synchronous. The leader waits until follower 1 confirms that it received the write.</p>
+<p>Only then does the leader report success to the user. It also makes the write visible to other clients.</p>
+<p>Replication to follower 2 is asynchronous. It is also called nonblocking, because it does not block the leader. The leader sends the message and does not wait for a response.</p>
+<p>The diagram shows a long delay before follower 2 processes the message. Normally, replication is quick. Most databases apply changes to followers in less than a second.</p>
+<p>However, there is no guarantee about how long it might take. Followers can fall behind by several minutes or more.</p>
+<p>This can happen if a follower is recovering from a failure. It can also happen if the system runs near its maximum capacity, or if the network between nodes has problems.</p>
+
+<h3 class="q">Who waits for whom?</h3>
+<p>The leader waits for the synchronous follower only. It does not wait for the asynchronous one.</p>
+
+<figure class="diagram arch" id="dg-arch-sync-modes">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: the client sends a write to the leader. The leader waits for the synchronous follower 1 but does not wait for the asynchronous follower 2.">
+  <rect class="b1" x="40" y="110" width="150" height="70" rx="10"/><use href="#ic-user" class="ic i1" x="54" y="124" width="36" height="36"/><text class="t-b" x="100" y="146">Client</text><text class="t-sm t-mute" x="100" y="164">sends writes</text>
+  <rect class="zone" x="230" y="20" width="470" height="250" rx="12"/>
+  <text class="t-sm t-mute t-b" x="246" y="42">DATABASE CLUSTER</text>
+  <rect class="b4" x="260" y="110" width="150" height="70" rx="10"/><use href="#ic-leader" class="ic i4" x="274" y="124" width="36" height="36"/><text class="t-b" x="320" y="146">Leader</text><text class="t-sm t-mute" x="320" y="164">takes writes</text>
+  <rect class="b2" x="500" y="40" width="170" height="60" rx="10"/><use href="#ic-replica" class="ic i2" x="514" y="52" width="36" height="36"/><text class="t-b" x="560" y="70">Follower 1</text><text class="t-sm t-mute" x="560" y="88">synchronous</text>
+  <rect class="b3" x="500" y="190" width="170" height="60" rx="10"/><use href="#ic-replica" class="ic i3" x="514" y="202" width="36" height="36"/><text class="t-b" x="560" y="220">Follower 2</text><text class="t-sm t-mute" x="560" y="238">asynchronous</text>
+  <path class="ln1 arr1" d="M190 145 H256"/><text class="mid t-sm" x="223" y="136">write</text>
+  <path class="ln2 arr2" d="M410 124 L498 80"/><text class="mid t-sm" x="430" y="86">waits</text>
+  <path class="ln3 dash arr3" d="M410 170 L498 214"/><text class="mid t-sm" x="446" y="210">no wait</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One follower is synchronous, the other is not.</b> The solid arrow is the synchronous path: the leader waits for its OK. The dashed arrow is the asynchronous path: the leader sends it and moves on.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Leader</span><span><i class="l2"></i>Synchronous follower</span><span><i class="l3"></i>Asynchronous follower</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What happens when the synchronous follower fails?</h3>
+<p>The synchronous follower might crash, or a network fault might cut it off from the leader. Then the leader cannot finish the write. The system needs a plan to keep writes flowing.</p>
+<h3 class="q" data-step="solution">How does the system keep writes flowing?</h3>
+<p>The plan is to promote an asynchronous follower to become synchronous. To promote means to give it a bigger role. The diagram below shows the steps, as a study aid, not a figure from the book.</p>
+
+<figure class="diagram seq" id="dg-ch06-sync-stall" data-seq-why="The order matters: the write waits, a follower is promoted, then the write finishes."><svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence diagram: the synchronous follower stops answering and blocks the leader's write; the asynchronous follower is promoted to synchronous, and then the leader confirms the write to the client">
+<rect class="b1" x="45" y="12" width="130" height="74" rx="10"/><use href="#ic-user" class="ic i1" x="96" y="17" width="28" height="28"/><text class="mid t-b" x="110" y="62">Client</text><text class="mid t-sm t-mute" x="110" y="78">sends the write</text>
+<rect class="b4" x="210" y="12" width="130" height="74" rx="10"/><use href="#ic-leader" class="ic i4" x="261" y="17" width="28" height="28"/><text class="mid t-b" x="275" y="62">Leader</text><text class="mid t-sm t-mute" x="275" y="78">accepts writes</text>
+<rect class="b2" x="375" y="12" width="130" height="74" rx="10"/><use href="#ic-crash" class="ic i5" x="426" y="17" width="28" height="28"/><text class="mid t-b" x="440" y="62">Sync follower</text><text class="mid t-sm t-mute" x="440" y="78">was follower 1</text>
+<rect class="b3" x="540" y="12" width="130" height="74" rx="10"/><use href="#ic-replica" class="ic i3" x="591" y="17" width="28" height="28"/><text class="mid t-b" x="605" y="62">Async follower</text><text class="mid t-sm t-mute" x="605" y="78">was follower 2</text>
+<path class="ln dash" d="M110 86 V372"/><path class="ln dash" d="M275 86 V372"/><path class="ln dash" d="M440 86 V372"/><path class="ln dash" d="M605 86 V372"/>
+<path class="ln1 arr1" d="M110 124 H270"/><text class="mid t-sm" x="192" y="116">1 write request</text>
+<path class="ln2 arr2" d="M280 152 H436"/><text class="mid t-sm" x="357" y="144">2 replicate, wait</text>
+<path class="ln3 arr3 dash" d="M280 180 H600"/><text class="mid t-sm" x="470" y="172">2b send, no wait</text>
+<rect class="b5" x="385" y="200" width="110" height="24" rx="6"/><text class="mid t-sm" x="440" y="216">no reply: down</text>
+<rect class="b5" x="215" y="240" width="120" height="26" rx="6"/><text class="mid t-sm" x="275" y="257">write blocked</text>
+<path class="ln4 arr4" d="M280 296 H600"/><text class="mid t-sm" x="440" y="288">3 promote to sync</text>
+<path class="ln2 arr2" d="M600 326 H280"/><text class="mid t-sm" x="440" y="318">4 ack from new sync copy</text>
+<path class="ln2 arr2" d="M270 356 H115"/><text class="mid t-sm" x="192" y="348">5 OK to client</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Synchronous replication stalls on an outage.</b> The leader must wait for its synchronous follower, so the write is blocked. Once an asynchronous follower is promoted and confirms, the write can finish.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Synchronous path</span><span><i class="l3"></i>Asynchronous path</span><span><i class="l4"></i>Promote (coordination)</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q">What are the advantages and risks of synchronous replication?</h3>
+<div class="block what">
+<p>The advantage is a guarantee. The synchronous follower has an up-to-date copy of the data. If the leader fails suddenly, the data is still on the follower.</p>
+</div>
+<p>The disadvantage: a write cannot finish while the synchronous follower is silent. This happens if it has crashed, if the network is faulty, or for any other reason.</p>
+<p>In that case, the leader must block all writes. It waits until the synchronous replica is back.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to fully synchronous replication?</h3>
+<p>Making all followers synchronous is impractical. One node outage would bring the whole system to a halt.</p>
+<p>In practice, a database with synchronous replication usually has one synchronous follower. The others are asynchronous. If the synchronous follower becomes slow or unavailable, an asynchronous follower takes its place and becomes synchronous.</p>
+<p>This guarantees an up-to-date copy on at least two nodes: the leader and one synchronous follower. This setup is called <strong>semisynchronous</strong> replication. It means one follower is synchronous and the rest are asynchronous.</p>
+
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Fully synchronous</td><td>The leader waits for every synchronous follower. Writes block if one is down.</td><td>No confirmed write may be lost, and outages are rare.</td></tr>
+<tr class="this"><td>Semisynchronous</td><td>One follower is synchronous, and the rest are asynchronous.</td><td>You want an up-to-date copy on two nodes, without waiting on every follower.</td></tr>
+<tr><td>Fully asynchronous</td><td>The leader waits for no follower.</td><td>Speed and availability matter most, and a few lost writes are acceptable.</td></tr>
+</tbody></table>
+
+<h3 class="q">What is a majority quorum?</h3>
+<p>Some systems update a majority of replicas synchronously. For example, three of five replicas, including the leader, are updated synchronously. The other two (a minority) are asynchronous.</p>
+<p>This is an example of a <a data-ref="quorum">quorum</a>. A quorum is the minimum number of replicas that must agree on a write. The leaderless section discusses quorums in more detail.</p>
+<p>Majority quorums are often used in eventually consistent systems. They are also used in systems that elect a leader automatically with a consensus protocol. Chapter 10 returns to these systems.</p>
+
+<figure class="diagram" id="dg-ch06-majority-quorum"><svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Five replicas: the leader and two followers are synchronous, so three of five copies confirm a write. The other two followers are asynchronous and do not hold up the write.">
+<text class="t-sm t-b" x="24" y="40">SYNCHRONOUS: 3 OF 5 CONFIRM</text>
+<path class="ln2" d="M24 52 H420"/>
+<text class="t-sm t-b" x="438" y="40">ASYNCHRONOUS: 2 OF 5</text>
+<path class="ln3" d="M438 52 H696"/>
+<rect class="b4" x="24" y="70" width="120" height="100" rx="10"/><use href="#ic-leader" class="ic i4" x="69" y="80" width="30" height="30"/><text class="mid t-b" x="84" y="134">Leader</text><text class="mid t-sm t-mute" x="84" y="152">takes the write</text>
+<rect class="b2" x="162" y="70" width="120" height="100" rx="10"/><use href="#ic-replica" class="ic i2" x="207" y="80" width="30" height="30"/><text class="mid t-b" x="222" y="134">Replica 2</text><text class="mid t-sm t-mute" x="222" y="152">synchronous</text>
+<rect class="b2" x="300" y="70" width="120" height="100" rx="10"/><use href="#ic-replica" class="ic i2" x="345" y="80" width="30" height="30"/><text class="mid t-b" x="360" y="134">Replica 3</text><text class="mid t-sm t-mute" x="360" y="152">synchronous</text>
+<rect class="b3" x="438" y="70" width="120" height="100" rx="10"/><use href="#ic-replica" class="ic i3" x="483" y="80" width="30" height="30"/><text class="mid t-b" x="498" y="134">Replica 4</text><text class="mid t-sm t-mute" x="498" y="152">asynchronous</text>
+<rect class="b3" x="576" y="70" width="120" height="100" rx="10"/><use href="#ic-replica" class="ic i3" x="621" y="80" width="30" height="30"/><text class="mid t-b" x="636" y="134">Replica 5</text><text class="mid t-sm t-mute" x="636" y="152">asynchronous</text>
+<rect class="b1" x="24" y="192" width="672" height="40" rx="10"/><text class="mid t-b" x="360" y="217">Write needs 3 of 5 copies</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A majority quorum: three of five copies.</b> The leader and two followers update synchronously. The other two followers are asynchronous. Three copies hold the write before the leader confirms it. The numbers are illustrative.</figcaption>
+<div class="legend"><span><i class="l4"></i>Leader</span><span><i class="l2"></i>Synchronous replica</span><span><i class="l3"></i>Asynchronous replica</span></div>
+</figure>
+
+<h3 class="q">What if replication is fully asynchronous?</h3>
+<p>Sometimes leader-based replication is set to be fully asynchronous. In that case, the leader may fail and never recover. Any writes not yet copied to the followers are then lost.</p>
+<p>So a write is not guaranteed to be durable (saved for good), even if the client was told it succeeded. The benefit: the leader keeps processing writes, even if all its followers fall behind.</p>
+<div class="example illustrative" data-title="A lost order in fully asynchronous replication">
+<p>A customer places an order on ShopNow. The leader saves it and replies "OK" right away. Then the leader crashes before any follower receives the order.</p>
+<p>A follower takes over as the new leader. That new leader has no record of the order. The customer was told it succeeded, but the order is lost.</p>
+</div>
+<p>Weakening durability may sound like a bad trade-off. But asynchronous replication is still widely used.</p>
+<p>This is especially true with many followers, or with followers spread across the world. The effects on reads are covered in <a href="#problems-with-replication-lag">Problems with Replication Lag</a>.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each mode?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Synchronous: the follower holds every write that the leader confirmed.</li>
+<li>Synchronous: if the leader fails and this follower takes over, no confirmed data is lost.</li>
+<li>Asynchronous: writes are fast, and the leader is not held up by slow followers.</li>
+<li>Asynchronous: one slow or dead follower does not stop the system.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Synchronous: one dead synchronous follower blocks every write.</li>
+<li>Synchronous: each write waits for a network round trip (a message there and back) to the follower.</li>
+<li>Asynchronous: confirmed writes can be lost if the leader fails before they are replicated.</li>
+<li>Asynchronous: followers can serve stale (old) reads for minutes under heavy load.</li>
+</ul></div></div>
+
+<div class="block key">
+<p>Synchronous and asynchronous replication trade durability against availability. Semisynchronous replication is a common middle ground. It has one synchronous follower and the rest asynchronous.</p>
+</div>
+
+<h2 id="setting-up-new-followers">Setting Up New Followers</h2>
+<div class="tldr"><p>A new follower must start from a copy that matches one exact position in the replication log (the list of changes). The four steps are: snapshot, copy, catch up, and go live.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to set up a new follower?</h3>
+<p>It means copying the leader's data to a new node, then keeping that copy up to date. The copy must match one exact position in the replication log.</p>
+
+<h3 class="q" data-step="why">Why do we need new followers?</h3>
+<p>From time to time you need to set up new followers. You may want more replicas, or you may need to replace failed nodes.</p>
+<p>How do you make sure the new follower has an accurate copy of the leader's data?</p>
+
+<h3 class="q" data-step="problem">Why not just copy the data files?</h3>
+<p>Copying data files from one node to another is usually not enough.</p>
+<p>Clients keep writing, so the data is always changing. A plain file copy would see different parts of the database at different times. The result might not make sense.</p>
+<p>You could lock the database so that nobody can write. Then the files stay consistent. But a lock goes against the goal of high availability (staying up and serving requests).</p>
+<p>Fortunately, you can usually set up a follower without downtime (the system stays online).</p>
+
+<h3 class="q" data-step="how">How does the four-step process work?</h3>
+<ol class="steps">
+<li><strong>Take a snapshot.</strong> Take a consistent snapshot of the leader's database at one point in time. A consistent snapshot means every part of the copy matches the same moment. Ideally, do not lock the whole database. Most databases can do this, because backups need it too. Some systems need a third-party tool, such as Percona XtraBackup for MySQL.</li>
+<li><strong>Copy the snapshot.</strong> Copy the snapshot to the new follower node.</li>
+<li><strong>Replay the changes.</strong> The follower connects to the leader and asks for all data changes made since the snapshot. To replay means to apply the same changes again, in order. The snapshot must be tied to one exact position in the leader's replication log.</li>
+<li><strong>Catch up.</strong> The backlog is the list of changes the follower has not applied yet. When the follower has applied the whole backlog, it has caught up. It can then apply changes from the leader as they happen.</li>
+</ol>
+
+<h3 class="q">What is the position in the log called?</h3>
+<p>Each system uses a different name. PostgreSQL calls it the <strong>log sequence number</strong> (LSN), a number that marks a point in the log. MySQL has two mechanisms: binlog coordinates (a position in MySQL's log of changes) and global transaction identifiers (GTIDs, a unique ID for each transaction).</p>
+<p>The diagram below shows the snapshot tied to an LSN. The follower replays everything after that point.</p>
+
+<figure class="diagram" id="dg-ch06-new-follower"><svg class="dg" viewBox="0 0 720 215" role="img" aria-label="Four-step flow for setting up a new follower, with a replication log bar showing the snapshot position and the leader's current position">
+<rect class="b1" x="23" y="36" width="146" height="60" rx="10"/><use href="#ic-files" class="ic i1" x="33" y="52" width="28" height="28"/><text class="t-b" x="68" y="62">1 Snapshot</text><text class="t-sm t-mute" x="68" y="82">no lock needed</text>
+<rect class="b1" x="199" y="36" width="146" height="60" rx="10"/><use href="#ic-network" class="ic i1" x="209" y="52" width="28" height="28"/><text class="t-b" x="244" y="62">2 Copy</text><text class="t-sm t-mute" x="244" y="82">send the copy</text>
+<rect class="b3" x="375" y="36" width="146" height="60" rx="10"/><use href="#ic-sync" class="ic i3" x="385" y="52" width="28" height="28"/><text class="t-b" x="420" y="62">3 Catch up</text><text class="t-sm t-mute" x="420" y="82">replay the gap</text>
+<rect class="b2" x="551" y="36" width="146" height="60" rx="10"/><use href="#ic-stream" class="ic i2" x="561" y="52" width="28" height="28"/><text class="t-b" x="596" y="62">4 Live</text><text class="t-sm t-mute" x="596" y="82">live changes</text>
+<path class="ln arr" d="M169 66 H197"/><path class="ln arr" d="M345 66 H373"/><path class="ln arr" d="M521 66 H549"/>
+<use href="#ic-log" class="ic" x="23" y="100" width="22" height="22"/><text class="t-sm t-mute" x="52" y="116">replication log (leader)</text>
+<rect class="b0" x="23" y="134" width="674" height="34" rx="4"/>
+<rect class="b3" x="262" y="134" width="435" height="34" rx="4"/>
+<text class="mid t-sm" x="480" y="156">changes the follower replays</text>
+<text class="t-sm t-mute" x="36" y="156">older log</text>
+<path class="ln1 thick" d="M262 128 V176"/><text class="t-sm" x="262" y="192">snapshot at LSN 5012</text>
+<path class="ln2 thick" d="M697 128 V176"/><text class="end t-sm" x="697" y="192">leader at LSN 5190</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Setting up a follower without downtime.</b> The snapshot is tied to a position in the replication log. The follower replays everything after that position. Then it follows the live stream. The LSN values are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Bulk copy</span><span><i class="l3"></i>Replay the backlog</span><span><i class="l2"></i>Live stream</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: adding a fourth replica to ShopNow</h3>
+<div class="example illustrative" data-title="Adding a fourth replica to ShopNow"><p>ShopNow adds a new follower to its orders database. The leader takes a snapshot at log position 5012. While the copy travels, the leader keeps writing, and the log reaches position 5190.</p><p>The new follower replays every change after position 5012, up to 5190. Then it follows the live stream, and the leader never goes offline.</p></div>
+
+<h3 class="q">How hard is the process in practice?</h3>
+<p>The practical steps vary a lot between databases. In some systems the process is fully automated. In others it is a complex, multistep workflow that an administrator must do by hand.</p>
+<p>You can also archive the replication log to an object store, along with periodic snapshots of the whole database. This is a good way to do backups and disaster recovery (getting back after a major failure). It also means steps 1 and 2 can be done by downloading those files.</p>
+<p>For example, WAL-G is a tool that does this for PostgreSQL, MySQL, and SQL Server. Litestream does the same job for SQLite, a small database engine.</p>
+
+<h3 id="databases-backed-by-object-storage" class="q">Can databases run on object storage?</h3>
+<p>Object storage can do more than keep archives. Many databases now use object stores, such as Amazon S3, Google Cloud Storage, and Azure Blob Storage, to answer live queries.</p>
+<p>Storing database data there has several benefits:</p>
+<ul class="points">
+<li><b>Low cost.</b> Object storage is inexpensive. Cloud databases can keep rarely used data on cheaper, slower storage. They serve the working set (the data used most often) from memory, SSDs, and NVMe (fast disks).</li>
+<li><b>High durability.</b> Object stores copy data across several zones (separate datacenters) or regions. This gives very high durability. Databases can also avoid the fees for traffic between zones.</li>
+<li><b>Conditional writes.</b> A conditional write succeeds only if the stored value still matches what the writer expects. This is a compare-and-set (CAS) operation. Databases use it to build transactions and leader election (picking a new leader).</li>
+<li><b>Easier data sharing.</b> Several databases can share one object store. This makes data integration (combining data from many sources) simpler. It works especially well with open formats such as Parquet and Iceberg.</li>
+</ul>
+<p>For example, a writer reads version 7 of a file. It writes its new version only if the file is still version 7. If another writer changed it first, the write fails.</p>
+<p>Together, these benefits move the work of transactions, leader election, and replication to the object store. That makes the database design simpler.</p>
+
+<figure class="diagram arch" id="dg-ch06-object-tiers"><svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: a database node can use three storage tiers: fast storage for frequently used data, object storage for cheap durable data, and a low-latency log store for the write-ahead log. Each design uses some of them.">
+<rect class="b1" x="30" y="96" width="190" height="110" rx="10"/><use href="#ic-database" class="ic i1" x="111" y="106" width="28" height="28"/><text class="mid t-b" x="125" y="158">Database node</text><text class="mid t-sm" x="125" y="176">serves queries</text><text class="mid t-sm t-mute" x="125" y="193">writes the log</text>
+<path class="ln" d="M220 151 H270"/>
+<path class="ln" d="M270 60 V230"/>
+<path class="ln arr" d="M270 60 H326"/><path class="ln arr" d="M270 145 H326"/><path class="ln arr" d="M270 230 H326"/>
+<rect class="b2" x="330" y="30" width="360" height="60" rx="10"/><use href="#ic-ssd" class="ic i2" x="344" y="40" width="40" height="40"/><text class="t-b" x="400" y="56">Fast storage</text><text class="t-sm t-mute" x="400" y="76">memory, SSD or NVMe: hot data</text>
+<rect class="b7" x="330" y="115" width="360" height="60" rx="10"/><use href="#ic-cloud" class="ic i7" x="344" y="125" width="40" height="40"/><text class="t-b" x="400" y="141">Object storage</text><text class="t-sm t-mute" x="400" y="161">Amazon S3, Google Cloud, Azure Blob</text>
+<rect class="b6" x="330" y="200" width="360" height="60" rx="10"/><use href="#ic-log" class="ic i6" x="344" y="210" width="40" height="40"/><text class="t-b" x="400" y="226">Low-latency log store</text><text class="t-sm t-mute" x="400" y="246">Amazon EBS or Neon's Safekeepers</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Storage tiers a database can combine.</b> Each design uses some of these tiers. Frequently used data can stay on fast storage, and less used data can move to object storage. A low-latency store can hold the write-ahead log (WAL). In a zero-disk design, object storage holds everything and disks are only caches.</figcaption>
+<div class="legend"><span><i class="l1"></i>Database node</span><span><i class="l2"></i>Fast storage</span><span><i class="l7"></i>Object storage</span><span><i class="l6"></i>Log store</span></div>
+</figure>
+
+<h3 class="q">What are the trade-offs of object storage?</h3>
+<p>Object stores have much higher latency (delay per read and write) than local disks.</p>
+<p>They are also slower than virtual block devices, such as Amazon EBS (a cloud disk). Many cloud providers charge a fee per API call (each request). So systems batch reads and writes to cut cost, but batching adds latency.</p>
+<p>Objects are often immutable, which means they cannot be changed in place. So random writes into a large object use a lot of resources.</p>
+<p>Many object stores also lack standard filesystem interfaces. A filesystem interface lets a program treat storage like folders and files. Filesystem in userspace (FUSE) lets operators mount buckets (containers of objects) as filesystems.</p>
+<p>Many FUSE interfaces lack POSIX features. POSIX is a standard set of filesystem rules. The missing features include nonsequential writes (writing at any position) and symbolic links (shortcuts to files), which systems might depend on.</p>
+
+<h3 class="q">How do systems deal with these trade-offs?</h3>
+<p>Different systems handle the trade-offs in different ways:</p>
+<ul class="points">
+<li><b>Tiered storage.</b> Tiers are layers of storage, each with a different speed and price. Less frequently accessed data goes to object storage. New or frequently accessed data stays on faster devices, such as SSDs, NVMe, or memory.</li>
+<li><b>Object store plus a fast WAL store.</b> The object store is the primary tier. A separate low-latency store (one that responds quickly), such as Amazon EBS or Neon's Safekeepers, holds the write-ahead log (WAL).</li>
+<li><b>Zero-disk architecture (ZDA).</b> All data is saved to object storage. Disks and memory act only as caches (temporary copies for speed). Nodes then keep no lasting state of their own, which makes operations much simpler.</li>
+</ul>
+
+<div class="example book" data-title="Systems built on a zero-disk architecture">
+<p>WarpStream, Confluent Freight, Buf's Bufstream, and Redpanda Serverless are all Kafka-compatible systems built using a zero-disk architecture. Nearly every modern cloud data warehouse also adopts such an architecture. So do Turbopuffer, a vector search engine, and SlateDB, a cloud-native LSM storage engine.</p>
+</div>
+
+<div class="proscons">
+<div class="pros"><h4>Advantages</h4><ul>
+<li>Cheap, durable storage for large volumes of data.</li>
+<li>Cross-zone and cross-region durability without managing replicas by hand.</li>
+<li>Conditional writes allow compare-and-set (CAS), which leader election needs.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>High latency per read and write, so systems must batch and cache.</li>
+<li>Immutable objects make random writes expensive.</li>
+<li>Often no POSIX filesystem features, so older software may not run on top.</li>
+</ul></div>
+</div>
+
+<h2 id="handling-node-outages">Handling Node Outages</h2>
+<div class="tldr"><p>A follower can recover from its own log. A leader failure needs failover (switching to a new leader), and failover has several pitfalls.</p></div>
+
+<h3 class="q" data-step="what">What is a node outage?</h3>
+<p>A node outage is a time when one machine stops working. It can be caused by a fault, or by planned maintenance.</p>
+
+<h3 class="q" data-step="why">Why do nodes go down, and what is the goal?</h3>
+<p>Any node can go down. The cause might be a fault. It might also be planned maintenance, such as a reboot to install a kernel (the core of the operating system) security patch.</p>
+<p>Being able to reboot one node without downtime is a big advantage for operations. The goal is to keep the whole system running despite node failures. The goal also includes keeping each outage as small as possible.</p>
+<p>How do you achieve high availability with leader-based replication? The answer depends on which node fails. A follower failure and a leader failure are handled very differently.</p>
+
+<h3 id="follower-failure-catch-up-recovery" class="q" data-step="how">What happens when a follower fails?</h3>
+<p>Each follower keeps a log of the data changes it got from the leader. It saves this log on its own disk. If a follower crashes and restarts, or the network drops, recovery is fairly easy.</p>
+<p>From its log, the follower knows the last transaction it applied before the fault.</p>
+<p>It asks the leader for all the changes made while it was disconnected. After applying them, it has caught up. It can then continue receiving the stream as before.</p>
+
+<figure class="diagram" id="dg-ch06-catch-up"><svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Catch-up recovery: the follower stops after entry 3, the leader writes entries 4 to 6 while it is offline, and after reconnecting the follower replays them and then follows the live stream">
+<use href="#ic-leader" class="ic i4" x="60" y="22" width="28" height="28"/><text class="t-b" x="96" y="42">Leader log</text>
+<text class="mid t-sm" x="360" y="52">missed while offline</text>
+<rect class="b2" x="60" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="88" y="92">e1</text>
+<rect class="b2" x="128" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="156" y="92">e2</text>
+<rect class="b2" x="196" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="224" y="92">e3</text>
+<rect class="b3" x="264" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="292" y="92">e4</text>
+<rect class="b3" x="332" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="360" y="92">e5</text>
+<rect class="b3" x="400" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="428" y="92">e6</text>
+<rect class="b2" x="468" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="496" y="92">e7</text>
+<rect class="b2" x="536" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="564" y="92">e8</text>
+<rect class="b2" x="604" y="62" width="56" height="48" rx="6"/><text class="mid t-b" x="632" y="92">e9</text>
+<use href="#ic-replica" class="ic i2" x="60" y="120" width="28" height="28"/><text class="t-b" x="96" y="140">Follower log</text>
+<path class="ln5 dash" d="M258 146 V218"/><text class="mid t-sm t-c5" x="258" y="140">offline</text>
+<rect class="b2" x="60" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="88" y="190">e1</text>
+<rect class="b2" x="128" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="156" y="190">e2</text>
+<rect class="b2" x="196" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="224" y="190">e3</text>
+<rect class="b4" x="264" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="292" y="190">e4</text>
+<rect class="b4" x="332" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="360" y="190">e5</text>
+<rect class="b4" x="400" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="428" y="190">e6</text>
+<rect class="b6" x="468" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="496" y="190">e7</text>
+<rect class="b6" x="536" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="564" y="190">e8</text>
+<rect class="b6" x="604" y="160" width="56" height="48" rx="6"/><text class="mid t-b" x="632" y="190">e9</text>
+<rect class="b1" x="24" y="240" width="150" height="52" rx="8"/><text class="mid t-b" x="99" y="262">1 Read own log</text><text class="mid t-sm t-mute" x="99" y="280">last applied: e3</text>
+<rect class="b1" x="198" y="240" width="150" height="52" rx="8"/><text class="mid t-b" x="273" y="262">2 Ask the leader</text><text class="mid t-sm t-mute" x="273" y="280">changes after e3</text>
+<rect class="b4" x="372" y="240" width="150" height="52" rx="8"/><text class="mid t-b" x="447" y="262">3 Replay e4-e6</text><text class="mid t-sm t-mute" x="447" y="280">apply the backlog</text>
+<rect class="b6" x="546" y="240" width="150" height="52" rx="8"/><text class="mid t-b" x="621" y="262">4 Caught up</text><text class="mid t-sm t-mute" x="621" y="280">follow live stream</text>
+<path class="ln arr" d="M174 266 H196"/><path class="ln arr" d="M348 266 H370"/><path class="ln arr" d="M522 266 H544"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Catch-up recovery replays only what was missed.</b> The follower knows its last entry, e3. The leader still holds e4 to e6. The follower asks for them, replays them, and then follows the live stream. Entry names are illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>On both logs</span><span><i class="l3"></i>Missed while offline</span><span><i class="l4"></i>Replayed</span><span><i class="l6"></i>Live stream</span><span><i class="l5"></i>Offline</span></div>
+</figure>
+
+<h4 class="q">Why can follower recovery be slow?</h4>
+<p>Recovery is simple in idea, but it can slow the system down. This happens when there are many writes per second, or when the follower was offline for a long time. Then there may be many writes to catch up on.</p>
+<p>During catch-up, the recovering follower is under high load (heavy work). The leader is under high load too, because it must send the whole backlog.</p>
+
+<h4 class="q">What if a follower stays offline for a long time?</h4>
+<p>The leader can delete its log of writes once all followers have confirmed they processed it. But if a follower stays offline for a long time, the leader has a choice.</p>
+<ul class="points">
+<li><b>Keep the log.</b> The leader keeps the log until the follower recovers and catches up. The risk is running out of disk space on the leader.</li>
+<li><b>Delete the log.</b> The leader deletes the part of the log the follower has not yet confirmed. The follower cannot catch up from the log anymore. It must be restored from a backup when it comes back.</li>
+</ul>
+
+<h3 id="leader-failure-failover" class="q" data-step="problem">What happens when the leader fails?</h3>
+<div class="block definition" id="c-failover" data-def="Failover is the process of promoting a follower to be the new leader after the leader fails. Clients are then sent to the new leader, and the other followers take their changes from it.">
+<p>Handling a leader failure is trickier.</p>
+<p>Three things must happen. One follower is promoted to be the new leader, which gives it the leader role. Clients are reconfigured to send their writes to it.</p>
+<p>The other followers start taking data changes from the new leader. This whole process is called <strong>failover</strong>.</p>
+</div>
+
+<h4 class="q" data-step="solution">Is failover manual or automatic?</h4>
+<p>Failover can be manual. An administrator (the person who runs the system) is alerted that the leader has failed, and makes a new leader. Failover can also be automatic.</p>
+<h4 class="q" data-step="how">How does automatic failover work?</h4>
+<p>An automatic failover usually has three steps:</p>
+<ol class="steps">
+<li><strong>Detect that the leader has failed.</strong> Many things can go wrong, such as crashes, power outages, and network problems. No method can tell for sure what happened. So most systems use a timeout (a time limit for a reply). Nodes send messages to each other often. If a node does not reply for a while, say 30 seconds, the others assume it is dead. A planned shutdown does not need this. The leader can hand off its role safely before it stops.</li>
+<li><strong>Choose a new leader.</strong> One way is an election. A majority of the remaining replicas votes for the new leader. Another way: a controller node, set up in advance, appoints one. The best candidate is usually the replica with the most up-to-date changes from the old leader. This minimizes data loss. Getting all nodes to agree is a consensus problem, covered in Chapter 10.</li>
+<li><strong>Reconfigure the system.</strong> Clients must now send their writes to the new leader. <a href="ch07-4-request-routing.html">Request Routing</a> explains how requests reach the right node. If the old leader comes back, it may still think it is the leader. The system must make it step down (stop acting as leader) and recognize the new leader.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-ch06-failover" data-seq-why="The order of detection, vote and promotion is the whole failover process."><svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence diagram of automatic failover: the old leader crashes, follower A times out, follower B votes for A, A is promoted, clients and followers move to A, and the old leader is told to step down when it returns">
+<rect class="b1" x="30" y="16" width="140" height="52" rx="10"/><use href="#ic-users" class="ic i1" x="40" y="21" width="26" height="26"/><text class="t-b" x="72" y="37">Clients</text><text class="t-sm t-mute" x="72" y="55">send writes</text>
+<rect class="b5" x="200" y="16" width="140" height="52" rx="10"/><use href="#ic-crash" class="ic i5" x="210" y="21" width="26" height="26"/><text class="t-b" x="242" y="37">Old leader</text><text class="t-sm t-mute" x="242" y="55">crashes</text>
+<rect class="b4" x="370" y="16" width="140" height="52" rx="10"/><use href="#ic-leader" class="ic i4" x="380" y="21" width="26" height="26"/><text class="t-b" x="412" y="37">Follower A</text><text class="t-sm t-mute" x="412" y="55">most current</text>
+<rect class="b2" x="540" y="16" width="140" height="52" rx="10"/><use href="#ic-replica" class="ic i2" x="550" y="21" width="26" height="26"/><text class="t-b" x="582" y="37">Follower B</text><text class="t-sm t-mute" x="582" y="55">votes</text>
+<path class="ln dash" d="M100 68 V372"/><path class="ln dash" d="M270 68 V372"/><path class="ln dash" d="M440 68 V372"/><path class="ln dash" d="M610 68 V372"/>
+<rect class="b3" x="375" y="96" width="130" height="24" rx="6"/><text class="mid t-sm" x="440" y="112">timeout: no reply</text>
+<path class="ln2 arr2" d="M444 150 H606"/><text class="mid t-sm" x="525" y="142">1 request vote</text>
+<path class="ln2 arr2" d="M606 184 H444"/><text class="mid t-sm" x="525" y="176">2 vote: A has latest log</text>
+<rect class="b4" x="362" y="214" width="156" height="26" rx="6"/><text class="mid t-sm" x="440" y="231">3 promoted to leader</text>
+<path class="ln1 arr1" d="M104 268 H436"/><text class="mid t-sm" x="270" y="260">4 writes go to new leader</text>
+<path class="ln6 arr6" d="M444 300 H606"/><text class="mid t-sm" x="525" y="292">5 followers follow A</text>
+<path class="ln5 arr5" d="M436 334 H274"/><text class="mid t-sm" x="355" y="326">6 old leader steps down</text>
+<text class="t-sm t-mute" x="282" y="358">when it comes back</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Automatic failover in three phases.</b> Detection by timeout, election of the most up-to-date follower, and reconfiguration of clients and followers. The old leader must learn that it has been replaced when it comes back.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client traffic</span><span><i class="l2"></i>Election</span><span><i class="l4"></i>Promotion</span><span><i class="l6"></i>Replication stream</span><span><i class="l5"></i>Old leader steps down</span></div>
+</figure>
+
+<h4 class="q" data-step="problem">What can go wrong during failover?</h4>
+<p>Failover has many ways to go wrong. The main pitfalls (hidden problems) are lost writes, split brain, and a timeout that is hard to set. Choosing the right follower matters most.</p>
+
+<figure class="diagram arch" id="dg-arch-failover-cluster">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture during failover: clients send writes to Follower A, the promoted leader. Follower B votes and then follows A. The old leader must step down when it returns.">
+  <rect class="zone" x="20" y="20" width="680" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">DATABASE CLUSTER</text>
+  <rect class="b1" x="40" y="70" width="190" height="66" rx="10"/><use href="#ic-users" class="ic i1" x="56" y="84" width="32" height="32"/><text class="t-b" x="98" y="100">Clients</text><text class="t-sm t-mute" x="98" y="120">send writes</text>
+  <rect class="b5" x="260" y="70" width="190" height="66" rx="10"/><use href="#ic-crash" class="ic i5" x="276" y="84" width="32" height="32"/><text class="t-b" x="318" y="100">Old leader</text><text class="t-sm t-mute" x="318" y="120">crashed</text>
+  <rect class="b4" x="260" y="200" width="190" height="66" rx="10"/><use href="#ic-leader" class="ic i4" x="276" y="214" width="32" height="32"/><text class="t-b" x="318" y="230">Follower A</text><text class="t-sm t-mute" x="318" y="250">promoted to leader</text>
+  <rect class="b2" x="500" y="200" width="192" height="66" rx="10"/><use href="#ic-replica" class="ic i2" x="516" y="214" width="32" height="32"/><text class="t-b" x="558" y="230">Follower B</text><text class="t-sm t-mute" x="558" y="250">votes, follows A</text>
+  <path class="ln1 arr1" d="M135 136 V233 H258"/><text class="t-sm" x="142" y="186">writes</text>
+  <path class="ln6 arr6" d="M452 226 H498"/><text class="mid t-sm" x="475" y="218">stream</text>
+  <path class="ln2 dash arr2" d="M498 246 H452"/><text class="mid t-sm" x="475" y="264">vote</text>
+  <path class="ln5 dash arr5" d="M355 136 V198"/><text class="t-sm" x="366" y="170">steps down</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The parts involved in a failover.</b> Clients send writes to the new leader. The other follower votes and then follows the new leader. The old leader must step down when it returns.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>New leader</span><span><i class="l2"></i>Follower</span><span><i class="l5"></i>Old leader</span></div>
+</figure>
+
+<h4 id="failover-lost-writes" class="q" data-step="problem">What happens to writes the new leader never received?</h4>
+<p>With asynchronous replication, the new leader may not have all the writes from the old leader. What if the old leader rejoins the cluster after a new leader is chosen? What should happen to those missing writes?</p>
+<p>The new leader may also have received conflicting writes in the meantime. A conflicting write changes the same data in a different way.</p>
+<p>The most common solution is to discard the old leader's writes that were never replicated. Those writes were believed to be committed (saved), but they were not durable after all.</p>
+<div class="example book" data-title="GitHub: reused primary keys after failover">
+<p>An out-of-date MySQL follower was promoted to leader during an incident at GitHub. The database used an autoincrementing counter (a number that goes up by one for each new row) to assign primary keys (unique row IDs). The new leader's counter lagged behind the old leader's, so it reused some keys that the old leader had already assigned.</p>
+<p>Those keys were also used in a Redis store. The reuse caused inconsistency between MySQL and Redis, and some private data was disclosed to the wrong users.</p>
+</div>
+<p>Discarding writes is especially dangerous when other storage systems must match the database. A lagging counter is a small detail with a large consequence. Failover must consider every system that depends on the database.</p>
+
+<h4 id="failover-split-brain" class="q" data-step="what">What is split brain?</h4>
+<div class="block definition" id="c-split-brain" data-def="Split brain is a failure state in which two nodes both believe they are the leader and both accept writes, which risks losing or corrupting data.">
+<p>In some failure cases, two nodes can both believe that they are the leader. This is called <strong>split brain</strong>. It is dangerous.</p>
+<p>If both leaders accept writes, and nothing resolves the conflicts (see <a data-ref="write-conflict">write conflicts</a> in multi-leader replication), data can be lost or corrupted (damaged).</p>
+</div>
+<div class="example illustrative" data-title="Two leaders after a network cut">
+<p>A network cable breaks between two data centers. Each side cannot reach the other. Each side still has a leader, and each leader accepts writes.</p>
+<p>A customer's account balance is changed to 50 on one side and to 80 on the other. When the network returns, the two versions do not match. The figure below shows this.</p>
+</div>
+
+<figure class="diagram" id="dg-ch06-split-brain"><svg class="dg" viewBox="0 0 720 336" role="img" aria-label="Split brain: after the network between two nodes is cut, both nodes believe they are the leader and accept writes, so the same account gets two different balances.">
+<rect class="b4" x="30" y="40" width="230" height="84" rx="10"/><use href="#ic-server" class="ic i4" x="44" y="56" width="40" height="40"/><text class="t-b" x="96" y="72">Node A</text><text class="t-sm t-mute" x="96" y="90">thinks it is leader</text><text class="t-sm t-mute" x="96" y="108">accepts writes</text>
+<rect class="b5" x="290" y="58" width="140" height="48" rx="8"/><text class="mid t-b" x="360" y="80">Network cut</text><text class="mid t-sm" x="360" y="97">no messages pass</text>
+<rect class="b4" x="460" y="40" width="230" height="84" rx="10"/><use href="#ic-server" class="ic i4" x="474" y="56" width="40" height="40"/><text class="t-b" x="526" y="72">Node B</text><text class="t-sm t-mute" x="526" y="90">thinks it is leader</text><text class="t-sm t-mute" x="526" y="108">accepts writes</text>
+<path class="ln1 arr1" d="M145 170 V126"/><path class="ln1 arr1" d="M575 170 V126"/>
+<rect class="b1" x="30" y="170" width="230" height="56" rx="10"/><use href="#ic-user" class="ic i1" x="44" y="178" width="36" height="36"/><text class="t-b" x="92" y="194">Client A writes</text><text class="t-sm" x="92" y="214">balance = 50</text>
+<rect class="b1" x="460" y="170" width="230" height="56" rx="10"/><use href="#ic-user" class="ic i1" x="474" y="178" width="36" height="36"/><text class="t-b" x="522" y="194">Client B writes</text><text class="t-sm" x="522" y="214">balance = 80</text>
+<path class="ln5 arr5" d="M145 226 V268"/><path class="ln5 arr5" d="M575 226 V268"/>
+<rect class="b5" x="30" y="268" width="660" height="44" rx="8"/><use href="#ic-warning" class="ic i5" x="46" y="276" width="28" height="28"/><text class="mid t-b" x="360" y="288">Same account, two different balances</text><text class="mid t-sm" x="360" y="304">the system needs a rule to resolve it</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Split brain: two leaders, two versions.</b> The network between two nodes breaks. Both nodes still act as leader and accept writes. The same account now has two balances. The values are illustrative.</figcaption>
+<div class="legend"><span><i class="l4"></i>Node that thinks it is leader</span><span><i class="l1"></i>Client write</span><span><i class="l5"></i>Failure or conflict</span></div>
+</figure>
+
+<p>Some systems have a safety catch. It shuts down one node when two leaders are detected.</p>
+<p>But if the safety catch is not carefully designed, both nodes can shut down. Also, the split brain may be found too late. By then, the old node may already have corrupted data.</p>
+<p>Guarding against split brain by limiting or shutting down old leaders is called <strong>fencing</strong>. Fencing means putting a barrier around the old leader, so it cannot do harm.</p>
+<p>One way is to cut off the old leader's access to shared storage. Chapter 9 covers fencing under distributed locks and leases.</p>
+
+<h4 id="failover-timeouts" class="q">How long should the timeout be?</h4>
+<p>Choosing the right timeout is tricky. A longer timeout means a longer recovery if the leader really has failed. A timeout that is too short can cause unnecessary failovers.</p>
+<p>For example, a short spike in load can make a node reply slower than the timeout. A network glitch can delay packets (the messages sent over the network). If the system is already struggling, an unnecessary failover makes things worse, not better.</p>
+<p>These problems have no easy fix. So some operations teams (the teams that run the system) prefer manual failover, even when the software can do it automatically.</p>
+
+<h4 id="failover-choosing-candidate" class="q" data-step="how">Which follower should become the new leader?</h4>
+<p>The most important rule: pick an up-to-date follower as the new leader. With synchronous or semisynchronous replication, pick the follower that the old leader waited for before it confirmed writes.</p>
+<p>With asynchronous replication, pick the follower with the highest log sequence number (LSN), which is its highest position in the log.</p>
+<p>This minimizes the data lost during failover. Losing a fraction of a second of writes may be tolerable. Picking a follower that is several days behind could be a disaster.</p>
+<p>Node failures, unreliable networks, and trade-offs between consistency (all copies showing the same data), durability, availability, and latency are basic problems in distributed systems. Chapters 9 and 10 cover them in more depth.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of automatic failover?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Automatic failover keeps the system available without waiting for an administrator to notice the outage.</li>
+<li>Recovery follows the same steps every time. This removes a manual task during an incident.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A false alarm can trigger an unnecessary failover that makes an already overloaded system worse.</li>
+<li>With asynchronous replication, failover can lose writes, and split brain can corrupt data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to automatic failover?</h3>
+<p>Automatic failover is fast, but it can make mistakes. The other options trade speed for more human control.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Manual failover</td><td>An administrator is alerted and chooses the new leader.</td><td>False alarms are costly, and a person should review each switch.</td></tr>
+<tr class="this"><td>Automatic failover</td><td>Software detects the failure and promotes a follower.</td><td>Fast recovery matters more than the risk of a false alarm.</td></tr>
+<tr><td>Majority vote</td><td>The remaining replicas vote for the new leader.</td><td>Several replicas must agree before a leader is chosen.</td></tr>
+<tr><td>Controller node</td><td>A controller set up in advance appoints one follower.</td><td>You want one place that decides the new leader.</td></tr>
+</tbody></table>
+
+<h2 id="implementation-of-replication-logs">Implementation of Replication Logs</h2>
+<div class="tldr"><p>A replication log can carry SQL statements, low-level storage bytes, or row changes. Each choice affects correctness (getting the same result everywhere), upgrades, and other systems that read the changes.</p></div>
+
+<h3 class="q" data-step="what">What is a replication log?</h3>
+<div class="block definition" id="c-replication-log" data-def="A replication log, also called a change stream, is the sequence of data changes that a leader sends to its followers so that they apply the same writes in the same order.">
+<p>A <strong>replication log</strong>, also called a change stream, is the list of data changes that a leader sends to its followers. Followers apply the changes in the same order. So they end up with the same data.</p>
+</div>
+<div class="example illustrative" data-title="One profile change in the log">
+<p>In Figure 6-1, user 1234 changes a profile picture. The leader writes one change record to the log. The record says: table <code>users</code>, primary key <code>1234</code>, column <code>picture_url</code>, new value <code>me-new.jpg</code>.</p>
+<p>Each follower reads that record and makes the same change. The record is the same on every copy.</p>
+</div>
+
+<h3 class="q" data-step="why">Why does the log format matter?</h3>
+<p>The log format decides three things. It decides whether all copies end up the same.</p>
+<p>It also decides whether leader and followers can run different versions. And it decides whether other systems can read the changes.</p>
+
+<h3 class="q" data-step="how">How does replication work under the hood?</h3>
+<p>Several replication methods are used in practice. This section looks at the three main ones.</p>
+<ul class="points">
+<li><b>Statement-based.</b> The leader sends the SQL statements (commands) that it ran.</li>
+<li><b>Write-ahead log (WAL) shipping.</b> The leader sends its low-level log of storage changes.</li>
+<li><b>Logical (row-based).</b> The leader sends one record for each changed row.</li>
+</ul>
+
+<figure class="diagram" id="dg-ch06-replication-logs"><svg class="dg" viewBox="0 0 720 336" role="img" aria-label="Three replication log formats receive the same ShopNow update: statement-based sends SQL text, WAL shipping sends raw block bytes, and logical logging sends one row change">
+<rect class="b7" x="20" y="14" width="680" height="40" rx="8"/><text class="mid t-b" x="360" y="40">Leader runs one UPDATE on the ShopNow orders table</text>
+<path class="ln arr" d="M123 54 V82"/><path class="ln arr" d="M359 54 V82"/><path class="ln arr" d="M595 54 V82"/>
+<rect class="b1" x="20" y="84" width="206" height="232" rx="10"/>
+<use href="#ic-code" class="ic i1" x="103" y="96" width="40" height="40"/>
+<text class="mid t-b" x="123" y="156">Statement-based</text><text class="mid t-sm t-mute" x="123" y="174">sends the SQL text</text>
+<text class="mid t-mono t-sm" x="123" y="206">UPDATE orders SET</text><text class="mid t-mono t-sm" x="123" y="224">shipped_at = NOW()</text>
+<text class="mid t-sm" x="123" y="256">followers each run NOW()</text>
+<text class="mid t-sm t-b t-c5" x="123" y="292">may differ per replica</text>
+<rect class="b4" x="256" y="84" width="206" height="232" rx="10"/>
+<use href="#ic-disk" class="ic i4" x="339" y="96" width="40" height="40"/>
+<text class="mid t-b" x="359" y="156">WAL shipping</text><text class="mid t-sm t-mute" x="359" y="174">sends raw log bytes</text>
+<text class="mid t-mono t-sm" x="359" y="206">block 4711, offset 96</text><text class="mid t-mono t-sm" x="359" y="224">new bytes, as written</text>
+<text class="mid t-sm" x="359" y="256">follower writes same bytes</text>
+<text class="mid t-sm t-b t-c3" x="359" y="292">tied to storage format</text>
+<rect class="b2" x="492" y="84" width="206" height="232" rx="10"/>
+<use href="#ic-table" class="ic i2" x="575" y="96" width="40" height="40"/>
+<text class="mid t-b" x="595" y="156">Logical row log</text><text class="mid t-sm t-mute" x="595" y="174">sends one row change</text>
+<text class="mid t-mono t-sm" x="595" y="206">orders, order_id 1234</text><text class="mid t-mono t-sm" x="595" y="224">shipped_at: NULL</text><text class="mid t-mono t-sm" x="595" y="242">-&gt; 10:02</text>
+<text class="mid t-sm" x="595" y="272">follower applies the row</text>
+<text class="mid t-sm t-b t-c2" x="595" y="292">storage-independent</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three replication log formats for one change.</b> Statement-based replication ships the instruction. WAL shipping ships low-level bytes. Logical logging ships the row change, which is the only one independent of the storage engine. Values are illustrative.</figcaption>
+<div class="legend"><span><i class="l5"></i>Risk</span><span><i class="l3"></i>Limit</span><span><i class="l2"></i>Advantage</span></div>
+</figure>
+
+<figure class="diagram arch" id="dg-arch-log-sources">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: the leader produces SQL statements, WAL bytes and a logical log. Each format goes to a follower in a different way.">
+  <rect class="zone" x="20" y="20" width="260" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">LEADER NODE</text>
+  <rect class="b1" x="40" y="60" width="220" height="52" rx="10"/><use href="#ic-code" class="ic i1" x="52" y="70" width="32" height="32"/><text class="t-b" x="94" y="86">SQL statements</text><text class="t-sm t-mute" x="94" y="104">what the client asked</text>
+  <rect class="b4" x="40" y="150" width="220" height="52" rx="10"/><use href="#ic-disk" class="ic i4" x="52" y="160" width="32" height="32"/><text class="t-b" x="94" y="176">Write-ahead log</text><text class="t-sm t-mute" x="94" y="194">WAL: bytes on disk</text>
+  <rect class="b2" x="40" y="240" width="220" height="52" rx="10"/><use href="#ic-table" class="ic i2" x="52" y="250" width="32" height="32"/><text class="t-b" x="94" y="266">Logical log</text><text class="t-sm t-mute" x="94" y="284">one record per row</text>
+  <path class="ln3 dash arr3" d="M120 202 V238"/><text class="t-sm" x="132" y="226">decoded</text>
+  <rect class="b1" x="470" y="60" width="220" height="52" rx="10"/><use href="#ic-replica" class="ic i1" x="482" y="70" width="32" height="32"/><text class="t-b" x="524" y="86">Follower</text><text class="t-sm t-mute" x="524" y="104">re-runs the SQL</text>
+  <rect class="b4" x="470" y="150" width="220" height="52" rx="10"/><use href="#ic-replica" class="ic i4" x="482" y="160" width="32" height="32"/><text class="t-b" x="524" y="176">Follower</text><text class="t-sm t-mute" x="524" y="194">copies same bytes</text>
+  <rect class="b2" x="470" y="240" width="220" height="52" rx="10"/><use href="#ic-dataset" class="ic i2" x="482" y="250" width="32" height="32"/><text class="t-b" x="524" y="266">Follower or consumer</text><text class="t-sm t-mute" x="524" y="284">applies or exports rows</text>
+  <path class="ln1 arr1" d="M262 86 H468"/><text class="mid t-sm" x="365" y="78">statements</text>
+  <path class="ln4 arr4" d="M262 176 H468"/><text class="mid t-sm" x="365" y="168">bytes</text>
+  <path class="ln2 arr2" d="M262 266 H468"/><text class="mid t-sm" x="365" y="258">row changes</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three kinds of log, three ways to replicate.</b> Statements, WAL bytes and logical row changes come from different parts of the leader. PostgreSQL decodes its WAL into row events. MySQL keeps a separate binlog, which is its logical log.</figcaption>
+<div class="legend"><span><i class="l1"></i>Statement-based</span><span><i class="l4"></i>WAL shipping</span><span><i class="l2"></i>Logical (row-based)</span></div>
+</figure>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to each log format?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Statement-based</td><td>Ships the SQL text. Each replica runs the statement again.</td><td>Every statement gives the same result everywhere, and a compact log is wanted.</td></tr>
+<tr><td>WAL shipping</td><td>Ships low-level storage changes. Replicas write the same bytes.</td><td>Leader and followers run the same storage version, and an exact copy is enough.</td></tr>
+<tr class="this"><td>Logical (row-based)</td><td>Ships one record per changed row, free of storage details.</td><td>Versions may differ during upgrades, or other systems read the changes.</td></tr>
+</tbody></table>
+
+<h3 id="statement-based-replication" class="q">How does statement-based replication work?</h3>
+<p>In the simplest case, the leader logs every write request (a statement) that it runs, and sends this statement log to its followers. For a relational database, every INSERT, UPDATE, or DELETE is forwarded. These commands add, change, or remove rows.</p>
+<p>Each follower reads (parses) the SQL and runs it, as if a client had sent it.</p>
+<p>This sounds simple, but it can break in several ways:</p>
+<ul>
+<li>A nondeterministic function can give a different answer each time it runs. Examples are <code>NOW()</code>, which returns the current time, and <code>RAND()</code>, which returns a random number. Each replica may get a different value.</li>
+<li>Some statements must run in the same order on every replica. These include statements that use an autoincrementing column (a counter). They also include statements that depend on existing data, such as <code>UPDATE … WHERE &lt;some condition&gt;</code>. Otherwise they may have a different effect. This becomes a limit when several transactions run at once.</li>
+<li>A side effect is an extra action that a statement causes. Triggers (code that runs when rows change), stored procedures (saved database code), and user-defined functions can cause different side effects on each replica. This is a problem unless the side effects are always the same.</li>
+</ul>
+
+<div class="example illustrative" data-title="ShopNow: a timestamp that differs on each replica">
+<p>ShopNow marks packed orders as shipped with one statement. Under statement-based replication, the leader and each follower run <code>NOW()</code> themselves. The replicas then store slightly different <code>shipped_at</code> values.</p>
+<pre><code class="lang-sql">-- Statement sent to every follower as-is
+UPDATE orders
+SET shipped_at = NOW()
+WHERE status = 'packed';</code></pre>
+</div>
+
+<h4 class="q">Can these problems be fixed?</h4>
+<p>Yes, some of them can. For example, the leader can replace a call to <code>NOW()</code> with one fixed time value when it logs the statement. Then every follower gets the same value.</p>
+<p>Running deterministic statements (statements that always give the same result) in a fixed order is similar to event sourcing. <a href="ch03-3-event-sourcing-and-cqrs.html">Event Sourcing and CQRS</a> explains that model.</p>
+<p>This approach is also called <strong>state machine replication</strong>. Copies that start equal and run the same steps in the same order stay equal. Chapter 10 covers the theory, under shared logs.</p>
+
+<h4 class="q">Which databases use statement-based replication?</h4>
+<p>MySQL used statement-based replication before version 5.1. Some people still use it, because it is compact (small in size). But by default, MySQL now switches to row-based replication if a statement is nondeterministic.</p>
+<p>VoltDB uses statement-based replication. It stays safe by requiring every transaction to be deterministic (same result every time), which is hard to guarantee in practice. So many databases prefer other methods.</p>
+
+<h3 id="write-ahead-log-shipping" class="q">How does write-ahead log shipping work?</h3>
+<p>Chapter 4 explained the write-ahead log (WAL), a log file where every change is written first, before the data files change. A B-tree storage engine uses the WAL to restore a consistent state after a crash. A B-tree is a common way to store and index data on disk.</p>
+<p>The WAL holds all the information needed to rebuild the indexes and the heap (the table data).</p>
+<p>So the same log can build a replica on another node. Besides writing the log to disk, the leader also sends it over the network to its followers. Each follower builds an exact copy of the leader's files.</p>
+<div class="example illustrative" data-title="A WAL record as bytes">
+<p>The WAL might record: block 4711, offset 96, write these new bytes. A block is a fixed-size piece of disk. An offset is a position inside that block.</p>
+<p>The follower writes the same bytes to the same place on its disk. It does not need to understand the SQL that caused the change.</p>
+</div>
+
+<h4 class="q">What is the main disadvantage?</h4>
+<p>The WAL describes data at a very low level. It records which bytes changed, in which disk blocks. That ties replication closely to the storage engine (the part of the database that stores data).</p>
+<p>If the database changes its storage format between versions, the leader and followers usually cannot run different versions. PostgreSQL and Oracle use this method, among others.</p>
+
+<h4 class="q">Why does the version mismatch matter?</h4>
+<p>This detail can have a big effect on day-to-day operations. A protocol is a set of rules for how nodes talk to each other.</p>
+<p>If the protocol lets a follower run a newer version than the leader, you can upgrade with no downtime. First, upgrade the followers. Then fail over to one upgraded follower, which becomes the new leader.</p>
+<p>If the protocol does not allow this version mismatch, as is often the case with WAL shipping, the upgrade needs downtime.</p>
+
+<h3 id="logical-row-based-log-replication" class="q">What is logical (row-based) log replication?</h3>
+<p>An alternative is to use one log format for replication and a different one for storage. This separates (decouples) the replication log from the storage engine's internals.</p>
+<p>A replication log of this kind is called a <strong>logical log</strong>. It is different from the storage engine's physical representation of the data (the way the bytes are stored on disk).</p>
+
+<h4 class="q">What does a logical log contain?</h4>
+<p>For a relational database, a logical log is a list of records. Each record describes one write to a table, for one row.</p>
+<ul class="points">
+<li><b>Inserted row.</b> The new values of all columns.</li>
+<li><b>Deleted row.</b> Enough data to find the deleted row. Usually this is the primary key (the unique row ID). If the table has no primary key, the old values of all columns must be logged.</li>
+<li><b>Updated row.</b> Enough data to find the updated row. It also holds the new values of all columns, or at least the columns that changed.</li>
+</ul>
+<div class="example illustrative" data-title="One ShopNow order update as a row record">
+<p>A ShopNow worker sets <code>shipped_at</code> on order 1234 from NULL (no value yet) to 10:02. The logical log holds one record for this row change: table <code>orders</code>, order_id <code>1234</code>, <code>shipped_at</code> from NULL to 10:02.</p>
+<p>A data warehouse can read that record and update its own copy of the order. It does not need to know how the storage engine saves the bytes.</p>
+</div>
+
+<figure class="diagram" id="dg-ch06-log-records"><svg class="dg" viewBox="0 0 720 170" role="img" aria-label="A transaction writes insert, update and delete records, then a commit record, in that order">
+<rect class="b1" x="24" y="50" width="150" height="100" rx="10"/><text class="mid t-b" x="99" y="80">1 Insert</text><text class="mid t-sm" x="99" y="100">new values of</text><text class="mid t-sm t-mute" x="99" y="120">all columns</text>
+<rect class="b1" x="198" y="50" width="150" height="100" rx="10"/><text class="mid t-b" x="273" y="80">2 Update</text><text class="mid t-sm" x="273" y="100">row key, plus</text><text class="mid t-sm t-mute" x="273" y="120">changed column values</text>
+<rect class="b1" x="372" y="50" width="150" height="100" rx="10"/><text class="mid t-b" x="447" y="80">3 Delete</text><text class="mid t-sm" x="447" y="100">primary key</text><text class="mid t-sm t-mute" x="447" y="120">or all old values</text>
+<rect class="b2" x="546" y="50" width="150" height="100" rx="10"/><text class="mid t-b" x="621" y="80">4 Commit</text><text class="mid t-sm" x="621" y="100">transaction</text><text class="mid t-sm t-mute" x="621" y="120">says it committed</text>
+<path class="ln arr" d="M174 100 H196"/><path class="ln arr" d="M348 100 H370"/><path class="ln arr" d="M522 100 H544"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One transaction, four kinds of record.</b> A transaction that changes several rows writes one record per change. Then it writes a commit record, which says the transaction is saved for good. The records are shown in the order they are written.</figcaption>
+<div class="legend"><span><i class="l1"></i>Data change record</span><span><i class="l2"></i>Commit record</span></div>
+</figure>
+
+<h4 class="q">Which databases keep a logical log?</h4>
+<p>When MySQL uses row-based replication, it keeps a separate logical log, called the binlog, in addition to the WAL. PostgreSQL builds logical replication by decoding (translating) its physical WAL into row insert, update, and delete events.</p>
+
+<h4 class="q">Why are logical logs useful?</h4>
+<p>A logical log is separate from the storage engine's internals. So it is easier to keep backward compatible (older readers still work).</p>
+<p>The leader and the follower can then run different versions of the database software. This allows upgrades to a new version with minimal downtime.</p>
+<p>A logical log is also easier for outside programs to read (parse). For example, you can send the database changes to a data warehouse (a large store used for analysis).</p>
+<p>You can also feed the changes to a special system that builds custom indexes and caches (fast temporary copies). This technique is called <strong>change data capture</strong>.</p>
+<p>For example, each row change can update a search index, so search results match the latest data. Chapter 12 covers it.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of logical logs?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Other systems can read the changes without knowing the storage format.</li>
+<li>Leader and followers can run different versions, so upgrades need less downtime.</li>
+<li>The changes can feed change data capture, which updates other systems.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A transaction that changes many rows creates many records.</li>
+<li>A table with no primary key must log all old values for each delete.</li>
+</ul></div></div>
+
+<div class="block key">
+<p>A replication log can be a statement, a low-level storage change, or a row change. Statement and WAL logs depend on the details of the database. Logical row changes can be upgraded and read by other systems more easily.</p>
+</div>
+
+<h2 id="problems-with-replication-lag">Problems with Replication Lag</h2>
+<div class="tldr"><p>An asynchronous follower can fall behind the leader. A user may then see old data, or events in the wrong order. Three guarantees (promises about what users see) prevent the worst surprises.</p></div>
+
+<h3 class="q" data-step="what">What is replication lag?</h3>
+<div class="block definition" id="c-replication-lag" data-def="Replication lag is the delay between a write being applied on the leader and that write becoming visible on a follower.">
+<p>Tolerating node failures is only one reason to replicate. Another reason is scalability, which means handling more requests than one machine can. A third reason is latency, which means placing replicas closer to users.</p>
+<p>As discussed in <a href="ch01-3-distributed-versus-single-node.html">Distributed Versus Single-Node Systems</a>, these reasons matter too. Asynchronous replication has a price here. It is called <strong>replication lag</strong>.</p>
+</div>
+<div class="example illustrative" data-title="A comment arrives three seconds late">
+<p>A user saves a comment on the leader at 10:00:00. The leader has the comment at once. A follower far away receives it at 10:00:03.</p>
+<p>For those three seconds, that follower returns the old thread without the comment. The times are illustrative.</p>
+</div>
+
+<h3 class="q" data-step="why">Why read from followers at all?</h3>
+<p>Leader-based replication sends all writes through one node. But read-only queries (requests that only read data) can go to any replica.</p>
+<p>Many online services do mostly reads and few writes. For them, there is a useful option. Create many followers, and spread the read requests across them.</p>
+<p>This removes load from the leader. It also lets nearby replicas serve reads.</p>
+
+<h3 class="q">Why does this approach need asynchronous replication?</h3>
+<p>In this read-scaling setup (read scaling means handling more reads by adding copies), you add read capacity by adding followers. But in practice, this approach works only with asynchronous replication.</p>
+<p>If every follower were synchronous, one node failure or network outage would block all writes. The more nodes you have, the more likely one of them is down. A fully synchronous setup would be very unreliable.</p>
+
+<figure class="diagram arch" id="dg-arch-read-scaling">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: users in region A write to the leader and read from follower 1. Follower 2 in region B receives the stream asynchronously and serves users near region B.">
+  <rect class="zone" x="20" y="20" width="420" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">REGION A</text>
+  <rect class="zone" x="480" y="20" width="220" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="496" y="42">REGION B</text>
+  <rect class="b1" x="40" y="70" width="160" height="56" rx="10"/><use href="#ic-users" class="ic i1" x="52" y="80" width="36" height="36"/><text class="t-b" x="98" y="96">Users</text><text class="t-sm t-mute" x="98" y="114">near region A</text>
+  <rect class="b4" x="250" y="70" width="190" height="56" rx="10"/><use href="#ic-leader" class="ic i4" x="262" y="80" width="36" height="36"/><text class="t-b" x="308" y="96">Leader</text><text class="t-sm t-mute" x="308" y="114">accepts all writes</text>
+  <rect class="b2" x="250" y="180" width="190" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="262" y="190" width="36" height="36"/><text class="t-b" x="308" y="206">Follower 1</text><text class="t-sm t-mute" x="308" y="224">serves reads</text>
+  <rect class="b2" x="510" y="110" width="180" height="56" rx="10"/><use href="#ic-replica" class="ic i2" x="522" y="120" width="36" height="36"/><text class="t-b" x="566" y="136">Follower 2</text><text class="t-sm t-mute" x="566" y="154">far away, more lag</text>
+  <rect class="b1" x="510" y="210" width="180" height="56" rx="10"/><use href="#ic-users" class="ic i1" x="522" y="220" width="36" height="36"/><text class="t-b" x="566" y="236">Users</text><text class="t-sm t-mute" x="566" y="254">near region B</text>
+  <path class="ln1 arr1" d="M200 98 H246"/><text class="mid t-sm" x="223" y="90">writes</text>
+  <path class="ln2 arr2" d="M120 126 V208 H246"/><text class="t-sm" x="130" y="172">reads</text>
+  <path class="ln4 arr4" d="M345 126 V178"/><text class="t-sm" x="355" y="154">replicates</text>
+  <path class="ln4 dash arr4" d="M440 98 H475 V138 H508"/><text class="mid t-sm" x="474" y="88">async</text>
+  <path class="ln2 arr2" d="M600 210 V166"/><text class="t-sm" x="608" y="194">reads</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Writes go to one leader. Reads can go to followers.</b> Follower 1 is close to the leader. Follower 2 is far away, so it usually lags more. Users near each follower read from it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Users</span><span><i class="l4"></i>Leader and replication</span><span><i class="l2"></i>Follower (reads)</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What goes wrong when a follower is behind?</h3>
+<p>An application that reads from a lagging asynchronous follower can see outdated information. If you run the same query on the leader and on a follower at the same time, you may get different results.</p>
+<p>The reason is that not all writes have reached the follower yet. This inconsistency is temporary. If you stop writing and wait, the followers catch up with the leader.</p>
+
+<h3 id="eventual-consistency" class="q">What is eventual consistency?</h3>
+<div class="block definition" id="c-eventual-consistency" data-def="Eventual consistency is the guarantee that once writes stop, every replica catches up and reaches the same state. Until then, replicas may return stale (old) values.">
+<p>The followers catch up in the end, so this effect is called <strong>eventual consistency</strong>. Douglas Terry et al. coined the term, and Werner Vogels made it popular. It became a slogan for many NoSQL projects (projects that build non-relational databases).</p>
+</div>
+<p>It is not only NoSQL databases that are eventually consistent. Followers in an asynchronously replicated relational database have the same behavior.</p>
+<p>The word "eventually" is vague on purpose. In general, a replica has no fixed limit on how far it can fall behind.</p>
+<p>In normal operation, the replication lag may be a fraction of a second. You would not notice it. But if the system runs near its limit, or a network problem occurs, the lag can grow to seconds or even minutes.</p>
+<div class="example illustrative" data-title="A like count that updates late">
+<p>A social app shows a like count of 100 on a post. A user likes the post. The leader updates the count to 101.</p>
+<p>A follower still shows 100 for a few seconds. Once the lag ends, every copy shows 101. That is eventual consistency.</p>
+</div>
+
+<figure class="diagram" id="dg-ch06-eventual"><svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Timeline: the leader gets version 2 first, follower 1 shows the old version for a short time, and follower 2 shows the old version for much longer; after the lag, every copy holds version 2">
+<use href="#ic-leader" class="ic i4" x="16" y="63" width="26" height="26"/><text class="t-sm" x="54" y="83">Leader</text><use href="#ic-replica" class="ic i2" x="16" y="113" width="26" height="26"/><text class="t-sm" x="54" y="133">Follower 1</text><use href="#ic-replica" class="ic i2" x="16" y="163" width="26" height="26"/><text class="t-sm" x="54" y="183">Follower 2</text>
+<path class="ln1 dash" d="M230 44 V206"/><text class="mid t-sm" x="230" y="36">write v2 on leader</text>
+<rect class="b0" x="170" y="60" width="60" height="36" rx="4"/><text class="mid t-sm" x="200" y="83">v1</text>
+<rect class="b2" x="230" y="60" width="460" height="36" rx="4"/><text class="mid t-b" x="460" y="83">v2</text>
+<rect class="b3" x="170" y="110" width="190" height="36" rx="4"/><text class="mid t-sm" x="265" y="133">v1 (stale)</text>
+<rect class="b2" x="360" y="110" width="330" height="36" rx="4"/><text class="mid t-b" x="525" y="133">v2</text>
+<rect class="b3" x="170" y="160" width="390" height="36" rx="4"/><text class="mid t-sm" x="365" y="183">v1 (stale)</text>
+<rect class="b2" x="560" y="160" width="130" height="36" rx="4"/><text class="mid t-b" x="625" y="183">v2</text>
+<path class="ln arr" d="M170 214 H692"/><use href="#ic-clock" class="ic" x="630" y="220" width="22" height="22"/><text class="end t-sm t-mute" x="692" y="234">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Eventual consistency over time.</b> The write reaches each copy at a different moment. Until then, a read can return the old value. After the lag passes, every copy holds the same value. The durations are illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Current value</span><span><i class="l3"></i>Stale value</span><span><i class="l1"></i>Write moment</span></div>
+</figure>
+
+<div class="block note" data-label="Why this matters for design">
+<p>When you build on an eventually consistent system, ask: what happens if the lag grows to several minutes, or even hours? If the answer is "no problem", that is fine.</p>
+<p>If users would have a bad experience, design for a stronger guarantee, such as read-after-write consistency. Pretending that replication is synchronous when it is not will cause problems later.</p>
+</div>
+
+<h3 id="reading-your-own-writes" class="q" data-step="problem">What if a user cannot see their own write?</h3>
+<div class="block definition" id="c-read-your-writes" data-def="Read-after-write (read-your-writes) consistency guarantees that a user always sees the updates that they submitted themselves, even if other users may not see them yet.">
+<p>Many applications let users submit data and then view it. Examples are a record in a customer database, or a comment on a discussion thread.</p>
+<p>New data goes to the leader. Viewing the data can use a follower. This pattern suits data that is often viewed but rarely written.</p>
+</div>
+<p>With asynchronous replication, a problem can arise. Figure 6-3 shows it. If the user views the data soon after writing it, the new data may not have reached the replica yet.</p>
+<p>To the user, the data looks lost. That is understandably upsetting.</p>
+
+<figure class="book-fig" id="fig-6-3" data-viz="seq" data-seq-why="The order of the insert, the copies and the read over time is the whole problem."><div class="fig-frame"><img src="assets/figures/fig-6-3.png" alt="Sequence diagram. User 1234 inserts a comment on the leader, which answers insert OK. The insert reaches Follower 1 early and Follower 2 late. User 1234 then selects the comments from Follower 2 and gets No results!, because the insert has not arrived there yet." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-3</span><b>A write followed by a read from a stale replica.</b> The insert reaches Follower 2 only after user 1234 has read from it. The comment seems lost, but the database works as designed.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top line. User 1234 runs an insert, and the leader answers "insert OK".</li>
+<li>Follow the arrow to Follower 1. The insert arrives there early.</li>
+<li>Follow the long arrow to Follower 2. It arrives after the user's next step.</li>
+<li>On the right, the same user runs a select on the comments. The read goes to Follower 2.</li>
+<li>The label "No results!" shows that Follower 2 does not have the comment yet.</li>
+</ol></div></figure>
+
+<ol class="steps">
+<li>User 1234 inserts a comment with <code>reply_to = 55555</code>. The leader accepts it and answers "insert OK". The user believes the comment is saved.</li>
+<li>The leader sends the insert to the followers. The copy to follower 2 is still in flight (on its way).</li>
+<li>The user reloads the thread. The read goes to follower 2, which has not applied the insert yet. The result is "No results!"</li>
+</ol>
+
+<h4 class="q">What is read-after-write consistency?</h4>
+<p>We need <strong>read-after-write consistency</strong> (also called read-your-writes consistency). It guarantees that when the user reloads the page, they always see their own updates.</p>
+<p>It makes no promise about other users. Their updates may not be visible until some later time. But it reassures each user that their own input was saved correctly.</p>
+
+<h4 class="q" data-step="solution">How can a leader-based system provide it?</h4>
+<p>There are several techniques:</p>
+<ul class="points">
+<li><b>Read your own data from the leader.</b> For data the user may have changed, read from the leader or a synchronously updated follower. Other data can come from an asynchronous follower. You need a way to know what the user might have changed. For example, only the owner can edit a profile. So a simple rule is: read your own profile from the leader, and everyone else's from a follower.</li>
+<li><b>Use time-based rules.</b> If most data is editable by the user, most reads would go to the leader. Then read scaling would be lost. Instead, track the time of each user's last update. For one minute after an update, send that user's reads to the leader. You can also skip any follower that is more than one minute behind the leader.</li>
+<li><b>Track the user's last write.</b> The client remembers the timestamp (a time mark) of its latest write. The system makes sure the replica serving its reads has applied updates at least up to that point.</li>
+<li><b>Route by region.</b> With replicas in several regions, the system gets more complex. Any request that needs the leader must go to the region that holds the leader.</li>
+</ul>
+<p>For the third technique, the timestamp can be a logical one, such as the log sequence number (LSN). A logical timestamp is a number that shows the order of writes.</p>
+<p>It can also be the system clock. If the clock is used, clock synchronization (keeping all machine clocks in agreement) becomes critical. See the discussion of unreliable clocks in Chapter 9.</p>
+
+<h4 class="q">What changes when a user has several devices?</h4>
+<p>The same user may use a desktop browser and a mobile app. You may then want <strong>cross-device read-after-write consistency</strong>. If the user enters information on one device, they should see it on the other device.</p>
+<p>This raises two issues:</p>
+<ul class="points">
+<li><b>Timestamps need a central place.</b> Approaches that remember the last update become harder. Code on one device cannot see the updates made on another device. So this metadata (data about the data, such as timestamps) must be stored in one central place.</li>
+<li><b>Devices may use different regions.</b> With replicas in several regions, each device may connect to a different region. For example, a desktop on home broadband and a phone on cellular data can take very different network routes. If the approach reads from the leader, you may first need to send all of the user's devices to the same region.</li>
+</ul>
+
+<div class="block note" data-label="Book sidebar: Regions and Availability Zones">
+<p>A <strong>region</strong> is one or more datacenters in a single geographic location. Cloud providers place several datacenters in the same region.</p>
+<p>Each datacenter is called an <strong>availability zone</strong>, or simply a zone. So a cloud region is made up of several zones.</p>
+<p>Each zone is a separate datacenter in a separate facility, with its own power and cooling. Zones in the same region are linked by very fast network connections. Latency is low enough that many distributed systems can span zones as if they were one zone.</p>
+<p>Multi-zone setups survive a zonal outage, where one zone goes offline.</p>
+<p>They do not protect against a regional outage, where all zones in a region are down. To survive that, a system must run in several regions.</p>
+<p>This can mean higher latency, lower throughput, and higher cloud networking bills. These trade-offs are discussed in <a href="ch06-2-multi-leader-replication.html">multi-leader replication topologies</a>.</p>
+</div>
+
+<h3 id="monotonic-reads" class="q" data-step="problem">Can a user see time move backward?</h3>
+<div class="block definition" id="c-monotonic-reads" data-def="Monotonic reads is the guarantee that once a user has seen data at one point in time, they will not later read older data, so time never appears to move backward for that user.">
+<p>The second anomaly (a strange result that should not happen) is that a user can see time move backward. This can happen when a user makes several reads from different replicas.</p>
+</div>
+<p>Figure 6-4 shows user 2345 making the same query twice. The first query goes to a follower with little lag. The second goes to a follower with more lag.</p>
+
+<figure class="book-fig" id="fig-6-4" data-viz="seq" data-seq-why="Two reads in a row, in time order, show the comment appearing and then disappearing."><div class="fig-frame"><img src="assets/figures/fig-6-4.png" alt="Sequence diagram. The comment is inserted on the leader and reaches Follower 1 early and Follower 2 later. User 2345's first select goes to Follower 1 and returns 1 Result. The second select goes to Follower 2 and returns No results!" loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-4</span><b>Time seems to go backward.</b> The first read comes from Follower 1 and returns the comment. The second read comes from Follower 2, which is behind, and returns nothing.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the bottom line, which belongs to User 2345. It runs two selects, one after the other.</li>
+<li>The first select goes to Follower 1. The label "1 Result" means the comment was found.</li>
+<li>The second select goes to Follower 2. The label "No results!" means the comment is missing.</li>
+<li>The long arrow marked "insert into comments..." reaches Follower 2 after the second select.</li>
+<li>So the same user sees the comment, then does not see it. Time seems to move backward.</li>
+</ol></div></figure>
+
+<p>If the first query had returned nothing, the user would not know that a comment existed. It is confusing, however, to see a comment appear and then disappear again.</p>
+
+<h4 class="q" data-step="solution">What guarantee prevents this?</h4>
+<p><strong>Monotonic reads</strong> prevent this kind of anomaly. This guarantee is weaker than strong consistency (every read sees the latest write). But it is stronger than eventual consistency.</p>
+<p>A user may still read an old value. Monotonic reads only promise that a user's sequence of reads never goes backward. After reading newer data, the user never reads older data.</p>
+
+<h4 class="q" data-step="how">How can a system provide monotonic reads?</h4>
+<p>One way is to make sure that each user always reads from the same replica. Different users can use different replicas. The replica can be picked by a hash of the user ID (a formula that turns the ID into a number), not at random.</p>
+<p>If that replica fails, the user's queries must be sent to another replica.</p>
+
+<h3 id="consistent-prefix-reads" class="q" data-step="problem">Can the order of writes get mixed up?</h3>
+<div class="block definition" id="c-consistent-prefix" data-def="Consistent prefix reads is the guarantee that if a sequence of writes happens in a certain order, anyone reading those writes sees them appear in that same order.">
+<p>The third anomaly breaks causality. Causality means that a cause comes before its effect. A reply must come after the message it answers.</p>
+</div>
+<p>Imagine this short dialog between Mr. Poons and Mrs. Cake:</p>
+<div class="example book" data-title="Mr. Poons and Mrs. Cake">
+<p>Mr. Poons: How far into the future can you see, Mrs. Cake?<br>Mrs. Cake: About 10 seconds usually, Mr. Poons.</p>
+</div>
+<p>There is a causal dependency between the two sentences. Mrs. Cake heard Mr. Poons's question and answered it.</p>
+<p>Now imagine a third person listening through followers. Mrs. Cake's words go through a follower with little lag.</p>
+<p>Mr. Poons's words have a longer replication lag. So the observer hears the lines in this order, as Figure 6-5 shows:</p>
+<p>Mrs. Cake: About 10 seconds usually, Mr. Poons.<br>Mr. Poons: How far into the future can you see, Mrs. Cake?</p>
+<p>To the observer, Mrs. Cake answers the question before Mr. Poons has asked it. Such psychic powers are impressive, but very confusing.</p>
+
+<figure class="book-fig" id="fig-6-5" data-viz="seq" data-seq-why="The point is the order in which two shards deliver the question and the answer."><div class="fig-frame"><img src="assets/figures/fig-6-5.png" alt="Sequence diagram with timelines for Mr. Poons, Shard 1 leader, Shard 1 follower, Mrs. Cake, Shard 2 leader, Shard 2 follower and an Observer. Mr. Poons asks a question, and Mrs. Cake answers. The Observer receives the answer before the question." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-5</span><b>Two shards with different lag.</b> Each shard keeps its own order. But the observer gets Mrs. Cake's answer before Mr. Poons's question, so the order across shards is lost.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the timelines from top to bottom. Mr. Poons and Mrs. Cake are the users. Each shard has a leader and a follower.</li>
+<li>Mr. Poons's question goes to the Shard 1 leader. It reaches the Shard 1 follower after a long delay.</li>
+<li>Mrs. Cake's answer goes to the Shard 2 leader and then to the Shard 2 follower.</li>
+<li>The Observer's lower line gets "About 10 seconds usually, Mr. Poons." first.</li>
+<li>The question arrives last, on the far right. So the answer appears before the question.</li>
+</ol></div></figure>
+
+<h4 class="q" data-step="solution">What guarantee prevents this?</h4>
+<p>Preventing this anomaly needs another guarantee: <strong>consistent prefix reads</strong>. A prefix is the first part of a sequence. The guarantee says that if a sequence of writes happens in a certain order, anyone reading those writes sees them in the same order.</p>
+
+<h4 class="q">Why does sharding make this harder?</h4>
+<p>This is a particular problem in sharded (partitioned) databases, covered in Chapter 7. If the database always applies writes in the same order, reads always see a consistent prefix. So this anomaly cannot happen.</p>
+<p>But in many distributed databases, each shard works independently. There is no global order of writes (one agreed order for all writes). A user may see some parts of the database in an older state and other parts in a newer state.</p>
+
+<h4 class="q" data-step="how">How can the problem be solved?</h4>
+<p>One solution is to write causally related writes (writes that depend on each other) to the same shard. In some applications, however, this cannot be done efficiently.</p>
+<p>Some algorithms instead track causal dependencies explicitly. The leaderless section, under <a href="ch06-3-leaderless-replication.html">Detecting Concurrent Writes</a>, returns to this topic. It defines the happens-before relation, a rule for which write came first.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of reading from followers?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Reads are spread across many copies, so the leader does less work.</li>
+<li>Followers can sit near users, which cuts the delay for reads.</li>
+<li>Read capacity grows by adding followers.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Users can see old data, because followers can lag behind.</li>
+<li>A user may not see their own new write right away.</li>
+<li>Time can seem to move backward across several reads.</li>
+<li>Related writes can appear in the wrong order.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to reading from followers?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Read only from the leader</td><td>All reads and writes go to one node.</td><td>You need the newest data on every read, and load is low.</td></tr>
+<tr class="this"><td>Read from followers, accept lag</td><td>Followers serve reads. Some reads may be stale.</td><td>Most reads can tolerate a short delay, and load is high.</td></tr>
+<tr><td>Read from a synchronous follower</td><td>The follower holds every write the leader confirmed.</td><td>You need fresh reads from a replica, and can accept slower writes.</td></tr>
+</tbody></table>
+
+<h2 id="solutions-for-replication-lag">Solutions for Replication Lag</h2>
+<div class="tldr"><p>You can handle lag in application code, but that is complex. A database with strong consistency is simpler to use. Some systems still choose weaker replication, for resilience (staying up during faults) and low overhead (less extra work).</p></div>
+
+<h3 class="q" data-step="what">What are the ways to deal with lag?</h3>
+<p>There are three choices. The application can work around the lag.</p>
+<p>The database can offer stronger guarantees. Or the team can accept weaker replication and watch the lag.</p>
+
+<h3 class="q" data-step="solution">Can the application handle lag itself?</h3>
+<p>The earlier sections showed ways for an application to get a stronger guarantee than the database gives. For example, it can perform some reads on the leader. It can also read from a synchronously updated follower.</p>
+<p>However, dealing with these issues in application code is complex and easy to get wrong.</p>
+
+<h3 class="q" data-step="why">Is there a simpler programming model?</h3>
+<p>The simplest model for developers is a database with two features. The first is strong consistency for replicas. An example is linearizability (Chapter 10), where every read sees the latest write.</p>
+<p>The second feature is ACID (Atomicity, Consistency, Isolation, Durability) transactions (Chapter 8). A transaction groups operations so that they all succeed or all fail.</p>
+<p>With such a database, you can mostly ignore the challenges of replication. You treat the database as if it had just a single node.</p>
+<p>In the early 2010s, the NoSQL movement (a movement for non-relational databases) argued that these features limit scalability. It said that large systems would have to accept eventual consistency.</p>
+
+<h3 class="q">Did that view last?</h3>
+<p>Since then, many databases have started to offer strong consistency and transactions. They also offer the fault tolerance (working through faults), high availability, and scalability of a distributed database.</p>
+<p>As mentioned in <a href="ch03-1-relational-versus-document-models.html">Relational Versus Document Models</a>, this trend is called <strong>NewSQL</strong>, which contrasts with NoSQL. The name is less about SQL itself. It is more about new ways to manage transactions at scale.</p>
+
+<h3 class="q">Why would anyone still choose weaker replication?</h3>
+<p>Some applications still choose weaker replication. It can be more resilient when the network is interrupted. It also has lower overhead (less extra work) than transactional systems.</p>
+<p>The rest of this chapter explores those approaches.</p>
+
+<h3 class="q" data-step="how">How do I choose a fix for a given case?</h3>
+<p>The decision diagram below asks three questions in order. The first "yes" answer picks the guarantee the user needs. If all three answers are "no", the default applies.</p>
+
+<figure class="diagram" id="dg-ch06-lag-decision"><svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Decision flow for choosing a fix for replication lag: own writes read from the leader, repeated reads pinned to one replica, causal writes kept on one shard, and otherwise eventual consistency with monitoring">
+<rect class="b1" x="20" y="14" width="320" height="64" rx="10"/><use href="#ic-user" class="ic i1" x="34" y="32" width="28" height="28"/><text class="mid t-sm" x="180" y="40">Did this user just write the data</text><text class="mid t-sm" x="180" y="58">that they are reading now?</text>
+<rect class="b2" x="390" y="14" width="310" height="64" rx="10"/><use href="#ic-leader" class="ic i2" x="402" y="32" width="26" height="26"/><text class="t-sm" x="436" y="40">Read from the leader, or from a replica</text><text class="t-sm" x="436" y="58">that has applied the user's last write</text>
+<path class="ln1 arr1" d="M340 46 H386"/><text class="mid t-sm" x="363" y="40">yes</text>
+<path class="ln arr" d="M180 78 V96"/><text class="t-sm" x="190" y="90">no</text>
+<rect class="b1" x="20" y="96" width="320" height="64" rx="10"/><use href="#ic-user" class="ic i1" x="34" y="114" width="28" height="28"/><text class="mid t-sm" x="180" y="122">Does the user read the same data</text><text class="mid t-sm" x="180" y="140">several times in a row?</text>
+<rect class="b2" x="390" y="96" width="310" height="64" rx="10"/><use href="#ic-replica" class="ic i2" x="402" y="114" width="26" height="26"/><text class="t-sm" x="436" y="122">Pin the user to one replica</text><text class="t-sm" x="436" y="140">(hash of user ID, monotonic reads)</text>
+<path class="ln1 arr1" d="M340 130 H386"/><text class="mid t-sm" x="363" y="124">yes</text>
+<path class="ln arr" d="M180 160 V178"/><text class="t-sm" x="190" y="172">no</text>
+<rect class="b1" x="20" y="178" width="320" height="64" rx="10"/><use href="#ic-queue" class="ic i1" x="34" y="196" width="28" height="28"/><text class="mid t-sm" x="180" y="204">Must related writes stay in order?</text><text class="mid t-sm" x="180" y="222">like a reply after its question</text>
+<rect class="b2" x="390" y="178" width="310" height="64" rx="10"/><use href="#ic-shard" class="ic i2" x="402" y="196" width="26" height="26"/><text class="t-sm" x="436" y="204">Keep related writes on one shard,</text><text class="t-sm" x="436" y="222">or track causal dependencies</text>
+<path class="ln1 arr1" d="M340 214 H386"/><text class="mid t-sm" x="363" y="208">yes</text>
+<path class="ln arr" d="M180 242 V260"/><text class="t-sm" x="190" y="254">no</text>
+<rect class="b4" x="20" y="260" width="680" height="64" rx="10"/><use href="#ic-chart" class="ic i4" x="40" y="278" width="28" height="28"/><text class="mid t-b" x="360" y="286">Eventual consistency can be acceptable</text><text class="mid t-sm" x="360" y="304">Monitor the lag and alert when it grows</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing a fix for replication lag.</b> This is a study aid that summarizes the techniques above. It is not a figure from the book. Ask the questions in order. The last box is the default when no earlier answer applies.</figcaption>
+<div class="legend"><span><i class="l1"></i>Question</span><span><i class="l2"></i>Fix</span><span><i class="l4"></i>Default</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a user saves a profile, then reloads it</h3>
+<div class="example illustrative" data-title="Saving a profile and reloading"><p>A user saves a new profile photo, then reloads the profile page. The first question in the decision flow is yes, because the user just wrote this data.</p><p>So the app reads from the leader, or from a replica that has applied the user's last write. Other users' reads can still use a cheaper follower.</p></div>
+
+<h3 class="q" data-step="how">How can the app send each read to the right copy?</h3>
+<p>The application, or a proxy (a middle layer in front of the database), decides where each read goes. The diagram shows one example routing plan.</p>
+
+<figure class="diagram arch" id="dg-arch-read-routing">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Architecture: an app server sends its own writes and recently edited reads to the leader, one user's reads to replica A, and other reads to replica B. Illustrative.">
+  <rect class="zone" x="20" y="20" width="680" height="250" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">DATABASE REPLICAS</text>
+  <rect class="b1" x="40" y="110" width="180" height="80" rx="10"/><use href="#ic-api" class="ic i1" x="54" y="122" width="36" height="36"/><text class="t-b" x="100" y="140">App server</text><text class="t-sm t-mute" x="100" y="158">routes each read</text>
+  <path class="ln" d="M220 150 H258"/><path class="ln" d="M258 82 V234"/>
+  <rect class="b4" x="330" y="58" width="300" height="50" rx="10"/><use href="#ic-leader" class="ic i4" x="344" y="65" width="36" height="36"/><text class="t-b" x="392" y="80">Leader</text><text class="t-sm t-mute" x="392" y="98">own writes, recently edited data</text>
+  <rect class="b2" x="330" y="130" width="300" height="50" rx="10"/><use href="#ic-replica" class="ic i2" x="344" y="137" width="36" height="36"/><text class="t-b" x="392" y="152">Replica A</text><text class="t-sm t-mute" x="392" y="170">one user's reads (hash of user ID)</text>
+  <rect class="b3" x="330" y="210" width="300" height="50" rx="10"/><use href="#ic-replica" class="ic i3" x="344" y="217" width="36" height="36"/><text class="t-b" x="392" y="232">Replica B</text><text class="t-sm t-mute" x="392" y="250">other reads, may lag</text>
+  <path class="ln4 arr4" d="M258 82 H326"/>
+  <path class="ln2 arr2" d="M258 154 H326"/>
+  <path class="ln3 dash arr3" d="M258 234 H326"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three kinds of read, three destinations.</b> This is a study aid, not a figure from the book. It shows three routing ideas from the lag section. Own writes go to the leader. One user's reads stay on one replica. Other reads may go to a replica that lags.</figcaption>
+<div class="legend"><span><i class="l1"></i>App server</span><span><i class="l4"></i>Leader</span><span><i class="l2"></i>Pinned replica</span><span><i class="l3"></i>Other reads (may lag)</span></div>
+</figure>
+
+<h3 class="q">What does each guarantee give the user?</h3>
+<table>
+<thead><tr><th>Guarantee</th><th>What the user sees</th><th>Typical implementation</th></tr></thead>
+<tbody>
+<tr><td>Read-after-write</td><td>Their own updates are always visible</td><td>Read own data from the leader, use a time window after writes, track the last write position, or route by region</td></tr>
+<tr><td>Monotonic reads</td><td>Never older data after newer data</td><td>Pin each user to one replica, for example by a hash of the user ID, and reroute on failure</td></tr>
+<tr><td>Consistent prefix reads</td><td>Causally related writes appear in order</td><td>Write related data to one shard, or track causal dependencies explicitly</td></tr>
+<tr><td>Eventual consistency</td><td>Stale values are possible, but replicas converge</td><td>Monitor replication lag and alert when it becomes too large</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each fix?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Application fixes let most reads keep using cheaper followers.</li>
+<li>A database with strong consistency is simpler for developers.</li>
+<li>Weaker replication can keep working when the network is interrupted.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Application fixes are complex and easy to get wrong.</li>
+<li>Strong consistency was once thought to limit scalability.</li>
+<li>Weaker replication forces developers to handle stale data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to fixing lag in application code?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Application-level fixes</td><td>The app sends reads to the leader or to a pinned replica.</td><td>You must keep followers for reads, and can manage the code.</td></tr>
+<tr><td>Strongly consistent database</td><td>The database gives stronger guarantees and transactions.</td><td>You want the simplest model for developers.</td></tr>
+<tr><td>Weaker replication with monitoring</td><td>Replicas converge later, and the app accepts stale reads.</td><td>Short stale reads are harmless, and you alert when lag grows.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Single-leader replication sends every write to one leader. Followers apply the same log in the same order and can serve reads.</li>
+<li>Replication is not a backup. A wrong delete is copied to every replica, so backups are needed to undo it.</li>
+<li>Synchronous replication keeps an up-to-date follower, but blocks writes when that follower fails. Asynchronous replication is fast but can lose confirmed writes. Semisynchronous replication is a common middle ground.</li>
+<li>Failover means detecting the failure, electing the most up-to-date follower, and reconfiguring clients. The pitfalls are lost writes, split brain, and a poorly chosen timeout.</li>
+<li>Replication logs carry statements, low-level WAL bytes, or logical row changes. Logical logs tolerate version differences, so upgrades are easier. They also support change data capture.</li>
+<li>Replication lag makes followers return stale data. The guarantees that matter are read-after-write, monotonic reads, and consistent prefix reads.</li>
+<li>Pick a fix for each case. You can read your own writes from the leader, pin a user to one replica, or keep causally related writes on one shard.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="replication">Replication</a> · <a data-ref="leader-follower">Single-leader replication</a> · <a data-ref="sync-async-replication">Synchronous vs asynchronous replication</a> · <a data-ref="failover">Failover</a> · <a data-ref="split-brain">Split brain</a> · <a data-ref="replication-log">Replication logs</a> · <a data-ref="replication-lag">Replication lag</a> · <a data-ref="read-your-writes">Read-after-write consistency</a> · <a data-ref="monotonic-reads">Monotonic reads</a> · <a data-ref="consistent-prefix">Consistent prefix reads</a> · <a data-ref="eventual-consistency">Eventual consistency</a> · <a data-ref="quorum">Quorum</a> · <a data-ref="multi-leader">Multi-leader replication</a></p></div>
+

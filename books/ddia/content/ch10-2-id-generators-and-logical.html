@@ -1,0 +1,781 @@
+<h1>ID Generators and Logical Clocks</h1>
+<p class="lead">Every new record needs a unique ID, and the design of the ID decides what order it reveals. This section compares ID generator designs, explains logical clocks, and shows when you need a linearizable ID generator. That kind always gives a later request a bigger ID.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does an ID generator do, and why does its design matter?</li>
+<li>What does each alternative design give up?</li>
+<li>What is a logical clock, and how does a Lamport clock work?</li>
+<li>What is a hybrid logical clock?</li>
+<li>Why do we need a linearizable ID generator, and how is one built?</li>
+</ul></div>
+
+<h2 id="id-generators">ID generators</h2>
+<div class="tldr"><p>An ID generator gives each new record a unique ID. A single counter gives IDs in creation order, but it is a single point of failure.</p><p>A single point of failure is one part whose failure stops the whole system.</p></div>
+
+<h3 class="q" data-step="what">What is an ID generator?</h3>
+<p>An ID generator is the part of a system that gives each new record a unique ID. A record is one stored item, such as a chat post or a user account.</p>
+<p>The generator's design also decides whether the IDs are compact, fault tolerant and in order. Fault tolerant means the system keeps working when a part fails.</p>
+
+<figure class="diagram arch" id="dg-arch-single-generator">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Architecture: three apps ask one ID generator node for the next number. That node has one counter, saved to disk, and it causes three problems: a single point of failure, slow requests from far regions, and a bottleneck.">
+  <rect class="zone" x="20" y="20" width="680" height="96" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">CLIENTS</text>
+  <rect class="b1" x="40" y="50" width="190" height="52" rx="10"/><use href="#ic-user" class="ic i1" x="50" y="58" width="36" height="36"/><text class="t-b" x="98" y="72">Aaliyah's app</text><text class="t-sm t-mute" x="98" y="90">asks for an ID</text>
+  <rect class="b1" x="265" y="50" width="190" height="52" rx="10"/><use href="#ic-user" class="ic i1" x="275" y="58" width="36" height="36"/><text class="t-b" x="323" y="72">Bryce's app</text><text class="t-sm t-mute" x="323" y="90">asks for an ID</text>
+  <rect class="b1" x="490" y="50" width="190" height="52" rx="10"/><use href="#ic-user" class="ic i1" x="500" y="58" width="36" height="36"/><text class="t-b" x="548" y="72">Caleb's app</text><text class="t-sm t-mute" x="548" y="90">asks for an ID</text>
+  <rect class="zone" x="20" y="140" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="278">SINGLE ID GENERATOR NODE</text>
+  <rect class="b4" x="200" y="180" width="300" height="76" rx="10"/><use href="#ic-sync" class="ic i4" x="214" y="198" width="40" height="40"/><text class="t-b" x="268" y="210">Counter</text><text class="t-sm t-mute" x="268" y="232">one atomic increment per ID</text>
+  <rect class="b7" x="530" y="174" width="150" height="92" rx="10"/><use href="#ic-disk" class="ic i7" x="587" y="184" width="36" height="36"/><text class="mid t-b" x="605" y="238">Disk copy</text><text class="mid t-sm t-mute" x="605" y="256">survives restarts</text>
+  <path class="ln1 arr1" d="M135 102 L250 178"/>
+  <path class="ln1 arr1" d="M360 102 V178"/>
+  <path class="ln1 arr1" d="M585 102 L450 178"/>
+  <path class="ln arr" d="M500 220 H526"/>
+  <text class="t-sm t-b" x="20" y="318">WHAT GOES WRONG</text>
+  <rect class="b5" x="20" y="330" width="210" height="84" rx="10"/><use href="#ic-crash" class="ic i5" x="111" y="336" width="28" height="28"/><text class="mid t-b" x="125" y="384">Single point of failure</text><text class="mid t-sm" x="125" y="404">If the node stops, no IDs</text>
+  <rect class="b5" x="255" y="330" width="210" height="84" rx="10"/><use href="#ic-globe" class="ic i5" x="346" y="336" width="28" height="28"/><text class="mid t-b" x="360" y="384">Slow from far regions</text><text class="mid t-sm" x="360" y="404">Round trip to the node</text>
+  <rect class="b5" x="490" y="330" width="210" height="84" rx="10"/><use href="#ic-warning" class="ic i5" x="581" y="336" width="28" height="28"/><text class="mid t-b" x="595" y="384">Bottleneck</text><text class="mid t-sm" x="595" y="404">Limits high write rates</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One counter on one node.</b> Every app asks the same generator for the next number. That node is a single point of failure, a slow path from far regions, and a bottleneck.</figcaption>
+<div class="legend"><span><i class="l1"></i>App request</span><span><i class="l4"></i>Single counter</span><span><i class="l7"></i>Disk copy</span><span><i class="l5"></i>Problem</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does a record need an ID?</h3>
+<p>Many applications give each record a unique ID when it is created. This ID is the primary key. You use the primary key to find the record later.</p>
+<p>On a single-node database, the common choice is an autoincrementing integer. "Autoincrementing" means the number goes up by one for each new record, such as 1, 2, 3.</p>
+<p>A 64-bit integer has plenty of room. Here, a bit is a single 0 or 1, and 64 bits can store a very large number. A 32-bit integer also works, but only if you will never have more than about 4 billion records, which is risky.</p>
+
+<h3 class="q">Why does the order of IDs matter?</h3>
+<p>With autoincrementing IDs, the order of the IDs shows the order in which records were created. This is a useful property.</p>
+<p>Figure 10-8 shows a chat application. Each message gets the next ID when it is posted. Aaliyah's question gets ID 1, and Bryce's answer gets ID 3, so the thread reads in the right order.</p>
+
+<figure class="book-fig" id="fig-10-8"><div class="fig-frame"><img src="assets/figures/fig-10-8.png" alt="Timeline of a chat. Rows for Aaliyah, Bryce, a cylinder labelled ID Generator, and Caleb. Aaliyah's post, where shall we go for lunch today, gets ID 1. Caleb's post, Hi everybody, overlaps it and gets ID 2. Bryce's later reply gets ID 3." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-8</span><b>Autoincrementing IDs in a chat.</b> Each message sends a request to the ID Generator and gets the next number back. Aaliyah's and Caleb's posts overlap in time, so their order is not fixed.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each row is one person, or the generator, and time runs from left to right.</li>
+<li>The cylinder labelled <em>ID Generator</em> is the only place that hands out numbers.</li>
+<li>Aaliyah's post, at the top left, goes to the generator and comes back as <em>ID: 1</em>.</li>
+<li>Caleb's post, at the bottom, overlaps Aaliyah's and comes back as <em>ID: 2</em>.</li>
+<li>Bryce's reply, on the right, comes back as <em>ID: 3</em>, the largest number.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: what happens in the chat, step by step?</h3>
+<ol class="steps">
+<li><b>Aaliyah posts first.</b> Her post “Where shall we go for lunch today?” gets ID 1.</li>
+<li><b>Caleb posts at the same time.</b> His “Hi everybody” overlaps with Aaliyah's post, so it gets ID 2.</li>
+<li><b>Bryce replies after Aaliyah's post is complete.</b> His reply gets ID 3, which is greater than ID 1.</li>
+<li><b>Sorting by ID gives a sensible thread.</b> Posts that overlap in time are called concurrent. Neither user saw the other's post, so either order is fine.</li>
+</ol>
+
+<h3 class="q" data-step="how">How does a single-node counter keep IDs in order?</h3>
+<p>A linearizable system acts as if it has one copy of the data. Once a change finishes, everyone sees it, in real-time order.</p>
+<p>A single-node ID generator is itself a linearizable system. Each request atomically increments a counter and returns the old value. Here, "atomically" means the add happens in one step that no other request can interrupt.</p>
+<p>This operation is called fetch-and-add. For example, if the counter holds 5, the next request gets 5 and the counter becomes 6.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1">Counter holds 5<small>before any request</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Request A adds 1<small>returns the old value, 5</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Counter holds 6<small>request B returns 6</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fetch-and-add, one step at a time.</b> The add and the return happen together, so no two requests get the same number.</figcaption>
+</figure>
+
+<p>Linearizability gives one simple rule. If request A finishes before request B starts, then B gets the larger ID. This holds even if A and B never talk to each other.</p>
+
+<h3 class="q" id="c-id-generator" data-def="A component that hands out unique IDs for new records. Its design decides whether the IDs are unique, compact, fault tolerant, and in the same order as real events.">What are the main ID generator designs?</h3>
+<p>An in-memory single-node generator is easy to build. Its counter lives in RAM, the computer's working memory.</p>
+<p>For example, a chat server's generator gives out 1 for the first message, 2 for the next, and 3 after that.</p>
+<p>The CPU has an atomic increment instruction. It adds 1 to a counter in one step, so several threads (parts of one program running at once) can share the counter safely.</p>
+<p>The counter must also be saved to disk. Saving it to disk is called persisting. Without it, a crash and restart would reset the counter, and the same IDs would be given out again.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of one counter?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Every ID is unique, and IDs follow the order in which records were created.</li>
+<li>A later request always gets a larger ID, so the order is linearizable.</li>
+<li>The job is one atomic increment per ID, so it is simple to build.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Single point of failure.</b> The node is not fault tolerant. If it stops, nobody can get an ID.</li>
+<li><b>Slow across regions.</b> A round trip means a request travels to the node and back. From far away, that trip may cross the planet just to get one ID.</li>
+<li><b>Bottleneck.</b> One node limits throughput, which is how many writes the system can handle each second.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to one counter?</h3>
+<p>Several alternatives avoid those problems. Each one gives something up. The next four designs show what each one trades away.</p>
+
+<h4 class="q">How does sharded ID assignment work?</h4>
+<p>Several nodes can assign IDs, and each node uses its own part of the number space. For example, one node makes only even numbers, and another makes only odd numbers.</p>
+<p>You can also reserve some bits of the ID to hold a shard number. A shard number tells which node made the ID.</p>
+<p>The IDs stay compact, which means they are short. But the ordering is lost. If messages 16 and 17 come from different nodes, you cannot tell which one was really sent first.</p>
+<p>For example, message 16 might have been sent after message 17, even though 16 is the smaller number. Each node counts on its own, so the numbers do not show the real order.</p>
+
+<figure class="diagram arch" id="dg-sharded-ids">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Architecture: Node A makes even IDs and Node B makes odd IDs. Message 16 and message 17 come from different nodes, so their order is unknown.">
+  <rect class="b1" x="40" y="30" width="200" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="52" y="40" width="40" height="40"/>
+  <text class="t-b" x="104" y="57">Node A</text>
+  <text class="t-sm" x="104" y="77">even IDs only</text>
+  <rect class="b3" x="480" y="30" width="200" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i3" x="492" y="40" width="40" height="40"/>
+  <text class="t-b" x="544" y="57">Node B</text>
+  <text class="t-sm" x="544" y="77">odd IDs only</text>
+  <rect class="b0" x="40" y="130" width="200" height="56" rx="10"/>
+  <use href="#ic-message" class="ic i7" x="52" y="142" width="32" height="32"/>
+  <text class="mid t-b" x="142" y="164">Message 16</text>
+  <rect class="b0" x="480" y="130" width="200" height="56" rx="10"/>
+  <use href="#ic-message" class="ic i7" x="492" y="142" width="32" height="32"/>
+  <text class="mid t-b" x="582" y="164">Message 17</text>
+  <path class="ln ln6 arr6" d="M140 92 V126"/>
+  <path class="ln ln6 arr6" d="M580 92 V126"/>
+  <path class="ln dash" d="M250 158 H470"/>
+  <text class="mid t-sm" x="360" y="146">which came first?</text>
+  <text class="mid t-sm t-mute" x="360" y="206">Compact IDs, but no order between nodes</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Node with its own range</span><span><i class="l3"></i>Other node</span></div>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Sharded IDs lose their order.</b> Each node numbers its own messages. Nothing tells you whether 16 was sent before 17.</figcaption>
+</figure>
+
+<h4 class="q">How do preallocated blocks work?</h4>
+<p>Instead of single IDs, the generator hands out blocks. A block is a range of IDs. For example, node A might claim IDs 1 to 1,000, and node B might claim IDs 1,001 to 2,000.</p>
+<p>Each node hands out IDs from its own block. When its supply runs low, it asks for a new block. This scheme does not keep the order either.</p>
+<p>For example, node B may give out ID 1,001 at 10:00. Later, node A may give out ID 999 at 10:01. The later message has the smaller ID.</p>
+
+<figure class="diagram" id="dg-id-blocks">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="A number line from 1 to 3,000, cut into blocks. Node A owns 1 to 1,000. Node B owns 1,001 to 2,000. Node A's next block is 2,001 to 3,000. Each node counts inside its own block.">
+  <use href="#ic-server" class="ic i1" x="126" y="14" width="40" height="40"/>
+  <text class="mid t-b" x="146" y="74">Node A</text>
+  <use href="#ic-server" class="ic i3" x="340" y="14" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="74">Node B</text>
+  <use href="#ic-server" class="ic i1" x="553" y="14" width="40" height="40"/>
+  <text class="mid t-b" x="573" y="74">Node A, later</text>
+  <rect class="b1" x="40" y="86" width="213" height="60" rx="8"/>
+  <text class="mid t-b" x="146" y="112">1 to 1,000</text>
+  <text class="mid t-sm" x="146" y="132">Node A's block</text>
+  <rect class="b3" x="253" y="86" width="214" height="60" rx="8"/>
+  <text class="mid t-b" x="360" y="112">1,001 to 2,000</text>
+  <text class="mid t-sm" x="360" y="132">Node B's block</text>
+  <rect class="b1" x="467" y="86" width="213" height="60" rx="8"/>
+  <text class="mid t-b" x="573" y="112">2,001 to 3,000</text>
+  <text class="mid t-sm" x="573" y="132">next block (example)</text>
+  <path class="ln arr" d="M40 166 H690"/>
+  <text class="mid t-sm t-mute" x="40" y="186">1</text>
+  <text class="mid t-sm t-mute" x="253" y="186">1,000</text>
+  <text class="mid t-sm t-mute" x="467" y="186">2,000</text>
+  <text class="mid t-sm t-mute" x="680" y="186">3,000</text>
+  <rect class="b1" x="40" y="206" width="213" height="34" rx="8"/>
+  <text class="mid t-sm" x="146" y="228">10:01: A gives 999</text>
+  <rect class="b3" x="253" y="206" width="214" height="34" rx="8"/>
+  <text class="mid t-sm" x="360" y="228">10:00: B gives 1,001</text>
+  <text class="t-sm t-mute" x="40" y="262">No order across blocks</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Node A's blocks</span><span><i class="l3"></i>Node B's block</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Blocks split the number line.</b> Each node counts inside its own block. So a later ID can be smaller than an earlier one. The 2,001 to 3,000 block is an example.</figcaption>
+</figure>
+
+<h4 class="q">What are random UUIDs?</h4>
+<p>Universally unique identifiers (UUIDs) are also called globally unique identifiers (GUIDs). Any node can make one alone, without talking to other nodes. Their drawback is size, because a UUID needs 128 bits.</p>
+<p>The simplest kind, version 4, is a very long random number. Two nodes are very unlikely to pick the same one. But the order is random, so comparing two UUIDs tells you nothing about which one is newer.</p>
+<div class="example illustrative" data-title="What a UUID looks like">
+<p>A UUID is written as 32 hex digits (0 to 9 and a to f). Those 32 digits make 128 bits.</p>
+<p>A random UUID might look like this, which is an illustrative value: 3f2b9c1e-7d4a-4e8b-9c2f-1a6d5e8b7c90.</p>
+</div>
+
+<h4 class="q">Can a wall-clock timestamp make a unique ID?</h4>
+<p>If node clocks are kept roughly correct with NTP, you can build IDs from the clock. NTP (Network Time Protocol) is a service that keeps computer clocks close to the correct time. You then put a timestamp in the most significant bits.</p>
+<p>The most significant bits are the leftmost bits, and they count the most. The remaining bits hold extra information. For example, they can hold a shard number and a sequence number.</p>
+<p>This extra part keeps the ID unique, even when two timestamps are the same. The extra part can also be a long random value.</p>
+
+<figure class="diagram" id="dg-id-layout">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="One wall-clock ID split into three parts from left to right: a timestamp, a shard number and a sequence number. The timestamp is the most significant part.">
+  <text class="t-sm t-mute t-b" x="40" y="36">MOST SIGNIFICANT (LEFTMOST)</text>
+  <text class="end t-sm t-mute t-b" x="700" y="36">LEAST SIGNIFICANT (RIGHTMOST)</text>
+  <rect class="b6" x="40" y="44" width="320" height="110" rx="10"/>
+  <use href="#ic-clock" class="ic i6" x="180" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="200" y="116">Timestamp</text>
+  <text class="mid t-sm" x="200" y="136">time from a synced clock</text>
+  <rect class="b3" x="380" y="44" width="150" height="110" rx="10"/>
+  <use href="#ic-shard" class="ic i3" x="435" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="455" y="116">Shard number</text>
+  <text class="mid t-sm" x="455" y="136">which node made it</text>
+  <rect class="b4" x="550" y="44" width="150" height="110" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="605" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="625" y="116">Sequence</text>
+  <text class="mid t-sm" x="625" y="136">per-shard count</text>
+  <path class="ln arr" d="M40 180 H700"/>
+  <text class="mid t-sm t-mute" x="370" y="204">Compare from the left: the timestamp counts most</text>
+</svg>
+<div class="legend"><span><i class="l6"></i>Time part</span><span><i class="l3"></i>Node part</span><span><i class="l4"></i>Counter part</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>One wall-clock ID, split into parts.</b> The timestamp sits in the leftmost bits. The shard and sequence numbers fill the rest. When IDs are compared, the leftmost bits decide first.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="One ID from a shard">
+<p>Suppose a node reads its clock as 10:00:00.123. It is shard 7, and it has made 42 IDs in this millisecond.</p>
+<p>The ID packs those three values into one number. Two IDs from different shards cannot match, even in the same millisecond.</p>
+</div>
+
+<p>This method is used by version 7 UUIDs, X's Snowflake, ULIDs, Hazelcast's Flake ID generator, MongoDB ObjectIDs and many similar schemes. You can build these generators in application code or inside a database.</p>
+<p>All these schemes make IDs that are unique. Collisions, where two IDs are the same, are so rare that they almost never happen. But their order is much weaker than the single-node counter.</p>
+
+<h4 class="q">Why is wall-clock ordering weak?</h4>
+<p>Wall-clock time gives only an approximate order, as discussed in <a data-ref="clock-skew">clock skew</a>. Clock skew means two machines show slightly different times.</p>
+
+<div class="example illustrative" data-title="A later write gets an earlier timestamp">
+<p>Write 1 happens first, at real time 100 ms. Its node's clock runs 20 ms fast, so its timestamp is 120.</p>
+<p>Write 2 happens later, at real time 105 ms. Its node's clock runs 10 ms slow, so its timestamp is 95. Write 2 gets the smaller timestamp, even though it happened later.</p>
+</div>
+
+<figure class="diagram" id="dg-skew-order">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Write 1 happens first but gets stamp 120 from a fast clock. Write 2 happens later but gets stamp 95 from a slow clock, so sorting by stamp puts Write 2 first.">
+  <text class="t-b" x="20" y="92">What happened</text>
+  <rect class="b0" x="200" y="60" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="300" y="84">Write 1</text>
+  <text class="mid t-sm" x="300" y="103">real time 100 ms</text>
+  <path class="ln arr" d="M402 88 H496"/>
+  <rect class="b0" x="500" y="60" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="600" y="84">Write 2</text>
+  <text class="mid t-sm" x="600" y="103">real time 105 ms</text>
+  <text class="t-b" x="20" y="182">Stamps given</text>
+  <rect class="b1" x="200" y="150" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="300" y="174">Write 1: stamp 120</text>
+  <text class="mid t-sm" x="300" y="193">clock runs 20 ms fast</text>
+  <rect class="b1" x="500" y="150" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="600" y="174">Write 2: stamp 95</text>
+  <text class="mid t-sm" x="600" y="193">clock runs 10 ms slow</text>
+  <path class="ln arr" d="M300 116 V146"/>
+  <path class="ln arr" d="M600 116 V146"/>
+  <text class="t-b" x="20" y="272">Sorted by stamp</text>
+  <rect class="b5" x="200" y="240" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="300" y="264">1st: Write 2</text>
+  <text class="mid t-sm" x="300" y="283">stamp 95 is lowest</text>
+  <path class="ln arr" d="M402 268 H496"/>
+  <rect class="b0" x="500" y="240" width="200" height="56" rx="10"/>
+  <text class="mid t-b" x="600" y="264">2nd: Write 1</text>
+  <text class="mid t-sm" x="600" y="283">stamp 120</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Stamp given by a node</span><span><i class="l5"></i>Wrong order</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A later write can get a smaller stamp.</b> The fast clock pushes Write 1 up to 120. The slow clock pulls Write 2 down to 95. Sorting by stamp then gets the order wrong.</figcaption>
+</figure>
+
+<p>A clock can also jump backward. A nonmonotonic clock is a clock that can move back in time.</p>
+<p>For example, a clock reads 10:00:05, and then NTP moves it back to 10:00:03. Two IDs from that node can then be out of order.</p>
+<p>So ID generators based on wall-clock time are unlikely to be linearizable. You can reduce these problems with very precise clock sync. That needs special hardware, such as atomic clocks or GPS receivers.</p>
+<p>But it would be better to make IDs that are unique and ordered without special hardware. The next part of this section introduces a clock that does this.</p>
+
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>One counter on one node</td><td>Order is linearizable, but one node is a single point of failure</td><td>Strict order matters and one node can handle the load</td></tr>
+<tr><td>Sharded IDs</td><td>Each node uses its own part of the number space</td><td>Compact IDs matter more than order between nodes</td></tr>
+<tr><td>Preallocated blocks</td><td>Each node counts inside its own block of IDs</td><td>Fast local IDs matter more than order across blocks</td></tr>
+<tr><td>Random UUIDs</td><td>Any node makes an ID alone, with no coordination</td><td>Uniqueness matters, and 128-bit IDs are acceptable</td></tr>
+<tr><td>Wall-clock IDs</td><td>Clock time plus a unique suffix, kept close with NTP</td><td>Rough sorting by time is enough</td></tr>
+</tbody></table>
+<p>Choose one counter only when strict order matters and one node can carry the load. Choose the others when scale or fault tolerance matters more.</p>
+
+<div class="block key" data-label="Compare the options"><p>Fully ordered IDs need one authority, or a linearizable service. Distributed generators are fast and local, but they lose order. Wall-clock designs cannot promise that order matches real time.</p></div>
+
+<h2 id="logical-clocks">Logical clocks</h2>
+<div class="tldr"><p>A logical clock counts events instead of measuring time. Its timestamps show which event came first, but not the time of day.</p></div>
+
+<figure class="diagram arch" id="dg-arch-lamport-nodes">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: three nodes each keep their own counter and node ID. Each stamp they create is a pair of counter and node ID, compared by counter first.">
+  <rect class="zone" x="20" y="20" width="680" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">THREE NODES, NO SHARED CLOCK</text>
+  <rect class="b1" x="60" y="60" width="180" height="116" rx="10"/><use href="#ic-node" class="ic i1" x="134" y="66" width="32" height="32"/><text class="mid t-b" x="150" y="118">Aaliyah</text><text class="mid t-mono" x="150" y="138">counter = 0</text><text class="mid t-sm t-mute" x="150" y="158">node ID: Aaliyah</text>
+  <rect class="b1" x="270" y="60" width="180" height="116" rx="10"/><use href="#ic-node" class="ic i1" x="344" y="66" width="32" height="32"/><text class="mid t-b" x="360" y="118">Bryce</text><text class="mid t-mono" x="360" y="138">counter = 0</text><text class="mid t-sm t-mute" x="360" y="158">node ID: Bryce</text>
+  <rect class="b1" x="480" y="60" width="180" height="116" rx="10"/><use href="#ic-node" class="ic i1" x="554" y="66" width="32" height="32"/><text class="mid t-b" x="570" y="118">Caleb</text><text class="mid t-mono" x="570" y="138">counter = 0</text><text class="mid t-sm t-mute" x="570" y="158">node ID: Caleb</text>
+  <path class="ln arr" d="M150 176 V198"/>
+  <path class="ln arr" d="M360 176 V198"/>
+  <path class="ln arr" d="M570 176 V198"/>
+  <rect class="b2" x="60" y="202" width="600" height="58" rx="10"/>
+  <text class="mid t-b" x="360" y="228">Stamp = (counter, node ID)</text>
+  <text class="mid t-sm t-mute" x="360" y="248">compare counters first, then node IDs as text</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Every node keeps its own counter.</b> A node stamps each event with (counter, node ID). When counters are equal, the node ID decides the order, so every stamp is unique.</figcaption>
+<div class="legend"><span><i class="l1"></i>Node with its own counter</span><span><i class="l2"></i>Stamp format</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a physical clock, and what is a logical clock?</h3>
+<p>In the section on unreliable clocks, we discussed time-of-day clocks and monotonic clocks. Both are <a data-ref="monotonic-clock">physical clocks</a>. A physical clock is a hardware device that measures the passing of time, in seconds, milliseconds or microseconds.</p>
+<p>Distributed systems also use a second kind of clock, called a <dfn>logical clock</dfn>. A logical clock is an algorithm that counts the events that have occurred.</p>
+<p>A logical timestamp does not tell you the time of day. You can still compare two of them to see which one is earlier.</p>
+<p>For example, a physical clock might show 10:02:15. A logical clock might show 7, which means 7 events came before this one.</p>
+
+<table>
+<thead><tr><th></th><th>Physical clock</th><th>Logical clock</th></tr></thead>
+<tbody>
+<tr><td>What it measures</td><td>Time that passes</td><td>Events that happen</td></tr>
+<tr><td>Example reading</td><td>10:02:15</td><td>7</td></tr>
+<tr><td>Tells the time of day?</td><td>Yes</td><td>No</td></tr>
+<tr><td>Can it order two readings?</td><td>Yes, if the clock is accurate</td><td>Yes, always</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="why">Why do we need a logical clock?</h3>
+<p>Clocks on two machines never agree exactly. So their readings cannot always show which event came first.</p>
+<p>A logical clock avoids this problem. It counts events, so its order follows what really happened.</p>
+<h3 class="q" id="c-logical-clock"data-def="An algorithm that counts events instead of measuring physical time. Its timestamps are compact, unique, totally ordered and consistent with causality, so if event A happened before event B, A's timestamp is smaller.">What must a logical clock do?</h3>
+<p>A logical clock must meet three requirements:</p>
+<ul class="points">
+<li><b>Compact and unique</b>Each timestamp is a few bytes, and no two are the same.</li>
+<li><b>Totally ordered</b>Any two timestamps can be compared, so one is always earlier.</li>
+<li><b>Consistent with causality</b>If A happened before B, A's timestamp is smaller than B's.</li>
+</ul>
+<p>Causality means one event could have led to another. It was covered in the section on the <a data-ref="happens-before">happens-before relation and concurrency</a>. So if one event could have led to another, the first gets the smaller timestamp.</p>
+<p>For example, Bryce can reply only after he has seen a message. So his reply must get a larger timestamp than that message.</p>
+<p>A single-node ID generator meets all three requirements. The distributed ID generators above do not meet the causal ordering requirement.</p>
+
+<h3 class="q" id="c-lamport-timestamp" data-step="how" data-def="A logical timestamp made of a counter and a node ID. A node increments its counter for each event it generates and raises its counter to match any larger counter it sees, which gives a total order consistent with causality.">How does a Lamport timestamp work?</h3>
+<p>There is a simple method for logical timestamps that keeps causality. You can use it as a distributed ID generator. It is called a Lamport clock.</p>
+<p>Leslie Lamport proposed it in 1978. The paper is now one of the most cited in distributed systems.</p>
+<p>A Lamport clock gives a total order. But it does not give linearizability, which means it cannot promise that a value is up to date.</p>
+<p>It only makes sure that if event A happened before event B, A's ID is smaller than B's ID.</p>
+<p>A Lamport timestamp is a pair: (counter, node ID). Two nodes can have the same counter value.</p>
+<p>The node ID makes every timestamp unique. For example, (1, Aaliyah) and (1, Caleb) share counter 1, but their node IDs differ.</p>
+
+<figure class="book-fig" id="fig-10-9"><div class="fig-frame"><img src="assets/figures/fig-10-9.png" alt="Chat timelines for Aaliyah, Bryce and Caleb, with arrows between them. Aaliyah's post, id (1, Aaliyah), and Caleb's post, id (1, Caleb), are sent before either one reaches the other. Bryce's reply, id (2, Bryce), goes to Aaliyah and Caleb." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-9</span><b>Lamport stamps for the chat.</b> Each stamp is a counter and a node name. Both first posts have counter 1, so the node name decides their order. Bryce's reply has counter 2 and comes last.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each row is one person, and time runs from left to right.</li>
+<li>Aaliyah's post, <em>(1, "Aaliyah")</em>, leaves her row at the top left and reaches Bryce and Caleb.</li>
+<li>Caleb's post, <em>(1, "Caleb")</em>, leaves before he has seen Aaliyah's post.</li>
+<li>Bryce's reply, <em>(2, "Bryce")</em>, on the right, goes back to Aaliyah and Caleb.</li>
+<li>The two posts with counter 1 tie on the counter, so the node name decides their order.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: how does the chat work with Lamport timestamps?</h3>
+<ol class="steps">
+<li><b>Aaliyah and Caleb post before seeing each other's message.</b> Each raises its counter to 1. Aaliyah's stamp is (1, Aaliyah) and Caleb's is (1, Caleb).</li>
+<li><b>Bryce receives both messages.</b> He raises his local counter to 1.</li>
+<li><b>Bryce replies to Aaliyah.</b> His reply increments the counter to 2, so it carries (2, Bryce).</li>
+<li><b>The final order is (1, Aaliyah) &lt; (1, Caleb) &lt; (2, Bryce).</b> The symbol &lt; means “comes before”. The two concurrent messages share a counter, so the node ID decides their order.</li>
+</ol>
+
+
+<h4 class="q">What are the two rules?</h4>
+<ul class="points">
+<li><b>When creating an event</b>Add one to your counter and use the new value as the stamp.</li>
+<li><b>When receiving a stamp</b>If its counter is greater than yours, raise your counter to match it.</li>
+</ul>
+<p>To compare two Lamport timestamps, compare the counters first. If the counters are equal, compare the node IDs as ordinary text, in alphabetical order.</p>
+<p>The two rules are short. Together, they keep timestamps consistent with causality.</p>
+
+<figure class="diagram" id="dg-lamport-rules">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Lamport clock rules, with a worked example: Aaliyah stamps (1, Aaliyah), Caleb stamps (1, Caleb), and Bryce, after receiving both, replies with (2, Bryce)">
+  <rect class="b1" x="30" y="24" width="300" height="84" rx="10"/>
+  <use href="#ic-event" class="ic i1" x="44" y="34" width="28" height="28"/>
+  <text class="mid t-b" x="180" y="52">Create an event</text>
+  <text class="mid t-mono" x="180" y="78">counter = counter + 1</text>
+  <text class="mid t-mono" x="180" y="96">stamp = (counter, node)</text>
+  <rect class="b2" x="390" y="24" width="300" height="84" rx="10"/>
+  <use href="#ic-message" class="ic i2" x="404" y="34" width="28" height="28"/>
+  <text class="mid t-b" x="540" y="52">Receive a stamp (c, node)</text>
+  <text class="mid t-mono" x="540" y="78">if c &gt; counter: counter = c</text>
+  <text class="mid t-sm" x="540" y="96">the next event adds one</text>
+
+  <text class="t-b" x="30" y="150">Worked example</text>
+  <rect class="b1" x="30" y="166" width="200" height="44" rx="8"/>
+  <use href="#ic-user" class="ic i1" x="40" y="174" width="28" height="28"/>
+  <text class="mid t-mono" x="130" y="193">(1, Aaliyah)</text>
+  <path class="ln arr" d="M234 188 H 256"/>
+  <rect class="b3" x="260" y="166" width="200" height="44" rx="8"/>
+  <use href="#ic-user" class="ic i3" x="270" y="174" width="28" height="28"/>
+  <text class="mid t-mono" x="360" y="193">(1, Caleb)</text>
+  <path class="ln arr" d="M464 188 H 486"/>
+  <rect class="b2" x="490" y="166" width="200" height="44" rx="8"/>
+  <use href="#ic-user" class="ic i2" x="500" y="174" width="28" height="28"/>
+  <text class="mid t-mono" x="590" y="193">(2, Bryce)</text>
+  <text class="mid t-sm" x="130" y="228">Aaliyah posts, concurrently</text>
+  <text class="mid t-sm" x="360" y="228">Caleb posts, concurrently</text>
+  <text class="mid t-sm" x="590" y="228">Bryce got both, then replies</text>
+  <text class="t-sm t-mute" x="30" y="262">Equal counters are ordered by node ID</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Own event</span><span><i class="l3"></i>Concurrent event</span><span><i class="l2"></i>After receiving</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Lamport clock rules.</b> A node adds one to its counter for every event it creates. It also jumps forward when it receives a larger counter. These two rules keep timestamps consistent with causality.</figcaption>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Lamport timestamps?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each timestamp is compact and unique, made of a counter and a node ID.</li>
+<li>The order is total and matches causality. No synchronized clocks are needed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Lamport timestamps have no direct link to physical time. You cannot use them to find all the messages posted on a given date. You would need to store the physical time separately. For example, (1, Aaliyah) does not show the date it was posted.</li>
+<li>If two nodes never communicate, one node's counter never reaches the other. So events at about the same time can have very different counter values. For example, a node that has handled 1,000 events may show 1,000, while a quiet node shows 3.</li>
+</ul></div></div>
+
+<h3 class="q" id="c-hybrid-logical-clock" data-def="A timestamp that mixes a physical time-of-day reading with a logical counter. It moves forward when it receives larger timestamps and never goes backward. So it stays close to real time and keeps the happens-before order.">What is a hybrid logical clock?</h3>
+<p>A <dfn>hybrid logical clock</dfn> (HLC) combines a physical time-of-day clock with the ordering rules of a Lamport clock. Like a physical clock, it counts seconds or microseconds. So its values read as an approximate time.</p>
+<p>Like a Lamport clock, a node moves its own value forward when it sees a larger timestamp from another node. If one node's clock runs fast, the other nodes move forward when they talk to it.</p>
+<p>Each new HLC timestamp is also increased. This keeps the clock moving forward, even if the physical clock jumps backward.</p>
+<p>For example, an NTP adjustment can move the physical clock backward. So the HLC may run slightly ahead of the physical clock. The algorithm keeps that gap small.</p>
+
+<div class="example illustrative" data-title="An HLC that keeps moving forward">
+<p>Node Y's physical clock reads 90. Y receives a timestamp of 100 from node X, which runs fast. So Y moves its HLC to 101.</p>
+<p>Later, NTP moves Y's physical clock back to 85. Y's HLC does not go back. Its next timestamp is 102.</p>
+</div>
+
+<figure class="diagram" id="dg-hlc-jump">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A hybrid logical clock following a faster clock and staying monotonic after a backward physical clock step">
+  <rect class="b0" x="20" y="36" width="150" height="160" rx="10"/>
+  <use href="#ic-node" class="ic i7" x="77" y="44" width="36" height="36"/>
+  <text class="mid t-b" x="95" y="102">Node Y</text>
+  <text class="mid t-sm" x="95" y="122">physical clock</text>
+  <text class="mid t-mono" x="95" y="142">= 90</text>
+  <text class="mid t-sm" x="95" y="164">HLC not yet moved</text>
+  <rect class="b1" x="200" y="36" width="150" height="160" rx="10"/>
+  <use href="#ic-clock" class="ic i1" x="257" y="44" width="36" height="36"/>
+  <text class="mid t-b" x="275" y="102">Receives 100</text>
+  <text class="mid t-sm" x="275" y="122">from fast Node X</text>
+  <text class="mid t-mono" x="275" y="142">HLC = 100 + 1</text>
+  <text class="mid t-sm" x="275" y="164">Y follows X</text>
+  <rect class="b3" x="380" y="36" width="150" height="160" rx="10"/>
+  <use href="#ic-clock" class="ic i3" x="437" y="44" width="36" height="36"/>
+  <text class="mid t-b" x="455" y="102">NTP steps back</text>
+  <text class="mid t-sm" x="455" y="122">physical clock</text>
+  <text class="mid t-mono" x="455" y="142">= 85</text>
+  <text class="mid t-sm" x="455" y="164">HLC still advances</text>
+  <rect class="b2" x="560" y="36" width="140" height="160" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="612" y="44" width="36" height="36"/>
+  <text class="mid t-b" x="630" y="102">Next stamp</text>
+  <text class="mid t-mono" x="630" y="128">HLC = 102</text>
+  <text class="mid t-sm" x="630" y="152">monotonic</text>
+  <path class="ln arr" d="M172 116 H196"/>
+  <path class="ln arr" d="M352 116 H376"/>
+  <path class="ln arr" d="M532 116 H556"/>
+  <text class="t-sm t-mute" x="20" y="236">Illustrative values</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>HLC update</span><span><i class="l3"></i>Physical clock problem</span><span><i class="l2"></i>Monotonic result</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A hybrid logical clock in motion.</b> Node Y's physical clock lags behind Node X. When Y receives X's timestamp, it moves its HLC forward. An NTP step backward does not move the HLC back.</figcaption>
+</figure>
+
+<h4 class="q">Can an HLC be used like a normal timestamp?</h4>
+<p>Yes. An HLC timestamp works almost like a timestamp from a time-of-day clock. Its order also follows the happens-before relation.</p>
+<p>It needs no special hardware. It only needs clocks that are roughly synchronized, which means close to each other. CockroachDB, for example, uses hybrid logical clocks.</p>
+
+<h4 class="q">How do Lamport and hybrid clocks compare with vector clocks?</h4>
+<p>Snapshot isolation is often built by giving each transaction an ID. A transaction is a group of reads and writes that act as one unit. See <a data-ref="mvcc">multiversion concurrency control</a>, which keeps several versions of each value.</p>
+<p>Each transaction sees writes from lower IDs. It ignores writes from higher IDs. For example, transaction 8 sees the writes of transactions 1 to 7, and it ignores the writes of transaction 9.</p>
+<p>Lamport and hybrid clocks make good transaction IDs. The snapshot stays consistent with causality. But when timestamps come from concurrent events, these clocks may order them in any arbitrary way.</p>
+<p>So when two timestamps differ, you cannot tell whether the events were concurrent. In Figure 10-9, equal counters show that Aaliyah's and Caleb's messages were concurrent. That is a special case, though.</p>
+<p>To find out when records were created concurrently, use a <a data-ref="version-vector">version vector</a> or a vector clock. A vector clock keeps one counter per node. It stores all of these counters with each write.</p>
+<p>If A is higher than B on one node, but B is higher on another node, the two writes are concurrent. The figure below shows this with two examples.</p>
+
+<figure class="diagram" id="dg-vector-clock">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two vector clock examples. Left: write A has node X 2 and node Y 1, write B has node X 1 and node Y 2, so they are concurrent. Right: write C has 1 and 1, write D has 2 and 2, so C came before D.">
+  <rect class="zone" x="20" y="20" width="330" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">CONCURRENT WRITES</text>
+  <rect class="b1" x="50" y="58" width="270" height="56" rx="10"/>
+  <text class="mid t-b" x="185" y="82">Write A</text>
+  <text class="mid t-mono" x="185" y="103">X = 2, Y = 1</text>
+  <rect class="b1" x="50" y="140" width="270" height="56" rx="10"/>
+  <text class="mid t-b" x="185" y="164">Write B</text>
+  <text class="mid t-mono" x="185" y="185">X = 1, Y = 2</text>
+  <rect class="b3" x="60" y="236" width="250" height="38" rx="8"/>
+  <text class="mid t-b" x="185" y="260">No order: concurrent</text>
+
+  <rect class="zone" x="370" y="20" width="330" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="42">ORDERED WRITES</text>
+  <rect class="b1" x="400" y="58" width="270" height="56" rx="10"/>
+  <text class="mid t-b" x="535" y="82">Write C</text>
+  <text class="mid t-mono" x="535" y="103">X = 1, Y = 1</text>
+  <path class="ln arr" d="M535 114 V138"/>
+  <rect class="b1" x="400" y="140" width="270" height="56" rx="10"/>
+  <text class="mid t-b" x="535" y="164">Write D</text>
+  <text class="mid t-mono" x="535" y="185">X = 2, Y = 2</text>
+  <rect class="b2" x="410" y="236" width="250" height="38" rx="8"/>
+  <text class="mid t-b" x="535" y="260">C came before D</text>
+</svg>
+<div class="legend"><span><i class="l1"></i>Write stamp</span><span><i class="l3"></i>Concurrent, no order</span><span><i class="l2"></i>Ordered</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Comparing vector clocks.</b> Write A is higher on node X, and write B is higher on node Y, so they are concurrent. Write D is equal or higher on every node, so C came before D.</figcaption>
+</figure>
+
+<p>The downside is size. A vector timestamp can need one integer for every node in the system.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a Lamport timestamp?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lamport timestamp</td><td>A counter and a node ID, with a total order that matches causality</td><td>You need a causal order without synchronized clocks</td></tr>
+<tr><td>Hybrid logical clock</td><td>A physical time reading plus a counter, so it stays close to real time</td><td>Timestamps should read close to time of day, with roughly synced clocks</td></tr>
+<tr><td>Vector clock</td><td>One counter per node, which shows whether two writes were concurrent</td><td>You must detect concurrent writes, and extra size is acceptable</td></tr>
+</tbody></table>
+<p>Lamport timestamps are the simplest choice when you only need a causal order. Use a vector clock only when you must detect concurrent writes.</p>
+
+<table>
+<thead><tr><th>Clock or ID scheme</th><th>Compact?</th><th>Ordering</th><th>Relation to real time</th><th>Needs synchronized clocks?</th></tr></thead>
+<tbody>
+<tr><td>Autoincrementing counter (single node)</td><td>Yes</td><td>Linearizable</td><td>Creation order</td><td>No</td></tr>
+<tr><td>Random UUID</td><td>No (128 bits)</td><td>None</td><td>None</td><td>No</td></tr>
+<tr><td>Wall-clock timestamp with unique suffix</td><td>Yes</td><td>Approximate only</td><td>Approximate</td><td>Yes, roughly</td></tr>
+<tr><td>Lamport timestamp</td><td>Yes</td><td>Total order consistent with causality</td><td>None</td><td>No</td></tr>
+<tr><td>Hybrid logical clock</td><td>Yes</td><td>Total order consistent with happens-before</td><td>Close to physical time</td><td>Roughly</td></tr>
+<tr><td>Vector clock</td><td>No (one integer per node)</td><td>Detects concurrency</td><td>None</td><td>No</td></tr>
+</tbody>
+</table>
+
+<h2 id="linearizable-id-generators">Linearizable ID generators</h2>
+<div class="tldr"><p>Logical clocks order events, but they cannot promise that a value is up to date. A linearizable ID generator makes sure that a request which starts after another finishes always gets a larger ID.</p></div>
+
+<h3 class="q" data-step="what">What is a linearizable ID generator?</h3>
+<p>It is an ID generator that behaves as if it keeps one copy of its counter. If request A finishes before request B starts, B always gets a larger ID.</p>
+
+<h3 class="q" data-step="why">Why are logical clocks not enough?</h3>
+<p>Lamport and hybrid clocks give useful ordering. But that ordering is weaker than a linearizable single-node generator.</p>
+<p>Linearizability requires this: if request A completes before request B begins, then B must get the higher ID. This holds even if A and B never communicated with each other.</p>
+<p>A Lamport clock promises only one thing. A node's new timestamps are greater than any timestamp that node has already seen. It makes no promise about timestamps the node has not seen yet.</p>
+<p>For example, node X has not seen node Y's timestamp yet. X may then give out (5, X) after Y has already given out (7, Y). The Lamport clock gives no promise here, because X never saw (7, Y).</p>
+
+<h3 class="q" id="why-ordering-is-not-enough" data-step="problem">Where does weak ordering go wrong?</h3>
+<p>Imagine a social media user, A. A wants to share an embarrassing photo with friends only. At first, A's account is public.</p>
+<p>Using a laptop, A changes the account to private. Then, using a phone, A uploads the photo.</p>
+<p>A expects the photo upload to follow the new private setting. But the account and the photos live in separate databases, or in separate shards. Each write gets a Lamport or hybrid timestamp.</p>
+
+<figure class="book-fig" id="fig-10-10"><div class="fig-frame"><img src="assets/figures/fig-10-10.png" alt="Timelines for A's laptop, the Accounts DB, A's phone, the Photos DB and a viewer. The laptop sets the account to private, written with ts 15. The phone shares a photo, written with ts 12. The viewer reads at ts 13 and sees the photo, while the account still looks public." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-10</span><b>Timestamps can order the write before the change.</b> A's privacy change gets ts 15. The photo upload gets ts 12 from a photos database whose counter is behind. (ts means timestamp.) The viewer's read at 13 includes the photo and excludes the change, so the account looks public.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top row: A's laptop sets the account to private. The Accounts DB writes it with ts 15.</li>
+<li>Middle row: A's phone shares a photo. The Photos DB writes it with ts 12, because its counter is only 11.</li>
+<li>Bottom row: the viewer reads at ts 13. The read returns the photo, which has ts 12.</li>
+<li>The privacy change has ts 15, which is later than 13, so the read skips it.</li>
+<li>The label "Account is public" on the right shows the result.</li>
+</ol></div></figure>
+
+<h4 class="q">What happens step by step?</h4>
+<ol class="steps">
+<li><b>The privacy change gets timestamp 15.</b> The accounts database has counter 14, so its write gets 15.</li>
+<li><b>The photo upload gets timestamp 12.</b> The photos database never saw the accounts update. Its counter is behind (11), so the photo gets 12. That is lower than 15, even though the upload came later.</li>
+<li><b>The viewer reads at timestamp 13.</b> The read uses snapshot isolation, which shows one consistent view at one timestamp. It sees the photo, because 12 is at most 13. It does not see the privacy change, because 15 is greater than 13.</li>
+<li><b>The account looks public.</b> The system shows the photo to a viewer who is not a friend.</li>
+</ol>
+
+
+<figure class="diagram" id="dg-photo-timestamps">
+<svg class="dg" viewBox="0 0 720 196" role="img" aria-label="Number line of timestamps showing the photo write at 12 visible to a read at 13, while the privacy change at 15 is not">
+  <rect class="b2" x="60" y="48" width="360" height="46" rx="8"/>
+  <text class="mid t-sm" x="240" y="76">visible to the viewer's snapshot (ts &lt;= 13)</text>
+  <rect class="b0" x="420" y="48" width="260" height="46" rx="8"/>
+  <text class="mid t-sm" x="550" y="76">invisible to that snapshot (ts &gt; 13)</text>
+  <path class="ln arr" d="M50 130 H690"/>
+  <text class="mid t-sm t-mute" x="180" y="152">11</text>
+  <text class="mid t-sm t-mute" x="300" y="152">12</text>
+  <text class="mid t-sm t-mute" x="420" y="152">13</text>
+  <text class="mid t-sm t-mute" x="540" y="152">14</text>
+  <text class="mid t-sm t-mute" x="660" y="152">15</text>
+  <circle class="step" cx="300" cy="130" r="10"/><text class="step-t" x="300" y="134">1</text>
+  <circle class="step" cx="420" cy="130" r="10"/><text class="step-t" x="420" y="134">2</text>
+  <circle class="step" cx="660" cy="130" r="10"/><text class="step-t" x="660" y="134">3</text>
+  <text class="mid t-sm" x="300" y="180">photo upload</text>
+  <text class="mid t-sm" x="420" y="180">viewer reads</text>
+  <text class="mid t-sm" x="660" y="180">privacy change</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why the photo leaks.</b> Timestamps are ordered, but they do not match the real order of A's changes. The snapshot at 13 includes the photo and excludes the privacy change.</figcaption>
+</figure>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a linearizable ID generator?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Check the account first</td><td>The photos database reads the account status before each write</td><td>Rarely, because this check is easy to forget</td></tr>
+<tr><td>Track the latest write per device</td><td>Each device remembers its own latest timestamp</td><td>Rarely, because it fails when the user switches between devices</td></tr>
+<tr class="this"><td>Linearizable ID generator</td><td>The photo upload gets a greater ID than the permission change</td><td>Real-time order must be right, such as for privacy changes</td></tr>
+</tbody></table>
+<p>A linearizable ID generator is the simplest fix. The other two options are easy to get wrong.</p>
+
+<h3 class="q" id="implementing-a-linearizable-id-generator" data-step="how">How do you build a linearizable ID generator?</h3>
+<p>The simplest way is to use a single node for this job. That node does three things:</p>
+<ol class="steps">
+<li><b>Increment and return.</b> It adds one to a counter in one step that cannot be split. It returns the value when asked.</li>
+<li><b>Persist the counter.</b> It saves the value to disk. So a crash and restart cannot create duplicate IDs.</li>
+<li><b>Replicate the counter.</b> It copies the value to other nodes, for example with single-leader replication. In that setup, one node takes the writes, and the others copy them.</li>
+</ol>
+<p>This approach is used in practice. TiDB and TiKV call it a timestamp oracle, an idea inspired by Google's Percolator. In short, the timestamp oracle is one shared counter that clients ask for numbers.</p>
+
+<figure class="diagram arch" id="dg-arch-id-leader">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: the Accounts DB and the Photos DB ask one ID leader for timestamps. The leader holds the counter and saves batches, and it copies them to two followers.">
+  <rect class="zone" x="20" y="20" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">CLIENTS</text>
+  <rect class="b1" x="60" y="50" width="200" height="54" rx="10"/><use href="#ic-database" class="ic i1" x="70" y="59" width="32" height="32"/><text class="t-b" x="112" y="74">Accounts DB</text><text class="t-sm t-mute" x="112" y="92">asks for an ID</text>
+  <rect class="b1" x="460" y="50" width="200" height="54" rx="10"/><use href="#ic-database" class="ic i1" x="470" y="59" width="32" height="32"/><text class="t-b" x="512" y="74">Photos DB</text><text class="t-sm t-mute" x="512" y="92">asks for an ID</text>
+  <rect class="zone" x="20" y="140" width="680" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="162">ID LEADER AND FOLLOWERS</text>
+  <rect class="b4" x="270" y="180" width="180" height="70" rx="10"/><text class="mid t-b" x="360" y="208">ID leader</text><text class="mid t-sm t-mute" x="360" y="230">holds the counter</text>
+  <rect class="b2" x="60" y="250" width="200" height="48" rx="10"/><text class="mid t-b" x="160" y="272">Follower 1</text><text class="mid t-sm t-mute" x="160" y="289">copy of saved batches</text>
+  <rect class="b2" x="460" y="250" width="200" height="48" rx="10"/><text class="mid t-b" x="560" y="272">Follower 2</text><text class="mid t-sm t-mute" x="560" y="289">copy of saved batches</text>
+  <path class="ln1 arr1" d="M160 104 L290 180"/>
+  <path class="ln1 arr1" d="M560 104 L430 180"/>
+  <path class="ln4 arr4" d="M300 250 L262 268"/>
+  <path class="ln4 arr4" d="M420 250 L458 268"/>
+  <text class="mid t-sm t-mute" x="360" y="296">replicate saved batches</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One leader hands out the IDs.</b> Both databases send requests to the leader. The leader saves each batch and copies it to two followers, which gives fault tolerance.</figcaption>
+<div class="legend"><span><i class="l1"></i>Database client</span><span><i class="l4"></i>Leader (counter)</span><span><i class="l2"></i>Follower (copy)</span></div>
+</figure>
+
+<h4 class="q">How does batching make it faster?</h4>
+<div class="block how">
+<p>Writing to disk and replicating on every request is slow. Instead, the generator writes one record that describes a batch of IDs. Once that record is saved and replicated, the node hands out the batch in order.</p>
+<p>Before the batch runs out, the node saves and replicates the next batch. After a crash, or after a failover (when a backup node takes over), some IDs are skipped. But no duplicate or out-of-order IDs are ever issued.</p>
+</div>
+
+<div class="example illustrative" data-title="A batch of IDs, then a crash">
+<p>The node saves the batch 1 to 1,000 first. It hands out IDs 1, 2, 3 and so on from memory, with no disk write for each one.</p>
+<p>Suppose it crashes after it gives out ID 412. After the restart, it saves a new batch, 1,001 to 2,000, before it serves any ID. IDs 413 to 1,000 are skipped, but no ID is repeated.</p>
+</div>
+
+<figure class="diagram" id="dg-batch-ids">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Batch ID generation: persist a batch, serve IDs in order, skip unused IDs after a crash, and reserve the next batch on restart">
+  <rect class="b1" x="20" y="50" width="150" height="150" rx="10"/>
+  <use href="#ic-disk" class="ic i1" x="79" y="58" width="32" height="32"/>
+  <text class="mid t-b" x="95" y="116">Persist batch</text>
+  <text class="mid t-sm" x="95" y="138">IDs 1 to 1,000</text>
+  <text class="mid t-sm" x="95" y="156">replicated first</text>
+  <text class="mid t-sm" x="95" y="174">before any ID</text>
+  <rect class="b2" x="200" y="50" width="150" height="150" rx="10"/>
+  <use href="#ic-memory" class="ic i2" x="259" y="58" width="32" height="32"/>
+  <text class="mid t-b" x="275" y="116">Serve in order</text>
+  <text class="mid t-sm" x="275" y="138">1, 2, 3 ... 412</text>
+  <text class="mid t-sm" x="275" y="156">from memory,</text>
+  <text class="mid t-sm" x="275" y="174">no disk write per ID</text>
+  <rect class="b5" x="380" y="50" width="150" height="150" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="439" y="58" width="32" height="32"/>
+  <text class="mid t-b" x="455" y="116">Crash</text>
+  <text class="mid t-sm" x="455" y="138">413 to 1,000 are</text>
+  <text class="mid t-sm" x="455" y="156">never handed out</text>
+  <text class="mid t-sm" x="455" y="174">(gap, not duplicate)</text>
+  <rect class="b4" x="560" y="50" width="140" height="150" rx="10"/>
+  <use href="#ic-power" class="ic i4" x="612" y="58" width="32" height="32"/>
+  <text class="mid t-b" x="630" y="116">Restart</text>
+  <text class="mid t-sm" x="630" y="138">persist batch</text>
+  <text class="mid t-sm" x="630" y="156">1,001 to 2,000</text>
+  <text class="mid t-sm" x="630" y="174">before serving</text>
+  <path class="ln arr" d="M172 125 H196"/>
+  <path class="ln arr" d="M352 125 H376"/>
+  <path class="ln arr" d="M532 125 H556"/>
+  <circle class="step" cx="95" cy="32" r="12"/><text class="step-t" x="95" y="36">1</text>
+  <circle class="step" cx="275" cy="32" r="12"/><text class="step-t" x="275" y="36">2</text>
+  <circle class="step" cx="455" cy="32" r="12"/><text class="step-t" x="455" y="36">3</text>
+  <circle class="step" cx="630" cy="32" r="12"/><text class="step-t" x="630" y="36">4</text>
+  <text class="t-sm t-mute" x="20" y="226">Gaps are fine; duplicates are not</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Batched allocation.</b> One saved record per batch, instead of one per ID, keeps the generator fast. A crash may leave gaps, but the batch record stops any ID from being issued twice or out of order. The batch sizes are illustrative.</figcaption>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-batch-request" data-seq-why="The leader must save and replicate a batch before it hands out any ID from it.">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Sequence: the leader saves batch 1 to 1,000 and replicates it to a follower before it hands out ID 1. Later requests take IDs from the batch in memory, with no new disk write for each one.">
+  <rect class="b1" x="70" y="20" width="160" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="80" y="28" width="28" height="28"/><text class="mid t-b" x="154" y="47">Client</text>
+  <rect class="b4" x="280" y="20" width="160" height="44" rx="10"/><use href="#ic-leader" class="ic i4" x="290" y="28" width="28" height="28"/><text class="mid t-b" x="364" y="47">ID leader</text>
+  <rect class="b2" x="490" y="20" width="160" height="44" rx="10"/><use href="#ic-replica" class="ic i2" x="500" y="28" width="28" height="28"/><text class="mid t-b" x="574" y="47">Follower</text>
+  <path class="life" d="M150 64 V390"/><path class="life" d="M360 64 V390"/><path class="life" d="M570 64 V390"/>
+  <path class="ln1 arr1" d="M156 110 H352"/><text class="mid t-sm" x="254" y="102">request an ID</text>
+  <rect class="b4" x="250" y="130" width="220" height="32" rx="8"/><text class="mid t-sm" x="360" y="150">save batch 1 to 1,000</text>
+  <path class="ln4 arr4" d="M366 200 H564"/><text class="mid t-sm" x="465" y="192">replicate the batch</text>
+  <path class="ln2 dash arr2" d="M564 240 H366"/><text class="mid t-sm" x="465" y="232">ack</text>
+  <path class="ln2 dash arr2" d="M354 280 H156"/><text class="mid t-sm" x="254" y="272">ID 1</text>
+  <path class="ln1 arr1" d="M156 330 H352"/><text class="mid t-sm" x="254" y="322">next request</text>
+  <path class="ln2 dash arr2" d="M354 370 H156"/><text class="mid t-sm" x="254" y="362">ID 2, from memory</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">2</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">3</text>
+  <circle class="step" cx="34" cy="280" r="11"/><text class="step-t" x="34" y="284">4</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">5</text>
+  <circle class="step" cx="34" cy="370" r="11"/><text class="step-t" x="34" y="374">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Batched IDs, step by step.</b> The leader saves and replicates a batch before it hands out any ID from it. Later requests use the batch in memory, so there is no disk write for each ID.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client request</span><span><i class="l4"></i>ID leader</span><span><i class="l2"></i>Reply or ack</span></div>
+</figure>
+
+<h4 class="q">What limits a single generator?</h4>
+<p>You cannot easily shard this generator. Sharding means splitting data across several nodes. If several shards hand out IDs on their own, their order is no longer linearizable.</p>
+<p>You also cannot easily spread it across regions. A region is a group of data centers in one area. So a geographically distributed database must send all ID requests to one node in one region.</p>
+<p>The job is very simple, though. So one node can still handle a large number of requests.</p>
+
+<h4 class="q">Can synchronized clocks replace the single node?</h4>
+<div class="block how">
+<p>Google's Spanner takes another route. Its clock returns a range of timestamps, called an uncertainty interval. The range shows how far the clock reading might be wrong.</p>
+<p>You can read more in <a href="ch09-3-unreliable-clocks.html#relying-on-synchronized-clocks">the section on relying on synchronized clocks</a>.</p>
+<p>Spanner waits for the whole uncertainty interval to pass before it returns. If the true time always lies inside the interval, a later request always gets a larger timestamp. No messages are needed between nodes, even across regions.</p>
+<p>The cost is special hardware and software that keep clocks tightly synchronized. It also needs a way to compute a trustworthy uncertainty interval.</p>
+</div>
+
+<figure class="diagram" id="dg-spanner-wait">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Spanner's clock returns an uncertainty interval from 10:00:00.000 to 10:00:00.014. Spanner waits across the whole interval before it returns the timestamp.">
+  <rect class="b1" x="120" y="56" width="400" height="44" rx="8"/>
+  <text class="mid t-b" x="320" y="83">Uncertainty interval</text>
+  <text class="mid t-sm" x="120" y="122">earliest: 10:00:00.000</text>
+  <text class="mid t-sm" x="520" y="122">latest: 10:00:00.014</text>
+  <text class="mid t-sm" x="320" y="150">Spanner waits 14 ms, then returns</text>
+  <path class="ln4 thick arr4" d="M124 170 H516"/>
+</svg>
+<div class="legend"><span><i class="l1"></i>Uncertainty range</span><span><i class="l4"></i>Wait</span></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Waiting out the uncertainty.</b> Spanner's clock gives a range, not one exact time. Spanner waits for the whole range to pass before it returns the timestamp. The numbers are illustrative.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="Waiting out a 14 ms interval">
+<p>Suppose the clock returns the interval 10:00:00.000 to 10:00:00.014. That interval is 14 ms wide, so Spanner waits 14 ms before it returns.</p>
+<p>After the wait, the true time is past the timestamp that was returned. So any later request gets a larger timestamp.</p>
+</div>
+
+<h3 class="q" id="enforcing-constraints-using-logical-clocks">Can logical clocks enforce locks and uniqueness?</h3>
+<p>Earlier, we saw that a linearizable compare-and-set (CAS) operation can implement locks and uniqueness constraints. CAS writes a new value only if the current value is the expected one. A uniqueness constraint means no two records can share a value, such as a username.</p>
+<p>This raises a question. Are a logical clock or a linearizable ID generator enough, too?</p>
+<p>The answer is not quite. Suppose several nodes try to take the same lock. A lock lets only one node use a resource at a time.</p>
+<p>Each node attaches a logical timestamp to its request. The lowest timestamp wins. If the clock is linearizable, no future request can get a lower timestamp than the winner.</p>
+<p>But the winner has a problem. How does a node know its own timestamp is the lowest? It must hear from every node that might have generated a timestamp.</p>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-node"/></svg>Three nodes race<small>for one lock</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Each sends a timestamp<small>lowest should win</small></div>
+<div class="arrow">→</div>
+<div class="node n5">Node C is unreachable<small>no timestamp arrives</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Cannot decide<small>the system waits</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A silent node blocks the decision.</b> If one node may have a lower timestamp, the others cannot be sure they won. Waiting for it stops the system.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="A lock that cannot be decided">
+<p>Node A has timestamp 5, and node B has timestamp 7. Node C has not replied.</p>
+<p>Node C's timestamp could be 4, which is lower than both. So node A cannot be sure it won, and the system must wait for C.</p>
+</div>
+
+<p>If one node has failed or cannot be reached, the system stops. This is not the fault-tolerant system that we need.</p>
+<p>To implement locks, leases and similar constructs in a fault-tolerant way, we need something stronger. A lease is a lock that expires after a set time.</p>
+<p>We need <a data-ref="consensus">consensus</a>. Consensus means several nodes agree on one decision, even when some of them fail. It is the subject of the next section.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these ID generators?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Lamport and hybrid logical clocks need no special hardware. They are fast, local and compact.</li>
+<li>They preserve causality, which is enough for many ordering questions, such as snapshot isolation.</li>
+<li>Batched linearizable generators are simple and can handle high throughput.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Logical clocks do not guarantee linearizability or any link to real time.</li>
+<li>A single linearizable generator can be a bottleneck, and it is hard to spread across regions.</li>
+<li>Spanner-style waits need special clock hardware.</li>
+</ul></div></div>
+
+<div class="block when">
+<p><strong>When to use which.</strong> The table below gives a simple guide.</p>
+</div>
+
+<table>
+<thead><tr><th>You need</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td>Record IDs that only need to be unique</td><td>Random UUIDs, or time-based UUIDs such as version 7, or ULIDs</td></tr>
+<tr><td>IDs that roughly sort by creation time</td><td>A time-based scheme, and accept approximate ordering</td></tr>
+<tr><td>Causality tracking, such as transaction IDs in snapshot isolation</td><td>Lamport or hybrid logical clocks</td></tr>
+<tr><td>Order that must match real time for correctness, such as “this change happened before that upload”</td><td>A linearizable ID generator</td></tr>
+</tbody>
+</table>
+
+<div class="takeaways"><ul>
+<li>An ID generator's design decides whether IDs are unique, compact, fault tolerant and ordered.</li>
+<li>Autoincrementing IDs from one node are linearizable. But they are a single point of failure and a bottleneck.</li>
+<li>Random UUIDs, sharded IDs, preallocated blocks and wall-clock IDs scale well, but they lose ordering guarantees.</li>
+<li>A logical clock counts events and follows causality. A Lamport timestamp is a (counter, node ID) pair.</li>
+<li>A hybrid logical clock combines physical time with a Lamport-style update rule. It stays close to real time and never goes backward.</li>
+<li>Lamport and hybrid clocks do not provide linearizability. Vector clocks detect concurrency, but they take more space.</li>
+<li>A linearizable ID generator can be a replicated single node that persists batches. It can also rely on synchronized clocks and uncertainty intervals.</li>
+<li>Logical clocks alone cannot implement locks or uniqueness constraints, because a node cannot know that no lower timestamp is coming. That needs consensus.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="linearizability">Linearizability</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="clock-skew">Clock skew</a> · <a data-ref="ntp">NTP</a> · <a data-ref="monotonic-clock">Monotonic clocks</a> · <a data-ref="happens-before">Happens-before</a> · <a data-ref="version-vector">Version vectors</a> · <a data-ref="mvcc">MVCC</a></p></div>

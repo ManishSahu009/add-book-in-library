@@ -1,0 +1,448 @@
+<h1>Distributed Transactions with Calvin</h1>
+<p class="lead">Calvin takes a different route to distributed transactions. Replicas (copies of the data) agree on the order of transactions before they take locks, so execution needs no coordination. This section explains the sequencer, the four execution steps, and the trade-offs of Calvin's architecture.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does agreeing on the order first reduce lock time?</li>
+<li>What does the sequencer do, and what are epochs?</li>
+<li>What are read sets and write sets?</li>
+<li>What four steps does a worker run for each transaction?</li>
+<li>What are the trade-offs of Calvin's architecture?</li>
+</ul></div>
+
+<h2 id="deterministic-order">Agreeing on order before execution</h2>
+<div class="tldr"><p>Calvin makes the replicas agree on the transaction order first. After that, each replica executes the same inputs and reaches the same outputs, without coordinating.</p></div>
+
+<h3 class="q" data-step="what" id="c-calvin" data-def="Calvin is a fast distributed transaction protocol. It agrees on a deterministic transaction order first, so replicas can execute without coordinating during execution.">What is Calvin?</h3>
+<p>A <b>protocol</b> is a set of rules that nodes follow. Calvin is a fast protocol for distributed transactions, which change data on more than one node.</p>
+<p>Calvin's main idea is to agree on the transaction order first. Each replica then runs the same transactions in that order, without asking the others. The book cites the original paper for Calvin.</p>
+<p>A well-known system that uses Calvin is FaunaDB.</p>
+
+<figure class="diagram arch" id="dg-arch-calvin-order">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Clients send transactions to a sequencer. The sequencer writes one numbered list, the global order. Every replica gets the same list and runs it, so all replicas reach the same result.">
+  <text class="t-sm t-mute t-b" x="36" y="30">CLIENTS</text>
+  <text class="t-sm t-mute t-b" x="276" y="30">ORDER</text>
+  <text class="t-sm t-mute t-b" x="500" y="30">REPLICAS</text>
+  <rect class="b1" x="36" y="50" width="160" height="200" rx="12"/>
+  <use href="#ic-users" class="ic i1" x="81" y="84" width="70" height="70"/>
+  <text class="mid t-b" x="116" y="184">Clients</text>
+  <text class="mid t-sm t-mute" x="116" y="204">send transactions</text>
+  <path class="ln1 arr1" d="M198 150 H 272"/>
+  <text class="mid t-sm" x="235" y="140">T1 T2 T3</text>
+  <rect class="b4" x="276" y="50" width="180" height="200" rx="12"/>
+  <use href="#ic-gear" class="ic i4" x="346" y="62" width="40" height="40"/>
+  <text class="mid t-b" x="366" y="124">Sequencer</text>
+  <text class="mid t-sm t-mute" x="366" y="142">one global order</text>
+  <rect class="b0" x="306" y="158" width="120" height="20" rx="6"/>
+  <text class="mid t-sm" x="366" y="172">1st: T1</text>
+  <rect class="b0" x="306" y="184" width="120" height="20" rx="6"/>
+  <text class="mid t-sm" x="366" y="198">2nd: T2</text>
+  <rect class="b0" x="306" y="210" width="120" height="20" rx="6"/>
+  <text class="mid t-sm" x="366" y="224">3rd: T3</text>
+  <path class="ln4 arr4" d="M458 150 L 498 80"/>
+  <path class="ln4 arr4" d="M458 150 L 498 175"/>
+  <path class="ln4 arr4" d="M458 150 L 498 270"/>
+  <rect class="b2" x="500" y="50" width="196" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="512" y="61" width="36" height="36"/>
+  <text class="t-b" x="560" y="76">Replica 1</text>
+  <text class="t-sm t-mute" x="560" y="96">runs the same list</text>
+  <rect class="b2" x="500" y="145" width="196" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="512" y="156" width="36" height="36"/>
+  <text class="t-b" x="560" y="171">Replica 2</text>
+  <text class="t-sm t-mute" x="560" y="191">runs the same list</text>
+  <rect class="b2" x="500" y="240" width="196" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="512" y="251" width="36" height="36"/>
+  <text class="t-b" x="560" y="266">Replica 3</text>
+  <text class="t-sm t-mute" x="560" y="286">runs the same list</text>
+  <rect class="b2" x="200" y="314" width="320" height="28" rx="14"/>
+  <text class="mid t-sm" x="360" y="332">Same list in, same result out</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Order first, then execute.</b> Clients send transactions to the sequencer. The sequencer writes one global order, and every replica runs that same list.</figcaption>
+<div class="legend"><span><i class="l1"></i>Clients</span><span><i class="l4"></i>Sequencer (order agreed)</span><span><i class="l2"></i>Replicas (same result)</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What problem does Calvin solve?</h3>
+<p>A transaction holds its locks while it runs. A lock stops other transactions from using the same data at the same time.</p>
+<p>The longer transactions hold locks, the longer other transactions must wait. Nodes also spend time coordinating, which means exchanging messages to agree.</p>
+<div class="example illustrative" data-title="Illustrative: a lock makes another transaction wait"><p>Transaction T1 locks account A while it transfers money. Transaction T2 wants to read account A. T2 must wait until T1 releases the lock.</p></div>
+<p>Calvin reduces this wait. Replicas agree on the execution order, and on where each transaction starts and ends, before they take locks.</p>
+<p>If this works, a node failure does not abort transactions. A node can recover its state from other nodes that run the same transaction in parallel.</p>
+
+<h3 class="q" data-step="why">Why do traditional databases need coordination?</h3>
+<p>Traditional systems run transactions with <a data-ref="two-phase-locking">two-phase locking</a> (2PL) or <a data-ref="optimistic-concurrency-control">optimistic concurrency control</a> (OCC). Both methods keep transactions correct.</p>
+<ul class="points">
+<li><b>2PL</b> takes locks as transactions run.</li>
+<li><b>OCC</b> runs without locks, then checks for conflicts.</li>
+</ul>
+<p>Neither method fixes the transaction order in advance. So the nodes must coordinate, which means exchanging messages, to keep the order right.</p>
+
+<figure class="diagram" id="dg-calvin-vs-traditional">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Two rows compared. Traditional: nodes talk back and forth to keep the order, then take locks or run checks, then execute on each node. Calvin: the order is agreed once, then locks are taken, then each node executes without coordinating.">
+  <text class="t-lg t-b" x="40" y="34">Traditional</text>
+  <text class="t-sm t-mute" x="40" y="54">order is not fixed in advance</text>
+  <rect class="b4" x="40" y="66" width="190" height="110" rx="12"/>
+  <use href="#ic-server" class="ic i4" x="70" y="72" width="40" height="40"/>
+  <use href="#ic-server" class="ic i4" x="160" y="72" width="40" height="40"/>
+  <path class="ln4 arr4" d="M114 88 H 156"/>
+  <path class="ln4 arr4" d="M156 100 H 114"/>
+  <text class="mid t-b" x="135" y="146">Nodes coordinate</text>
+  <text class="mid t-sm" x="135" y="164">to keep the order</text>
+  <path class="ln arr" d="M232 121 H 262"/>
+  <rect class="b1" x="265" y="66" width="190" height="110" rx="12"/>
+  <use href="#ic-lock" class="ic i1" x="340" y="72" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="146">Locks or checks</text>
+  <text class="mid t-sm" x="360" y="164">2PL or OCC</text>
+  <path class="ln arr" d="M457 121 H 487"/>
+  <rect class="b2" x="490" y="66" width="190" height="110" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="520" y="72" width="40" height="40"/>
+  <use href="#ic-server" class="ic i2" x="610" y="72" width="40" height="40"/>
+  <text class="mid t-b" x="585" y="146">Execute</text>
+  <text class="mid t-sm" x="585" y="164">on each node</text>
+  <text class="t-lg t-b" x="40" y="226">Calvin</text>
+  <text class="t-sm t-mute" x="40" y="246">order is fixed first</text>
+  <rect class="b4" x="40" y="258" width="190" height="110" rx="12"/>
+  <use href="#ic-log" class="ic i4" x="115" y="264" width="40" height="40"/>
+  <text class="mid t-b" x="135" y="338">Agree on order</text>
+  <text class="mid t-sm" x="135" y="356">before any locks</text>
+  <path class="ln arr" d="M232 313 H 262"/>
+  <rect class="b1" x="265" y="258" width="190" height="110" rx="12"/>
+  <use href="#ic-lock" class="ic i1" x="340" y="264" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="338">Take locks</text>
+  <text class="mid t-sm" x="360" y="356">then execute</text>
+  <path class="ln arr" d="M457 313 H 487"/>
+  <rect class="b2" x="490" y="258" width="190" height="110" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="520" y="264" width="40" height="40"/>
+  <use href="#ic-server" class="ic i2" x="610" y="264" width="40" height="40"/>
+  <path class="ln dash" d="M562 284 H 608"/>
+  <text class="mid t-b" x="585" y="338">Execute</text>
+  <text class="mid t-sm" x="585" y="356">without coordination</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where the coordination happens.</b> Traditional nodes talk to each other to keep the order. Calvin agrees on the order first, so each replica executes without coordinating.</figcaption>
+<div class="legend"><span><i class="l4"></i>Order agreement</span><span><i class="l1"></i>Locks</span><span><i class="l2"></i>Execution</span></div>
+</figure>
+
+<h3 class="q" data-step="solution" id="c-deterministic-transactions" data-def="Deterministic transactions run in a predetermined order that is agreed before execution. Replicas that receive the same inputs then produce the same outputs, without extra coordination during execution.">How does a fixed order solve the problem?</h3>
+<p>A <b>deterministic transaction order</b> is an order that is fixed before execution. Coordination overhead is the extra messages and waiting that nodes need to agree.</p>
+<p>A fixed order removes that overhead during execution. All replicas get the same inputs, so they also produce equivalent outputs.</p>
+<div class="example illustrative" data-title="Illustrative: why the order matters"><p>T1 adds 10 to account A (which starts at 0), and T2 doubles it. Both replicas run T1 then T2, so both end with 20. If one ran T2 first, it would end with 10.</p></div>
+
+<h3 class="q" data-step="how">How does the order reach every replica?</h3>
+<p>Clients send transactions to the <a data-ref="sequencer">sequencer</a>. The sequencer is an entry point that adds each transaction to one global list.</p>
+<p>The sequencer then sends that same ordered input to every replica. Each replica runs the list and gets the same result.</p>
+
+<figure class="diagram seq" id="dg-seq-calvin-order" data-seq-why="Shows the order being fixed before any replica runs the work.">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Sequence: the client sends a transaction to the sequencer. The sequencer adds it to the global order and sends the ordered input to replica A and replica B. Each replica takes locks and executes the same inputs.">
+  <rect class="b1" x="36" y="16" width="136" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="46" y="29" width="30" height="30"/>
+  <text class="t-b" x="84" y="38">Client</text>
+  <text class="t-sm t-mute" x="84" y="56">app or user</text>
+  <rect class="b4" x="206" y="16" width="136" height="56" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="216" y="29" width="30" height="30"/>
+  <text class="t-b" x="254" y="38">Sequencer</text>
+  <text class="t-sm t-mute" x="254" y="56">one order</text>
+  <rect class="b2" x="378" y="16" width="136" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="388" y="29" width="30" height="30"/>
+  <text class="t-b" x="426" y="38">Replica A</text>
+  <text class="t-sm t-mute" x="426" y="56">same input</text>
+  <rect class="b2" x="548" y="16" width="136" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="558" y="29" width="30" height="30"/>
+  <text class="t-b" x="596" y="38">Replica B</text>
+  <text class="t-sm t-mute" x="596" y="56">same input</text>
+  <path class="life" d="M104 72 V 290"/><path class="life" d="M274 72 V 290"/><path class="life" d="M446 72 V 290"/><path class="life" d="M616 72 V 290"/>
+  <rect class="act" x="268" y="106" width="12" height="46" rx="3"/>
+  <rect class="act" x="440" y="190" width="12" height="24" rx="3"/>
+  <rect class="act" x="610" y="232" width="12" height="28" rx="3"/>
+  <path class="ln1 arr1" d="M104 124 H 266"/>
+  <text class="mid t-sm" x="189" y="116">send a transaction</text>
+  <rect class="b0" x="282" y="140" width="150" height="26" rx="8"/>
+  <text class="mid t-sm" x="357" y="157">adds it to the order</text>
+  <path class="ln4 arr4" d="M280 200 H 438"/>
+  <text class="mid t-sm" x="359" y="192">send the ordered input</text>
+  <path class="ln4 arr4" d="M280 240 H 608"/>
+  <text class="mid t-sm" x="400" y="232">send the same input</text>
+  <rect class="b2" x="150" y="296" width="420" height="34" rx="8"/>
+  <text class="mid t-sm" x="360" y="318">Same inputs, same outputs, no coordination</text>
+  <circle class="step" cx="20" cy="124" r="11"/><text class="step-t" x="20" y="128">1</text>
+  <circle class="step" cx="20" cy="153" r="11"/><text class="step-t" x="20" y="157">2</text>
+  <circle class="step" cx="20" cy="200" r="11"/><text class="step-t" x="20" y="204">3</text>
+  <circle class="step" cx="20" cy="240" r="11"/><text class="step-t" x="20" y="244">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>From one transaction to the replicas.</b> The client sends a transaction to the sequencer. The sequencer adds it to the global order and sends the same ordered input to each replica. Each replica executes it and reaches the same result.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l4"></i>Ordered input</span><span><i class="l2"></i>Replica execution</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: two replicas, one order"><p>Clients send T1 and T2 to the sequencer. The sequencer orders them as T1, then T2, and sends that list to replica A and replica B. Each replica runs the list on its own and gets the same result, with no extra messages during execution.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a fixed order?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Replicas run without waiting for each other during execution.</li>
+<li>Transactions hold locks for less time, so other transactions wait less.</li>
+<li>A failed node does not abort transactions, because other nodes can rebuild its state.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The sequencer groups transactions into short batches first, which adds some delay.</li>
+<li>Every replica runs the same transactions, so the same work is done more than once.</li>
+<li>Transactions must know their read and write sets before they run.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Calvin?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Calvin</td><td>Fixes the order first, then replicas run without coordinating</td><td>Transactions can state their data up front, and you want no coordination during execution</td></tr>
+<tr><td>Two-phase locking (2PL)</td><td>Takes locks as transactions run, and nodes coordinate the order</td><td>Waiting for locks is acceptable, and you want a common method</td></tr>
+<tr><td>Optimistic concurrency control (OCC)</td><td>Runs without locks, then checks for conflicts</td><td>Conflicts are rare, so the late check costs little</td></tr>
+<tr><td><a data-ref="spanner">Spanner</a></td><td>Two-phase commit, with each partition run by a group of nodes that agree</td><td>You want the approach that the next section explains</td></tr>
+</tbody></table>
+<p>Calvin fits workloads whose transactions can state their reads and writes up front.</p>
+
+<h2 id="sequencer-and-epochs">The sequencer, epochs, and the scheduler</h2>
+<div class="tldr"><p>The sequencer is the entry point that sets the global order. It groups transactions into short batches, and each batch is replicated as one unit.</p></div>
+
+<figure class="diagram arch" id="dg-arch-calvin-node">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Inside one Calvin node, the sequencer collects transactions into an epoch batch. The batch is copied to other replicas. The scheduler keeps the agreed order, and the workers run parts of the work in parallel.">
+  <rect class="zone" x="20" y="20" width="680" height="200" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">ONE CALVIN NODE</text>
+  <rect class="b4" x="40" y="56" width="142" height="120" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="93" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="111" y="126">Sequencer</text>
+  <text class="mid t-sm t-mute" x="111" y="144">collects</text>
+  <text class="mid t-sm t-mute" x="111" y="162">transactions</text>
+  <rect class="b6" x="206" y="56" width="142" height="120" rx="10"/>
+  <use href="#ic-batch" class="ic i6" x="259" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="277" y="126">Epoch batch</text>
+  <text class="mid t-sm t-mute" x="277" y="144">one time window</text>
+  <text class="mid t-sm t-mute" x="277" y="162">sent as one unit</text>
+  <rect class="b4" x="372" y="56" width="142" height="120" rx="10"/>
+  <use href="#ic-queue" class="ic i4" x="425" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="443" y="126">Scheduler</text>
+  <text class="mid t-sm t-mute" x="443" y="144">keeps the</text>
+  <text class="mid t-sm t-mute" x="443" y="162">agreed order</text>
+  <rect class="b1" x="538" y="56" width="142" height="120" rx="10"/>
+  <use href="#ic-cpu" class="ic i1" x="591" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="609" y="126">Workers</text>
+  <text class="mid t-sm t-mute" x="609" y="144">run parts</text>
+  <text class="mid t-sm t-mute" x="609" y="162">in parallel</text>
+  <path class="ln4 arr4" d="M184 116 H 204"/>
+  <path class="ln4 arr4" d="M350 116 H 370"/>
+  <path class="ln4 arr4" d="M516 116 H 536"/>
+  <path class="ln6 dash arr6" d="M277 178 V 236"/>
+  <text class="t-sm t-c6" x="289" y="212">copied to replicas</text>
+  <rect class="b6" x="170" y="240" width="330" height="40" rx="10"/>
+  <use href="#ic-server" class="ic i6" x="186" y="246" width="28" height="28"/>
+  <text x="226" y="265">Other replicas get the same batch</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One node, four parts.</b> The sequencer collects transactions into an epoch batch. The batch is copied to other replicas. The scheduler and workers then run it in the agreed order.</figcaption>
+<div class="legend"><span><i class="l4"></i>Sequencer and scheduler</span><span><i class="l6"></i>Replication</span><span><i class="l1"></i>Workers</span></div>
+</figure>
+
+<h3 class="q" id="c-sequencer" data-def="The sequencer is the entry point for all Calvin transactions. It decides the order in which they execute and builds a global transaction input sequence." data-step="what">What does the sequencer do?</h3>
+<p>To get a deterministic order, Calvin uses a <b>sequencer</b>. The sequencer is an entry point: every transaction passes through it first.</p>
+<p>The sequencer sets the order in which transactions run. It builds one global list of transaction inputs, and every replica follows that list.</p>
+<div class="example illustrative" data-title="Illustrative: the sequencer's list"><p>Client X sends T1, and client Y sends T2 a moment later. The sequencer puts T1 before T2 in the global list. Every replica then runs T1 before T2.</p></div>
+
+<h3 class="q" id="c-epoch" data-label="Epoch" data-def="An epoch is a short time window in which the sequencer collects transactions into one batch. The original Calvin paper mentions batches of 10 milliseconds." data-step="how">How are transactions grouped in time?</h3>
+<p>To reduce <b>contention</b> (transactions competing for the same data) and to batch decisions, time is split into <b>epochs</b>. An epoch is a short time window.</p>
+<p>The sequencer collects transactions and groups them into these short windows. The original paper mentions 10-millisecond batches.</p>
+<p>Each batch is also a replication unit. It is copied to the other replicas as one piece, so transactions are not sent one by one.</p>
+
+<figure class="diagram" id="dg-epochs">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Illustrative timeline. Transactions T1 to T4 fall into epoch 1, which lasts the first 10 ms. T5 to T8 fall into epoch 2, the next 10 ms. Each epoch is replicated as one batch. Time moves to the right.">
+  <rect class="b0" x="40" y="30" width="250" height="150" rx="12"/>
+  <text class="mid t-b" x="165" y="56">Epoch 1</text>
+  <text class="mid t-sm" x="165" y="74">first 10 ms</text>
+  <rect class="b1" x="55" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="78" y="110">T1</text>
+  <rect class="b1" x="113" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="136" y="110">T2</text>
+  <rect class="b1" x="171" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="194" y="110">T3</text>
+  <rect class="b1" x="229" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="252" y="110">T4</text>
+  <rect class="b2" x="55" y="134" width="220" height="32" rx="8"/>
+  <use href="#ic-batch" class="ic i2" x="61" y="139" width="22" height="22"/>
+  <text class="t-sm" x="92" y="154">replicated as one unit</text>
+  <rect class="b0" x="300" y="30" width="250" height="150" rx="12"/>
+  <text class="mid t-b" x="425" y="56">Epoch 2</text>
+  <text class="mid t-sm" x="425" y="74">next 10 ms</text>
+  <rect class="b1" x="315" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="338" y="110">T5</text>
+  <rect class="b1" x="373" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="396" y="110">T6</text>
+  <rect class="b1" x="431" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="454" y="110">T7</text>
+  <rect class="b1" x="489" y="88" width="46" height="34" rx="8"/><text class="mid t-sm" x="512" y="110">T8</text>
+  <rect class="b2" x="315" y="134" width="220" height="32" rx="8"/>
+  <use href="#ic-batch" class="ic i2" x="321" y="139" width="22" height="22"/>
+  <text class="t-sm" x="352" y="154">replicated as one unit</text>
+  <text class="mid t-b t-mute" x="585" y="112">...</text>
+  <path class="ln arr" d="M40 210 H 628"/>
+  <path class="ln" d="M40 204 V 216"/><path class="ln" d="M295 204 V 216"/><path class="ln" d="M550 204 V 216"/>
+  <text class="mid t-sm" x="40" y="236">0 ms</text>
+  <text class="mid t-sm" x="295" y="236">10 ms</text>
+  <text class="mid t-sm" x="550" y="236">20 ms</text>
+  <use href="#ic-clock" class="ic i7" x="634" y="192" width="34" height="34"/>
+  <text class="mid t-sm t-mute" x="651" y="246">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Transactions grouped into epochs.</b> The transaction names and counts are invented. Each epoch is one short time window, and it is replicated as one batch.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Replicated batch</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Illustrative: two 10 ms epochs"><p>In the first 10 ms, the sequencer collects T1 to T4 into epoch 1. In the next 10 ms, it collects T5 to T8 into epoch 2. Each epoch is copied to the replicas as one batch.</p></div>
+
+<h3 class="q" data-step="how">What happens after a batch is replicated?</h3>
+<p>As soon as a batch is copied to the replicas, the sequencer forwards it to the scheduler. The scheduler controls how the transactions run.</p>
+<p>The scheduler uses a <b>deterministic scheduling protocol</b>. This is a fixed set of rules that always gives the same schedule.</p>
+<p>It runs parts of each transaction in parallel, at the same time. It still keeps the serial order, which means one step after another, that the sequencer set.</p>
+<p>A transaction makes only the changes it specifies. The order is set in advance, so replicas do not talk to the sequencer again.</p>
+
+<h2 id="read-write-sets-and-workers">Read sets, write sets, and the worker steps</h2>
+<div class="tldr"><p>Each transaction has a read set and a write set. A worker runs four steps, and nodes exchange only the records they need, not the results.</p></div>
+
+<h3 class="q" id="c-read-set" data-label="Read set" data-def="The read set of a Calvin transaction is the collection of data records from the current database state that the transaction depends on." data-step="what">What is a read set?</h3>
+<p>Each Calvin transaction has a <b>read set</b>. It lists the data records the transaction needs to run. These records come from the current database state.</p>
+<div class="example illustrative" data-title="Illustrative: a read set"><p>T1 transfers 10 from account A to account B. Its read set holds the current records for A and B, because it needs both balances before it can run.</p></div>
+<p id="c-write-set" data-label="Write set" data-def="The write set of a Calvin transaction is the set of results that its execution produces, its side effects.">Each transaction also has a <b>write set</b>. It holds the results of the run. These results are side effects, which means the changes the transaction makes.</p>
+<div class="example illustrative" data-title="Illustrative: a write set"><p>For the same transfer, the write set holds the new balances: account A minus 10, and account B plus 10.</p></div>
+
+<figure class="diagram" id="dg-readwrite-sets">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="One transaction, two sets. The read set goes into the transaction, and the write set comes out. Read set: records A and B. Transaction T1 moves 10 from A to B. Write set: new balances, A minus 10 and B plus 10.">
+  <rect class="b1" x="40" y="50" width="190" height="130" rx="12"/>
+  <use href="#ic-table" class="ic i1" x="113" y="66" width="44" height="44"/>
+  <text class="mid t-b" x="135" y="134">Read set</text>
+  <text class="mid t-sm t-mute" x="135" y="152">records it needs</text>
+  <text class="mid t-sm t-mute" x="135" y="168">before it runs</text>
+  <path class="ln arr" d="M232 115 H 288"/>
+  <rect class="b4" x="290" y="50" width="140" height="130" rx="12"/>
+  <use href="#ic-transaction" class="ic i4" x="340" y="66" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="134">Transaction</text>
+  <text class="mid t-sm t-mute" x="360" y="152">moves 10</text>
+  <text class="mid t-sm t-mute" x="360" y="168">from A to B</text>
+  <path class="ln arr" d="M432 115 H 488"/>
+  <rect class="b2" x="490" y="50" width="190" height="130" rx="12"/>
+  <use href="#ic-table" class="ic i2" x="563" y="66" width="44" height="44"/>
+  <text class="mid t-b" x="585" y="134">Write set</text>
+  <text class="mid t-sm t-mute" x="585" y="152">new balance of A: -10</text>
+  <text class="mid t-sm t-mute" x="585" y="168">new balance of B: +10</text>
+  <rect class="b0" x="200" y="200" width="320" height="30" rx="15"/>
+  <text class="mid t-sm" x="360" y="219">Read set in, write set out</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>One transaction, two sets.</b> The read set goes in, and the write set comes out. The numbers come from the illustrative transfer above.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read set</span><span><i class="l4"></i>Transaction</span><span><i class="l2"></i>Write set</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does Calvin need the sets before the run?</h3>
+<p>Before a run, each node reads the transaction's two sets. It finds which records it holds, and which nodes will change data.</p>
+<p>This only works when the sets are known in advance. So Calvin does not natively support transactions that need extra reads to find their sets.</p>
+
+<h3 class="q" data-step="how">What does a worker do for each transaction?</h3>
+<p>The scheduler manages each <b>worker thread</b>. A thread is a small unit of work that runs alongside other threads. A worker runs four steps for each transaction.</p>
+<ol class="steps">
+<li><b>Analyze the sets.</b> It reads the read and write sets. It finds the read-set records on its own node. It lists the active participants, which are the nodes that hold write-set data and will change it.</li>
+<li><b>Collect and forward.</b> It collects the local records that the transaction needs. It sends them to the active participants.</li>
+<li><b>Receive.</b> If its node is an active participant, it receives the records forwarded by other nodes. This matches step 2 on the other side.</li>
+<li><b>Execute and persist.</b> It runs a batch of transactions and saves the results in local storage. It does not send results to other nodes, because they run the same inputs themselves.</li>
+</ol>
+<div class="example illustrative" data-title="Illustrative: the four steps on two nodes"><p>Node A holds account A, and node B holds account B. T1 reads A and changes B, so node B is the active participant. Node A forwards its record for A to node B, which runs T1 and sends nothing back.</p></div>
+
+<figure class="diagram seq" id="dg-seq-worker-flow" data-seq-why="Shows the order of the four steps between two nodes, and that results stay local.">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Sequence: both nodes analyze the sets. Node A forwards its local read-set records to node B. Node B receives them, executes the batch and persists the results on its own storage. Results are not sent back to node A.">
+  <rect class="b2" x="55" y="16" width="150" height="56" rx="10"/>
+  <use href="#ic-cpu" class="ic i2" x="65" y="29" width="30" height="30"/>
+  <text class="t-b" x="103" y="38">Node A</text>
+  <text class="t-sm t-mute" x="103" y="56">worker</text>
+  <rect class="b4" x="285" y="16" width="150" height="56" rx="10"/>
+  <use href="#ic-cpu" class="ic i4" x="295" y="29" width="30" height="30"/>
+  <text class="t-b" x="333" y="38">Node B</text>
+  <text class="t-sm t-mute" x="333" y="56">worker</text>
+  <rect class="b2" x="515" y="16" width="150" height="56" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="525" y="29" width="30" height="30"/>
+  <text class="t-b" x="563" y="38">Node B</text>
+  <text class="t-sm t-mute" x="563" y="56">storage</text>
+  <path class="life" d="M130 72 V 296"/><path class="life" d="M360 72 V 296"/><path class="life" d="M590 72 V 296"/>
+  <rect class="act" x="354" y="150" width="12" height="110" rx="3"/>
+  <rect class="act" x="584" y="236" width="12" height="24" rx="3"/>
+  <rect class="b0" x="90" y="88" width="340" height="28" rx="8"/>
+  <text class="mid t-sm" x="260" y="106">Both nodes analyze the read and write sets</text>
+  <path class="ln4 arr4" d="M134 166 H 352"/>
+  <text class="mid t-sm" x="243" y="158">forward local read-set records</text>
+  <rect class="b0" x="374" y="190" width="160" height="26" rx="8"/>
+  <text class="mid t-sm" x="454" y="207">receives the records</text>
+  <path class="ln4 arr4" d="M366 252 H 582"/>
+  <text class="mid t-sm" x="474" y="244">execute and persist</text>
+  <path class="ln dash" d="M352 284 H 138"/>
+  <path class="ln5 thick" d="M239 278 L 251 290 M251 278 L 239 290"/>
+  <text class="mid t-sm t-c5" x="245" y="274">results</text>
+  <rect class="b5" x="160" y="306" width="400" height="30" rx="8"/>
+  <text class="mid t-sm" x="360" y="325">Results are not sent back to Node A</text>
+  <circle class="step" cx="24" cy="102" r="11"/><text class="step-t" x="24" y="106">1</text>
+  <circle class="step" cx="24" cy="166" r="11"/><text class="step-t" x="24" y="170">2</text>
+  <circle class="step" cx="24" cy="203" r="11"/><text class="step-t" x="24" y="207">3</text>
+  <circle class="step" cx="24" cy="252" r="11"/><text class="step-t" x="24" y="256">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The four worker steps, in time order.</b> Both nodes analyze the sets first. Node A forwards the records that node B needs, and node B executes and persists the batch. Nothing goes back to node A.</figcaption>
+<div class="legend"><span><i class="l4"></i>Forwarded records</span><span><i class="l2"></i>Local storage</span><span><i class="l5"></i>No result forwarding</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of knowing the sets first?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Nodes know the records before they run, so they can plan the work together.</li>
+<li>Nodes do not need to ask the sequencer again, because the order is already set.</li>
+<li>Results stay local, so fewer messages cross the network.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Transactions that need extra reads to find their records are not supported natively.</li>
+<li>Nodes must send the records that other nodes need, which costs messages.</li>
+<li>Developers must write each transaction so that its sets are known up front.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to knowing the sets first?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Known sets (Calvin)</td><td>Nodes know the records before the run</td><td>Transactions can state their records up front</td></tr>
+<tr><td>Locks during the run (2PL)</td><td>Records are found and locked as the transaction runs</td><td>Transactions must find their records as they go</td></tr>
+<tr><td>Checks after the run (OCC)</td><td>Records are read without locks, then checked for conflicts</td><td>Conflicts are rare, so late checks cost little</td></tr>
+</tbody></table>
+<p>Calvin's approach suits workloads whose transactions know their records in advance.</p>
+
+<h2 id="calvin-architecture">Calvin's architecture and its trade-offs</h2>
+<div class="tldr"><p>A typical Calvin node combines a sequencer, a scheduler, workers, and storage. The batch agreement can use Paxos or a dedicated leader, and each choice has a trade-off.</p></div>
+
+<h3 class="q" data-step="what">What is Calvin's architecture?</h3>
+<p>A typical Calvin system puts the sequencer, scheduler, workers, and storage together in each partition. A <b>partition</b>, also called a shard, is one slice of the data.</p>
+<p>Each part has one job. The sequencer orders transactions, the scheduler keeps that order, the workers do the work, and storage keeps the results.</p>
+
+<h3 class="q" data-step="how">How are the Calvin components arranged?</h3>
+<p>Figure 13-7 shows this layout across three partitions.</p>
+
+<figure class="book-fig" id="fig-13-7" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-13-7.png" alt="Diagram of Calvin's architecture with three dashed partition boxes side by side. Each partition holds a Sequencer, a Scheduler, a stack of Worker boxes and a Storage box, from top to bottom. Arrows from each Sequencer reach the Scheduler in all three partitions. Double arrows link the Scheduler to the Workers and the Workers to Storage. Light arrows join neighbouring Worker stacks." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-7</span><b>Calvin's components in each partition.</b> Each partition has a sequencer, a scheduler, workers, and storage. Sequencers send batches to the schedulers in every partition. Workers exchange records across partitions.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each dashed box is one partition. There are three partitions side by side.</li>
+<li>In each partition, the Sequencer sits at the top, and the Scheduler sits just below it.</li>
+<li>Below the Scheduler, a stack of Worker boxes sits above one Storage box.</li>
+<li>Arrows leave each Sequencer and reach the Scheduler in every partition.</li>
+<li>Double arrows join each Scheduler to its Workers, and the Workers to Storage.</li>
+<li>Light grey arrows between neighbouring Worker stacks show records moving across partitions.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="Illustrative: a transfer across partitions"><p>A transfer moves money from an account in partition 1 to an account in partition 3. The batch reaches the scheduler in every partition. The workers in partitions 1 and 3 then exchange the records they need.</p></div>
+
+<h3 class="q" data-step="how">How do sequencers agree on the transactions in a batch?</h3>
+<p>The sequencers must agree on exactly which transactions enter the current batch. Calvin uses the <a data-ref="paxos">Paxos</a> consensus algorithm for this. Paxos is a method that lets nodes agree on one value, even when some nodes fail.</p>
+<p>The other option is asynchronous replication, in which a dedicated replica serves as the leader. Asynchronous means the leader does not wait for every copy to confirm.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives for agreeing on batches?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Paxos consensus</td><td>Sequencers agree on exactly which transactions enter the batch</td><td>Every sequencer must agree, even when some nodes fail</td></tr>
+<tr><td>Asynchronous replication with a leader</td><td>A dedicated replica is the leader, and it does not wait for every copy</td><td>Latency matters more, and slower recovery is acceptable</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of using a leader?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Latency can improve. Latency is the delay before a result arrives.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Recovery costs more. After a failure, nodes must rebuild the failed leader's state before they can go on.</li>
+</ul></div></div>
+
+<div class="takeaways"><ul>
+<li>Calvin agrees on the transaction order before locks, so execution needs no coordination.</li>
+<li>A deterministic order means all replicas get the same inputs and produce equivalent outputs.</li>
+<li>The sequencer is the entry point that sets the global input sequence.</li>
+<li>Epochs group transactions into short batches, and each batch is replicated as one unit.</li>
+<li>Each transaction has a read set (its dependencies) and a write set (its results).</li>
+<li>A worker runs four steps: analyze, forward local records, receive records, and execute and persist.</li>
+<li>Calvin does not support transactions whose read and write sets depend on additional reads.</li>
+<li>Batch agreement uses Paxos or a leader. A leader improves latency but makes recovery costlier.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="calvin">Calvin</a> · <a data-ref="deterministic-transactions">Deterministic transactions</a> · <a data-ref="sequencer">Sequencer</a> · <a data-ref="epoch">Epoch</a> · <a data-ref="read-set">Read set</a> · <a data-ref="write-set">Write set</a> · <a data-ref="paxos">Paxos</a> · <a data-ref="two-phase-locking">Two-phase locking</a> · <a data-ref="optimistic-concurrency-control">Optimistic concurrency control</a></p></div>

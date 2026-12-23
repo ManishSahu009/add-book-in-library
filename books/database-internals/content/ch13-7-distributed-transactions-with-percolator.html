@@ -1,0 +1,605 @@
+<h1>Distributed Transactions with Percolator</h1>
+<p class="lead">Percolator is a library that adds transactions on top of Bigtable, a distributed database. It keeps data, write records, and locks in separate columns, and it commits in two rounds (a two-phase commit). This section covers snapshot reads, the commit steps, and how a failed commit is cleaned up.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does snapshot isolation guarantee, and what can it still get wrong?</li>
+<li>What is read skew, and how do snapshots prevent it?</li>
+<li>What does Percolator store in its data, write, and lock columns?</li>
+<li>What happens in the prewrite phase and in the commit phase?</li>
+<li>How does a later transaction recover after the client fails?</li>
+</ul></div>
+
+<h2 id="snapshot-isolation">Snapshot isolation: reads from one point in time</h2>
+<div class="tldr"><p>Snapshot isolation makes every read in a transaction come from one consistent snapshot of committed data. It prevents read skew. It does not guarantee serializability, which means results that match a one-at-a-time order.</p></div>
+
+<h3 class="q" data-step="what">What is snapshot isolation?</h3>
+<p>Snapshot isolation (SI) is a model for transactions. Every read in a transaction comes from one snapshot. A snapshot is a view of the data at one point in time.</p>
+<p>A value is committed when its transaction finishes and its change is final. The snapshot holds all values committed before the transaction's start timestamp. A timestamp is a number that puts events in time order.</p>
+
+<h3 class="q" data-step="what">What does snapshot isolation guarantee?</h3>
+<ul class="points">
+<li><b>Repeatable reads.</b> It allows only repeatable reads of committed data. Reading the same committed value again returns the same result.</li>
+<li><b>Consistent values.</b> Every value comes from the snapshot at one timestamp, so the values agree with each other.</li>
+<li><b>Conflicts are retried.</b> Conflicting writes are aborted and retried. Aborted means the database cancels the transaction, so none of its writes are kept. This prevents inconsistencies.</li>
+</ul>
+
+<h3 class="q" data-step="why">Why do we need snapshot isolation?</h3>
+<p>Some applications do not need full serializability. Serializability means the final result matches some order in which the transactions ran one at a time.</p>
+<p>Isolation levels are hard to reason about, because each level allows different read and write anomalies. An anomaly is a wrong result that can happen when transactions run at the same time.</p>
+<p>Snapshot isolation is one way to avoid the write anomalies described in the SQL-92 standard. It also gives simple rules for what each transaction can see. Many applications can use these rules.</p>
+
+<h3 class="q" data-step="problem">What problem does read skew cause?</h3>
+<p>Read committed is an isolation level. It sets how much of other transactions' work a transaction can see. Under it, a transaction sees only committed values, but two of its reads can still differ.</p>
+<p id="c-read-skew" data-label="Read skew" data-def="Read skew is an anomaly where a transaction reads one value before another transaction commits and a related value after it, so the values do not match.">Read skew is an anomaly that the read-committed isolation level allows. It happens when a transaction reads one value before another transaction commits, and a related value after it.</p>
+
+<div class="example book" data-title="Read skew in the book's example">
+<p>The sum of x and y should always be 100.</p>
+<ul>
+<li>T1 reads x and gets 70.</li>
+<li>T2 writes x = 50 and y = 50, then commits.</li>
+<li>T1 then reads y.</li>
+</ul>
+<p>Under read committed, T1 sees the new y = 50. Its values add up to 120, which is wrong.</p>
+<p>Under snapshot isolation, T1 sees the older y. That older value is 30, because 70 + 30 = 100.</p>
+<p>The book does not print 30. It follows from the sum.</p>
+</div>
+
+<figure class="diagram seq" id="dg-read-skew" data-seq-why="The order of the two reads and the commit decides the result, so the timeline is the explanation.">
+<svg class="dg" viewBox="0 0 720 442" role="img" aria-label="Sequence: T1 reads x and gets 70. T2 writes x = 50 and y = 50, then commits. T1 then reads y. Under snapshot isolation T1 gets the old y = 30, so x + y = 100. Under read committed it would get y = 50, so x + y = 120.">
+  <rect class="b1" x="24" y="14" width="170" height="90" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="89" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="109" y="80">T1</text><text class="mid t-sm t-mute" x="109" y="98">transaction</text>
+  <rect class="b2" x="275" y="14" width="170" height="90" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="340" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="80">Database</text><text class="mid t-sm t-mute" x="360" y="98">stores versions</text>
+  <rect class="b1" x="526" y="14" width="170" height="90" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="591" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="611" y="80">T2</text><text class="mid t-sm t-mute" x="611" y="98">transaction</text>
+  <path class="life" d="M109 104 V352"/><path class="life" d="M360 104 V352"/><path class="life" d="M611 104 V352"/>
+  <path class="ln1 arr1" d="M109 140 H354"/><text class="mid t-sm" x="234" y="132">read x</text>
+  <path class="ln2 dash arr2" d="M354 178 H115"/><text class="mid t-sm" x="234" y="170">x = 70</text>
+  <path class="ln4 arr4" d="M605 220 H366"/><text class="mid t-sm" x="486" y="212">write x = 50, y = 50</text>
+  <path class="ln4 arr4" d="M605 258 H366"/><text class="mid t-sm" x="486" y="250">commit</text>
+  <path class="ln1 arr1" d="M109 302 H354"/><text class="mid t-sm" x="234" y="294">read y</text>
+  <path class="ln2 dash arr2" d="M354 340 H115"/><text class="mid t-sm" x="234" y="332">y = 30, from the snapshot</text>
+  <circle class="step" cx="44" cy="140" r="11"/><text class="step-t" x="44" y="144">1</text>
+  <circle class="step" cx="44" cy="220" r="11"/><text class="step-t" x="44" y="224">2</text>
+  <circle class="step" cx="44" cy="258" r="11"/><text class="step-t" x="44" y="262">3</text>
+  <circle class="step" cx="44" cy="302" r="11"/><text class="step-t" x="44" y="306">4</text>
+  <circle class="step" cx="44" cy="340" r="11"/><text class="step-t" x="44" y="344">5</text>
+  <rect class="b5" x="40" y="372" width="300" height="56" rx="10"/><text class="mid t-b" x="190" y="396">Read committed: y = 50</text><text class="mid t-sm" x="190" y="416">x + y = 120, which is wrong</text>
+  <rect class="b2" x="380" y="372" width="300" height="56" rx="10"/><text class="mid t-b" x="530" y="396">Snapshot isolation: y = 30</text><text class="mid t-sm" x="530" y="416">x + y = 100, which is right</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Read skew, step by step.</b> T2 commits between T1's two reads. Snapshot isolation returns the old y, so the sum holds. (y = 30 follows from the sum of 100.) Under read committed, T1 would see the new y = 50 instead.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply / correct result</span><span><i class="l5"></i>Inconsistent result</span></div>
+</figure>
+
+<h3 class="q" data-step="solution">How does snapshot isolation prevent read skew?</h3>
+<p>Snapshot isolation prevents read skew, because the transaction sees only values committed before it started. Both of T1's reads come from the same point in time.</p>
+<p>So T1 keeps the old y = 30 and never sees T2's new value of 50. The sum x + y stays at 100.</p>
+
+<h3 class="q" data-step="how">How does snapshot isolation work, step by step?</h3>
+<ol class="steps">
+<li><b>Start.</b> The transaction gets a start timestamp when it begins.</li>
+<li><b>Read.</b> Each read takes the newest value committed before that timestamp.</li>
+<li><b>Write.</b> Other transactions can write new values and commit them. Their values get later timestamps.</li>
+<li><b>Hide.</b> The first transaction cannot see those new values. So all of its reads agree with one point in time.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-snapshot-isolation">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Timeline. T1 starts first and reads only its snapshot of earlier values. T2 writes new values and commits later. T1 cannot see T2's new values.">
+  <use href="#ic-clock" class="ic i7" x="22" y="70" width="40" height="40"/>
+  <text class="mid t-sm t-mute" x="42" y="128">time</text>
+  <path class="ln arr" d="M70 90 H704"/>
+  <text class="mid t-b" x="200" y="36">T1 starts</text><text class="mid t-sm t-mute" x="200" y="56">timestamp 100</text>
+  <circle class="step" cx="200" cy="90" r="11"/><text class="step-t" x="200" y="94">1</text>
+  <text class="mid t-b" x="500" y="36">T2 commits</text><text class="mid t-sm t-mute" x="500" y="56">timestamp 105</text>
+  <circle class="step" cx="500" cy="90" r="11"/><text class="step-t" x="500" y="94">2</text>
+  <rect class="b1" x="200" y="116" width="490" height="34" rx="10"/><text x="216" y="138">T1 reads only from its snapshot</text>
+  <rect class="b1" x="380" y="170" width="120" height="34" rx="10"/><text class="mid t-b" x="440" y="192">T2 writes</text><text x="514" y="192">then commits</text>
+  <path class="ln1 arr1" d="M200 152 V230"/><text class="t-sm" x="214" y="196">reads</text>
+  <path class="ln4 arr4" d="M500 206 V230"/><text class="t-sm" x="514" y="224">creates</text>
+  <rect class="b2" x="40" y="232" width="300" height="104" rx="12"/>
+  <use href="#ic-image" class="ic i2" x="58" y="250" width="44" height="44"/>
+  <text class="t-b" x="116" y="268">Snapshot for T1</text>
+  <text x="116" y="290">x = 70, y = 30</text>
+  <text class="t-sm t-mute" x="116" y="312">committed before T1 started</text>
+  <rect class="b7" x="380" y="232" width="300" height="104" rx="12"/>
+  <use href="#ic-version" class="ic i7" x="398" y="250" width="44" height="44"/>
+  <text class="t-b" x="456" y="268">New versions by T2</text>
+  <text x="456" y="290">x = 50, y = 50</text>
+  <text class="t-sm t-mute" x="456" y="312">committed after T1 started</text>
+  <text class="mid t-sm t-mute" x="360" y="360">T1 cannot see the new versions</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Snapshot isolation on a timeline.</b> (1) T1 starts and reads only its snapshot of earlier values. (2) T2 commits later and creates newer values. T1 cannot see them. The timestamps 100 and 105 are illustrative. The y = 30 value follows from the sum of 100.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Visible to T1</span><span><i class="l7"></i>Not visible to T1</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: what does a snapshot look like in practice?</h3>
+<div class="example illustrative" data-title="A snapshot in practice (illustrative)">
+<p>Transaction A starts at timestamp 100. Transaction B commits a new balance of $50 at timestamp 105. A still reads the old balance of $80, because B committed after A started.</p>
+</div>
+
+<h3 class="q" data-step="how">What happens when two transactions write the same cell?</h3>
+<p id="c-first-committer-wins" data-label="First committer wins" data-def="First committer wins is the rule that, when two concurrent transactions write the same cell, only the one that commits first succeeds.">This is a write-write conflict. It happens when two concurrent transactions, which run at the same time, write to the same cell. A cell is one stored value, such as x.</p>
+<p>Only one of them can commit. This rule is called first committer wins. The other transaction is aborted, and it can be retried.</p>
+<div class="example illustrative" data-title="First committer wins (illustrative)">
+<p>T1 and T2 both want to change the same account balance. T1 commits first, so its write is kept.</p>
+<p>T2 is aborted. Later, T2 can retry with the new balance.</p>
+</div>
+
+<figure class="diagram" id="dg-first-committer">
+<svg class="dg" viewBox="0 0 720 346" role="img" aria-label="T1 and T2 both write cell x. The first transaction to commit keeps its write. The second is aborted and can retry. Rule: first committer wins.">
+  <rect class="b1" x="110" y="20" width="190" height="64" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="124" y="30" width="44" height="44"/>
+  <text class="t-b" x="180" y="50">T1</text><text class="t-sm t-mute" x="180" y="70">writes cell x</text>
+  <rect class="b1" x="420" y="20" width="190" height="64" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="434" y="30" width="44" height="44"/>
+  <text class="t-b" x="490" y="50">T2</text><text class="t-sm t-mute" x="490" y="70">writes cell x</text>
+  <path class="ln1 arr1" d="M205 84 V104 H290 V122"/>
+  <path class="ln1 arr1" d="M515 84 V104 H430 V122"/>
+  <rect class="b0" x="250" y="124" width="220" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i7" x="264" y="132" width="44" height="44"/>
+  <text class="t-b" x="320" y="152">Cell x</text><text class="t-sm t-mute" x="320" y="170">one stored value</text>
+  <path class="ln2 arr2" d="M290 186 V206 H185 V234"/>
+  <path class="ln5 arr5" d="M430 186 V206 H535 V234"/>
+  <rect class="b2" x="60" y="236" width="250" height="64" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="74" y="246" width="44" height="44"/>
+  <text class="t-b" x="130" y="266">T1 commits first</text><text class="t-sm t-mute" x="130" y="286">its write is kept</text>
+  <rect class="b5" x="410" y="236" width="250" height="64" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="424" y="246" width="44" height="44"/>
+  <text class="t-b" x="480" y="266">T2 is aborted</text><text class="t-sm t-mute" x="480" y="286">retry it later</text>
+  <text class="mid t-b" x="360" y="326">Rule: first committer wins</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>First committer wins.</b> T1 and T2 both write cell x. The first one to commit keeps its write. The other is aborted and can retry.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Committed</span><span><i class="l5"></i>Aborted</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">Is snapshot isolation the same as serializability?</h3>
+<p>No. Snapshot isolation does not always give serializable results. Only writes to the same cells are aborted, so a <a data-ref="write-skew">write skew</a> can still happen.</p>
+<p>Write skew happens when two transactions change different values. Each one keeps the rules for the values it writes. An invariant is a rule that must always hold, such as "the sum is 100".</p>
+<p>Both transactions can commit. Together, though, their writes can break a rule.</p>
+
+<div class="example illustrative" data-title="Two doctors on call (illustrative, not from the book)">
+<p>The rule is that at least one doctor must stay on call. At the start, two doctors are on call.</p>
+<p>Each transaction checks that at least one doctor remains. Each then removes its own doctor.</p>
+<p>The two transactions write different rows, so they do not conflict. Both commit, and no doctor is on call.</p>
+</div>
+
+<figure class="diagram" id="dg-write-skew">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Three panels. Start: two doctors are on call. Both run at once: T1 and T2 each remove a different doctor, and each sees two on call. Result: no doctor is on call, and the rule is broken.">
+  <rect class="zone" x="20" y="20" width="200" height="300" rx="12"/>
+  <text class="mid t-b" x="120" y="50">Start</text>
+  <use href="#ic-user" class="ic i2" x="44" y="76" width="56" height="56"/>
+  <use href="#ic-user" class="ic i2" x="124" y="76" width="56" height="56"/>
+  <text class="mid" x="72" y="150">Doctor A</text><text class="mid" x="152" y="150">Doctor B</text>
+  <text class="mid t-sm" x="72" y="170">on call</text><text class="mid t-sm" x="152" y="170">on call</text>
+  <rect class="b0" x="36" y="206" width="168" height="54" rx="10"/>
+  <text class="mid t-b" x="120" y="228">Rule</text><text class="mid t-sm" x="120" y="248">at least 1 on call</text>
+  <rect class="zone" x="260" y="20" width="200" height="300" rx="12"/>
+  <text class="mid t-b" x="360" y="50">Both run at once</text>
+  <rect class="b1" x="276" y="82" width="168" height="62" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="288" y="93" width="40" height="40"/>
+  <text class="t-b" x="336" y="110">T1</text><text class="t-sm t-mute" x="336" y="130">removes A</text>
+  <rect class="b1" x="276" y="180" width="168" height="62" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="288" y="191" width="40" height="40"/>
+  <text class="t-b" x="336" y="208">T2</text><text class="t-sm t-mute" x="336" y="228">removes B</text>
+  <text class="mid t-sm" x="360" y="276">both see 2 on call</text>
+  <text class="mid t-sm" x="360" y="300">different rows</text>
+  <rect class="zone" x="500" y="20" width="200" height="300" rx="12"/>
+  <text class="mid t-b" x="600" y="50">Result</text>
+  <use href="#ic-user" class="ic i7" x="524" y="76" width="56" height="56"/>
+  <use href="#ic-user" class="ic i7" x="604" y="76" width="56" height="56"/>
+  <text class="mid" x="552" y="150">Doctor A</text><text class="mid" x="632" y="150">Doctor B</text>
+  <text class="mid t-sm" x="552" y="170">off call</text><text class="mid t-sm" x="632" y="170">off call</text>
+  <rect class="b5" x="516" y="206" width="168" height="54" rx="10"/>
+  <text class="mid t-b" x="600" y="228">Nobody on call</text><text class="mid t-sm" x="600" y="248">rule broken</text>
+  <path class="ln arr" d="M226 180 H256"/>
+  <path class="ln arr" d="M464 180 H496"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Write skew (illustrative).</b> Each transaction checks the rule alone and sees two doctors on call. They remove different doctors, so they do not conflict. Both commit, and the rule breaks.</figcaption>
+<div class="legend"><span><i class="l2"></i>On call</span><span><i class="l7"></i>Off call</span><span><i class="l5"></i>Rule broken</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of snapshot isolation?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Every read in a transaction agrees with one point in time.</li>
+<li>Reads need no locks, because snapshot data cannot be changed by other transactions.</li>
+<li>Its rules are simple, and they prevent some anomalies.</li>
+<li>It opens the door to better concurrency and performance.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It is not serializable, so write skew can still break a rule.</li>
+<li>Conflicting writes are aborted, so the application must retry them.</li>
+<li>A transaction does not see changes committed after it started.</li>
+</ul></div></div>
+
+<div class="example illustrative" data-title="Reads that do not wait (illustrative)">
+<p>A report reads many account balances. At the same time, a payment changes one balance. The report keeps reading its snapshot and does not wait for the payment.</p>
+</div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to snapshot isolation?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Snapshot isolation</td><td>Each read sees one snapshot. Write skew is still possible.</td><td>Full serializability is not needed, and cheap reads matter.</td></tr>
+<tr><td>Read committed</td><td>Sees committed values only. Two reads can see different states (read skew).</td><td>Each read stands alone, and a mixed view is acceptable.</td></tr>
+<tr><td><a data-ref="serializability">Serializability</a> (for example, <a data-ref="two-phase-locking">two-phase locking</a>)</td><td>Results match a one-at-a-time order. Uses locks, so transactions can wait.</td><td>A rule across several values must never break, such as "at least one doctor on call".</td></tr>
+</tbody></table>
+<p>Snapshot isolation fits when simple rules are enough and reads are frequent. Choose serializability when a rule across several rows must never break.</p>
+
+<h2 id="percolator-library">Percolator: transactions built on Bigtable</h2>
+<div class="tldr"><p>Percolator is a library that adds a transaction API on top of Bigtable. It keeps data, write metadata, and locks in different columns.</p></div>
+
+<h3 class="q" data-step="what">What is Percolator?</h3>
+<p id="c-percolator" data-def="Percolator is a library that adds a transactional API on top of Bigtable, a distributed database, by storing data, write records, and locks in separate columns.">Percolator is a library. It gives an application a transactional API on top of Bigtable. A transaction groups reads and writes so that they succeed or fail together.</p>
+<p>Bigtable is a distributed <a data-ref="wide-column-store">wide column store</a>. It stores data in large tables across many machines.</p>
+<p>An API (application programming interface) is a set of functions that an app can call. Percolator is a good example of building a transaction API on top of an existing system.</p>
+<div class="example illustrative" data-title="A transfer through Percolator (illustrative)">
+<p>An app moves $150 from one account to another. It calls the Percolator API to start a transaction and write both account values. Percolator stores the new values in Bigtable.</p>
+</div>
+
+<h3 class="q" data-step="how">How is each record stored?</h3>
+<p>Percolator keeps three kinds of information in different columns of Bigtable.</p>
+<ul class="points">
+<li><b>Data records.</b> The values that transactions write.</li>
+<li><b>Write metadata.</b> Records that point to each committed value, with its timestamp.</li>
+<li><b>Locks.</b> Markers that show a transaction is writing a cell.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-percolator-layers">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture. A client calls the Percolator library. The library reads and writes Bigtable, which holds data, lock and write metadata columns. The library also asks the timestamp oracle for timestamps.">
+  <rect class="b1" x="20" y="96" width="150" height="110" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="71" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="95" y="176">Client</text>
+  <text class="mid t-sm" x="95" y="194">runs transactions</text>
+  <path class="ln arr" d="M172 151 H203"/>
+  <rect class="b4" x="205" y="40" width="210" height="160" rx="10"/>
+  <use href="#ic-api" class="ic i4" x="290" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="310" y="116">Percolator library</text>
+  <text class="mid t-sm" x="310" y="138">transaction API</text>
+  <text class="mid t-sm" x="310" y="158">two-phase commit</text>
+  <text class="mid t-sm" x="310" y="178">locks and write records</text>
+  <path class="ln arr" d="M417 115 H513"/>
+  <text class="mid t-sm" x="465" y="106">reads, writes</text>
+  <rect class="b2" x="515" y="40" width="190" height="236" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="590" y="54" width="40" height="40"/>
+  <text class="mid t-b" x="610" y="116">Bigtable</text>
+  <rect class="b0" x="535" y="128" width="150" height="40" rx="8"/>
+  <use href="#ic-file" class="ic i7" x="543" y="132" width="32" height="32"/>
+  <text class="t-sm" x="582" y="153">Data records</text>
+  <rect class="b3" x="535" y="178" width="150" height="40" rx="8"/>
+  <use href="#ic-lock" class="ic i3" x="543" y="182" width="32" height="32"/>
+  <text class="t-sm" x="582" y="203">Locks</text>
+  <rect class="b0" x="535" y="228" width="150" height="40" rx="8"/>
+  <use href="#ic-version" class="ic i7" x="543" y="232" width="32" height="32"/>
+  <text class="t-sm" x="582" y="253">Write metadata</text>
+  <path class="ln arr dash" d="M310 200 V224"/>
+  <text class="t-sm" x="322" y="216">timestamps</text>
+  <rect class="b4" x="205" y="226" width="210" height="50" rx="10"/>
+  <use href="#ic-clock" class="ic i4" x="218" y="233" width="36" height="36"/>
+  <text class="t-b" x="264" y="256">Timestamp oracle</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Percolator's place in the stack.</b> The client calls the library. The library reads and writes Bigtable, which keeps three kinds of column. It gets timestamps from the oracle.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Library and oracle</span><span><i class="l2"></i>Storage</span><span><i class="l3"></i>Locks</span></div>
+</figure>
+
+<div class="example illustrative" data-title="The three columns for one transfer (illustrative)">
+<p>A transfer writes $250 to Account1. The data column holds $250.</p>
+<p>A lock marks the cell while the transaction runs. After the commit, the write metadata points to the timestamp of the new data.</p>
+</div>
+
+<h3 class="q" data-step="how">How does Percolator avoid race conditions when it locks?</h3>
+<p>A race condition happens when two actions use the same data at the same time. The result then depends on which action finishes first.</p>
+<p>Percolator uses the conditional mutation API of Bigtable. This API does a read-modify-write step in one remote call.</p>
+<p>A read-modify-write step reads a value, changes it, and writes it back. A remote call is a request sent to another machine.</p>
+<p>Doing the check and the write in one call avoids race conditions. So Percolator can take a lock reliably with one remote call.</p>
+
+<h3 class="q" data-step="how">Where do transaction timestamps come from?</h3>
+<p id="c-timestamp-oracle" data-label="Timestamp oracle" data-def="A timestamp oracle is a service that hands out cluster-wide timestamps that always increase.">The <b>timestamp oracle</b> is a service that gives out cluster-wide timestamps. Each new timestamp is larger than the one before. A cluster is a group of machines that work together.</p>
+<p>Each transaction asks the oracle twice. The first time is for a start timestamp. The second time is during commit.</p>
+<div class="example illustrative" data-title="Timestamps for one transaction (illustrative)">
+<p>A transaction asks the oracle for a start timestamp and gets 101. At commit, it asks again and gets 102. Later numbers are always larger, so the order of events stays clear.</p>
+</div>
+
+<h2 id="percolator-commit-steps">How a Percolator transaction commits</h2>
+<div class="tldr"><p>A commit has two phases. Prewrite, the first phase, takes locks and checks for conflicts. The second phase releases the locks and publishes the new values by writing records.</p></div>
+
+<h3 class="q" data-step="what">What happens when Percolator commits a transaction?</h3>
+<p>Writes are buffered first. Buffered means the client holds them and does not send them yet.</p>
+<p>Percolator then commits them with a client-driven <a data-ref="two-phase-commit">two-phase commit</a>. The client drives both steps itself. The two steps are prewrite and commit.</p>
+
+<h3 class="q" data-step="why">Why does a commit need two phases?</h3>
+<p>A transaction can change many cells. Its changes must be atomic, which means all of them happen or none of them do.</p>
+<p>The first phase locks every cell and checks for conflicts. If a conflict is found, the transaction aborts. It continues only when every lock is held and no conflict is possible.</p>
+
+<h3 class="q" data-step="how">How does a commit run, step by step?</h3>
+<figure class="diagram seq" id="dg-seq-percolator-transaction" data-seq-why="The calls must happen in a fixed order: start timestamp, prewrite, commit timestamp, then commit. The timeline shows that order.">
+<svg class="dg" viewBox="0 0 720 538" role="img" aria-label="Sequence: the client asks the timestamp oracle for a start timestamp and reads x from Bigtable at that timestamp. Writes are buffered. The client prewrites, asks the oracle for a commit timestamp, and then commits by releasing the primary lock first.">
+  <rect class="b4" x="20" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-clock" class="ic i4" x="90" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="110" y="80">Timestamp oracle</text><text class="mid t-sm t-mute" x="110" y="98">hands out timestamps</text>
+  <rect class="b1" x="270" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="340" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="80">Client + library</text><text class="mid t-sm t-mute" x="360" y="98">runs the transaction</text>
+  <rect class="b2" x="520" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="590" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="610" y="80">Bigtable</text><text class="mid t-sm t-mute" x="610" y="98">data, locks, writes</text>
+  <path class="life" d="M110 104 V470"/><path class="life" d="M360 104 V470"/><path class="life" d="M610 104 V470"/>
+  <path class="ln1 arr1" d="M354 140 H116"/><text class="mid t-sm" x="235" y="132">start timestamp</text>
+  <path class="ln2 dash arr2" d="M116 180 H354"/><text class="mid t-sm" x="235" y="172">timestamp</text>
+  <path class="ln1 arr1" d="M366 220 H604"/><text class="mid t-sm" x="485" y="212">read x at start timestamp</text>
+  <path class="ln2 dash arr2" d="M604 260 H366"/><text class="mid t-sm" x="485" y="252">value from the snapshot</text>
+  <rect class="b0" x="280" y="280" width="160" height="32" rx="8"/><text class="mid t-sm" x="360" y="301">writes stay buffered</text>
+  <path class="ln1 arr1" d="M366 340 H604"/><text class="mid t-sm" x="485" y="332">prewrite: take locks</text>
+  <path class="ln1 arr1" d="M354 380 H116"/><text class="mid t-sm" x="235" y="372">commit timestamp</text>
+  <path class="ln2 dash arr2" d="M116 420 H354"/><text class="mid t-sm" x="235" y="412">timestamp</text>
+  <path class="ln1 arr1" d="M366 460 H604"/><text class="mid t-sm" x="485" y="452">commit: primary lock first</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">2</text>
+  <circle class="step" cx="34" cy="340" r="11"/><text class="step-t" x="34" y="344">3</text>
+  <circle class="step" cx="34" cy="380" r="11"/><text class="step-t" x="34" y="384">4</text>
+  <circle class="step" cx="34" cy="460" r="11"/><text class="step-t" x="34" y="464">5</text>
+  <rect class="b0" x="40" y="486" width="640" height="32" rx="8"/><text class="mid t-sm" x="360" y="507">Steps 3 and 5 make up the two-phase commit</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One transaction, step by step.</b> (1) Get a start timestamp. (2) Read from Bigtable at that timestamp. (3) Prewrite: take locks and check for conflicts. (4) Get a commit timestamp. (5) Commit: release the locks, starting with the primary, and write the records.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l4"></i>Timestamp oracle</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens in the prewrite phase?</h3>
+<p id="c-primary-lock" data-def="A primary lock is the one lock that a Percolator transaction marks as primary, and the system uses it to recover the transaction if the client fails.">The transaction tries to get a lock on every cell it writes. One of these locks is marked as the <b>primary lock</b>. It is used for recovery if the client fails.</p>
+<p>For example, the transfer locks Account1 and Account2. Account1 holds the primary lock, and the Account2 lock points to it.</p>
+<p>The transaction also checks for conflicts. It aborts if another transaction already wrote data with a later timestamp. It also aborts if a lock from another transaction is still there.</p>
+
+<figure class="diagram arch" id="dg-arch-percolator-transfer">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture. After prewrite, the client has locked two cells. Account1 holds the primary lock. Account2 holds a secondary lock that points to Account1.">
+  <rect class="b1" x="255" y="20" width="210" height="64" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="268" y="30" width="44" height="44"/>
+  <text class="t-b" x="326" y="50">Client</text><text class="t-sm t-mute" x="326" y="70">drives both phases</text>
+  <text class="mid t-sm" x="242" y="102">locks and writes</text>
+  <text class="mid t-sm" x="478" y="102">locks and writes</text>
+  <rect class="zone" x="20" y="120" width="680" height="200" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="142">BIGTABLE ROWS</text>
+  <path class="ln1 arr1" d="M300 84 V110 H185 V154"/>
+  <path class="ln1 arr1" d="M420 84 V110 H535 V154"/>
+  <rect class="b4" x="40" y="156" width="290" height="104" rx="10"/>
+  <use href="#ic-money" class="ic i4" x="56" y="176" width="40" height="40"/>
+  <text class="t-b" x="110" y="192">Account1 (primary)</text>
+  <text class="t-sm" x="110" y="214">new value $250</text>
+  <text class="t-sm t-mute" x="110" y="234">holds the primary lock</text>
+  <use href="#ic-key" class="ic i4" x="290" y="164" width="28" height="28"/>
+  <rect class="b3" x="390" y="156" width="290" height="104" rx="10"/>
+  <use href="#ic-money" class="ic i3" x="406" y="176" width="40" height="40"/>
+  <text class="t-b" x="460" y="192">Account2 (secondary)</text>
+  <text class="t-sm" x="460" y="214">new value $50</text>
+  <text class="t-sm t-mute" x="460" y="234">lock points to Account1</text>
+  <use href="#ic-lock" class="ic i3" x="636" y="164" width="28" height="28"/>
+  <path class="ln4 dash arr4" d="M535 262 V278 H185 V262"/>
+  <text class="mid t-sm" x="360" y="300">secondary lock points to the primary</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The two cells after prewrite.</b> The client locks both cells and writes their new values. Account1 holds the primary lock. Account2's lock points to it, so a later transaction can find the primary.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Primary lock</span><span><i class="l3"></i>Secondary lock</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens in the second phase?</h3>
+<p>If all locks are acquired and no conflict is found, the transaction can continue. The client then releases its locks, starting with the primary lock.</p>
+<p>For each write, the client replaces the lock with a write record. A write record marks the new value as committed. The client also updates the write metadata with the timestamp of the latest data point.</p>
+
+<h3 class="q" data-step="example">Example: how does the table change during one transfer?</h3>
+<p>The book's example moves $150 from Account2 to Account1. Account1 is credited, which means money is added to it. Account2 is debited, which means money is taken out.</p>
+<p>Figure 13-9 shows the table after each step. TS stands for timestamp. Both accounts start with TS1 as the latest timestamp.</p>
+
+<div class="example book" data-title="The transfer in Figure 13-9">
+<p>Before the transfer, Account1 holds $100 and Account2 holds $200. After the transfer, Account1 holds $250 and Account2 holds $50.</p>
+</div>
+
+<figure class="book-fig" id="fig-13-9"><div class="fig-frame"><img src="assets/figures/fig-13-9.png" alt="Three stacked tables, panels a, b and c. Each has Data, Locks and Write Metadata columns, with rows for Account1 and Account2 at timestamps TS1 to TS4. Panel a shows $100 and $200 at TS1. Panel b adds $250 and $50 at TS3, with a primary lock and a lock that points to Account1." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-9</span><b>Percolator steps for one transfer.</b> The transaction moves $150 from Account2 to Account1. Panel a is the start, panel b shows the locks and new values, and panel c shows the commit.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the three tables from top to bottom: a, b, then c.</li>
+<li>Each table has Data, Locks and Write Metadata columns. Each row is one account at one timestamp.</li>
+<li>Panel a: Account1 holds $100 and Account2 holds $200, both at TS1. No locks are shown.</li>
+<li>Panel b: the new values sit at TS3. Account1 has $250 with a lock marked Primary. Account2 has $50 with a lock marked Primary at Account1.</li>
+<li>Panel c: the TS4 rows say TS3 is the latest. Account1's lock is gone, but Account2 still shows its lock. The book's text does not explain that lock.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this commit method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes are buffered, so they are not sent to storage until the commit starts.</li>
+<li>Locks and conflict checks come before any new value is published.</li>
+<li>The primary lock gives recovery one place to look.</li>
+<li>Taking a lock takes one remote call, which avoids race conditions.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each transaction asks the timestamp oracle twice, which adds remote calls.</li>
+<li>Every write also needs a lock and a write record, so more data is stored.</li>
+<li>The client must finish both phases. If it fails, a later transaction must clean up.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Percolator's commit?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Percolator commit</td><td>Client-driven two-phase commit. A primary lock tracks the commit.</td><td>You need transactions on top of a key-value store such as Bigtable.</td></tr>
+<tr><td><a data-ref="two-phase-commit">Two-phase commit</a> with a coordinator</td><td>A coordinator collects votes. Cohorts can block if it fails.</td><td>Waiting while the coordinator is down is acceptable.</td></tr>
+<tr><td><a data-ref="three-phase-commit">Three-phase commit</a></td><td>Adds a prepare step and timeouts, so cohorts can decide without the coordinator. It costs extra messages.</td><td>Blocking is a serious risk, and extra messages are acceptable.</td></tr>
+<tr><td><a data-ref="spanner">Spanner</a></td><td>Runs two-phase commit over Paxos groups, which are sets of copies that agree.</td><td>Commits must keep working when machines fail, and replicated groups are available.</td></tr>
+</tbody></table>
+<p>Percolator's style suits a plain key-value store that has no transactions of its own. The other options suit systems with a coordinator or with replicated groups.</p>
+
+<h2 id="client-failures">What if the client fails during a commit?</h2>
+<div class="tldr"><p>A client can fail halfway through a commit. A later transaction then finishes the work, so partial transactions are not left behind. The primary lock is the key to this recovery.</p></div>
+
+<h3 class="q" data-step="what">What is a half-finished commit?</h3>
+<p>A client can fail while it commits. Some cells may then be locked or written, while others are not.</p>
+<p>This partial state is called a half-finished commit. The transaction is neither fully done nor fully undone.</p>
+
+<h3 class="q" data-step="why">Why must a half-finished commit be fixed?</h3>
+<p>A partial transaction must be finalized (finished) or rolled back (undone). Otherwise the database could be left in an inconsistent state, where the data does not agree with itself.</p>
+
+<h3 class="q" data-step="solution">How does the primary lock make recovery possible?</h3>
+<p>Each secondary lock points to the primary lock. So a later transaction can find the primary from any leftover lock.</p>
+<p>The primary lock shows where the whole transaction stands. Whether it is still held decides the next step.</p>
+
+<h3 class="q" data-step="how">How does a later transaction recover?</h3>
+<p>A later transaction can meet this unfinished work. It then tries to recover it, using the primary lock.</p>
+
+<figure class="diagram arch" id="dg-arch-percolator-recovery">
+<svg class="dg" viewBox="0 0 720 364" role="img" aria-label="Architecture. The client failed during its commit. Account1 holds the primary lock and Account2 holds a secondary lock that points to Account1. A later transaction checks the primary lock, then commits the transaction.">
+  <rect class="b5" x="40" y="30" width="200" height="70" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="54" y="42" width="44" height="44"/>
+  <text class="t-b" x="110" y="60">Client</text><text class="t-sm t-mute" x="110" y="80">failed mid-commit</text>
+  <rect class="zone" x="20" y="118" width="400" height="226" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="140">BIGTABLE ROWS</text>
+  <rect class="b4" x="50" y="156" width="340" height="70" rx="10"/>
+  <use href="#ic-key" class="ic i4" x="66" y="173" width="36" height="36"/>
+  <text class="t-b" x="116" y="186">Account1 (primary lock)</text><text class="t-sm t-mute" x="116" y="208">used to recover the transaction</text>
+  <rect class="b3" x="50" y="262" width="340" height="70" rx="10"/>
+  <use href="#ic-lock" class="ic i3" x="66" y="279" width="36" height="36"/>
+  <text class="t-b" x="116" y="292">Account2 (secondary lock)</text><text class="t-sm t-mute" x="116" y="314">lock points to the primary</text>
+  <path class="ln4 dash arr4" d="M220 260 V228"/>
+  <text class="t-sm" x="232" y="248">points to</text>
+  <rect class="b1" x="500" y="130" width="200" height="100" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="582" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="600" y="196">Later transaction</text><text class="mid t-sm t-mute" x="600" y="216">finds an incomplete state</text>
+  <path class="ln1 arr1" d="M500 186 H392"/>
+  <text class="mid t-sm" x="446" y="178">checks primary</text>
+  <path class="ln1 arr1" d="M500 216 H440 V297 H392"/>
+  <text class="t-sm" x="448" y="262">finds the lock</text>
+  <path class="ln2 arr2" d="M600 230 V278"/>
+  <text class="t-sm" x="612" y="258">commit</text>
+  <rect class="b2" x="500" y="280" width="200" height="60" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="514" y="290" width="36" height="36"/>
+  <text class="t-b" x="560" y="308">Committed</text><text class="t-sm t-mute" x="560" y="328">all of its contents</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A crash can leave locks behind.</b> The secondary lock points to the primary. A later transaction checks the primary lock, then commits the transaction.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failed client</span><span><i class="l1"></i>Later transaction</span><span><i class="l4"></i>Primary lock</span><span><i class="l3"></i>Secondary lock</span><span><i class="l2"></i>Committed</span></div>
+</figure>
+
+<ol class="steps">
+<li><b>Find the lock.</b> The later transaction finds a secondary lock on an unfinished cell.</li>
+<li><b>Follow it.</b> The secondary lock points to the primary lock.</li>
+<li><b>Check the primary.</b> If the primary lock is still held, the later transaction releases it and commits the transaction.</li>
+<li><b>Finish the rest.</b> If the primary lock is already released, the transaction contents are committed.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-percolator-recovery" data-seq-why="The primary lock must be checked before anything is committed, so the order of the calls decides the outcome.">
+<svg class="dg" viewBox="0 0 720 484" role="img" aria-label="Sequence: a later transaction finds a lock on Account2, which points to the primary. It checks the primary lock, which is still held, so it releases the primary and commits, then commits Account2's contents. If the primary was already released, only the contents are committed.">
+  <rect class="b4" x="20" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-key" class="ic i4" x="90" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="110" y="80">Account1</text><text class="mid t-sm t-mute" x="110" y="98">primary</text>
+  <rect class="b1" x="270" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="340" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="80">Later transaction</text><text class="mid t-sm t-mute" x="360" y="98">original client is gone</text>
+  <rect class="b3" x="520" y="14" width="180" height="90" rx="10"/>
+  <use href="#ic-lock" class="ic i3" x="590" y="22" width="40" height="40"/>
+  <text class="mid t-b" x="610" y="80">Account2</text><text class="mid t-sm t-mute" x="610" y="98">secondary</text>
+  <path class="life" d="M110 104 V366"/><path class="life" d="M360 104 V366"/><path class="life" d="M610 104 V366"/>
+  <path class="ln1 arr1" d="M366 140 H604"/><text class="mid t-sm" x="485" y="132">finds the lock</text>
+  <path class="ln2 dash arr2" d="M604 180 H366"/><text class="mid t-sm" x="485" y="172">lock points to primary</text>
+  <path class="ln1 arr1" d="M354 220 H116"/><text class="mid t-sm" x="235" y="212">check primary lock</text>
+  <path class="ln2 dash arr2" d="M116 260 H354"/><text class="mid t-sm" x="235" y="252">primary still held</text>
+  <path class="ln4 arr4" d="M354 300 H116"/><text class="mid t-sm" x="235" y="292">release primary, commit</text>
+  <path class="ln4 arr4" d="M366 330 H604"/><text class="mid t-sm" x="485" y="322">commit the contents</text>
+  <circle class="step" cx="34" cy="140" r="11"/><text class="step-t" x="34" y="144">1</text>
+  <circle class="step" cx="34" cy="220" r="11"/><text class="step-t" x="34" y="224">2</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">3</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">4</text>
+  <rect class="b3" x="40" y="380" width="640" height="34" rx="8"/><text class="mid t-sm" x="360" y="402">If primary already released: commit contents</text>
+  <rect class="b2" x="240" y="428" width="240" height="36" rx="8"/><text class="mid t-b" x="360" y="451">Transaction committed</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Recovery, step by step.</b> (1) The later transaction finds the lock. (2) It checks the primary. (3) If the primary is still held, it releases the primary and commits. (4) It commits Account2's contents. If the primary was already released, only the contents are committed.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l4"></i>Commit</span></div>
+</figure>
+
+<h3 class="q" data-step="how">Can recovery clash with the original client?</h3>
+<p>Only one transaction can hold a lock at a time. Each state change is atomic, which means it happens fully or not at all.</p>
+<p>So two transactions cannot work on the same contents at the same moment.</p>
+
+<h3 class="q" data-step="example">Example: a client crashes after prewrite</h3>
+<div class="example illustrative" data-title="A transfer that stops halfway (illustrative)">
+<p>A client prewrites Account1 (primary) and Account2 (secondary), then crashes before it releases any lock.</p>
+<p>A later transaction reads or writes Account2 and finds its lock. The lock points to Account1, so the later transaction checks Account1. Its lock is still held.</p>
+<p>The later transaction releases the primary lock and commits. Then it commits Account2's contents.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this recovery method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Any later transaction can finish a failed commit, so the failed client is not needed.</li>
+<li>One lock, the primary, decides the outcome for the whole transaction.</li>
+<li>Only one transaction can hold a lock, so two transactions cannot change the same contents at once.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Leftover locks stay in storage until a later transaction finds and cleans them up.</li>
+<li>Later transactions must do extra work, so they can run slower.</li>
+<li>Each secondary lock must point to the primary, so the lock records must stay correct.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this recovery method?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Primary lock recovery</td><td>A later transaction reads the primary lock and finishes the commit.</td><td>Clients can fail, and no separate coordinator should be needed.</td></tr>
+<tr><td><a data-ref="two-phase-commit">Two-phase commit</a> with a coordinator</td><td>If the coordinator fails, cohorts may have to wait for it.</td><td>Waiting while the coordinator is down is acceptable.</td></tr>
+<tr><td><a data-ref="three-phase-commit">Three-phase commit</a></td><td>Cohorts use timeouts to decide without the coordinator. It costs extra messages.</td><td>Blocking is a serious risk, and extra messages are acceptable.</td></tr>
+</tbody></table>
+
+<h2 id="percolator-in-practice">Where is the Percolator model used?</h2>
+<div class="tldr"><p>Many multiversion (MVCC) systems offer snapshot isolation. MVCC keeps several versions of each value. TiDB is a database built on the Percolator model.</p></div>
+
+<h3 class="q" data-step="what">What is TiDB?</h3>
+<p>TiDB is an open source database. It is compatible with MySQL, which means many MySQL tools and clients can work with it.</p>
+<p>The book describes it as strongly consistent, highly available, and horizontally scalable. Strongly consistent means reads see the latest committed data.</p>
+<p>Highly available means it keeps working when some machines fail. Horizontally scalable means it grows by adding more machines.</p>
+<p>The name starts with "Ti", which stands for titanium.</p>
+
+<h3 class="q" data-step="how">How do MVCC systems support snapshot isolation?</h3>
+<p>MVCC (multiversion concurrency control) keeps several versions of each value. A transaction can pick the version that matches its snapshot.</p>
+<p>Many MVCC systems therefore offer snapshot isolation. Percolator also keeps timestamped versions, so it fits this pattern.</p>
+
+<figure class="diagram arch" id="dg-arch-percolator-family">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture. Applications use MySQL-style clients to reach TiDB. TiDB is built on the Percolator model. Separately, MVCC systems keep several versions of each value, and many of them offer snapshot isolation.">
+  <rect class="zone" x="20" y="20" width="680" height="194" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">PERCOLATOR-BASED DATABASE</text>
+  <rect class="b1" x="60" y="64" width="220" height="64" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="74" y="74" width="40" height="40"/>
+  <text class="t-b" x="122" y="96">Applications</text><text class="t-sm t-mute" x="122" y="116">MySQL-style clients</text>
+  <path class="ln1 arr1" d="M282 96 H326"/><text class="mid t-sm" x="304" y="88">SQL</text>
+  <rect class="b2" x="330" y="64" width="330" height="64" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="344" y="74" width="40" height="40"/>
+  <text class="t-b" x="396" y="96">TiDB</text><text class="t-sm t-mute" x="396" y="116">consistent, MySQL-compatible</text>
+  <path class="ln4 arr4" d="M495 146 V130"/><text class="t-sm" x="507" y="142">built on</text>
+  <rect class="b4" x="330" y="146" width="330" height="54" rx="10"/>
+  <use href="#ic-transaction" class="ic i4" x="344" y="153" width="40" height="40"/>
+  <text class="t-b" x="396" y="172">Percolator model</text><text class="t-sm t-mute" x="396" y="192">timestamps, locks, two-phase commit</text>
+  <rect class="zone" x="20" y="234" width="680" height="106" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="256">MVCC SYSTEMS</text>
+  <rect class="b0" x="60" y="270" width="260" height="50" rx="10"/>
+  <use href="#ic-version" class="ic i7" x="74" y="280" width="30" height="30"/>
+  <text class="t-sm" x="112" y="300">several versions of each value</text>
+  <path class="ln2 arr2" d="M322 295 H404"/><text class="mid t-sm" x="363" y="287">often offers</text>
+  <rect class="b2" x="410" y="270" width="250" height="50" rx="10"/>
+  <use href="#ic-image" class="ic i2" x="424" y="280" width="30" height="30"/>
+  <text class="t-b" x="464" y="300">snapshot isolation</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where these ideas appear.</b> TiDB is one example of a database built on the Percolator model. MVCC systems keep several versions of each value, and many of them offer snapshot isolation.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Database</span><span><i class="l4"></i>Model</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do so many systems offer snapshot isolation?</h3>
+<p>Snapshot isolation simplifies the rules that apply to transactions. It prevents some anomalies.</p>
+<p>It also makes it easier to improve concurrency (how many transactions run at once) and performance.</p>
+<p>For these reasons, many <a data-ref="mvcc">MVCC</a> systems offer this isolation level.</p>
+
+<h3 class="q" data-step="example">Example: an app that uses TiDB</h3>
+<div class="example illustrative" data-title="ShopNow orders on TiDB (illustrative)">
+<p>ShopNow, an online marketplace, already uses MySQL tools to query its orders table. Many of those tools can connect to TiDB instead.</p>
+<p>The SQL queries can often stay the same. TiDB runs the transactions underneath, using the Percolator model.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>Snapshot isolation reads every value from the snapshot taken at the transaction's start.</li>
+<li>Snapshot isolation prevents read skew, but it allows write skew, so its results are not always serializable.</li>
+<li>First committer wins: of two conflicting writers, only the first to commit succeeds.</li>
+<li>Percolator adds transactions on top of Bigtable and keeps data, write metadata, and locks in separate columns.</li>
+<li>The timestamp oracle hands out increasing cluster-wide timestamps for each transaction's start and commit.</li>
+<li>Prewrite takes locks, marks one lock as primary, and checks for conflicts.</li>
+<li>The commit releases the locks, starting with the primary, and turns each lock into a write record.</li>
+<li>A later transaction recovers an incomplete commit through the primary lock.</li>
+<li>TiDB is a MySQL-compatible database built on the Percolator model.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="write-skew">Write skew</a> · <a data-ref="read-skew">Read skew</a> · <a data-ref="first-committer-wins">First committer wins</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="percolator">Percolator</a> · <a data-ref="primary-lock">Primary lock</a> · <a data-ref="timestamp-oracle">Timestamp oracle</a> · <a data-ref="two-phase-commit">Two-phase commit</a> · <a data-ref="wide-column-store">Wide column store</a></p></div>

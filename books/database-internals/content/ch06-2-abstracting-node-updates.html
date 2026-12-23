@@ -1,0 +1,183 @@
+<h1>Abstracting Node Updates</h1>
+<p class="lead">A node is one page of a tree. The database updates a node in memory before it updates the page on disk. There are three main ways to hold a node in memory, and each one changes memory use, code complexity, and concurrency.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why must the in-memory form change before the disk page?</li>
+<li>How can code work on raw bytes in an unmanaged language?</li>
+<li>What does it mean to materialize a node?</li>
+<li>When is a wrapper object the right choice?</li>
+<li>Why keep the disk page, the cached copy, and the object separate?</li>
+</ul></div>
+
+<h2 id="why-a-node-needs-an-in-memory-form">Why a node needs an in-memory form</h2>
+<div class="tldr"><p>To change a page on disk, the database first changes its in-memory form. The way that form is stored affects memory use and concurrency.</p></div>
+
+<h3 class="q" data-step="what">What is the in-memory form of a node?</h3>
+<p>To update the <a data-ref="page">page</a> on disk, the database must first update its in-memory form. The in-memory form is the node as the program holds it in memory. Both views must match after the change.</p>
+<p>The in-memory form is often a cached copy of the page. The database keeps that copy in the <a data-ref="page-cache">page cache</a>, which is a memory area for recently used pages.</p>
+
+<h3 class="q">Which forms of one node can exist at the same time?</h3>
+<p>One node can have three forms. They are the page on disk, its cached version, and its in-memory form.</p>
+<p>The forms are managed separately. Each form has its own life cycle. A life cycle is the time from when a form is created until it is dropped.</p>
+
+<figure class="diagram arch" id="dg-arch-node-forms">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Architecture: one node has three forms. The page on disk is the stored copy, the page cache holds its cached bytes, and the in-memory form is a view of those bytes or a copy. The application changes the in-memory form, and the change is written back through the cache to disk.">
+  <rect class="zone" x="20" y="20" width="680" height="80" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">APPLICATION</text>
+  <rect class="b1" x="250" y="52" width="220" height="40" rx="10"/><use href="#ic-code" class="ic i1" x="262" y="56" width="32" height="32"/><text class="t-b" x="302" y="78">Application code</text>
+  <rect class="zone" x="20" y="130" width="680" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="152">MEMORY</text>
+  <rect class="b7" x="60" y="180" width="250" height="76" rx="10"/><use href="#ic-cache" class="ic i7" x="76" y="200" width="36" height="36"/><text class="t-b" x="122" y="212">Cached page</text><text class="t-sm t-mute" x="122" y="232">copy of the page bytes</text>
+  <rect class="b4" x="410" y="180" width="250" height="76" rx="10"/><use href="#ic-node" class="ic i4" x="426" y="200" width="36" height="36"/><text class="t-b" x="472" y="212">In-memory form</text><text class="t-sm t-mute" x="472" y="232">node objects or structs</text>
+  <path class="ln arr" d="M312 218 H406"/><text class="mid t-sm" x="360" y="208">view or copy</text>
+  <rect class="zone" x="20" y="300" width="680" height="90" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="322">DISK</text>
+  <rect class="b2" x="250" y="330" width="220" height="44" rx="10"/><use href="#ic-disk" class="ic i2" x="262" y="334" width="36" height="36"/><text class="t-b" x="306" y="357">Page on disk</text>
+  <path class="ln1 arr1" d="M430 92 V178"/><text class="t-sm" x="442" y="122">apply change</text>
+  <path class="ln3 arr3" d="M290 330 V260"/><text class="t-sm" x="300" y="300">read page</text>
+  <path class="ln3 arr3" d="M600 256 V352 H472"/><text class="t-sm" x="608" y="300">write back</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three forms of one node.</b> The page on disk, its cached copy, and its in-memory form are kept separately. The in-memory form can be a view of the cached bytes or a copy of them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l7"></i>Cached copy</span><span><i class="l4"></i>In-memory form</span><span><i class="l2"></i>Disk page</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a change reach the disk?</h3>
+<ol class="steps">
+<li><b>Read the page if needed.</b> If the page is not in the cache, read it from disk into memory.</li>
+<li><b>Change the node in memory.</b> The change is applied to the in-memory form first.</li>
+<li><b>Write the page back.</b> After the memory change, the page is written to disk.</li>
+</ol>
+<p>The picture below shows this order. Memory changes first, and the disk is written last.</p>
+
+<figure class="diagram" id="dg-update-path">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Three boxes in a row: the application asks for a change, node 7 is changed in memory, and page 7 on disk is written last. A dashed arrow shows that the page is read from disk first when it is not cached.">
+  <rect class="b1" x="24" y="54" width="170" height="110" rx="12"/>
+  <use href="#ic-user" class="ic i1" x="89" y="64" width="40" height="40"/>
+  <text class="mid t-b" x="109" y="130">Application</text>
+  <text class="mid t-sm t-mute" x="109" y="148">asks for a change</text>
+  <rect class="b4" x="275" y="54" width="170" height="110" rx="12"/>
+  <use href="#ic-memory" class="ic i4" x="340" y="68" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="130">Node 7 in memory</text>
+  <text class="mid t-sm t-mute" x="360" y="148">key 12 changed here</text>
+  <rect class="b2" x="526" y="54" width="170" height="110" rx="12"/>
+  <use href="#ic-disk" class="ic i2" x="591" y="64" width="40" height="40"/>
+  <text class="mid t-b" x="611" y="130">Page 7 on disk</text>
+  <text class="mid t-sm t-mute" x="611" y="148">written last</text>
+  <path class="ln1 arr1" d="M196 100 H273"/>
+  <text class="mid t-sm" x="235" y="90">1 change</text>
+  <path class="ln2 arr2" d="M447 100 H524"/>
+  <text class="mid t-sm" x="485" y="90">2 write back</text>
+  <path class="ln3 dash arr3" d="M524 146 H449"/>
+  <text class="mid t-sm" x="485" y="180">read first, if not cached</text>
+  <text class="mid t-b" x="360" y="214">Memory first, disk last</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Memory first, disk last.</b> The change is made in the in-memory form. The page is written to disk after that. The page is read from disk first only when it is not cached.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Memory form</span><span><i class="l2"></i>Disk page</span><span><i class="l3"></i>Read back (dashed)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: changing key 12 in node 7</h3>
+<div class="example illustrative" data-title="Illustrative: key 12 in node 7"><p>Node 7 is stored as page 7 on disk. Its cached copy is in memory.</p><p>To change key 12, the database first changes node 7 in memory. Then it writes page 7 back to disk. Until then, the disk still has the old value.</p></div>
+
+<h2 id="three-ways-to-represent-a-node">Three ways to represent a node in memory</h2>
+<div class="tldr"><p>A node can be used as raw bytes, as native language objects, or through a wrapper object. Each option trades memory and simplicity differently.</p></div>
+
+<h3 class="q" data-step="what">What are the three ways to hold a node in memory?</h3>
+<p>The database can hold a node in three ways. The code can use the cached bytes directly, turn the node into language objects, or use a wrapper object.</p>
+<p>The options depend on the language's memory model. A memory model is the set of rules a language uses for memory. It decides which options are possible.</p>
+<p>Some languages, such as C, let code work with raw bytes directly. Others, such as Java, manage memory for the program.</p>
+
+<h3 class="q" data-step="how">How does code use the cached bytes directly?</h3>
+<p>In unmanaged languages, such as C, code can reinterpret raw binary data. Raw binary data is the stored bytes with no labels. A pointer is a memory address, and a cast tells the code how to read the bytes.</p>
+<p>The node is defined as a structure that sits on top of the raw bytes. It uses native pointers and runtime casts to read and change them.</p>
+<p>Most often the bytes live in memory managed by the <a data-ref="page-cache">page cache</a>, or in a memory-mapped area. A memory-mapped area is a file shown to the program as if it were memory.</p>
+<p>For example, a 4-byte field can hold the number 42. The code reads those 4 bytes directly. It does not build a separate object first.</p>
+
+<h3 class="q">Can the node become language objects?</h3>
+<p id="c-materialization" data-def="Materialization turns a stored page into objects of the programming language, so the code can change them and later write them back to the page.">When a node is <b>materialized</b>, the database turns it into objects or structures of the programming language. The code then uses these objects for inserts, updates, and deletes.</p>
+<p>A <b>flush</b> writes changes from memory to disk. First, the changes are applied to the page in memory. After that, the page is written to disk.</p>
+<ul class="points">
+<li><b>Simpler concurrency.</b> The raw pages and the objects are managed separately. This makes concurrent access (many tasks at once) simpler.</li>
+<li><b>More memory.</b> Two versions of the same page exist in memory: the raw bytes and the language objects.</li>
+</ul>
+
+<h3 class="q">Can a wrapper object hide the buffer?</h3>
+<p>A <b>wrapper object</b> is a small object that gives code access to the buffer behind a node. A buffer is a block of memory that holds the page bytes. In managed languages, the wrapper applies each change to this buffer as soon as the change is made.</p>
+<p>For example, when code updates a key through the wrapper, the new bytes go straight into the page buffer. No second copy is made.</p>
+<p>Managed-memory languages use this approach most often. It keeps only one buffer, so there is no second copy to keep in sync.</p>
+
+<figure class="diagram arch" id="dg-arch-node-access">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Architecture: code reaches a node through raw pointers or through a wrapper object, both working on the same cached page bytes. The native-object route builds a second copy, which is written back into the page bytes at flush.">
+  <rect class="zone" x="20" y="20" width="680" height="112" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">WAYS TO REACH A NODE</text>
+  <rect class="b4" x="40" y="56" width="190" height="56" rx="10"/><use href="#ic-tool" class="ic i4" x="52" y="66" width="36" height="36"/><text class="t-b" x="98" y="84">Raw pointers</text><text class="t-sm t-mute" x="98" y="102">struct over bytes</text>
+  <rect class="b4" x="265" y="56" width="190" height="56" rx="10"/><use href="#ic-api" class="ic i4" x="277" y="66" width="36" height="36"/><text class="t-b" x="323" y="84">Wrapper object</text><text class="t-sm t-mute" x="323" y="102">applies changes</text>
+  <rect class="b4" x="490" y="56" width="190" height="56" rx="10"/><use href="#ic-node" class="ic i4" x="502" y="66" width="36" height="36"/><text class="t-b" x="548" y="84">Native objects</text><text class="t-sm t-mute" x="548" y="102">materialized copy</text>
+  <rect class="zone" x="20" y="170" width="680" height="180" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="192">MEMORY</text>
+  <rect class="b2" x="40" y="230" width="260" height="76" rx="10"/><use href="#ic-page" class="ic i2" x="56" y="250" width="36" height="36"/><text class="t-b" x="104" y="268">Cached page bytes</text><text class="t-sm t-mute" x="104" y="288">one buffer for the page</text>
+  <rect class="b7" x="490" y="230" width="190" height="76" rx="10"/><use href="#ic-files" class="ic i7" x="506" y="250" width="36" height="36"/><text class="t-b" x="552" y="268">Object copy</text><text class="t-sm t-mute" x="552" y="288">second copy</text>
+  <path class="ln arr" d="M135 112 V228"/><text class="t-sm" x="146" y="196">reads bytes</text>
+  <path class="ln3 arr3" d="M330 112 L250 228"/>
+  <path class="ln4 arr4" d="M585 112 V228"/><text class="t-sm" x="594" y="176">materialize</text>
+  <path class="ln3 dash arr3" d="M488 268 H302"/><text class="mid t-sm" x="395" y="260">flush</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three routes to one node.</b> Raw pointers and the wrapper object both work on the cached page bytes. The native-object route builds a second copy, which is written back into the page at flush.</figcaption>
+<div class="legend"><span><i class="l4"></i>Access method</span><span><i class="l2"></i>Page bytes</span><span><i class="l3"></i>Change or flush</span><span><i class="l7"></i>Second copy</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a leaf page as objects</h3>
+<div class="example illustrative" data-title="Illustrative: a leaf page as objects"><p>A leaf page stores keys 5 and 9 as raw bytes. Materializing the page creates a list object that holds keys 5 and 9.</p><p>The code inserts key 7 into the list object. Nothing is written to the page yet. At flush, key 7 is added to the page bytes, and the page is written to disk.</p></div>
+
+<h2 id="separate-life-cycles">Why keep the three forms separate?</h2>
+<div class="tldr"><p>The disk page, the cached copy, and the in-memory form can have different life cycles. Changes can wait in memory and be merged with the disk page on read.</p></div>
+
+<h3 class="q" data-step="what">What does separating the forms make possible?</h3>
+<p>The page on disk, its cached version, and its in-memory form each have their own schedule. Each one can be created, kept, or dropped on its own.</p>
+<p>This separation lets the database buffer changes. Buffering means holding changes in memory for later. Inserts, updates, and deletes can wait in memory instead of changing the page at once.</p>
+
+<h3 class="q" data-step="how">How are buffered changes read back?</h3>
+<p>When the node is read, the database <a data-ref="reconciliation">reconciles</a> the changes in memory with the original on-disk version. Reconciling means merging the two so they match. The reader gets the latest view of the node.</p>
+
+<figure class="diagram arch" id="dg-buffer-read">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Three operations, insert, update and delete, feed an update buffer in memory. The original page on disk and the buffer are merged by a reconcile step on read, which returns the latest view of the node.">
+<rect class="b3" x="40" y="26" width="140" height="50" rx="8"/><text class="mid t-b" x="110" y="56">Insert</text>
+<rect class="b3" x="190" y="26" width="140" height="50" rx="8"/><text class="mid t-b" x="260" y="56">Update</text>
+<rect class="b3" x="340" y="26" width="140" height="50" rx="8"/><text class="mid t-b" x="410" y="56">Delete</text>
+<path class="ln arr" d="M110 76 V116"/>
+<path class="ln arr" d="M260 76 V116"/>
+<path class="ln arr" d="M410 76 V116"/>
+<rect class="b1" x="40" y="118" width="460" height="72" rx="10"/>
+<use href="#ic-batch" class="ic i1" x="58" y="134" width="40" height="40"/>
+<text class="t-b" x="110" y="160">Update buffer in memory</text>
+<text class="t-sm t-mute" x="110" y="178">changes not yet on disk</text>
+<rect class="b2" x="520" y="118" width="180" height="72" rx="10"/>
+<use href="#ic-disk" class="ic i2" x="534" y="134" width="40" height="40"/>
+<text class="t-b" x="580" y="160">Original page</text>
+<text class="t-sm t-mute" x="580" y="178">on disk</text>
+<path class="ln arr" d="M200 190 V230"/>
+<path class="ln arr" d="M610 190 V210 H520 V230"/>
+<rect class="b4" x="200" y="232" width="420" height="50" rx="10"/>
+<use href="#ic-sync" class="ic i4" x="214" y="240" width="34" height="34"/>
+<text class="mid t-b" x="430" y="262">Reconcile on read</text>
+<path class="ln arr" d="M410 282 V316"/>
+<rect class="b2" x="230" y="316" width="360" height="44" rx="10"/>
+<use href="#ic-check" class="ic i2" x="246" y="322" width="32" height="32"/>
+<text class="t-b" x="290" y="344">Latest view of the node</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Buffered changes and reads.</b> Writes stop at the buffer. A read merges the buffer with the original page to return the most recent data.</figcaption>
+<div class="legend"><span><i class="l3"></i>Pending operation</span><span><i class="l1"></i>Memory buffer</span><span><i class="l2"></i>Disk page</span><span><i class="l4"></i>Merge step</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a read merges a buffered update</h3>
+<div class="example illustrative" data-title="Illustrative: a read merges a buffered update"><p>The page on disk has row 5 with the name "Ana". An update waits in the buffer and changes row 5 to "Ana Lee".</p><p>A read merges the two and returns "Ana Lee". The disk page still says "Ana" until the page is flushed.</p></div>
+
+<div class="takeaways"><ul>
+<li>A page on disk changes only after its in-memory form changes.</li>
+<li>A node has three forms that can be managed separately: the disk page, the cached copy, and the in-memory form.</li>
+<li>In unmanaged languages, code can work on raw bytes through pointers and casts.</li>
+<li>Materializing a node turns it into native objects that are applied to pages at flush time.</li>
+<li>Materialized nodes separate concurrent access more cleanly, but two versions of the page are held in memory.</li>
+<li>A wrapper object applies each change to the backing buffer as soon as it is performed.</li>
+<li>Buffered inserts, updates, and deletes are reconciled with the disk page when the node is read.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="materialization">Materialization</a> · <a data-ref="page">Page</a> · <a data-ref="page-cache">Page cache</a> · <a data-ref="reconciliation">Reconciliation</a> · <a data-ref="buffering">Buffering</a></p></div>

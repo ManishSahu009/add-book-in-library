@@ -1,0 +1,374 @@
+<h1>Handling the lack of isolation</h1>
+<p class="lead">A <a data-ref="saga">saga</a> does not have the isolation property of <a data-ref="acid">ACID</a> transactions. ACID stands for atomicity, consistency, isolation and durability. This section explains the problems that follow, and the countermeasures that reduce them.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does the isolation property mean?</li>
+<li>Why can one saga disturb the work of another saga?</li>
+<li>What are lost updates, dirty reads and fuzzy reads?</li>
+<li>Which countermeasures prevent anomalies or reduce their risk?</li>
+<li>How do semantic locks, commutative updates and version files work?</li>
+</ul></div>
+
+<h2 id="overview-of-anomalies">Overview of anomalies</h2>
+<div class="tldr"><p>A saga does not isolate its work from other sagas. Other sagas can therefore read or change its data too early. The database literature calls these problems anomalies.</p></div>
+
+<h3 class="q" data-step="what">What does the isolation property mean?</h3>
+<p>Isolation is the <b>I</b> in ACID. It means that running many transactions at the same time gives the same result as running them one after another.</p>
+<p>The database gives each transaction the illusion that it alone can use the data. This makes business logic much easier to write when many transactions run together.</p>
+<div class="example illustrative" data-title="Two buyers and the last copy of a book"><p>Two purchases start at the same time for the last copy of a book. With isolation, one purchase finishes before the other starts. The second buyer then sees that no copy is left.</p></div>
+
+<h3 class="q" data-step="why">Why do sagas lack isolation?</h3>
+<p>Each local transaction in a saga commits its updates as soon as it finishes. Other sagas can see those updates right away, even though the saga is not done yet.</p>
+<p>This causes two problems. Other sagas can change the data that a saga is using while it runs. Other sagas can also read its data before the saga has finished its updates.</p>
+<p>For this reason, the book describes a saga as <b>ACD</b>. It has atomicity, consistency and durability, but not isolation.</p>
+<ul class="points">
+<li><b>Atomicity</b>The saga makes sure that all its transactions run, or all changes are undone.</li>
+<li><b>Consistency</b>Local databases keep links between related rows correct inside a service. The services keep links across services correct.</li>
+<li><b>Durability</b>Local databases make sure that saved data survives failures.</li>
+</ul>
+
+<h3 class="q" id="c-isolation-anomalies" data-step="problem" data-def="An anomaly, or lack of isolation, is a read or write that would not happen if transactions ran one at a time.">What is an anomaly?</h3>
+<p>The database literature calls these problems <dfn>anomalies</dfn>. An anomaly happens when a transaction reads or writes data in a way it would not if transactions ran one at a time.</p>
+<p>When an anomaly occurs, running sagas at the same time gives a different result from running them one after another.</p>
+<p>The lack of isolation can cause three anomalies. The book says all three can occur. The first two are the most common and the most challenging.</p>
+<ul class="points">
+<li><b>Lost updates</b>One saga overwrites a change made by another saga, without reading that change.</li>
+<li><b>Dirty reads</b>A saga reads the updates of another saga that has not finished making them.</li>
+<li><b>Fuzzy (nonrepeatable) reads</b>Two steps of a saga read the same data and get different results.</li>
+</ul>
+
+<figure class="diagram" id="dg-three-anomalies">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Three anomalies caused by lack of isolation: lost update, dirty read and fuzzy read, each with an icon and a short description.">
+  <rect class="b5" x="20" y="20" width="210" height="200" rx="12"/>
+  <use href="#ic-sync" class="ic i5" x="105" y="36" width="40" height="40"/>
+  <text class="mid t-b" x="125" y="102">Lost update</text>
+  <text class="mid t-sm" x="125" y="126">Overwrites another saga's</text>
+  <text class="mid t-sm" x="125" y="144">change without reading it</text>
+  <rect class="b3" x="45" y="170" width="160" height="26" rx="13"/>
+  <text class="mid t-sm t-b" x="125" y="188">Most common</text>
+  <rect class="b5" x="255" y="20" width="210" height="200" rx="12"/>
+  <use href="#ic-warning" class="ic i5" x="340" y="36" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="102">Dirty read</text>
+  <text class="mid t-sm" x="360" y="126">Reads updates that are</text>
+  <text class="mid t-sm" x="360" y="144">not finished yet</text>
+  <rect class="b3" x="280" y="170" width="160" height="26" rx="13"/>
+  <text class="mid t-sm t-b" x="360" y="188">Most common</text>
+  <rect class="b5" x="490" y="20" width="210" height="200" rx="12"/>
+  <use href="#ic-version" class="ic i5" x="575" y="36" width="40" height="40"/>
+  <text class="mid t-b" x="595" y="102">Fuzzy read</text>
+  <text class="mid t-sm" x="595" y="126">Two steps read the same</text>
+  <text class="mid t-sm" x="595" y="144">data and get two results</text>
+  <rect class="b7" x="525" y="170" width="140" height="26" rx="13"/>
+  <text class="mid t-sm t-b" x="595" y="188">Can also occur</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three anomalies.</b> Lost updates and dirty reads are the most common. Fuzzy reads can also occur.</figcaption>
+<div class="legend"><span><i class="l5"></i>Anomaly: wrong result</span><span><i class="l3"></i>Most common</span><span><i class="l7"></i>Can also occur</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a lost update happen?</h3>
+<div class="example book" data-title="Lost update in the FTGO application"><p>The book gives this scenario. The FTGO application is the book's food-ordering example.</p>
+<ol class="steps"><li>The first step of the Create Order Saga creates an Order.</li><li>While that saga runs, the Cancel Order Saga cancels the Order.</li><li>The final step of the Create Order Saga approves the Order.</li></ol>
+<p>The Create Order Saga ignores the cancellation and overwrites it. As a result, the FTGO application will ship an order that the customer had cancelled.</p></div>
+<p>The book shows how to prevent lost updates later in this section.</p>
+
+<h3 class="q" data-step="example">How does a dirty read happen?</h3>
+<p>The book uses a version of the FTGO application where consumers have a credit limit. A Cancel Order Saga has three steps:</p>
+<ul class="points">
+<li><b>Consumer Service</b>Increase the available credit.</li>
+<li><b>Order Service</b>Change the state of the Order to cancelled.</li>
+<li><b>Delivery Service</b>Cancel the delivery.</li>
+</ul>
+<p>The book imagines that the Cancel Order Saga must roll back. It is too late to cancel the delivery. Its steps then interleave with the Create Order Saga, as the sequence below shows.</p>
+
+<figure class="diagram seq" id="dg-seq-dirty-read" data-seq-why="The steps happen in time order, and the credit changes between them. The reader must see that order to understand the risk.">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Sequence: the Cancel Order Saga increases the available credit. The Create Order Saga reads the increased credit and reduces it. The Cancel Order Saga then reduces the credit again as a compensating transaction.">
+  <rect class="b1" x="40" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Cancel Order Saga</text>
+  <rect class="b2" x="260" y="20" width="200" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="272" y="28" width="28" height="28"/><text class="t-b" x="306" y="41">Consumer Service</text><text class="t-sm t-mute" x="306" y="57">available credit</text>
+  <rect class="b1" x="500" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Create Order Saga</text>
+  <path class="life" d="M130 64 V 300"/><path class="life" d="M360 64 V 300"/><path class="life" d="M590 64 V 300"/>
+  <path class="ln1 arr1" d="M136 104 H 354"/><text class="mid t-sm" x="245" y="96">increase available credit</text>
+  <path class="ln3 arr3" d="M586 164 H 366"/><text class="mid t-sm" x="478" y="156">reads, then reduces credit</text>
+  <path class="ln1 arr1" d="M136 232 H 354"/><text class="mid t-sm" x="245" y="224">compensating: reduce credit</text>
+  <rect class="b5" x="200" y="266" width="320" height="44" rx="10"/><text class="mid t-b" x="360" y="293">Consumer can exceed the credit limit</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="164" r="11"/><text class="step-t" x="34" y="168">2</text>
+  <circle class="step" cx="34" cy="232" r="11"/><text class="step-t" x="34" y="236">3</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A dirty read.</b> Step 2 reads the credit while the Cancel Order Saga has not finished. Step 3 then undoes the Cancel Order Saga's change.</figcaption>
+<div class="legend"><span><i class="l1"></i>Update or undo</span><span><i class="l3"></i>Dirty read</span><span><i class="l5"></i>Wrong result</span></div>
+</figure>
+
+<ol class="steps"><li>The Cancel Order Saga increases the available credit.</li><li>The Create Order Saga reads the increased credit, and then reduces it.</li><li>The Cancel Order Saga runs a compensating transaction that reduces the credit again.</li></ol>
+<p>The Create Order Saga did a dirty read of the credit. The consumer could then place an order above their credit limit. The book says this is likely an unacceptable risk to the business.</p>
+
+<h3 class="q" data-step="what">What is a fuzzy read?</h3>
+<p>A fuzzy read is also called a nonrepeatable read. A saga reads the same data twice, and gets different results. Another saga changed the data between the two reads.</p>
+<div class="example illustrative" data-title="A credit limit that changes between two steps"><p>Step 1 of a saga reads a consumer's credit limit of 100. Another saga then lowers the limit to 50. Step 3 of the same saga reads the limit again and gets 50.</p><p>The saga now holds two different answers for the same limit.</p></div>
+
+<!-- steps-skip: alternatives: An anomaly is a problem, not a choice. The next topic lists the ways to handle it, with its own table. -->
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of accepting less isolation?</h3>
+<p>On the surface, the lack of isolation sounds unworkable. In practice, developers often accept less isolation in return for higher performance.</p>
+<p>A relational database management system (RDBMS) lets you set the isolation level of each transaction. The default level is usually weaker than full isolation, also called serializable transactions.</p>
+<p>Real database transactions often differ from the textbook definition of ACID. The book links the <a href="https://dev.mysql.com/doc/refman/5.7/en/innodb-transaction-isolation-levels.html">MySQL isolation level reference</a> for this point.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Higher performance, which is why developers accept reduced isolation.</li>
+<li>The usual default in a database is weaker than full isolation.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Lost updates, dirty reads and fuzzy reads can give wrong data.</li>
+<li>A dirty read can let a consumer order more than their credit limit.</li>
+<li>A lost update can ship an order that the customer cancelled.</li>
+</ul></div></div>
+
+<h2 id="countermeasures-for-handling-the-lack-of-isolation">Countermeasures for handling the lack of isolation</h2>
+<div class="tldr"><p>Developers can design sagas to prevent anomalies, or to reduce their business risk. These design strategies are called countermeasures.</p></div>
+
+<h3 class="q" data-step="what" id="c-countermeasures" data-def="Countermeasures are saga design strategies that either prevent isolation anomalies or reduce their business risk.">What are countermeasures?</h3>
+<p>Countermeasures are the strategies that deal with the lack of isolation. Some of them add isolation at the application level. Others reduce the business risk of the lack of isolation.</p>
+<p>With the right countermeasures, you can write saga-based business logic that works correctly.</p>
+
+<h3 class="q" data-step="why">Why do we need countermeasures?</h3>
+<p>Sagas have no isolation, so anomalies can happen. The book says the developer must write each saga to prevent anomalies or limit their impact. This may sound like a hard task.</p>
+<p>Sagas that update Orders begin by setting the Order to a <code>*_PENDING</code> state. That state tells other transactions to act with care.</p>
+<p>For example, the <code>*_PENDING</code> states already work as a countermeasure. The semantic lock section below explains them.</p>
+
+<h3 class="q" data-step="solution">Which six countermeasures does the book describe?</h3>
+<p>The book uses a 1998 paper by Lars Frank and Torben U. Zahle. The paper explains how to handle the lack of isolation without <a data-ref="distributed-transactions">distributed transactions</a>. The book gives a link to the paper.</p>
+<p>The paper lists six countermeasures. Many of its ideas are useful when you design sagas.</p>
+<ul class="points">
+<li><b>Semantic lock</b>An application-level lock. A flag marks a record that is still being changed.</li>
+<li><b>Commutative updates</b>Design update operations so that they can run in any order.</li>
+<li><b>Pessimistic view</b>Reorder the steps of a saga to reduce the business risk.</li>
+<li><b>Reread value</b>Reread a record before an overwrite, to check that it has not changed.</li>
+<li><b>Version file</b>Record the updates to a record, so that they can be reordered.</li>
+<li><b>By value</b>Choose the concurrency method for each request, based on its business risk.</li>
+</ul>
+<div class="block note" data-label="Note on the book"><p>The book's list says reread value prevents dirty writes. Its later section says it prevents lost updates. This page follows the later section, which matches the description.</p></div>
+<p>The sections below explain each countermeasure. First, the book defines a model for the parts of a saga.</p>
+
+<h3 class="q" data-step="how">How is the structure of a saga described?</h3>
+<p>The book's model splits a saga into three types of transactions. The difference between compensatable and retriable transactions matters most.</p>
+<ul class="points">
+<li id="c-compensatable-transaction" data-def="A compensatable transaction is a saga transaction whose updates can be rolled back by a compensating transaction."><b>Compensatable transaction</b>A transaction that can be rolled back. Its updates can be undone by a <a data-ref="compensating-transaction">compensating transaction</a>. A read-only step needs none.</li>
+<li id="c-pivot-transaction" data-def="A pivot transaction is the go or no-go point of a saga. If it commits, the saga runs to completion."><b>Pivot transaction</b>The go or no-go point of the saga. If the pivot commits, the saga runs to completion.</li>
+<li id="c-retriable-transaction" data-def="A retriable transaction follows the pivot transaction and is guaranteed to complete, so it does not need a rollback."><b>Retriable transaction</b>A transaction that comes after the pivot. It is guaranteed to complete, so it does not need a rollback.</li>
+</ul>
+<p>The pivot can also be a step that is neither compensatable nor retriable. It can also be the last compensatable step or the first retriable step.</p>
+<p>When you migrate to microservices, the monolith may need to join sagas. This is much simpler if the monolith runs only retriable transactions. Chapter 13 explains this.</p>
+<p>The Create Order Saga uses this model. The book's Figure 4-8 shows its six steps.</p>
+
+<figure class="book-fig" id="fig-4-8"><div class="fig-frame"><img src="assets/figures/fig-4-8.png" alt="Table of six steps of the Create Order Saga, with columns for step, service, transaction and compensation. Dashed boxes group steps 1 to 3 in green, step 4 in red and steps 5 and 6 in blue, with labels for compensatable, pivot and retriable transactions." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-8</span>The three types of transactions in the Create Order Saga. Steps 1 to 3 are compensatable, step 4 is the pivot, and steps 5 and 6 are retriable.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the table from top to bottom. Each row is one step of the saga.</li>
+<li>The Compensation Transaction column names the undo step. A dash means that the step needs none.</li>
+<li>The green dashed box covers steps 1 to 3. These steps can be rolled back.</li>
+<li>The red dashed box covers step 4, authorizeCreditCard(). It is the go or no-go point.</li>
+<li>The blue dashed box covers steps 5 and 6. These steps are guaranteed to complete.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="How the Create Order Saga fits the model"><ul>
+<li><code>createOrder()</code>, <code>verifyConsumerDetails()</code> and <code>createTicket()</code> are compensatable.</li>
+<li><code>createOrder()</code> and <code>createTicket()</code> have compensating transactions that undo their updates.</li>
+<li><code>verifyConsumerDetails()</code> only reads data, so it needs no compensating transaction.</li>
+<li><code>authorizeCreditCard()</code> is the pivot. If the consumer's credit card can be authorized, the saga is guaranteed to complete.</li>
+<li>The approve steps are retriable and follow the pivot. The text names <code>approveTicket()</code> and <code>approveOrder()</code>.</li>
+</ul></div>
+<div class="block note" data-label="Note on the book"><p>The book's text says <code>approveTicket()</code>, but its figure lists <code>approveRestaurantOrder()</code> as step 5. This page keeps both names as the book prints them.</p></div>
+
+<p>The pivot splits the saga into two parts. A failure before the pivot is undone. After the pivot commits, the saga runs to the end.</p>
+
+<figure class="diagram" id="dg-saga-pivot">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Six saga steps in a row. Steps 1 to 3 are compensatable, step 4 is the pivot, and steps 5 and 6 are retriable. A failure before the pivot leads to undo. A committed pivot leads to completion.">
+  <text class="mid t-b" x="192" y="40">Compensatable</text>
+  <text class="mid t-b" x="416" y="40">Pivot</text>
+  <text class="mid t-b" x="584" y="40">Retriable</text>
+  <rect class="b1" x="30" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="80" y="88">Step 1</text>
+  <rect class="b1" x="142" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="192" y="88">Step 2</text>
+  <rect class="b1" x="254" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="304" y="88">Step 3</text>
+  <rect class="b3" x="366" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="416" y="88">Step 4</text>
+  <rect class="b2" x="478" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="528" y="88">Step 5</text>
+  <rect class="b2" x="590" y="56" width="100" height="52" rx="10"/><text class="mid t-b" x="640" y="88">Step 6</text>
+  <path class="ln5 arr5" d="M304 110 V 148"/>
+  <path class="ln2 arr2" d="M416 110 V 148"/>
+  <rect class="b5" x="30" y="150" width="316" height="58" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="44" y="162" width="34" height="34"/>
+  <text class="t-b" x="90" y="177">Fails before the pivot</text>
+  <text class="t-sm" x="90" y="195">Undo with compensating transactions</text>
+  <rect class="b2" x="374" y="150" width="316" height="58" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="388" y="162" width="34" height="34"/>
+  <text class="t-b" x="434" y="177">Pivot commits</text>
+  <text class="t-sm" x="434" y="195">Run to completion</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The pivot splits the saga.</b> Before the pivot, a failure is undone. After the pivot commits, the saga runs to completion.</figcaption>
+<div class="legend"><span><i class="l1"></i>Compensatable</span><span><i class="l3"></i>Pivot</span><span><i class="l2"></i>Retriable</span><span><i class="l5"></i>Undo path</span></div>
+</figure>
+
+<h3 class="q" id="c-semantic-lock" data-step="what" data-def="A semantic lock is a flag that a saga sets on a record it creates or changes, to warn that the record may still change.">What is the semantic lock countermeasure?</h3>
+<p>With this countermeasure, a compensatable transaction sets a flag on each record it creates or updates. The flag shows that the record is not committed and could still change.</p>
+<p>The flag can be a lock that blocks other transactions. It can also be a warning that tells them to treat the record with suspicion.</p>
+<p>A retriable transaction clears the flag when the saga completes. A compensating transaction clears it when the saga rolls back.</p>
+<div class="example book" data-title="The Order state is a semantic lock"><p>The <code>Order.state</code> field is a good example of a semantic lock. The paper calls the <code>*_PENDING</code> states, such as <code>APPROVAL_PENDING</code> and <code>REVISION_PENDING</code>, a semantic lock countermeasure.</p>
+<ol class="steps"><li>The first step of the Create Order Saga is compensatable. It creates an Order in the <code>APPROVAL_PENDING</code> state.</li><li>The final step is retriable. It changes the state to <code>APPROVED</code>.</li><li>A compensating transaction changes the state to <code>REJECTED</code>.</li></ol></div>
+
+<figure class="diagram" id="dg-semantic-lock-states">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Order state as a semantic lock. Step 1 creates the Order in the APPROVAL_PENDING state. The final retriable step sets APPROVED. A compensating transaction sets REJECTED.">
+  <rect class="b1" x="30" y="110" width="170" height="56" rx="10"/>
+  <text class="t-b" x="46" y="134">Create Order</text>
+  <text class="t-sm t-mute" x="46" y="152">step 1, compensatable</text>
+  <path class="ln arr" d="M200 138 H 246"/>
+  <rect class="b3" x="250" y="110" width="236" height="56" rx="10"/>
+  <use href="#ic-lock" class="ic i3" x="262" y="122" width="32" height="32"/>
+  <text class="t-b" x="304" y="136">APPROVAL_PENDING</text>
+  <text class="t-sm t-mute" x="304" y="154">semantic lock</text>
+  <path class="ln2 arr2" d="M486 122 H 512 V 58 H 536"/>
+  <path class="ln5 arr5" d="M486 150 H 512 V 218 H 536"/>
+  <rect class="b2" x="540" y="30" width="150" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="552" y="42" width="28" height="28"/>
+  <text class="t-b" x="588" y="62">APPROVED</text>
+  <text class="t-sm t-mute" x="588" y="80">retriable</text>
+  <rect class="b5" x="540" y="190" width="150" height="56" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="552" y="202" width="28" height="28"/>
+  <text class="t-b" x="588" y="222">REJECTED</text>
+  <text class="t-sm t-mute" x="588" y="240">compensating</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The Order state as a lock.</b> The first step sets APPROVAL_PENDING. The final retriable step sets APPROVED. A compensating transaction sets REJECTED.</figcaption>
+<div class="legend"><span><i class="l1"></i>Saga step</span><span><i class="l3"></i>Locked record</span><span><i class="l2"></i>Completes</span><span><i class="l5"></i>Rolled back</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How should a saga treat a locked record?</h3>
+<p>Managing the lock is only half of the problem. You must also decide how a saga deals with a record that is locked.</p>
+<p>Consider the <code>cancelOrder()</code> command. A client may call it to cancel an Order that is in the <code>APPROVAL_PENDING</code> state. There are two main options.</p>
+<ul class="points">
+<li><b>Fail and retry later</b><code>cancelOrder()</code> fails and tells the client to try again later. This is simple to build. But the client must then write retry logic.</li>
+<li><b>Block until the lock is released</b><code>cancelOrder()</code> waits for the lock. Semantic locks then recreate the isolation of ACID transactions. Sagas that update the same record run one after another, and the client needs no retries.</li>
+</ul>
+<p>Blocking has a cost. The application must manage the locks. It must also detect deadlocks, where two sagas wait for each other forever, and roll back one saga to break the deadlock.</p>
+<p>The rolled-back saga then runs again.</p>
+
+<h3 class="q" id="c-commutative-update" data-step="what" data-def="A commutative update is an operation that gives the same result in any order, so it cannot overwrite another update.">What is a commutative update?</h3>
+<p>An operation is commutative if it can run in any order and give the same result. A countermeasure that designs updates this way removes lost updates.</p>
+<p>An account's <code>debit()</code> and <code>credit()</code> operations are commutative. This holds if you ignore overdraft checks. An overdraft check stops a debit that would take the balance below the allowed limit.</p>
+<p>If a saga is rolled back, its compensating transaction can simply do the opposite. It credits or debits the account again. It cannot overwrite the updates of other sagas.</p>
+<div class="example illustrative" data-title="Debit and credit give the same result in either order"><div class="io"><div><b>Input</b>An account has 100. Saga A debits 30. Saga B credits 20.</div><div><b>Output</b>Both orders end with a balance of 90.</div></div><p>Order A then B: 100 minus 30 is 70, then 70 plus 20 is 90. Order B then A: 100 plus 20 is 120, then 120 minus 30 is 90.</p></div>
+
+<h3 class="q" id="c-pessimistic-view" data-step="what" data-def="The pessimistic view countermeasure reorders the steps of a saga to reduce the business risk of a dirty read.">What is the pessimistic view?</h3>
+<p>The pessimistic view reorders the steps of a saga. Its goal is to reduce the business risk that a dirty read causes.</p>
+<p>Recall the dirty read example. The Create Order Saga read the increased credit. A reordered Cancel Order Saga removes that possibility.</p>
+
+<figure class="diagram html-dg" id="dg-pessimistic-reorder">
+<h4>Original order (risky)</h4>
+<div class="flow"><div class="node n3">Increase credit<small>Consumer Service</small></div><div class="arrow">→</div><div class="node n1">Cancel order<small>Order Service</small></div><div class="arrow">→</div><div class="node n1">Cancel delivery<small>Delivery Service</small></div></div>
+<h4>Reordered (no dirty read)</h4>
+<div class="flow"><div class="node n1">Cancel order<small>Order Service</small></div><div class="arrow">→</div><div class="node n1">Cancel delivery<small>Delivery Service</small></div><div class="arrow">→</div><div class="node n2">Increase credit<small>Consumer Service, retriable</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reordering the Cancel Order Saga.</b> The credit increase moves to the last step. As a retriable step, it removes the dirty read risk.</figcaption>
+<div class="legend"><span><i class="l3"></i>Credit visible before the saga ends</span><span><i class="l2"></i>Retriable: runs last</span></div>
+</figure>
+
+<div class="example book" data-title="The reordered Cancel Order Saga"><ol class="steps"><li>Order Service: change the state of the Order to cancelled.</li><li>Delivery Service: cancel the delivery.</li><li>Consumer Service: increase the available credit. The book writes "Customer Service" here, but the earlier steps name the Consumer Service for this credit step.</li></ol>
+<p>The credit increase is now a retriable transaction. The book says this eliminates the possibility of a dirty read.</p></div>
+
+<h3 class="q" id="c-reread-value" data-step="what" data-def="The reread value countermeasure rereads a record before updating it, and aborts if the record changed, which prevents lost updates.">What is the reread value countermeasure?</h3>
+<p>A saga that uses this countermeasure rereads a record before it updates it. It checks that the record is unchanged. If the record changed, the saga aborts, and it may restart.</p>
+<p>This countermeasure prevents lost updates. It is a form of the <a data-ref="optimistic-offline-lock">optimistic offline lock</a> pattern.</p>
+<p id="c-optimistic-offline-lock" data-def="An optimistic offline lock checks, before a write, that no one has changed the data since it was read.">An <dfn>optimistic offline lock</dfn> is a check made before a write. It confirms that no one changed the data since it was read. The book links Martin Fowler's catalogue entry for this pattern.</p>
+<div class="example book" data-title="Approving an Order that was cancelled"><p>The Create Order Saga could use this countermeasure. Its approving transaction checks that the Order is unchanged since the saga created it.</p>
+<ul>
+<li>If the Order is unchanged, the transaction approves it.</li>
+<li>If the Order was cancelled, the transaction aborts the saga. The compensating transactions then run.</li>
+</ul></div>
+
+<h3 class="q" id="c-version-file" data-step="what" data-def="The version file countermeasure records the operations on a record, so that they can be reordered later.">What is the version file countermeasure?</h3>
+<p>The version file countermeasure records the operations that run on a record. It can then reorder them, so that they run in the correct order.</p>
+<p>Operations that do not commute give a different result in a different order. A version file turns them into operations that behave like commutative updates.</p>
+<div class="example book" data-title="A cancel that arrives before an authorization"><p>Suppose the Create Order Saga and the Cancel Order Saga run at the same time. Without semantic locks, the Cancel Order Saga may cancel the card authorization before the Create Order Saga authorizes the card.</p>
+<p>The Accounting Service can record each request as it arrives. It then runs the requests in the correct order.</p>
+<ol class="steps"><li>The Accounting Service records the Cancel Authorization request first.</li><li>Later, the Authorize Card request arrives.</li><li>The Accounting Service sees the earlier cancel, so it skips authorizing the card.</li></ol></div>
+
+<figure class="diagram seq" id="dg-seq-version-file" data-seq-why="The two requests arrive out of order. The order of arrival is the whole point of this countermeasure.">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Sequence: the Cancel Order Saga sends a Cancel Authorization request to the Accounting Service first. Later the Create Order Saga sends an Authorize Card request. The Accounting Service skips the authorization because it already has the cancel.">
+  <rect class="b1" x="40" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Cancel Order Saga</text>
+  <rect class="b4" x="255" y="20" width="210" height="44" rx="10"/><use href="#ic-money" class="ic i4" x="267" y="28" width="28" height="28"/><text class="t-b" x="305" y="47">Accounting Service</text>
+  <rect class="b1" x="500" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Create Order Saga</text>
+  <path class="life" d="M130 64 V 290"/><path class="life" d="M360 64 V 290"/><path class="life" d="M590 64 V 290"/>
+  <rect class="act" x="354" y="110" width="12" height="90" rx="3"/>
+  <path class="ln1 arr1" d="M136 110 H 348"/><text class="mid t-sm" x="242" y="102">Cancel Authorization request</text>
+  <path class="ln3 arr3" d="M586 180 H 370"/><text class="mid t-sm" x="478" y="172">Authorize Card request</text>
+  <rect class="b3" x="270" y="206" width="180" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="230">Cancel seen first</text>
+  <text class="mid t-sm" x="360" y="250">authorization skipped</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="180" r="11"/><text class="step-t" x="34" y="184">2</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Requests in the wrong order.</b> The cancel arrives first, so the Accounting Service records it. The later authorization is then skipped.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l3"></i>Out of order, skipped</span><span><i class="l4"></i>Service</span></div>
+</figure>
+
+<h3 class="q" id="c-by-value" data-step="what" data-def="The by value countermeasure chooses between sagas and distributed transactions for each request, based on the request's business risk.">What is the by value countermeasure?</h3>
+<p>The by value countermeasure picks a concurrency method for each request. A concurrency method is the way a system controls work that runs at the same time.</p>
+<p>Low-risk requests run as sagas, often with the countermeasures above. High-risk requests, such as those with large amounts of money, run as distributed transactions.</p>
+<p>This lets an application trade off business risk, availability and scalability for each request.</p>
+
+<figure class="diagram" id="dg-by-value">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Decision: each request is checked for business risk. Low risk requests run as a saga. High risk requests, such as large amounts of money, run as a distributed transaction.">
+  <rect class="b1" x="30" y="80" width="150" height="70" rx="10"/>
+  <use href="#ic-message" class="ic i1" x="44" y="94" width="30" height="30"/>
+  <text class="t-b" x="84" y="114">Request</text>
+  <text class="t-sm t-mute" x="84" y="132">one action</text>
+  <path class="ln arr" d="M180 115 H 226"/>
+  <rect class="b7" x="230" y="80" width="150" height="70" rx="10"/>
+  <use href="#ic-filter" class="ic i7" x="244" y="94" width="30" height="30"/>
+  <text class="t-b" x="284" y="114">Check risk</text>
+  <text class="t-sm t-mute" x="284" y="132">business risk</text>
+  <path class="ln2 arr2" d="M380 115 H 420 V 52 H 456"/>
+  <path class="ln4 arr4" d="M380 115 H 420 V 180 H 456"/>
+  <rect class="b2" x="460" y="20" width="240" height="64" rx="10"/>
+  <use href="#ic-transaction" class="ic i2" x="474" y="37" width="30" height="30"/>
+  <text class="t-b" x="514" y="50">Low risk</text>
+  <text class="t-sm t-mute" x="514" y="70">run as a saga</text>
+  <rect class="b4" x="460" y="140" width="240" height="80" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="474" y="157" width="30" height="30"/>
+  <text class="t-b" x="514" y="170">High risk</text>
+  <text class="t-sm t-mute" x="514" y="189">distributed transaction</text>
+  <text class="t-sm t-mute" x="514" y="207">large amounts of money</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing by business risk.</b> Each request is checked on its own. Low-risk requests use sagas. High-risk requests use distributed transactions.</figcaption>
+<div class="legend"><span><i class="l2"></i>Low risk: saga</span><span><i class="l4"></i>High risk: distributed transaction</span></div>
+</figure>
+<div class="example illustrative" data-title="Two requests, two methods"><p>A small meal order is low risk, so it runs as a saga. A large money transfer is high risk, so it runs as a distributed transaction.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these countermeasures?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>They prevent anomalies, or reduce their business risk.</li>
+<li>With them, saga-based business logic can work correctly.</li>
+<li>By value lets the application trade off risk, availability and scalability.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each saga needs careful design, which can feel daunting.</li>
+<li>Semantic locks make the application manage locks and detect deadlocks.</li>
+<li>Retrying on a locked record makes the client more complex.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to saga countermeasures?</h3>
+<p>The book mentions other ways to handle the lack of isolation. The table compares them with countermeasures.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Saga countermeasures</td><td>The application design adds isolation or reduces risk. One transaction does not span the services.</td><td>The work spans services, and the request is low risk.</td></tr>
+<tr><td>Distributed transactions</td><td>A single transaction covers several services.</td><td>The request is high risk, for example one that moves large amounts of money.</td></tr>
+<tr><td>Accept reduced isolation</td><td>The saga runs with no countermeasure, so anomalies can occur.</td><td>Higher performance matters more, and the risk is acceptable.</td></tr>
+<tr><td>Serializable isolation in one database</td><td>The database isolates the transactions. This works only inside one database.</td><td>All the data sits in one relational database.</td></tr>
+</tbody></table>
+
+<p>You will likely need one or more of these countermeasures when you build sagas. The next section, <a href="ch04-4-the-design-of-the.html">The design of the Order Service and the Create Order Saga</a>, covers this in practice.</p>
+<p>It shows the Create Order Saga, which uses the semantic lock countermeasure.</p>
+
+<div class="takeaways"><ul>
+<li>A saga lacks the isolation property of ACID, so the book describes it as ACD.</li>
+<li>An anomaly is a read or write that a serial run would not allow. Its result differs from a serial run.</li>
+<li>The three anomalies are lost updates, dirty reads and fuzzy reads. The first two are the most common.</li>
+<li>Countermeasures either prevent anomalies or reduce their business risk. The paper lists six of them.</li>
+<li>Compensatable transactions come before the pivot. Retriable transactions come after it.</li>
+<li>Semantic locks mark records that a saga is still changing. Other sagas must block or retry.</li>
+<li>Commutative updates and reread values prevent lost updates. The pessimistic view reduces the risk of dirty reads.</li>
+<li>The version file reorders operations. The by value countermeasure uses sagas for low-risk requests and distributed transactions for high-risk ones.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="saga">Saga pattern</a> · <a data-ref="acid">ACID transactions</a> · <a data-ref="compensating-transaction">Compensating transaction</a> · <a data-ref="distributed-transactions">Distributed transactions</a> · <a data-ref="optimistic-locking">Optimistic locking</a> · <a data-ref="isolation-anomalies">Anomalies (lack of isolation)</a> · <a data-ref="countermeasures">Countermeasures for lack of isolation</a> · <a data-ref="semantic-lock">Semantic lock</a> · <a data-ref="commutative-update">Commutative update</a> · <a data-ref="pessimistic-view">Pessimistic view</a> · <a data-ref="reread-value">Reread value</a> · <a data-ref="version-file">Version file</a> · <a data-ref="by-value">By value</a></p></div>

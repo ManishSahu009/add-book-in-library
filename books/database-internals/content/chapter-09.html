@@ -1,0 +1,168 @@
+<h1>Failure Detection</h1>
+<p class="lead">A system can only react to a failure it has noticed. A failure detector watches remote processes and decides which ones are down. Because slow and dead look alike from outside, every detector trades accuracy against speed.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is detecting failures so hard in an asynchronous system?</li>
+<li>What are completeness, accuracy, and efficiency, and how do they trade off?</li>
+<li>Which four approaches do the next pages cover?</li>
+<li>Why do failure detectors matter for consensus?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>A faulty process that is still contacted adds latency and lowers availability. Detecting failures reliably is hard, because a silent process may be crashed or only slow.</p></div>
+
+<h3 class="q">Why must failures be detected in time?</h3>
+<p>A system needs to react to failures in a timely manner. A faulty process might still be contacted, even though it cannot respond. This increases latency and reduces the overall availability of the system.</p>
+
+<div class="block quote" data-label="Epigraph"><p>“If a tree falls in a forest and no one is around to hear it, does it make a sound?”</p><p>Unknown author</p></div>
+
+<h3 class="q">Why is detection so difficult?</h3>
+<p>In an asynchronous distributed system, there are no timing assumptions. It is impossible to tell whether a process has crashed or is only running slowly. This is related to the problem in <a data-ref="flp-impossibility">FLP impossibility</a>.</p>
+<p>The words dead, failed, and crashed describe a process that has stopped executing its steps completely. The words unresponsive, faulty, and slow describe suspected processes. A suspected process may in fact be dead.</p>
+
+<figure class="diagram arch" id="dg-ch09-map">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Chapter 9 concept map in three columns. Left: the problem, where silence is ambiguous. Middle: the trade-offs between accuracy, efficiency, and false alarms. Right: the four approaches covered next.">
+<rect class="b5" x="30" y="60" width="190" height="200" rx="12"/>
+<text class="mid t-b" x="125" y="94">The problem</text>
+<rect class="b0" x="40" y="112" width="170" height="40" rx="8"/><text class="mid t-sm" x="125" y="137">Slow or crashed?</text>
+<rect class="b0" x="40" y="162" width="170" height="40" rx="8"/><text class="mid t-sm" x="125" y="187">Link or process?</text>
+<rect class="b0" x="40" y="212" width="170" height="32" rx="8"/><text class="mid t-sm" x="125" y="233">Cascading failures</text>
+<rect class="b3" x="265" y="60" width="190" height="200" rx="12"/>
+<text class="mid t-b" x="360" y="94">Trade-offs</text>
+<rect class="b0" x="275" y="112" width="170" height="40" rx="8"/><text class="mid t-sm" x="360" y="137">Accuracy vs efficiency</text>
+<rect class="b0" x="275" y="162" width="170" height="40" rx="8"/><text class="mid t-sm" x="360" y="187">False positives</text>
+<rect class="b0" x="275" y="212" width="170" height="32" rx="8"/><text class="mid t-sm" x="360" y="233">Liveness vs safety</text>
+<rect class="b2" x="500" y="60" width="190" height="200" rx="12"/>
+<text class="mid t-b" x="595" y="94">Approaches</text>
+<rect class="b0" x="510" y="112" width="170" height="40" rx="8"/><text class="mid t-sm" x="595" y="137">Heartbeats and pings</text>
+<rect class="b0" x="510" y="162" width="170" height="40" rx="8"/><text class="mid t-sm" x="595" y="187">Phi-accrual</text>
+<rect class="b0" x="510" y="212" width="170" height="32" rx="8"/><text class="mid t-sm" x="595" y="233">Gossip · FUSE</text>
+<path class="ln arr" d="M224 160 H258"/><path class="ln arr" d="M459 160 H493"/>
+<text class="mid t-sm t-mute" x="360" y="296">problem, then trade-offs, then approaches</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Problem, trade-offs, approaches.</b> The ambiguous silence creates the trade-offs. Each approach on the right makes a different choice among them.</figcaption>
+<div class="legend"><span><i class="l5"></i>Problem</span><span><i class="l3"></i>Trade-offs</span><span><i class="l2"></i>Approaches</span></div>
+</figure>
+
+<h3 class="q">What is a failure, on the link and the process level?</h3>
+<p>Failures can happen on the link level. Messages between processes are lost or delivered slowly. They can also happen on the process level, when a process crashes or runs slowly.</p>
+<p>Slowness is not always distinguishable from failure. So there is always a trade-off. A detector might wrongly suspect a live process, which gives a false positive. Or it might delay marking an unresponsive process as dead, giving it the benefit of the doubt, which gives a false negative.</p>
+
+<h3 class="q">What is a failure detector?</h3>
+<p>A failure detector is a local subsystem. It identifies failed or unreachable processes. The algorithm can then exclude them, which guarantees liveness while preserving safety.</p>
+<p>Liveness guarantees that a specific intended event must occur. For example, if a process has failed, a failure detector must detect that failure. Safety guarantees that unintended events do not occur. For example, if a process is marked as dead, it must in fact be dead.</p>
+
+<h3 class="q">Why is excluding failed processes useful?</h3>
+<p>Excluding failed processes avoids unnecessary work. It also prevents error propagation and cascading failures. The cost is lower availability, because some suspected processes are alive and get excluded too.</p>
+
+<h2 id="properties">Completeness, accuracy, and efficiency</h2>
+<div class="tldr"><p>A good detector notices every real failure and rarely makes a false accusation. Speed and accuracy pull against each other.</p></div>
+
+<h3 class="q">What properties should a failure detection algorithm have?</h3>
+<ul class="points">
+<li><b>Completeness</b>Every nonfaulty member eventually notices the failure. The algorithm can then make progress and reach its final result.</li>
+<li><b>Efficiency</b>How fast the detector identifies failures.</li>
+<li><b>Accuracy</b>Whether the failure was detected precisely. An algorithm is not accurate if it falsely accuses a live process, or fails to detect an existing failure.</li>
+</ul>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n2">Completeness<small>every failure noticed</small></div><div class="arrow">↔</div><div class="node n3">Accuracy<small>no false accusations</small></div><div class="arrow">↔</div><div class="node n1">Efficiency<small>noticed quickly</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three qualities of a detector.</b> A more efficient detector can be less precise. A more accurate detector is usually less efficient.</figcaption>
+</figure>
+
+<h3 class="q">Can a detector be both accurate and efficient?</h3>
+<p>Efficiency and accuracy can be seen as a tunable parameter. A more efficient algorithm might be less precise. A more accurate algorithm is usually less efficient.</p>
+<p>It is provably impossible to build a failure detector that is both accurate and efficient. Failure detectors are allowed to produce false positives, which identify live processes as failed [CHANDRA96].</p>
+
+<h3 class="q">Why do failure detectors matter for consensus?</h3>
+<p>Failure detectors are an essential prerequisite and part of many <a data-ref="consensus">consensus</a> and <a data-ref="atomic-broadcast">atomic broadcast</a> algorithms. The book covers those algorithms later.</p>
+<p>Many distributed systems use heartbeats to build failure detectors. This approach is popular because it is simple and has strong completeness. The algorithms in this chapter assume there are no Byzantine failures, so processes do not lie about their state or their neighbors’ states.</p>
+
+<h2 id="approaches">Four approaches to detection</h2>
+<div class="tldr"><p>The chapter covers heartbeats and pings, a continuous suspicion score, gossip, and group failure propagation.</p></div>
+
+<h3 class="q">What is in this chapter?</h3>
+<p>The next pages cover the four approaches. Each one uses information in a different way.</p>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Direct checks<small>heartbeats, pings</small></div><div class="arrow">→</div><div class="node n2">Suspicion score<small>phi-accrual</small></div><div class="arrow">→</div><div class="node n4">Shared view<small>gossip</small></div><div class="arrow">→</div><div class="node n5">Group failure<small>FUSE</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>From direct checks to group failure.</b> The approaches grow from one node checking its peers, to a group sharing one failure.</figcaption>
+</figure>
+
+<div class="card-grid">
+<a class="sec-card" href="ch09-1-heartbeats-and-pings.html"><span class="num">9.1</span><span class="title">Heartbeats and Pings</span><span class="desc">Pings and heartbeats, timeouts, and two detectors that avoid plain timeouts.</span><span class="subs">Timeout-Free Failure Detector · Outsourced Heartbeats</span></a>
+<a class="sec-card" href="ch09-2-phi-accural-failure-detector.html"><span class="num">9.2</span><span class="title">Phi-Accrual Failure Detector</span><span class="desc">A continuous suspicion level, computed from a window of heartbeat arrivals.</span><span class="subs">Monitoring · Interpretation · Action</span></a>
+<a class="sec-card" href="ch09-3-gossip-and-failure-detection.html"><span class="num">9.3</span><span class="title">Gossip and Failure Detection</span><span class="desc">Members share heartbeat tables so that one node’s view is not the only view.</span><span class="subs">Gossip-style detector · replicated heartbeat table</span></a>
+<a class="sec-card" href="ch09-4-reversing-failure-detection-problem.html"><span class="num">9.4</span><span class="title">Reversing Failure Detection Problem Statement</span><span class="desc">FUSE turns one detected failure into a failure of the whole group.</span><span class="subs">FUSE groups · propagation by silence</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Failure detectors are essential to any distributed system. They trade accuracy against completeness, and every approach gives up something.</p></div>
+
+<h3 class="q">What did the chapter conclude about the FLP result?</h3>
+<p>As shown by the FLP impossibility result, no protocol can guarantee consensus in an asynchronous system. Failure detectors help to augment the model. They let us solve consensus by making a trade-off between accuracy and completeness.</p>
+<p>A key finding is that consensus is possible even with a failure detector that makes an infinite number of mistakes [CHANDRA96].</p>
+
+<h3 class="q">Which approaches did the chapter compare?</h3>
+<p>Some approaches detect failures by direct communication. Others use broadcast or gossip to spread information around. Some opt out of both, and use quiescence, meaning the absence of communication, as the means of propagation.</p>
+
+<figure class="diagram" id="dg-summary-approaches">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two columns. Left, how to detect: heartbeats or pings, hard deadlines, or continuous scales. Right, how to spread: direct communication, broadcast or gossip, or quiescence.">
+<text class="mid t-b" x="180" y="40">How to detect</text>
+<rect class="b1" x="40" y="60" width="280" height="50" rx="10"/><text class="mid t-sm" x="180" y="90">heartbeats or pings</text>
+<rect class="b1" x="40" y="124" width="280" height="50" rx="10"/><text class="mid t-sm" x="180" y="154">hard deadlines</text>
+<rect class="b1" x="40" y="188" width="280" height="50" rx="10"/><text class="mid t-sm" x="180" y="218">continuous scales</text>
+<text class="mid t-b" x="540" y="40">How to spread</text>
+<rect class="b4" x="400" y="60" width="280" height="50" rx="10"/><text class="mid t-sm" x="540" y="90">direct communication</text>
+<rect class="b4" x="400" y="124" width="280" height="50" rx="10"/><text class="mid t-sm" x="540" y="154">broadcast or gossip</text>
+<rect class="b4" x="400" y="188" width="280" height="50" rx="10"/><text class="mid t-sm" x="540" y="218">quiescence (silence)</text>
+<text class="mid t-sm t-mute" x="360" y="276">upsides: simplicity, accuracy, precision</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two questions for any detector.</b> How does it detect a failure, and how does it spread the news? The chapter’s approaches answer these questions in different ways.</figcaption>
+<div class="legend"><span><i class="l1"></i>Detection</span><span><i class="l4"></i>Propagation</span></div>
+</figure>
+
+<h3 class="q">What upsides does each approach offer?</h3>
+<p>Each approach has its own upsides. Depending on the approach, these are simplicity, accuracy, or precision. The choice depends on what the system values most.</p>
+
+<section class="revision" id="revision">
+<h2>Quick revision</h2>
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Problem<small>slow or crashed?</small></div><div class="arrow">→</div><div class="node n3">Trade-off<small>accuracy vs speed</small></div><div class="arrow">→</div><div class="node n2">Approach<small>four options</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Revision path.</b> Start with the ambiguity of silence, then weigh the trade-off, then pick an approach.</figcaption>
+</figure>
+<ul>
+<li>A faulty process that is still contacted adds latency and reduces availability.</li>
+<li>In an asynchronous system, a crashed process and a slow process cannot be told apart.</li>
+<li>A failure detector identifies failed or unreachable processes so the algorithm can exclude them.</li>
+<li>Liveness means the intended event occurs. Safety means unintended events do not occur.</li>
+<li>Completeness means every nonfaulty member eventually notices a failure.</li>
+<li>Accuracy means the failure is detected precisely, without false accusations.</li>
+<li>A more efficient detector can be less accurate. Accuracy and efficiency cannot both be perfect.</li>
+<li>Failure detectors may produce false positives, which identify live processes as failed.</li>
+<li>Heartbeats are simple and strongly complete. They assume no Byzantine failures.</li>
+<li>Phi-accrual gives a continuous suspicion level based on a window of heartbeat arrivals.</li>
+<li>Gossip shares heartbeat tables, so the decision reflects many members.</li>
+<li>FUSE converts one detected failure into a failure of the whole group, using silence.</li>
+<li>Consensus is possible even with a detector that makes infinitely many mistakes [CHANDRA96].</li>
+</ul>
+<h4>Key terms</h4>
+<p><a data-ref="failure-detector">Failure detector</a> · <a data-ref="heartbeat">Heartbeat</a> · <a data-ref="timeout-free-failure-detector">Timeout-free failure detector</a> · <a data-ref="outsourced-heartbeats">Outsourced heartbeats</a> · <a data-ref="phi-accrual-failure-detector">Phi-accrual failure detector</a> · <a data-ref="gossip-failure-detection">Gossip-style failure detection</a> · <a data-ref="reversed-failure-detection">Reversed failure detection</a> · <a data-ref="cascading-failure">Cascading failure</a> · <a data-ref="network-partition">Network partition</a> · <a data-ref="availability">Availability</a></p>
+<h4>Check yourself</h4>
+<div class="quiz">
+<details class="deep"><summary>Why can a process not know whether a silent peer has crashed?</summary><div><p>Slow and failed processes look the same from outside. Without timing bounds, a silent process could be crashed or just slow.</p></div></details>
+<details class="deep"><summary>What is the difference between a false positive and a false negative?</summary><div><p>A false positive suspects a live process of being failed. A false negative delays marking an unresponsive process as dead, giving it the benefit of the doubt.</p></div></details>
+<details class="deep"><summary>What does liveness mean for a failure detector?</summary><div><p>A specific intended event must occur. For example, a failure detector must detect a process that has failed.</p></div></details>
+<details class="deep"><summary>Why do heartbeat-based detectors need a threshold in the timeout-free approach?</summary><div><p>Heartbeat counters must be interpreted. Without a good threshold, the algorithm falsely marks active processes as suspected.</p></div></details>
+<details class="deep"><summary>How does FUSE propagate a failure without a broadcast?</summary><div><p>Members stop answering pings when their own ping fails. The absence of communication spreads the failure to the whole group.</p></div></details>
+</div>
+</section>
+
+<details class="deep"><summary>Further reading from the book</summary><div>
+<ul>
+<li>Chandra, Tushar Deepak and Sam Toueg. 1996. “Unreliable failure detectors for reliable distributed systems.” <i>Journal of the ACM</i> 43, no. 2 (March): 225–267. https://doi.org/10.1145/226643.226647.</li>
+<li>Freiling, Felix C., Rachid Guerraoui, and Petr Kuznetsov. 2011. “The failure detector abstraction.” <i>ACM Computing Surveys</i> 43, no. 2 (January): Article 9. https://doi.org/10.1145/1883612.1883616.</li>
+<li>Phan-Ba, Michael. 2015. “A literature review of failure detection within the context of solving the problem of distributed consensus.” https://www.cs.ubc.ca/~bestchai/theses/michael-phan-ba-msc-essay-2015.pdf</li>
+</ul>
+</div></details>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="failure-detector">Failure detector</a> · <a data-ref="heartbeat">Heartbeat</a> · <a data-ref="phi-accrual-failure-detector">Phi-accrual failure detector</a> · <a data-ref="gossip-failure-detection">Gossip-style failure detection</a> · <a data-ref="reversed-failure-detection">Reversed failure detection</a> · <a data-ref="consensus">Consensus</a></p></div>

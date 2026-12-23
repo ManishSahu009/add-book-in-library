@@ -1,0 +1,417 @@
+<h1>Byzantine Consensus</h1>
+<p class="lead">Byzantine consensus must work even when some nodes behave badly, not just when they crash. This is needed when different parties run the nodes, or when bugs and corrupted data cause wrong results. This section covers the Byzantine fault model and PBFT, including recovery and checkpoints.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How is a Byzantine fault different from a crash?</li>
+<li>Why do Byzantine algorithms need more nodes and more messages?</li>
+<li>How do the pre-prepare, prepare, and commit phases of PBFT work?</li>
+<li>How does PBFT replace a failed primary?</li>
+<li>How do checkpoints and stable logs make recovery safe?</li>
+</ul></div>
+
+<h2 id="byzantine-faults">Byzantine faults</h2>
+<div class="tldr"><p>A <a data-ref="byzantine-fault">Byzantine fault</a> is a node that may behave in any way, including maliciously. Algorithms that handle these faults need more nodes and more messages than algorithms for crash faults.</p></div>
+
+<h3 class="q" data-step="what">What is a Byzantine fault?</h3>
+<p>A Byzantine fault is a node that may behave in any way. It may be buggy, broken, or even malicious.</p>
+<p>A <a data-ref="crash-fault">crash fault</a> is simpler. The node stops working and sends nothing.</p>
+
+<figure class="diagram arch" id="dg-byzantine-vs-crash">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture. Two panels. Left, crash fault: node P3 stops and sends nothing, so P1 and P2 get no reply. Right, Byzantine fault: node P3 sends x=1 to P1 and x=2 to P2, which conflict, so P1 and P2 compare notes.">
+  <rect class="zone" x="20" y="16" width="330" height="298" rx="12"/><text class="mid t-b" x="185" y="44">Crash fault</text>
+  <rect class="zone" x="370" y="16" width="330" height="298" rx="12"/><text class="mid t-b" x="535" y="44">Byzantine fault</text>
+  <rect class="b0 dash" x="110" y="66" width="150" height="72" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="124" y="82" width="40" height="40"/>
+  <text class="t-b" x="176" y="106">P3</text><text class="t-sm t-mute" x="176" y="124">stopped</text>
+  <path class="ln dash" d="M150 138 L108 212"/><path class="ln dash" d="M200 138 L262 212"/>
+  <text class="mid t-sm t-mute" x="185" y="186">no reply</text>
+  <rect class="b1" x="48" y="214" width="120" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="60" y="228" width="32" height="32"/><text class="t-b" x="104" y="252">P1</text>
+  <rect class="b1" x="200" y="214" width="120" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="212" y="228" width="32" height="32"/><text class="t-b" x="256" y="252">P2</text>
+  <text class="mid t-sm t-mute" x="185" y="302">P1 and P2 see silence</text>
+  <rect class="b3" x="455" y="66" width="150" height="72" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="469" y="82" width="40" height="40"/>
+  <text class="t-b" x="521" y="106">P3</text><text class="t-sm t-mute" x="521" y="124">may lie</text>
+  <rect class="b1" x="392" y="214" width="120" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="404" y="228" width="32" height="32"/><text class="t-b" x="444" y="252">P1</text>
+  <rect class="b1" x="548" y="214" width="120" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="560" y="228" width="32" height="32"/><text class="t-b" x="600" y="252">P2</text>
+  <path class="ln3 arr3" d="M500 138 L440 212"/><text class="t-sm end" x="462" y="172">x = 1</text>
+  <path class="ln3 arr3" d="M560 138 L600 212"/><text class="t-sm" x="586" y="172">x = 2</text>
+  <path class="ln6 dash" d="M512 244 H548"/>
+  <rect class="b6" x="400" y="284" width="270" height="26" rx="8"/><text class="mid t-sm" x="535" y="302">P1 and P2 compare: values differ</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture · illustrative</span><b>Crash versus Byzantine.</b> A crashed node goes silent. A Byzantine node can send different values to different peers, so the others must cross-check what they receive.</figcaption>
+<div class="legend"><span><i class="l5"></i>Crashed node</span><span><i class="l1"></i>Correct replicas</span><span><i class="l3"></i>Conflicting values</span><span><i class="l6"></i>Cross-check</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need Byzantine tolerance?</h3>
+<p>Distributed systems are sometimes deployed in adversarial environments, where some nodes may try to cheat. The nodes may not all be controlled by the same entity.</p>
+<p>We need algorithms that keep working correctly even if some nodes behave erratically, or even maliciously. Byzantine failures can also be caused by bugs, misconfiguration (wrong settings), hardware problems, or data corruption. Ill intent is only one possible cause.</p>
+
+<h3 class="q" data-step="problem">What did the earlier algorithms assume?</h3>
+<p>All the consensus algorithms discussed so far assume non-Byzantine failures, such as <a data-ref="crash-fault">crash faults</a>. In a crash fault, a node simply stops working.</p>
+<p>These nodes run the algorithm in good faith. They do not try to exploit it, or to forge results. This assumption lets the algorithm reach consensus with fewer participants and fewer round trips per commit.</p>
+<p>So if a node lies, these algorithms can return a wrong result.</p>
+
+<h3 class="q" data-step="how">How does a Byzantine node cause confusion?</h3>
+<p>A faulty node can send different values to different nodes. Each correct node sees only its own copy. So no single report is enough.</p>
+<ol class="steps">
+<li><b>Send.</b> The faulty node sends x = 1 to P1 and x = 2 to P2.</li>
+<li><b>Compare.</b> P1 and P2 compare what they received from P3.</li>
+<li><b>Judge.</b> The values differ. Nodes check results against the majority responses, so no single report is trusted.</li>
+</ol>
+
+<h3 class="q" data-step="problem">Why are Byzantine algorithms expensive?</h3>
+<p>Most Byzantine consensus algorithms need N<sup>2</sup> messages to complete one step. Here N is the size of the quorum. Every node in the quorum has to communicate with every other node.</p>
+<div class="example illustrative" data-title="Message count for one step (illustrative)"><div class="example-body">
+<p>If N = 10, one step needs about N<sup>2</sup> = 10 × 10 = 100 messages. If N = 20, it needs about 400.</p>
+</div></div>
+<p>This is needed to cross-validate each step. Nodes cannot rely on each other or on the leader. Instead, they check other nodes' behaviour by comparing their results with the majority responses.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Byzantine algorithms?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>They keep working when some nodes lie, misbehave, or hold corrupted data.</li>
+<li>Nodes do not have to trust each other or the leader, because they check each other.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>They need more nodes. PBFT needs 3f + 1 nodes to tolerate f faulty nodes.</li>
+<li>They send many more messages, about N<sup>2</sup> for each step.</li>
+<li>They are harder to build, test, and reason about.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Byzantine algorithms?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Byzantine tolerance (PBFT, next section)</td><td>Works even when nodes lie. Needs more nodes and messages.</td><td>Nodes may be malicious, or run by different parties.</td></tr>
+<tr><td>Crash-fault algorithms (<a data-ref="raft">Raft</a>, <a data-ref="paxos">Paxos</a>)</td><td>Assume nodes follow the algorithm. Need fewer nodes and round trips.</td><td>All nodes are run by one trusted party.</td></tr>
+<tr><td>Authenticate and encrypt the links</td><td>Stops outsiders from forging messages. Does not stop a node that lies.</td><td>Most systems, where the nodes trust each other.</td></tr>
+<tr><td>Byzantine protocols for large clusters</td><td>Try to optimize PBFT for many participants. The book cites newer work.</td><td>The cluster is large and some nodes may lie.</td></tr>
+</tbody></table>
+
+<h2 id="pbft-algorithm">PBFT algorithm</h2>
+<div class="tldr"><p id="c-pbft" data-label="PBFT" data-def="PBFT, Practical Byzantine Fault Tolerance, is a Byzantine consensus algorithm in which a primary orders client requests and replicas agree in three phases, using matching messages from a quorum.">The book discusses one Byzantine consensus algorithm, Practical Byzantine Fault Tolerance (PBFT). Replicas, which are copies of the service, agree on each request in three phases. They count only matching messages.</p></div>
+
+<h3 class="q" data-step="what">What is PBFT?</h3>
+<p>PBFT stands for Practical Byzantine Fault Tolerance. It is a consensus algorithm that still works when some replicas lie.</p>
+<p>A primary replica orders the client's requests. The other replicas, called backups, check each step and agree with one another.</p>
+
+<figure class="diagram arch" id="dg-arch-pbft">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: a client sends its request to the primary, P1. The primary sends pre-prepare messages to backups P2, P3 and P4. Then every replica sends Prepare and Commit messages to every other replica.">
+  <rect class="b7" x="30" y="150" width="170" height="72" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="44" y="168" width="36" height="36"/>
+  <text class="t-b" x="92" y="184">Client</text><text class="t-sm t-mute" x="92" y="204">sends requests</text>
+  <rect class="zone" x="240" y="20" width="460" height="320" rx="12"/>
+  <text class="t-sm t-mute t-b" x="256" y="42">REPLICAS (n = 3f + 1)</text>
+  <rect class="b4" x="270" y="56" width="240" height="72" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="284" y="72" width="40" height="40"/>
+  <text class="t-b" x="336" y="94">Primary P1</text><text class="t-sm t-mute" x="336" y="114">view v: index v mod N</text>
+  <path class="ln arr" d="M200 170 L270 98"/><text class="t-sm end" x="186" y="122">request</text>
+  <path class="ln4 arr4" d="M352 128 L326 198"/><path class="ln4 arr4" d="M380 128 L468 198"/><path class="ln4 arr4" d="M408 128 L610 198"/>
+  <text class="t-sm" x="520" y="140">pre-prepare</text>
+  <rect class="b2" x="262" y="200" width="128" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="272" y="222" width="26" height="26"/>
+  <text class="t-b" x="306" y="240">Backup P2</text><text class="t-sm t-mute" x="306" y="258">executes</text>
+  <rect class="b2" x="404" y="200" width="128" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="414" y="222" width="26" height="26"/>
+  <text class="t-b" x="448" y="240">Backup P3</text><text class="t-sm t-mute" x="448" y="258">executes</text>
+  <rect class="b2" x="546" y="200" width="128" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="556" y="222" width="26" height="26"/>
+  <text class="t-b" x="590" y="240">Backup P4</text><text class="t-sm t-mute" x="590" y="258">executes</text>
+  <rect class="b3" x="262" y="284" width="400" height="44" rx="8"/>
+  <use href="#ic-sync" class="ic i3" x="276" y="292" width="28" height="28"/>
+  <text class="t-b" x="316" y="304">Prepare and Commit</text><text class="t-sm" x="316" y="320">every replica messages every other</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Primary and backups.</b> The client sends its request to the primary. The primary sends pre-prepare messages to the backups. Then all replicas exchange Prepare and Commit messages. With n = 3f + 1 replicas, f faulty replicas can be tolerated.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Primary and pre-prepare</span><span><i class="l2"></i>Backups</span><span><i class="l3"></i>Prepare and Commit</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Four replicas, one faulty (illustrative)"><div class="example-body">
+<p>With n = 4 replicas, f = 1 faulty replica can be tolerated, because 3f + 1 = 4.</p>
+<p>The other three replicas still form a majority of correct replicas that can outvote the faulty one.</p>
+</div></div>
+
+<h3 class="q" data-step="why">How many replicas does PBFT need?</h3>
+<p>For PBFT to guarantee both safety and liveness, no more than (n − 1) / 3 replicas can be faulty. Here n is the total number of participants. To sustain f faulty or compromised nodes, the system needs at least n = 3f + 1 nodes.</p>
+<p>The reason is that a majority must agree on the value. f replicas might be faulty. Another f replicas might not respond, because of a network partition, a power failure, or maintenance, even though they are not faulty.</p>
+<p>So the algorithm must collect enough responses from nonfaulty replicas to outnumber the faulty ones. All nonfaulty replicas must agree on the set of received values and on their order.</p>
+<div class="example illustrative" data-title="Replica counts for small values of f (illustrative)">
+<div class="example-body">
+<p>These values follow from the formulas in this section. They are not taken from a specific system.</p>
+<table>
+<thead><tr><th>Faulty nodes tolerated (f)</th><th>Total replicas (3f + 1)</th><th>Matching prepares (2f)</th><th>Matching commits (2f + 1)</th><th>Matching client replies (f + 1)</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>4</td><td>2</td><td>3</td><td>2</td></tr>
+<tr><td>2</td><td>7</td><td>4</td><td>5</td><td>3</td></tr>
+<tr><td>3</td><td>10</td><td>6</td><td>7</td><td>4</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<h3 class="q" data-step="how">What assumptions does PBFT make?</h3>
+<p>PBFT assumes independent node failures. Failures can be coordinated, but the whole system cannot be taken over at once, or at least not with the same exploit method.</p>
+<p>The system makes weak synchrony assumptions. This means the network behaves normally. Failures may occur, but they are not indefinite, and the system eventually recovers from them.</p>
+<p>All communication between the nodes is encrypted. Encryption prevents message forging and network attacks. Replicas know each other's public keys, so they can verify identities and encrypt messages.</p>
+<p>Faulty nodes may still leak information from inside the system. Every node must read message contents to react to them, even though the messages are encrypted.</p>
+<p>This does not undermine the algorithm. Encryption serves a different purpose: it protects messages on the network.</p>
+
+<h3 class="q" data-step="how">What are views and the primary?</h3>
+<p>To tell cluster configurations apart, PBFT uses <b>views</b>. A view is a numbered configuration of the cluster.</p>
+<p>In each view, one replica is the <b>primary</b>. The rest are <b>backups</b>.</p>
+<p>All nodes are numbered consecutively. The index of the primary is v mod N. Here v is the view ID, and N is the number of nodes.</p>
+<p>The view can change when the primary fails.</p>
+<p>Clients run their operations against the primary. The primary broadcasts the requests to the backups.</p>
+<p>The backups execute the requests and send responses back to the client. For an operation to succeed, the client waits for f + 1 replicas to respond with the same result. For example, if f = 1, the client waits for 2 matching responses.</p>
+
+<figure class="diagram arch" id="dg-pbft-views">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Grid of four nodes and five views. Views 0 to 4 use primaries on nodes 0, 1, 2, 3 and then node 0 again, because the index is v mod 4. In view 0 the primary, node 0, fails. In view 1, node 1 is the new primary.">
+  <text class="mid t-b" x="250" y="26">View 0</text><text class="mid t-sm t-mute" x="250" y="44">0 mod 4 = 0</text>
+  <text class="mid t-b" x="350" y="26">View 1</text><text class="mid t-sm t-mute" x="350" y="44">1 mod 4 = 1</text>
+  <text class="mid t-b" x="450" y="26">View 2</text><text class="mid t-sm t-mute" x="450" y="44">2 mod 4 = 2</text>
+  <text class="mid t-b" x="550" y="26">View 3</text><text class="mid t-sm t-mute" x="550" y="44">3 mod 4 = 3</text>
+  <text class="mid t-b" x="650" y="26">View 4</text><text class="mid t-sm t-mute" x="650" y="44">4 mod 4 = 0</text>
+  <use href="#ic-server" class="ic i7" x="26" y="73" width="34" height="34"/><text class="t-b" x="72" y="95">node 0</text>
+  <use href="#ic-server" class="ic i7" x="26" y="137" width="34" height="34"/><text class="t-b" x="72" y="159">node 1</text>
+  <use href="#ic-server" class="ic i7" x="26" y="201" width="34" height="34"/><text class="t-b" x="72" y="223">node 2</text>
+  <use href="#ic-server" class="ic i7" x="26" y="265" width="34" height="34"/><text class="t-b" x="72" y="287">node 3</text>
+  <rect class="b5" x="210" y="64" width="80" height="52" rx="8"/><use href="#ic-crash" class="ic i5" x="236" y="76" width="28" height="28"/>
+  <rect class="b0" x="310" y="64" width="80" height="52" rx="8"/>
+  <rect class="b0" x="410" y="64" width="80" height="52" rx="8"/>
+  <rect class="b0" x="510" y="64" width="80" height="52" rx="8"/>
+  <rect class="b4" x="610" y="64" width="80" height="52" rx="8"/><use href="#ic-leader" class="ic i4" x="636" y="76" width="28" height="28"/>
+  <rect class="b0" x="210" y="128" width="80" height="52" rx="8"/>
+  <rect class="b2" x="310" y="128" width="80" height="52" rx="8"/><use href="#ic-leader" class="ic i2" x="336" y="140" width="28" height="28"/>
+  <rect class="b0" x="410" y="128" width="80" height="52" rx="8"/>
+  <rect class="b0" x="510" y="128" width="80" height="52" rx="8"/>
+  <rect class="b0" x="610" y="128" width="80" height="52" rx="8"/>
+  <rect class="b0" x="210" y="192" width="80" height="52" rx="8"/>
+  <rect class="b0" x="310" y="192" width="80" height="52" rx="8"/>
+  <rect class="b4" x="410" y="192" width="80" height="52" rx="8"/><use href="#ic-leader" class="ic i4" x="436" y="204" width="28" height="28"/>
+  <rect class="b0" x="510" y="192" width="80" height="52" rx="8"/>
+  <rect class="b0" x="610" y="192" width="80" height="52" rx="8"/>
+  <rect class="b0" x="210" y="256" width="80" height="52" rx="8"/>
+  <rect class="b0" x="310" y="256" width="80" height="52" rx="8"/>
+  <rect class="b0" x="410" y="256" width="80" height="52" rx="8"/>
+  <rect class="b4" x="510" y="256" width="80" height="52" rx="8"/><use href="#ic-leader" class="ic i4" x="536" y="268" width="28" height="28"/>
+  <rect class="b0" x="610" y="256" width="80" height="52" rx="8"/>
+  <text class="mid t-sm" x="360" y="334">primary = view number mod 4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram · illustrative</span><b>Views and primaries.</b> Each row is a node and each column is a view. The primary is the node whose index equals the view number mod N. Here N = 4, so the primary moves through the nodes.</figcaption>
+<div class="legend"><span><i class="l4"></i>Primary</span><span><i class="l5"></i>Failed primary</span><span><i class="l2"></i>New primary</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does one request go through the three phases?</h3>
+<p>After the primary receives a client request, the protocol runs in three phases. Each phase needs matching messages from a quorum of peers.</p>
+<ol class="steps">
+<li><b>Pre-prepare.</b> The primary broadcasts a message. It holds the view ID, a unique ID that always increases, the payload (the client request), and the payload digest. A digest is a short fingerprint of the payload. It is made with a strong hash function, and the sender signs it.</li>
+<li><b>Accept the pre-prepare.</b> A backup accepts the message only if its view matches the primary's view. It also checks that the digest it calculates matches the received digest.</li>
+<li><b>Prepare.</b> An accepting backup enters the prepare phase. It broadcasts a Prepare message to all other replicas, including the primary. This message has the view ID, the message ID, and the digest, but not the payload. A replica moves past the prepare state only after it gets 2f matching prepares from different backups.</li>
+<li><b>Commit.</b> The backup then moves to the commit phase. It broadcasts a Commit message to all other replicas. It waits to collect 2f + 1 matching Commit messages, which may include its own.</li>
+</ol>
+
+<h3 class="q" data-step="why">Why use a digest, and why 2f?</h3>
+<p>A digest keeps messages small during the prepare phase. Replicas do not need to resend the whole payload to verify it, because the digest is a summary of the payload.</p>
+<p>Cryptographic hash functions resist collisions. A collision means two different inputs give the same digest. Such collisions are very hard to produce.</p>
+<p>The digests are also signed, so they come from a trusted source. Even if someone found a collision, the signature would show where the digest came from.</p>
+<p>The number 2f matters. It makes sure that at least f + 1 nonfaulty replicas respond to the client. For example, with f = 1, a replica needs 2 matching prepares.</p>
+
+<h3 class="q" data-step="how">What does a normal-case round look like?</h3>
+<p>Figure 14-13 shows a normal-case PBFT round. The client sends a request to P1, the primary. Nodes move between phases after they collect enough matching responses from peers that behave correctly.</p>
+<p>In this figure, P4 has failed, or it sent messages that do not match. So its responses are not counted.</p>
+
+<figure class="book-fig" id="fig-14-13" data-viz="seq" data-seq-why="PBFT is three rounds of messages between replicas, and the order of the rounds is the algorithm."><div class="fig-frame"><img src="assets/figures/fig-14-13.png" alt="PBFT sequence diagram with the client at the top, then replicas P1 to P4 as rows. Columns run left to right: Request, Pre-Prepare, Prepare, Commit and Response. An X marks P4 at the Pre-Prepare step." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 14-13</span><b>PBFT normal case.</b> P1 is the primary. The replicas exchange Prepare and Commit messages, and then answer the client. P4 has an X at pre-prepare, so its messages are not counted.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the columns from left to right: Request, Pre-Prepare, Prepare, Commit, and Response.</li>
+<li>The grey arrow shows the client's request going to P1, the primary.</li>
+<li>P1 sends pre-prepare messages to P2, P3 and P4. The X on P4 shows that P4 does not take part in this step.</li>
+<li>Prepare: each replica sends Prepare messages to the others. The blue shading shows this exchange.</li>
+<li>Commit: the same exchange happens again, after enough matching prepares are seen.</li>
+<li>Response: the replicas send their answers to the client, which waits for f + 1 matches.</li>
+</ol></div></figure>
+
+<p>During the prepare and commit phases, each node sends messages to every other node. It then waits for matching messages from enough other nodes. This check makes sure incorrect messages are not passed on.</p>
+<p>Peers cross-validate all messages, so only nonfaulty nodes can commit. If a node cannot collect enough matching messages, it does not move to the next step.</p>
+<p>When the replicas collect enough commit messages, they notify the client, which ends the round. The client cannot be sure that execution was correct until it receives f + 1 matching responses.</p>
+
+<h3 class="q" data-step="how">What happens when the primary fails?</h3>
+<p id="c-view-change" data-label="View change" data-def="A view change is the PBFT procedure that replaces a suspected-failed primary with the primary of the next view.">A <b>view change</b> happens when replicas notice that the primary is inactive, and suspect that it has failed.</p>
+<ol class="steps">
+<li><b>Stop.</b> A node that detects a primary failure stops responding to most messages. Checkpoint and view-change messages are the exception.</li>
+<li><b>Notify.</b> The node broadcasts a view-change notification. Then it waits for confirmations.</li>
+<li><b>Start the new view.</b> When the primary of the new view receives 2f view-change events, it starts the new view.</li>
+</ol>
+<div class="example illustrative" data-title="Changing the primary (illustrative)"><div class="example-body">
+<p>View 0 has primary node 0, and node 0 fails. The other nodes stop and send view-change notifications.</p>
+<p>View 1 has primary node 1, because 1 mod 4 = 1. With f = 1, node 1 starts view 1 after it gets 2 view-change events.</p>
+</div></div>
+
+<h3 class="q" data-step="solution">Can PBFT send fewer messages?</h3>
+<p>Yes, in some cases. Clients can collect 2f + 1 matching responses from nodes that execute a request tentatively.</p>
+<p>Tentative means the node runs the request before the commit is final. For example, a node does this after it collects enough matching Prepared messages.</p>
+<p>If the client cannot collect enough matching tentative responses, it retries. It then waits for f + 1 nontentative responses, as described before.</p>
+
+<h3 class="q" data-step="how">How are read-only operations handled?</h3>
+<p>Read-only operations in PBFT can be done in one round trip. The client sends the read request to all replicas.</p>
+<p>Each replica runs the request in its tentative state, after all ongoing changes to the value are committed. It then responds. The operation completes after the client collects 2f + 1 responses with the same value from different replicas.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of PBFT?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It stays correct when some replicas lie, as long as enough replicas are correct.</li>
+<li>Clients check results themselves. They wait for f + 1 matching replies.</li>
+<li>Every replica checks every message, so incorrect messages are not passed on.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It needs 3f + 1 replicas, which is more than crash-fault algorithms.</li>
+<li>Every step needs messages between all replicas, which costs about N<sup>2</sup> messages.</li>
+<li>Signatures and encryption add work, and view changes add extra steps.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to PBFT?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>PBFT</td><td>Three phases, all-to-all messages, and 3f + 1 replicas.</td><td>Some replicas may lie, and you can afford the message cost.</td></tr>
+<tr><td>Crash-fault algorithms (<a data-ref="raft">Raft</a>, <a data-ref="paxos">Paxos</a>)</td><td>Fewer replicas and messages, but no protection against lying nodes.</td><td>Nodes only crash, and they trust each other.</td></tr>
+<tr><td>Newer Byzantine protocols</td><td>Optimize PBFT for many participants. The book cites them.</td><td>The cluster is very large and PBFT's message cost is too high.</td></tr>
+</tbody></table>
+<p>PBFT is the reference protocol that the book covers. The other rows help when its costs are too high.</p>
+
+<h2 id="recovery-and-checkpointing">Recovery and checkpointing</h2>
+<div class="tldr"><p>PBFT keeps accepted messages in a stable log, which holds them until they are safe to delete. It makes checkpoints with state digests, so that recovering replicas can check the state they receive.</p></div>
+
+<h3 class="q" data-step="what">What are a stable log and a checkpoint?</h3>
+<p>A stable log keeps accepted messages until they are safe to delete. A checkpoint is a saved summary of the state at one point in the log.</p>
+<p>Each checkpoint has a digest, which is a short fingerprint of the state. Two replicas can compare digests to check that their states match.</p>
+
+<figure class="diagram arch" id="dg-arch-pbft-log">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: three replicas each keep a stable log and a state digest. Together they form a stable checkpoint proof from 2f + 1 replies. A recovering replica receives state and log from a replica and checks the digest.">
+  <rect class="zone" x="20" y="20" width="450" height="300" rx="12"/><text class="t-sm t-mute t-b" x="36" y="42">REPLICAS</text>
+  <rect class="b2" x="36" y="56" width="130" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="47" y="66" width="36" height="36"/><text class="mid t-b" x="101" y="124">Replica 1</text>
+  <use href="#ic-log" class="ic i4" x="50" y="140" width="18" height="18"/><text class="t-sm" x="74" y="154">stable log</text>
+  <use href="#ic-hash" class="ic i6" x="50" y="162" width="18" height="18"/><text class="t-sm" x="74" y="176">state digest</text>
+  <rect class="b2" x="178" y="56" width="130" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="189" y="66" width="36" height="36"/><text class="mid t-b" x="243" y="124">Replica 2</text>
+  <use href="#ic-log" class="ic i4" x="192" y="140" width="18" height="18"/><text class="t-sm" x="216" y="154">stable log</text>
+  <use href="#ic-hash" class="ic i6" x="192" y="162" width="18" height="18"/><text class="t-sm" x="216" y="176">state digest</text>
+  <rect class="b2" x="320" y="56" width="130" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="331" y="66" width="36" height="36"/><text class="mid t-b" x="385" y="124">Replica 3</text>
+  <use href="#ic-log" class="ic i4" x="334" y="140" width="18" height="18"/><text class="t-sm" x="358" y="154">stable log</text>
+  <use href="#ic-hash" class="ic i6" x="334" y="162" width="18" height="18"/><text class="t-sm" x="358" y="176">state digest</text>
+  <rect class="b4" x="36" y="210" width="414" height="90" rx="10"/>
+  <use href="#ic-shield" class="ic i4" x="50" y="232" width="44" height="44"/>
+  <text class="t-b" x="112" y="240">Stable checkpoint proof</text>
+  <text class="t-sm t-mute" x="112" y="260">2f + 1 replies after every N requests</text>
+  <text class="t-sm t-mute" x="112" y="280">older messages can then be discarded</text>
+  <rect class="zone" x="500" y="20" width="200" height="300" rx="12"/><text class="t-sm t-mute t-b" x="516" y="42">RECOVERING</text>
+  <rect class="b3" x="520" y="110" width="160" height="120" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="580" y="122" width="40" height="40"/>
+  <text class="mid t-b" x="600" y="184">Recovering</text><text class="mid t-b" x="600" y="202">replica</text>
+  <text class="mid t-sm t-mute" x="600" y="222">checks the digest</text>
+  <path class="ln3 arr3" d="M450 150 H516"/><text class="mid t-sm" x="485" y="141">state</text><text class="mid t-sm" x="485" y="168">log</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Stable log and checkpoint proof.</b> Replicas keep accepted messages in a stable log. Their 2f + 1 replies form a checkpoint proof. A recovering replica gets the state and log, then checks the digest.</figcaption>
+<div class="legend"><span><i class="l2"></i>Replicas</span><span><i class="l4"></i>Checkpoint proof</span><span><i class="l3"></i>Recovery</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does PBFT keep a stable log?</h3>
+<p>Replicas save accepted messages in a stable log. Every message must be kept until at least f + 1 nodes have executed it.</p>
+<p>The log helps other replicas catch up after a network partition. A replica that was cut off can replay the messages it missed.</p>
+
+<h3 class="q" data-step="problem">What problem does recovery create?</h3>
+<p>Recovering replicas receive state from other replicas. They need a way to verify that this state is correct.</p>
+<p>Otherwise, recovery can be used as an attack. A faulty node could send a wrong state, and the recovering replica would accept it.</p>
+
+<h3 class="q" data-step="solution">How is the recovered state verified?</h3>
+<p>Nodes compute a digest of the state, covering all messages up to a given sequence number. They compare digests to check the state's integrity.</p>
+<p>They also check that the messages received during recovery lead to a correct final state. This process is too expensive to run on every request.</p>
+
+<h3 class="q" data-step="how">How does a stable checkpoint work?</h3>
+<p>After every N requests, where N is a configurable constant, the primary makes a stable checkpoint. The steps are:</p>
+<ol class="steps">
+<li><b>Broadcast.</b> The primary broadcasts the sequence number of the latest request reflected in the state, and the digest of that state.</li>
+<li><b>Wait.</b> It waits for 2f + 1 replicas to respond.</li>
+<li><b>Keep the proof.</b> These responses form a proof for the checkpoint.</li>
+<li><b>Discard.</b> Replicas can safely discard the state for all pre-prepare, prepare, commit, and checkpoint messages up to that sequence number.</li>
+</ol>
+
+<figure class="diagram html-dg" id="dg-pbft-checkpoint">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-clock"/></svg>Every N requests<small>N is a configurable constant</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-server"/></svg>Primary broadcasts<small>sequence number and state digest</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-check"/></svg>2f + 1 replicas respond<small>the responses form a proof</small></div>
+<div class="arrow">→</div>
+<div class="node n6"><svg class="ni"><use href="#ic-filter"/></svg>Older messages discarded<small>up to the checkpoint</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A stable checkpoint.</b> The primary checkpoints the state, and the proof lets replicas drop older messages safely.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">Example: how often is a checkpoint made?</h3>
+<div class="example illustrative" data-title="How often a checkpoint happens (illustrative)"><div class="example-body">
+<p>If N = 100, the primary makes a checkpoint after requests 100, 200, 300, and so on.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does a recovering replica check its state?</h3>
+<p>The sequence below shows a checkpoint, then a recovery. Time flows down.</p>
+<figure class="diagram seq" id="dg-seq-pbft-checkpoint" data-seq-why="Recovery is a request and a reply, then a check against the proof.">
+<svg class="dg" viewBox="0 0 720 345" role="img" aria-label="Sequence: the primary sends a checkpoint with a sequence number and digest to the replicas. They reply, which gives a proof. A recovering replica asks for state and log, gets them, and compares the digest with the proof.">
+  <rect class="b4" x="50" y="16" width="160" height="100" rx="10"/>
+  <use href="#ic-leader" class="ic i4" x="115" y="26" width="30" height="30"/>
+  <text class="mid t-b" x="130" y="76">Primary</text><text class="mid t-sm t-mute" x="130" y="94">makes checkpoints</text>
+  <rect class="b2" x="280" y="16" width="160" height="100" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="345" y="26" width="30" height="30"/>
+  <text class="mid t-b" x="360" y="76">Replicas</text><text class="mid t-sm t-mute" x="360" y="94">2f + 1 answer</text>
+  <rect class="b3" x="510" y="16" width="160" height="100" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="575" y="26" width="30" height="30"/>
+  <text class="mid t-b" x="590" y="76">Recovering replica</text><text class="mid t-sm t-mute" x="590" y="94">asks for state</text>
+  <path class="life" d="M130 116 V326"/><path class="life" d="M360 116 V326"/><path class="life" d="M590 116 V326"/>
+  <path class="ln1 arr1" d="M130 150 H354"/><text class="mid t-sm" x="245" y="142">checkpoint: seq no, digest</text>
+  <path class="ln2 dash arr2" d="M354 190 H136"/><text class="mid t-sm" x="245" y="182">replies (2f + 1)</text>
+  <path class="ln4 arr4" d="M584 232 H366"/><text class="mid t-sm" x="475" y="224">request state and log</text>
+  <path class="ln2 arr2" d="M366 272 H584"/><text class="mid t-sm" x="475" y="264">state and log</text>
+  <rect class="b3" x="420" y="296" width="280" height="30" rx="8"/><text class="mid t-sm" x="560" y="316">Compare the digest with the proof</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="232" r="11"/><text class="step-t" x="34" y="236">3</text>
+  <circle class="step" cx="34" cy="272" r="11"/><text class="step-t" x="34" y="276">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Checkpoint, then recovery.</b> Time flows down. The primary checkpoints after every N requests. A recovering replica uses the proof to check the state it receives.</figcaption>
+<div class="legend"><span><i class="l4"></i>Primary requests</span><span><i class="l2"></i>Replies and state</span><span><i class="l3"></i>Recovery</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of checkpoints?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The log stays bounded, because old messages can be deleted once the proof exists.</li>
+<li>A recovering replica can check the state it receives against the proof.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each checkpoint needs 2f + 1 replies, which adds messages.</li>
+<li>Computing and checking digests is expensive, so it cannot run on every request.</li>
+<li>Choosing N is a trade-off. A small N means more checkpoints, and a large N keeps more messages.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to checkpoints?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Checkpoint every N requests (PBFT)</td><td>Old messages are deleted after 2f + 1 replies form a proof.</td><td>You need a bounded log and a checked recovery.</td></tr>
+<tr><td>Keep every message (no checkpoints)</td><td>Nothing is deleted, so the log grows without limit.</td><td>The system is small and storage is not a concern.</td></tr>
+<tr><td>Replay the full history on recovery</td><td>A recovering replica receives every message from the start.</td><td>The history is short, so replay is quick.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="why">Why does Byzantine fault tolerance matter in practice?</h3>
+<p>Byzantine fault tolerance is essential to understand. It is used in storage systems deployed in potentially adversarial networks.</p>
+<p>Most of the time, it is enough to authenticate and encrypt communication between nodes. Authenticate means to check who sent a message.</p>
+<p>But when the parts of a system do not trust each other, algorithms similar to PBFT are needed. These algorithms add a large extra cost in messages. So it is important to understand when they are really needed.</p>
+<p>The book notes that other protocols try to optimize PBFT for systems with many participants.</p>
+
+<div class="takeaways"><h4>Key takeaways</h4><ul>
+<li>A Byzantine node can behave in any way, so cross-checking is needed.</li>
+<li>PBFT needs n = 3f + 1 replicas to tolerate f faulty nodes.</li>
+<li>Replicas move through pre-prepare, prepare, and commit, each time counting matching messages.</li>
+<li>The 2f and 2f + 1 counts ensure enough nonfaulty replicas respond, and the client waits for f + 1 matching replies.</li>
+<li>A view change replaces a suspected-failed primary, and the new primary starts after 2f view-change events.</li>
+<li>Read-only operations can finish in one round trip, after 2f + 1 matching responses.</li>
+<li>Checkpoints are created every N requests, and 2f + 1 replies form a proof that older messages can be discarded.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="pbft">PBFT</a> · <a data-ref="view-change">View change</a> · <a data-ref="byzantine-fault">Byzantine fault</a> · <a data-ref="crash-fault">Crash fault</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="quorum">Quorum</a> · <a data-ref="leader-election">Leader election</a> · <a data-ref="raft">Raft</a></p></div>

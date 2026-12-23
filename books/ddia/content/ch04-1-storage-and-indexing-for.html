@@ -1,0 +1,1438 @@
+<h1>Storage and Indexing for OLTP</h1>
+<p class="lead">Every database must decide how to store data on disk, and how to find a key again later. The storage engine is the part of the database that does this work. This section compares the two main families of storage engines, and covers indexes and in-memory databases.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why an append-only file (one that only grows at the end) is fast to write but slow to read.</li>
+<li>How log-structured engines (SSTables and LSM-trees) work.</li>
+<li>How B-trees store data in pages, and how they survive a crash.</li>
+<li>How the two families compare on reads, writes and disk space.</li>
+<li>What secondary, clustered and covering indexes are.</li>
+<li>Why in-memory databases are fast, and how they keep data safe after a crash.</li>
+</ul></div>
+
+<h2 id="oltp-workloads">What OLTP storage has to do</h2>
+<div class="tldr"><p>OLTP systems handle many small requests, and each one needs a fast answer. The storage engine must find records by key. It must also keep up with a steady stream of writes.</p></div>
+
+<h3 class="q" data-step="what">What is OLTP?</h3>
+<p>Transactional systems, called <a data-ref="oltp">OLTP</a> (online transaction processing) systems, serve a high volume of small requests. Each request reads or writes a handful of records. It usually finds them by primary key, which is a unique ID for each record.</p>
+<p>For example, when a customer places an order, the shop reads the cart and writes one order record. Each step must be fast.</p>
+
+<h3 class="q" data-step="why">Why must the engine do three jobs well?</h3>
+<ul class="points">
+<li><b>Lookups by key.</b> Find one record quickly, using its key. For example, find order 1001.</li>
+<li><b>Range queries.</b> Read all keys in an interval. For example, read every key from 10000 to 19999.</li>
+<li><b>Steady writes.</b> Accept a constant stream of new and updated records, without falling behind.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-request-flow">
+<svg class="dg" viewBox="0 0 720 268" role="img" aria-label="Architecture: a client sends one key to the storage engine. The engine finds or stores the record on disk. Its main jobs are lookups by key, range queries and steady writes.">
+  <rect class="zone" x="20" y="16" width="680" height="236" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">ONE SMALL REQUEST</text>
+  <rect class="b1" x="40" y="64" width="170" height="112" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="103" y="72" width="44" height="44"/>
+  <text class="mid t-b" x="125" y="142">Client</text><text class="mid t-sm t-mute" x="125" y="162">one key, one answer</text>
+  <path class="ln1 arr1" d="M210 120 H 276"/>
+  <circle class="step" cx="243" cy="100" r="11"/><text class="step-t" x="243" y="104">1</text>
+  <rect class="b4" x="280" y="64" width="200" height="112" rx="10"/>
+  <use href="#ic-database" class="ic i4" x="358" y="72" width="44" height="44"/>
+  <text class="mid t-b" x="380" y="142">Storage engine</text><text class="mid t-sm t-mute" x="380" y="162">finds or stores a record</text>
+  <path class="ln4 arr4" d="M480 120 H 516"/>
+  <circle class="step" cx="498" cy="100" r="11"/><text class="step-t" x="498" y="104">2</text>
+  <rect class="b2" x="520" y="64" width="160" height="112" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="578" y="72" width="44" height="44"/>
+  <text class="mid t-b" x="600" y="142">Disk</text><text class="mid t-sm t-mute" x="600" y="162">keeps data safe</text>
+  <text class="t-sm t-mute t-b" x="280" y="200">THE ENGINE MUST HANDLE</text>
+  <rect class="b0" x="280" y="210" width="124" height="34" rx="8"/><text class="mid t-sm" x="342" y="232">Lookups by key</text>
+  <rect class="b0" x="416" y="210" width="124" height="34" rx="8"/><text class="mid t-sm" x="478" y="232">Range queries</text>
+  <rect class="b0" x="552" y="210" width="124" height="34" rx="8"/><text class="mid t-sm" x="614" y="232">Steady writes</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A small request, end to end.</b> The client sends one key. The engine finds or stores the record, and the disk keeps it safe. Lookups, range queries and steady writes are its main jobs.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Storage engine</span><span><i class="l2"></i>Disk</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does one request move through the engine?</h3>
+<ol class="steps">
+<li><b>The client sends a key.</b> For example, it asks for key 42.</li>
+<li><b>The engine finds the record.</b> It uses its index to locate the record on disk.</li>
+<li><b>The disk returns the value.</b> The engine reads the record and sends the value back.</li>
+<li><b>A write adds a new record.</b> The engine appends the new value to disk. It does not edit the old one.</li>
+</ol>
+
+<div class="example illustrative" data-title="A ShopNow checkout as three small requests"><p>A customer buys one item at ShopNow. The app makes three small requests to the storage engine.</p>
+<div class="io"><div><b>Input</b>Read product 5521 by its key. Read the customer's cart by its key. Write one new order record.</div>
+<div><b>Output</b>Each request touches one record and returns at once. The engine must keep this fast when many customers check out together.</div></div>
+</div>
+
+<!-- steps-skip: proscons: this topic defines the workload. The designs that follow carry the trade-offs. -->
+<h3 class="q" data-step="alternatives">What are the alternatives to an OLTP storage engine?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>OLTP storage engine</td><td>Many small reads and writes, each one by key</td><td>Each request must answer fast</td></tr>
+<tr><td>Analytics storage (<a href="ch04-2-data-storage-for-analytics.html">see Data Storage for Analytics</a>)</td><td>Reads large parts of the data to find patterns</td><td>Reports scan many records at once</td></tr>
+<tr><td>Advanced indexes (<a href="ch04-3-multidimensional-and-full-text.html">see Multidimensional and Full-Text Indexes</a>)</td><td>Searches text, or several dimensions at once</td><td>Queries go beyond one key</td></tr>
+</tbody></table>
+
+<h2 id="a-database-in-two-functions">A database in two functions</h2>
+<div class="tldr"><p>A key-value store saves each value under a key. Two small bash functions (bash is a command-line shell) make a working one. They already show the problems that real storage engines must solve.</p></div>
+
+<h3 class="q" data-step="what">What is the simplest possible database?</h3>
+<p>Consider the world's simplest database, written as two bash functions. It is a key-value store, which means it saves a value under each key. Every problem that real storage engines solve appears in this small example.</p>
+
+<div class="example book" data-title="A key-value store in two bash functions">
+<pre><code class="lang-bash">#!/bin/bash
+db_set () {
+    echo "$1,$2" &gt;&gt; database
+}
+db_get () {
+    grep "^$1," database | sed -e "s/^$1,//" | tail -n 1
+}</code></pre>
+<p>Call <code>db_set key value</code> to store a pair. Call <code>db_get key</code> to read the most recent value for that key.</p>
+<p>The key and value can be almost anything. For example, the value can be a JSON document (a text format for structured data):</p>
+<pre><code class="lang-text">$ db_set 12 '{"name":"London","attractions":["Big Ben","London Eye"]}'
+$ db_set 42 '{"name":"San Francisco","attractions":["Golden Gate Bridge"]}'
+$ db_get 42
+{"name":"San Francisco","attractions":["Golden Gate Bridge"]}</code></pre>
+<p>Updating a key does not overwrite the old value. The new value is added to the end of the file. <code>tail -n 1</code> picks the last matching line, so the file keeps both versions:</p>
+<pre><code class="lang-text">12,{"name":"London","attractions":["Big Ben","London Eye"]}
+42,{"name":"San Francisco","attractions":["Golden Gate Bridge"]}
+42,{"name":"San Francisco","attractions":["Exploratorium"]}</code></pre>
+</div>
+
+<h3 class="q" data-step="how">How does a write work?</h3>
+<p>Adding to the end of a file is very efficient. Each <code>db_set</code> call adds one line at the end of the file.</p>
+
+<h3 class="q" data-step="problem">Why is reading so slow?</h3>
+<p><code>db_get</code> scans the entire file, from the first line to the last, to find the key. Scanning means reading every line in turn. The cost of a lookup is O(n), which means the time grows with the number of records (n).</p>
+<p>If you double the number of records, a lookup takes twice as long. That is far too slow for a database with millions of records.</p>
+
+<figure class="diagram arch" id="dg-bash-db">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="db_set appends one line to the end of a text file. db_get scans every line, and the last matching line holds the latest value.">
+  <rect class="b1" x="20" y="16" width="310" height="60" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="36" y="26" width="40" height="40"/>
+  <text class="t-b" x="88" y="44">db_set key value</text>
+  <text class="t-sm t-mute" x="88" y="64">adds one line at the end</text>
+  <rect class="b3" x="390" y="16" width="310" height="60" rx="10"/>
+  <use href="#ic-search" class="ic i3" x="406" y="26" width="40" height="40"/>
+  <text class="t-b" x="458" y="44">db_get key</text>
+  <text class="t-sm t-mute" x="458" y="64">scans every line</text>
+  <use href="#ic-file" class="ic i2" x="20" y="94" width="34" height="34"/>
+  <text class="t-b" x="62" y="117">Database file, one line per write</text>
+  <rect class="b0" x="20" y="136" width="560" height="38" rx="8"/>
+  <text class="t-mono" x="36" y="160">12,{"name":"London", …}</text>
+  <rect class="b0" x="20" y="182" width="560" height="38" rx="8"/>
+  <text class="t-mono" x="36" y="206">42,{"name":"San Francisco", … "Golden Gate Bridge"]}</text>
+  <rect class="b2" x="20" y="228" width="560" height="38" rx="8"/>
+  <text class="t-mono" x="36" y="252">42,{"name":"San Francisco", … "Exploratorium"]}</text>
+  <circle class="step" cx="604" cy="155" r="11"/><text class="step-t" x="604" y="159">1</text>
+  <circle class="step" cx="604" cy="201" r="11"/><text class="step-t" x="604" y="205">2</text>
+  <circle class="step" cx="604" cy="247" r="11"/><text class="step-t" x="604" y="251">3</text>
+  <text class="t-sm t-mute" x="20" y="290">last match = latest value</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Writing and reading the two-function store.</b> Both functions work on one file. Each write adds a line at the end. Each read scans every line, and the last match is the latest value.</figcaption>
+<div class="legend"><span><i class="l1"></i>Write: db_set</span><span><i class="l3"></i>Read: db_get scans</span><span><i class="l2"></i>Latest value</span></div>
+</figure>
+
+<h4 class="q">What happens when I write twice and then read?</h4>
+<p>In this example, key 42 is written twice, and then read. The read returns the newest value.</p>
+<ol class="steps">
+<li><b>First write.</b> <code>db_set 42</code> appends a line with value 1 to the file.</li>
+<li><b>Second write.</b> <code>db_set 42</code> appends a line with value 2. The first line stays in the file.</li>
+<li><b>Read.</b> <code>db_get 42</code> scans every line and finds two matches.</li>
+<li><b>Keep the last match.</b> The function returns value 2, the newest value.</li>
+</ol>
+
+<h3 class="q">What is a log?</h3>
+<div class="block definition" id="c-log" data-def="A log is an append-only sequence of records on disk. It does not have to be human-readable and is often a binary format used only by the database itself.">
+<b>Log.</b> In this chapter, a <dfn>log</dfn> means an append-only sequence of records on disk. Append-only means new records are only added at the end. The word also means application logs, where a program prints text about what it does. The database sense is more general. The file can be binary (raw bytes, not plain text) and used only by the database.</div>
+
+<p>Many databases use a log inside, in the same way <code>db_set</code> does. Real systems have harder jobs, such as these:</p>
+<ul class="points">
+<li><b>Concurrent writes.</b> Handle writes that happen at the same time.</li>
+<li><b>Reclaiming disk space.</b> Remove old records, so the log does not grow forever.</li>
+<li><b>Partly written records.</b> Recover from a record that was only partly written when a crash happened.</li>
+</ul>
+<p>The basic principle stays the same. Logs will come up several times in this book.</p>
+
+<h3 class="q" id="indexes">What is an index?</h3>
+<p>To find a value fast, the database needs a different structure: an <dfn>index</dfn>. An index is extra data built from the main data.</p>
+<p>It is arranged so the wanted data is easy to find. For example, it can be sorted by key.</p>
+<p>If you search the same data in several ways, you may need several indexes. Each index can cover a different part of the data.</p>
+
+<h3 class="q">What does an index cost?</h3>
+<p>Indexes involve a trade-off, which means you gain one thing and give up another. A good index speeds up reads. But every index uses disk space and slows down writes.</p>
+<p>Sometimes the slowdown is large, because the index must be updated on every change. For example, an index on <code>order_id</code> makes lookups by order fast. But each new order must also add an entry to that index.</p>
+<p>Many databases let you add or remove indexes without changing the stored data. Indexes change only speed, not the results. Databases do not usually index everything by default.</p>
+<p>You choose indexes by knowing the application's usual queries. A query is a request for data. This way, you get the most read speed for the least write cost.</p>
+
+<div class="block key"><b>Key trade-off.</b> Indexes make reads faster but writes slower. Adding a line to the end of a file is the simplest possible write. Every index adds extra work to the write path, which is the set of steps every write must go through.</div>
+
+<h2 id="log-structured-storage">Log-Structured Storage</h2>
+<div class="tldr"><p>Log-structured engines only add to files. They never change a file in place. An index, kept in memory or on disk, tells the reader where each value is.</p></div>
+
+<h3 class="q" data-step="what">What is log-structured storage?</h3>
+<p>A log-structured engine only adds data to its files, and it never changes a file after writing it. Old files are removed later, after their data is merged into newer files. An index tells the reader where each value is.</p>
+
+<h3 class="q" data-step="why">Why do we need log-structured storage?</h3>
+<p>Let us keep the append-only file written by <code>db_set</code>, and only make reads faster. The log-structured family of engines takes this idea further.</p>
+
+<h3 class="q" id="c-hash-index" data-def="A hash index keeps an in-memory hash map from every key to the byte offset of that key's most recent value in an append-only log file." data-step="solution">How does a hash index make reads fast?</h3>
+<p>One simple improvement is a hash map kept in memory. A hash map is a lookup table that finds a key very fast. This map is called a <a data-ref="hash-index">hash index</a>.</p>
+<p>For each key, the map stores the byte offset of its most recent value. A byte offset is the position of a value in the file, counted in bytes from the start.</p>
+<p>Figure 4-1 shows the idea. The map is small and stays in memory. The log is large and stays on disk.</p>
+
+<figure class="book-fig" id="fig-4-1"><div class="fig-frame"><img src="assets/figures/fig-4-1.png" alt="Book figure: a small hash map at the top with two rows, key 12 at byte offset 0 and key 42 at byte offset 60. Below it is a log file drawn as one box per byte, with arrows from each offset to the start of its record." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-1</span><b>A hash index over a log.</b> The map at the top keeps one byte offset for each key. The arrows point into the log below, where each small box is one byte.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The in-memory hash map has a key column and a byte offset column.</li>
+<li>The arrow from key 12 goes to byte 0, the first box of the log.</li>
+<li>The arrow from key 42 goes to byte 60, where the second record starts.</li>
+<li>The numbers under the log count the bytes, so each offset can be checked.</li>
+</ol></div></figure>
+
+<h4 class="q" data-step="how">How does a hash-indexed log work, step by step?</h4>
+<ol class="steps">
+<li><b>Write.</b> Append the key and value to the end of the log. The place where the new record starts is its byte offset.</li>
+<li><b>Update the index.</b> Store that offset in the hash map. It replaces the old offset for the same key, so the map always points to the newest value.</li>
+<li><b>Read.</b> Look up the key in the map to get its byte offset. Seek (jump) to that position and read the value. If that part of the file is in the filesystem cache (a copy kept in memory), the read needs no disk I/O. I/O means input and output to the disk.</li>
+</ol>
+
+<h4 class="q">What happens to the old values?</h4>
+<p>The old records stay in the file. The map points only to the newest record for each key. The older records remain on disk until something removes them.</p>
+
+<h4 class="q" data-step="problem">What problems does this design still have?</h4>
+<p>This approach is much faster than scanning. But it still has four serious problems.</p>
+<ul class="points">
+<li><b>Disk space is never freed.</b> Old entries that were overwritten still use disk space. If you keep writing, the disk may fill up.</li>
+<li><b>The index is not saved.</b> The map lives only in memory. After a restart, the database must rebuild it by scanning the whole log. Restarts are slow when there is a lot of data.</li>
+<li><b>The hash table must fit in memory.</b> A hash map on disk is hard to make fast. It needs many random reads and is costly to grow. Collisions (two keys landing in the same slot) need complex code.</li>
+<li><b>Range queries are slow.</b> A range query reads all keys in an interval. You cannot easily scan keys from 10000 to 19999. You must look up each key in the map, one by one.</li>
+</ul>
+
+<div class="example illustrative" data-title="ShopNow order lookups by ID range">
+<p>ShopNow stores orders in a log and keeps a hash index on <code>order_id</code>. A support script wants all orders with IDs from 10000 to 19999.</p>
+<div class="io"><div><b>Input</b>Range scan for <code>order_id</code> from 10000 to 19999.</div>
+<div><b>Output</b>With the hash index, the engine must do 10,000 separate lookups, one per ID. Many of those IDs may not exist. A sorted index would seek to ID 10000 once, then read forward.</div></div>
+</div>
+
+<div class="block when"><b>When it fits.</b> A hash-indexed log suits a modest number of keys that all fit in memory. It also suits many updates to the same keys. It is best when you only need point lookups, which find one key at a time. Range scans are not needed.</div>
+
+<h3 class="q" id="c-sstable" data-def="A Sorted String Table (SSTable) is an immutable file of key-value pairs sorted by key, in which each key appears only once, together with a sparse index that locates blocks within the file." data-step="what">What is an SSTable?</h3>
+<p>In practice, hash indexes are not often used for database indexes. It is more common to keep data sorted by key. One such structure is the Sorted String Table, or <a data-ref="sstable">SSTable</a>.</p>
+<p>An SSTable stores key-value pairs, like the log does. But it guarantees two things. The pairs are sorted by key, and each key appears only once in the file.</p>
+<p>An SSTable is also immutable, which means it never changes after it is written.</p>
+
+<h4 class="q">Why does sorting help?</h4>
+<p>Sorting brings a big benefit: you do not need every key in memory. Group the pairs into blocks (small groups) of a few kilobytes each. Store only the first key of each block, together with its byte offset.</p>
+<p>An index that holds only some of the keys is called <strong>sparse</strong>. The sparse index is stored in its own part of the SSTable.</p>
+<p>It can use an immutable B-tree (one that is never changed). It can also use a trie (a tree that branches on each letter of a key), or another structure that finds keys quickly.</p>
+
+<figure class="book-fig" id="fig-4-2"><div class="fig-frame"><img src="assets/figures/fig-4-2.png" alt="Book figure: a tinted sparse index table on the left lists four keys, hammock, handbag, handsome and hangout, each with a byte offset. Arrows lead from these offsets into a sorted file of key-value blocks. The block that starts at handbag is shaded grey." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-2</span><b>An SSTable with a sparse index.</b> The index has one entry per block, not one per key. Each entry holds the block's first key and its byte offset, so a query jumps to the right block.</figcaption>
+<div class="fig-notes"><ol>
+<li>On the left, the sparse index lists only some keys, each with a byte offset.</li>
+<li>The arrow from handbag, at byte 102134, points into the grey band on the right.</li>
+<li>The grey band is one compressible block. It holds the keys from handbag to handprinted, in sorted order.</li>
+<li>The arrow from handsome leads to the next block, which starts with handsome.</li>
+</ol></div></figure>
+
+<h4 class="q" data-step="how">How does a lookup use the sparse index?</h4>
+<ol class="steps">
+<li><b>Check the index.</b> Find the block whose first key is just before the key you want.</li>
+<li><b>Seek.</b> Jump to that block's byte offset in the SSTable file.</li>
+<li><b>Scan.</b> Read the block, which is only a few kilobytes. Stop when you find the key, or when you pass the place where it would be.</li>
+</ol>
+
+<div class="example book" data-title="Finding handiwork in an SSTable">
+<div class="io"><div><b>Input</b>Look up the key <code>handiwork</code>. The sparse index has the entries <code>handbag</code> (offset 102134) and <code>handsome</code> (offset 104667).</div>
+<div><b>Output</b>The key is not in the index. But the file is sorted, so <code>handiwork</code> must lie between <code>handbag</code> and <code>handsome</code>. Seek to offset 102134, decompress (unpack) the block, and scan forward. The block holds <code>handiwork</code>, so the lookup succeeds after reading one block.</div></div>
+</div>
+
+<h4 class="q">Can the blocks be compressed?</h4>
+<p>Each block of records can be compressed, as the grey block in the figure shows. Compression stores the data in a shorter form. It saves disk space, and it reduces the input and output (I/O) bandwidth (data moved per second) needed to read a block.</p>
+<p>For example, a block of similar JSON records, with the same field names repeated, shrinks a lot when compressed.</p>
+<p>The cost is a little more CPU time (processor work), because each block must be decompressed (unpacked) before it is read.</p>
+
+<div class="procon"><div class="pro"><ul>
+<li>A lookup reads one index entry and one small block, not the whole file.</li>
+<li>Sorted data supports range queries, because neighboring keys are stored together.</li>
+<li>The sparse index is small, so you do not need every key in memory.</li>
+<li>Blocks can be compressed, which saves disk space and I/O.</li>
+</ul></div>
+<div class="con"><ul>
+<li>Files are immutable (never changed), so a new key cannot simply be added in the middle of a file.</li>
+<li>Rewriting a sorted file on every insert would be far too expensive.</li>
+<li>Each compressed block must be decompressed before it is read, which costs CPU time.</li>
+</ul></div></div>
+
+<h3 class="q" id="c-lsm-tree" data-def="An LSM-tree is a storage engine that buffers writes in an in-memory memtable, flushes sorted SSTable segments to disk, and merges segments in the background." data-step="solution">How are SSTables built and merged?</h3>
+<p>The SSTable format is better for reading than an append-only log, but it makes writing harder. You cannot simply add a key at the end. The file would stop being sorted, unless keys arrive in ascending order (smallest first).</p>
+<p>Rewriting the whole SSTable for each insert in the middle would be far too expensive. The solution is a hybrid, or mix, of an append-only log and a sorted file. Engines built this way are called <a data-ref="lsm-tree">LSM-trees</a> (log-structured merge-trees).</p>
+
+<div class="block definition" id="c-memtable" data-def="The memtable is the in-memory, sorted structure that receives writes first and is written out to disk as a new SSTable segment once it grows large enough.">
+<b>Memtable.</b> The <dfn>memtable</dfn> is an in-memory ordered map. It is a sorted table kept in memory. Examples are a red-black tree, a skip list, and a trie (sorted tree-like structures). You can insert keys in any order, look them up quickly, and read them back in sorted order.</div>
+
+<h4 class="q" data-step="how">What are the four steps of an LSM engine?</h4>
+<ol class="steps">
+<li><b>Write to the memtable.</b> Add each write to the memtable in memory. The engine also appends every write to a separate log on disk. That log is only used to rebuild the memtable after a crash.</li>
+<li><b>Flush to an SSTable.</b> Flushing means writing data to disk. When the memtable grows past a threshold (a size limit), typically a few megabytes, flush it in sorted order. This file is the newest segment. A segment is one SSTable file, and each segment has its own index.</li>
+<li><b>Read from newest to oldest.</b> Check the memtable first, then the newest segment, then older ones. Stop at the first match. If no segment has the key, the key does not exist.</li>
+<li><b>Merge and compact in the background.</b> From time to time, merge segment files and discard values that were overwritten or deleted. This runs as a background task, while the engine keeps serving requests.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-lsm-write-path">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="LSM write path. A client write is appended to the write-ahead log, inserted into the memtable, and flushed as an SSTable segment when full. Background compaction merges older and newer segments into one merged segment and deletes the inputs">
+  <rect class="b0" x="20" y="40" width="150" height="90" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="80" y="46" width="30" height="30"/>
+  <text class="mid t-b" x="95" y="100">Client write</text>
+  <text class="mid t-sm" x="95" y="118">key and value</text>
+  <path class="ln arr" d="M170 85 H194"/>
+  <rect class="b3" x="196" y="40" width="150" height="90" rx="10"/>
+  <use href="#ic-log" class="ic i3" x="256" y="46" width="30" height="30"/>
+  <text class="mid t-b" x="271" y="100">Write-ahead log</text>
+  <text class="mid t-sm" x="271" y="118">disk, append-only</text>
+  <path class="ln arr" d="M346 85 H370"/>
+  <rect class="b1" x="372" y="40" width="150" height="90" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="432" y="46" width="30" height="30"/>
+  <text class="mid t-b" x="447" y="100">Memtable</text>
+  <text class="mid t-sm" x="447" y="118">memory, sorted</text>
+  <path class="ln arr" d="M522 85 H546"/>
+  <rect class="b2" x="548" y="40" width="152" height="90" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="609" y="46" width="30" height="30"/>
+  <text class="mid t-b" x="624" y="100">SSTable segment</text>
+  <text class="mid t-sm" x="624" y="118">on disk, immutable</text>
+  <text class="mid t-sm t-mute" x="535" y="150">flush when full</text>
+  <circle class="step" cx="20" cy="28" r="11"/><text class="step-t" x="20" y="32">1</text>
+  <circle class="step" cx="196" cy="28" r="11"/><text class="step-t" x="196" y="32">2</text>
+  <circle class="step" cx="372" cy="28" r="11"/><text class="step-t" x="372" y="32">3</text>
+  <circle class="step" cx="548" cy="28" r="11"/><text class="step-t" x="548" y="32">4</text>
+  <text class="t-b" x="20" y="186">Background compaction</text>
+  <rect class="b2" x="20" y="200" width="190" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i2" x="32" y="216" width="28" height="28"/>
+  <text class="t-b" x="70" y="218">Older segment</text>
+  <text class="t-sm" x="70" y="238">key 42 = v1</text>
+  <rect class="b2" x="20" y="274" width="190" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i2" x="32" y="290" width="28" height="28"/>
+  <text class="t-b" x="70" y="292">Newer segment</text>
+  <text class="t-sm" x="70" y="312">key 42 = v2</text>
+  <path class="ln arr" d="M210 224 L268 252"/>
+  <path class="ln arr" d="M210 304 L268 276"/>
+  <rect class="b4" x="270" y="238" width="180" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="264">Background merge</text>
+  <text class="mid t-sm" x="360" y="284">keeps newest value</text>
+  <path class="ln arr" d="M450 268 H508"/>
+  <rect class="b2" x="510" y="238" width="190" height="60" rx="10"/>
+  <use href="#ic-file" class="ic i2" x="524" y="254" width="28" height="28"/>
+  <text class="t-b" x="562" y="262">Merged segment</text>
+  <text class="t-sm" x="562" y="282">old inputs deleted</text>
+  <circle class="step" cx="270" cy="232" r="11"/><text class="step-t" x="270" y="236">5</text>
+  <circle class="step" cx="510" cy="232" r="11"/><text class="step-t" x="510" y="236">6</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>LSM write path.</b> A client write (1) is appended to the log on disk (2), so it survives a crash. It is then inserted into the sorted memtable (3). When the memtable is full, it is flushed as an immutable SSTable (4). Background merges (5) combine segments into a merged segment (6) that replaces its inputs. Reads check the memtable, then the segments from newest to oldest. They are not drawn here.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l3"></i>Log on disk</span><span><i class="l2"></i>SSTable on disk</span><span><i class="l4"></i>Background work</span></div>
+</figure>
+
+<h4 class="q">How are segments merged?</h4>
+<p>Merging works like the merge step of mergesort, a classic sorting method. Open the input files side by side. Look at the first key in each file, copy the lowest key to the output, and repeat.</p>
+<p>For example, merge the lists 1, 4, 9 and 2, 3, 8. Copy the lowest key each time. The output is 1, 2, 3, 4, 8, 9.</p>
+<p>If the same key appears in more than one input, keep only the more recent value. The result is a new sorted segment with one value per key. The process uses very little memory, because it reads the SSTables one key at a time.</p>
+
+<div class="block definition" id="c-compaction" data-def="Compaction merges several SSTable segments into fewer, larger ones, keeping only the most recent value for each key and dropping overwritten or deleted data.">
+<b>Compaction.</b> <dfn>Compaction</dfn> is the process of merging segments. It stops an LSM-tree from piling up old, overwritten data.</div>
+
+<figure class="book-fig" id="fig-4-3"><div class="fig-frame"><img src="assets/figures/fig-4-3.png" alt="Book figure: three grey segments of sorted keys, labelled Segment 1, Segment 2 and Segment 3, flow into a circle marked with a plus sign for compaction and merging. The output, labelled Merged 1, 2, 3, is one sorted segment that keeps each key once." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-3</span><b>Merging three segments.</b> Each input is already sorted. The merge copies the lowest key each time. A key that appears in several segments, such as handful, appears only once in the output.</figcaption>
+<div class="fig-notes"><ol>
+<li>The three grey panels, labelled Segment 1, 2 and 3 on the right, are the inputs.</li>
+<li>The arrows run into the plus circle, which is the compaction and merging step.</li>
+<li>Find handful in each input. It appears in Segments 1, 2 and 3.</li>
+<li>The bottom panel, Merged 1, 2, 3, lists each key once, in sorted order.</li>
+</ol></div></figure>
+
+<h4 class="q">How does an LSM-tree delete a key?</h4>
+<p>An LSM-tree cannot erase a key in place, because it never changes a file. Instead, a delete is written as a special record called a <strong>tombstone</strong>, which marks the key as deleted. The tombstone is added like any other write.</p>
+<p>When segments merge, the tombstone tells the merge to throw away all older values for that key. Once the tombstone reaches the oldest segment, it can be dropped.</p>
+
+<figure class="diagram" id="dg-tombstone">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Deleting with a tombstone. An older segment holds sku-1002 equal to 8. A newer segment holds a tombstone. A merge keeps the newest entry, so the merged segment holds the tombstone. The tombstone is dropped when it reaches the oldest segment.">
+  <rect class="b7" x="20" y="50" width="200" height="64" rx="10"/><text class="mid t-b" x="120" y="76">Older segment</text><text class="mid t-sm" x="120" y="98">sku-1002 = 8</text>
+  <rect class="b3" x="20" y="160" width="200" height="64" rx="10"/><text class="mid t-b" x="120" y="186">Newer segment</text><text class="mid t-sm" x="120" y="208">sku-1002 = TOMBSTONE</text>
+  <path class="ln arr" d="M220 82 H 256 V 124 H 288"/>
+  <path class="ln arr" d="M220 192 H 256 V 146 H 288"/>
+  <rect class="b4" x="290" y="100" width="170" height="84" rx="10"/><text class="mid t-b" x="375" y="132">Merge</text><text class="mid t-sm" x="375" y="156">keeps newest entry</text>
+  <path class="ln arr" d="M461 142 H 497"/>
+  <rect class="b3" x="500" y="100" width="200" height="84" rx="10"/><text class="mid t-b" x="600" y="130">Merged segment</text><text class="mid t-sm" x="600" y="152">sku-1002 = TOMBSTONE</text><text class="mid t-sm t-mute" x="600" y="172">older copies may remain</text>
+  <path class="ln arr" d="M600 184 V 218"/>
+  <rect class="b2" x="500" y="220" width="200" height="50" rx="10"/><text class="mid t-b" x="600" y="242">Tombstone dropped</text><text class="mid t-sm" x="600" y="260">oldest segment reached</text>
+  <circle class="step" cx="20" cy="36" r="11"/><text class="step-t" x="20" y="40">1</text>
+  <circle class="step" cx="20" cy="146" r="11"/><text class="step-t" x="20" y="150">2</text>
+  <circle class="step" cx="290" cy="86" r="11"/><text class="step-t" x="290" y="90">3</text>
+  <circle class="step" cx="500" cy="86" r="11"/><text class="step-t" x="500" y="90">4</text>
+  <circle class="step" cx="500" cy="206" r="11"/><text class="step-t" x="500" y="210">5</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A delete as a tombstone.</b> The newer segment holds a tombstone for the key. The merge keeps the newest entry, so the tombstone replaces the old value. It is dropped only when it reaches the oldest segment.</figcaption>
+<div class="legend"><span><i class="l7"></i>Old value</span><span><i class="l3"></i>Tombstone</span><span><i class="l4"></i>Merge step</span><span><i class="l2"></i>Dropped</span></div>
+</figure>
+
+<div class="example illustrative" data-title="A merge that applies an update and a delete">
+<p>ShopNow keeps stock levels for a few SKUs (stock keeping units, or product codes) in an LSM-tree. An older segment Z, which is not part of this merge, may still hold an earlier value for SKU 1002.</p>
+<div class="io"><div><b>Input</b>Segment A (older): <code>sku-1001 = 12</code>, <code>sku-1002 = 8</code>, <code>sku-1003 = 0</code>.<br>Segment B (newer): <code>sku-1001 = 10</code>, <code>sku-1002 = TOMBSTONE</code>.</div>
+<div><b>Output</b>Merged segment: <code>sku-1001 = 10</code> (the newer value wins), <code>sku-1002 = TOMBSTONE</code> (kept, because segment Z might still hold an old value), and <code>sku-1003 = 0</code>. A read of <code>sku-1002</code> sees the tombstone first, so it reports the key as deleted. When a merge reaches the oldest segment, the tombstone is dropped.</div></div>
+</div>
+
+<h4 class="q">Where does this design come from?</h4>
+<p>This algorithm is essentially what RocksDB, Cassandra, ScyllaDB and HBase use. These are all database systems. All of them were inspired by Google's Bigtable paper, which introduced the terms SSTable and memtable.</p>
+<p>The LSM-tree itself was published in 1996, as the Log-Structured Merge-tree. It builds on earlier work on log-structured filesystems (file systems that write data as a log). That is why engines that merge and compact sorted files are often called LSM storage engines.</p>
+
+<h4 class="q">Can reads continue while a merge runs?</h4>
+<p>A segment is written in one pass, either by flushing the memtable or by merging. After that, it never changes. Merging runs in a background thread, which is a separate task that runs alongside the main work.</p>
+<p>While a merge runs, reads keep using the input segments. When the merge finishes, reads switch to the new merged segment. Then the input segments are deleted.</p>
+<p>Immutable segments also suit object storage (cloud file storage). Systems such as SlateDB and Delta Lake use this approach.</p>
+
+<h4 class="q">How does crash recovery work?</h4>
+<p>If a crash happens during a flush or a merge, the database deletes the unfinished SSTable and starts again. The original input files are still intact, because they were never changed.</p>
+<p>The memtable itself is not on disk, so the separate log holds every write. Its only job is to rebuild the memtable after a restart. Once the memtable is written out as an SSTable, that part of the log can be discarded.</p>
+<p>A crash can leave a log record half-written, for example when the disk is full. A checksum is a small code that proves a record is complete and correct. Recovery uses checksums to find and discard bad entries.</p>
+<p>Chapter 8 covers durability and crash recovery in more depth.</p>
+
+<h3 class="q" id="c-bloom-filter" data-def="A Bloom filter is a compact bit array that answers whether a key might be in a set: a zero bit proves the key is absent, while all bits set to one only suggest it is present.">What is a Bloom filter, and why use one?</h3>
+<p>Reading a key that was last updated long ago is slow in an LSM engine. So is reading a key that does not exist. The engine may have to check several segment files.</p>
+<p>To speed this up, LSM engines often store a <a data-ref="bloom-filter">Bloom filter</a> with each segment. A Bloom filter is a small, fast check of whether a key appears in that SSTable. It is not perfect, but it never misses a key that is there.</p>
+
+<h4 class="q">How is a Bloom filter built?</h4>
+<ol class="steps">
+<li><b>Start with an empty bit array.</b> A bit array is a row of 0s and 1s. Figure 4-4 uses 16 bits, numbered 0 to 15. Real filters hold many more bits.</li>
+<li><b>Insert each key.</b> Hash the key. Hashing runs the key through a function that gives a set of numbers. Use those numbers as positions in the array, and set those bits to 1.</li>
+<li><b>Store it with the segment.</b> The bit array is saved in the SSTable, along with the sparse index. It takes some extra space, but it is small compared with the table.</li>
+<li><b>Query a key.</b> Hash the query key the same way, and check the bits at those positions. CPUs can do these checks very quickly with bitwise operations (simple operations on single bits).</li>
+</ol>
+<p>For example, the key handbag hashes to bits 2, 9 and 4. The filter sets those three bits to 1. The key handoff sets bits 9, 15 and 5.</p>
+
+<figure class="book-fig" id="fig-4-4"><div class="fig-frame"><img src="assets/figures/fig-4-4.png" alt="Book figure: a row of 16 bit boxes numbered 0 to 15. The keys handbag and handoff set bits 2, 4, 5, 9 and 15 to 1. The query key handheld checks bits 6, 11 and 2. Bits 6 and 11 are 0, so handheld is not present." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-4</span><b>A Bloom filter check.</b> The keys handbag and handoff set bits 2, 4, 5, 9 and 15 to 1. The query handheld checks bits 6, 11 and 2. Bits 6 and 11 are 0, so handheld is not in this SSTable.</figcaption>
+<div class="fig-notes"><ol>
+<li>At the top, the hashes of handbag and handoff give the bit positions that each key sets.</li>
+<li>The boxes that hold a 1 are the bits set by the two keys: 2, 4, 5, 9 and 15.</li>
+<li>At the bottom, the hash of handheld gives the positions 6, 11 and 2.</li>
+<li>Bits 6 and 11 are 0. One 0 is enough to prove that handheld is absent.</li>
+</ol></div></figure>
+
+<h4 class="q">What does a Bloom filter answer mean?</h4>
+<p>If at least one bit is 0, the key definitely does not appear in the SSTable. If all the bits are 1, the key is probably present. But other keys may have set the same bits by chance.</p>
+<p>This wrong answer is called a <strong>false positive</strong>. The filter says a key is present when it is not.</p>
+
+<h4 class="q">Are false positives a problem in an LSM engine?</h4>
+<p>Usually not. The filter never gives a harmful wrong answer.</p>
+<ul class="points">
+<li><b>"Not present" is always right.</b> The engine can safely skip that SSTable, because the key is certainly not there.</li>
+<li><b>"Present" may be wrong.</b> The engine then checks the sparse index and decodes (unpacks) the block. For a false positive, this is wasted work, but no harm is done. The search goes on to the next-older segment.</li>
+</ul>
+
+<h4 class="q">How many bits per key does a filter need?</h4>
+<p>The false-positive rate depends on three things: the number of keys, the number of bits set per key, and the total size of the filter. Online calculators can help you choose good values.</p>
+<p>As a rule of thumb, 10 bits per key give a false-positive chance of 1 percent. Each extra 5 bits per key cuts that chance tenfold.</p>
+
+<div class="example illustrative" data-title="Sizing a Bloom filter for a ShopNow segment">
+<p>A ShopNow SSTable holds one million product keys. The engine can afford either 10 or 15 bits per key.</p>
+<div class="io"><div><b>Input</b>1,000,000 keys. Option A: 10 bits per key. Option B: 15 bits per key.</div>
+<div><b>Output</b>Option A uses 10 million bits, about 1.25 MB, and gives roughly a 1 percent false-positive rate. About 1 in 100 lookups for a missing key then reads a block for nothing. Option B uses 15 million bits, about 1.9 MB, and cuts the rate tenfold, to roughly 0.1 percent.</div></div>
+</div>
+
+<div class="procon"><div class="pro"><ul>
+<li>A missing key is usually rejected without any disk read.</li>
+<li>The filter is small and cheap to check with bitwise operations.</li>
+<li>Each segment has its own filter, so older segments are skipped one by one.</li>
+</ul></div>
+<div class="con"><ul>
+<li>Filters can give false positives, which cost an unneeded block read.</li>
+<li>They do not help range queries. You would have to hash every possible key in the range.</li>
+<li>More bits per key lower the false-positive rate, but they cost memory and disk space.</li>
+</ul></div></div>
+
+<h3 id="compaction-strategies">Which compaction strategy should I use?</h3>
+<p>Compaction decides when to run, and which SSTables to include. Many LSM systems let you pick a <a data-ref="compaction">compaction</a> strategy, which is a set of rules for merging. Two common strategies are described below.</p>
+
+<h4 class="q">How does size-tiered compaction work?</h4>
+<p>Newer and smaller SSTables are merged into older and larger ones. For example, four 256 MB SSTables might be compacted into one 898 MB SSTable.</p>
+<p>The result is not 1,024 MB. Deletions, overwrites, and time-to-live (TTL) expirations remove some data along the way. A TTL is a time limit after which data expires.</p>
+<p>The older tables can grow very large. Merging them needs a lot of temporary disk space.</p>
+<p>The advantage is very high write throughput, which means many writes per second. Most data is rewritten only a few times, in large sequential merges.</p>
+
+<h4 class="q">How does leveled compaction work?</h4>
+<p>Leveled compaction keeps SSTables a fixed size. It groups them into levels called L0, L1 and so on.</p>
+<p>L0 holds the most recently written data. Every level beyond L0 holds SSTables split by key range. A key range is an interval of keys, such as a to m.</p>
+<p>For example, L1 might have two SSTables: one for keys a to m and one for keys n to z. Each level has its own size limit, and each level is larger than the one before it. When a level is over its limit, some of its tables are merged into the next level.</p>
+<p>This lets compaction run in small steps, and it uses less disk space than size-tiered compaction. Reads are faster too, because the engine checks fewer SSTables for each key.</p>
+
+<figure class="diagram" id="dg-compaction-strategies">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Size-tiered compaction merges small tables into larger ones. Leveled compaction keeps fixed-size tables in levels L0, L1 and L2 with key ranges.">
+  <rect class="b0" x="16" y="16" width="330" height="268" rx="12"/>
+  <text class="mid t-b" x="181" y="44">Size-tiered compaction</text>
+  <rect class="b1" x="40" y="62" width="60" height="34" rx="6"/><text class="mid t-sm" x="70" y="84">256 MB</text>
+  <rect class="b1" x="110" y="62" width="60" height="34" rx="6"/><text class="mid t-sm" x="140" y="84">256 MB</text>
+  <rect class="b1" x="180" y="62" width="60" height="34" rx="6"/><text class="mid t-sm" x="210" y="84">256 MB</text>
+  <rect class="b1" x="250" y="62" width="60" height="34" rx="6"/><text class="mid t-sm" x="280" y="84">256 MB</text>
+  <path class="ln1 arr1" d="M70 98 V 146"/><path class="ln1 arr1" d="M140 98 V 146"/><path class="ln1 arr1" d="M210 98 V 146"/><path class="ln1 arr1" d="M280 98 V 146"/>
+  <rect class="b3" x="75" y="150" width="200" height="46" rx="8"/><text class="mid t-b" x="175" y="178">898 MB SSTable</text>
+  <text class="mid t-sm t-b" x="181" y="236">Best for: heavy writes</text>
+
+  <rect class="b0" x="374" y="16" width="330" height="268" rx="12"/>
+  <text class="mid t-b" x="539" y="44">Leveled compaction</text>
+  <text class="t-b t-c2" x="388" y="92">L0</text>
+  <rect class="b2" x="420" y="72" width="60" height="28" rx="5"/><text class="mid t-sm" x="450" y="91">recent</text>
+  <rect class="b2" x="488" y="72" width="60" height="28" rx="5"/><text class="mid t-sm" x="518" y="91">recent</text>
+  <rect class="b2" x="556" y="72" width="60" height="28" rx="5"/><text class="mid t-sm" x="586" y="91">recent</text>
+  <text class="t-b t-c2" x="388" y="134">L1</text>
+  <rect class="b2" x="420" y="114" width="60" height="28" rx="5"/><text class="mid t-sm" x="450" y="133">a–m</text>
+  <rect class="b2" x="488" y="114" width="60" height="28" rx="5"/><text class="mid t-sm" x="518" y="133">n–z</text>
+  <text class="t-b t-c2" x="388" y="176">L2</text>
+  <rect class="b2" x="420" y="156" width="60" height="28" rx="5"/><text class="mid t-sm" x="450" y="175">a–f</text>
+  <rect class="b2" x="488" y="156" width="60" height="28" rx="5"/><text class="mid t-sm" x="518" y="175">g–m</text>
+  <rect class="b2" x="556" y="156" width="60" height="28" rx="5"/><text class="mid t-sm" x="586" y="175">n–s</text>
+  <rect class="b2" x="624" y="156" width="60" height="28" rx="5"/><text class="mid t-sm" x="654" y="175">t–z</text>
+  <text class="mid t-sm t-b" x="539" y="236">Best for: read-heavy workloads</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two compaction strategies compared.</b> Size-tiered compaction merges similar-sized tables into bigger ones, so it needs temporary space. Leveled compaction keeps tables a fixed size and pushes data down through levels. The key ranges in the right panel are illustrative, not from a real database.</figcaption>
+</figure>
+
+<h4 class="q">Which strategy fits my workload?</h4>
+<p>As a rule of thumb, size-tiered compaction works better when writes dominate and reads are few. Leveled compaction works better when reads dominate, which means reads are the main work. For example, a system that logs sensor readings all day and rarely reads them suits size-tiered compaction.</p>
+<p>If you write a few keys often and many keys rarely, leveled compaction can also help. Most LSM systems offer several strategies. The basic idea stays the same: a chain of SSTables, merged in the background.</p>
+
+<h4 class="q" data-step="proscons">What are the pros and cons of LSM storage?</h4>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes go to memory and to sequential files, so write throughput is high.</li>
+<li>Segments are immutable (never changed). This simplifies crash recovery and makes snapshots cheap.</li>
+<li>Compression works well on sorted blocks, which keeps files small.</li>
+<li>Fragmentation (wasted gaps in the files) is low, because compaction rewrites the data files regularly.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Compaction uses background disk and CPU bandwidth that competes with incoming writes.</li>
+<li>A read may check several segments unless Bloom filters skip them.</li>
+<li>Overwritten and deleted data stays on disk until compaction removes it.</li>
+<li>Write bursts can overwhelm compaction and cause latency spikes.</li>
+</ul></div></div>
+
+<div class="block when"><b>Real-world systems.</b> The LSM approach is used by RocksDB, Cassandra, ScyllaDB and HBase, and by many systems that store data in object storage. Lucene, the full-text indexing engine, is also in this log-structured group.</div>
+
+<h3 class="q" id="embedded-storage-engines" data-step="what">What are embedded storage engines?</h3>
+<p>Many databases run as a service that accepts queries over a network. These are client/server databases. Your app is the client, and the database is the server.</p>
+<p>Embedded databases work differently. They have no network API, which means no network entry point.</p>
+<p>An embedded database is a library that runs in the same process as your application. It usually reads and writes files on the local disk. You call it through normal function calls.</p>
+<p>Examples include RocksDB, SQLite, LMDB, DuckDB, and KùzuDB. Embedded databases are common in mobile apps, where they store the user's local data. On a backend server, they suit small data on one machine with few concurrent transactions (transactions running at the same time).</p>
+
+<figure class="diagram arch" id="dg-embedded">
+<svg class="dg" viewBox="0 0 720 332" role="img" aria-label="Architecture: an embedded database is a library inside the application process and reads local files. A client/server database runs as a service, and the application sends queries over the network to a database server.">
+  <rect class="zone" x="20" y="16" width="330" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">EMBEDDED: INSIDE YOUR APP</text>
+  <rect class="b1" x="44" y="56" width="282" height="110" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="60" y="66" width="28" height="28"/>
+  <text class="mid t-b" x="185" y="84">Your application</text>
+  <rect class="b4" x="64" y="98" width="242" height="54" rx="8"/>
+  <use href="#ic-database" class="ic i4" x="76" y="106" width="36" height="36"/>
+  <text class="t-b" x="122" y="122">Embedded database</text>
+  <text class="t-sm t-mute" x="122" y="142">RocksDB, SQLite, LMDB</text>
+  <path class="ln arr" d="M185 166 V 212"/>
+  <rect class="b2" x="44" y="214" width="282" height="48" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="60" y="222" width="32" height="32"/>
+  <text class="t-b" x="104" y="243">Local disk files</text>
+  <text class="t-sm t-mute" x="36" y="298">No network API</text>
+
+  <rect class="zone" x="370" y="16" width="330" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="40">CLIENT / SERVER: A SERVICE</text>
+  <rect class="b1" x="394" y="56" width="282" height="50" rx="10"/>
+  <use href="#ic-laptop" class="ic i1" x="410" y="63" width="36" height="36"/>
+  <text class="mid t-b" x="541" y="86">Application (client)</text>
+  <path class="ln6 arr6" d="M535 108 V 134"/>
+  <text class="t-sm" x="548" y="126">over the network</text>
+  <rect class="b4" x="394" y="136" width="282" height="54" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="410" y="143" width="40" height="40"/>
+  <text class="mid t-b" x="541" y="168">Database server</text>
+  <path class="ln arr" d="M535 192 V 212"/>
+  <rect class="b2" x="394" y="214" width="282" height="48" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="410" y="222" width="32" height="32"/>
+  <text class="mid t-b" x="541" y="243">Disk on the server</text>
+  <text class="t-sm t-mute" x="386" y="298">Many clients can share one server</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Embedded versus client/server.</b> An embedded database is a library inside your application, so it reads local files directly. A client/server database runs as its own service, and the application reaches it over the network.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Database engine</span><span><i class="l2"></i>Disk</span><span><i class="l6"></i>Network</span></div>
+</figure>
+
+<p>For example, in a multitenant system, each tenant is a separate customer that shares the system. If each tenant is small and separate, you can give each tenant its own embedded database.</p>
+<p>The methods in this chapter apply to both embedded and client/server databases. Chapters 6 and 7 cover scaling across many machines.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to log-structured storage?</h3>
+<p>Choose a log-structured engine when writes are the main load. Choose a B-tree when reads and range queries matter most.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>LSM-tree (log-structured)</td><td>Appends writes, then merges sorted files in the background</td><td>Writes are heavy, and Bloom filters skip segments that lack a key</td></tr>
+<tr><td>Hash index on a log</td><td>An in-memory map from each key to its latest offset</td><td>Few keys, all fitting in memory, and only point lookups</td></tr>
+<tr><td>B-tree</td><td>Fixed-size pages, updated in place</td><td>Reads and range queries matter most (next section)</td></tr>
+</tbody></table>
+
+<h2 id="b-trees">B-Trees</h2>
+<div class="tldr"><p>B-trees split data into fixed-size pages, and they update pages in place. They are the standard index in almost all relational databases, which store data in tables.</p></div>
+
+<h3 class="q" data-step="what">What is a B-tree?</h3>
+<p>The log-structured approach is popular, but it is not the only way to store key-value data. The most widely used structure for reading and writing records by key is the B-tree.</p>
+<p>Like SSTables, B-trees keep key-value pairs sorted by key. That allows fast lookups and range queries. Beyond that, the two designs are very different.</p>
+
+<h3 class="q" data-step="why">Why do we still use B-trees?</h3>
+<p>B-trees were introduced in 1970. Less than ten years later, they were called "ubiquitous", which means found everywhere. They are still the standard index in almost all relational databases.</p>
+<p>Many nonrelational databases (databases that do not use tables) use them too.</p>
+
+<h3 class="q" id="c-b-tree" data-def="A B-tree is an index that organizes sorted key-value pairs into fixed-size pages arranged in a balanced tree, and it updates pages in place when data changes." data-step="how">How is a B-tree built from pages?</h3>
+<p>Log-structured indexes break the database into segments. A segment is often several megabytes, and its size can vary. Each segment is written once and never changes.</p>
+<p>A <a data-ref="b-tree">B-tree</a> instead breaks the database into fixed-size blocks called <strong>pages</strong>. It may overwrite a page in place, which means it changes the page at the same spot on disk.</p>
+<p>A page is traditionally 4 KiB (4,096 bytes). KiB means kibibytes, where 1 KiB is 1,024 bytes. PostgreSQL now uses 8 KiB, and MySQL uses 16 KiB by default.</p>
+
+<h4 class="q">How does one page point to another?</h4>
+<p>Each page has a page number. One page can refer to another page by that number. It works like a pointer, but it lives on disk instead of in memory (RAM, the fast working memory of a computer).</p>
+<p>If all pages are in one file, multiply the page number by the page size. The result is the byte offset of the page, which is its position in the file.</p>
+
+<div class="example illustrative" data-title="Finding a page by its number">
+<div class="io"><div><b>Input</b>A page reference to page number 1000 in a file that uses 8 KiB pages.</div>
+<div><b>Output</b>Byte offset = 1000 × 8,192 = 8,192,000. The engine seeks to that offset and reads one page. The parent page only needs the page number, not a full disk address.</div></div>
+</div>
+
+<h4 class="q">What does the tree look like?</h4>
+<p>The B-tree has one page called the root. Every lookup starts there. Each page holds several keys and references to its child pages (the pages one level below).</p>
+<p>Each child covers a continuous range of keys. The keys between the references mark the edges, or boundaries, of those ranges.</p>
+<p>The bottom level holds the leaf pages. A leaf page holds the value for each key inline, or references to where the values are stored.</p>
+<p>Some people call this structure a B+ tree. This book does not need to separate it from other B-tree variants.</p>
+
+<h4 class="q">What is the branching factor?</h4>
+<p>The number of child references in one page is the <strong>branching factor</strong>. In Figure 4-5, the branching factor is six.</p>
+<p>In practice, it depends on how much space the references and boundaries take up. It is typically several hundred. For example, a page with a branching factor of 500 can point to 500 child pages.</p>
+
+<h3 class="q" id="b-tree-lookups" data-step="how">How do I look up a key in a B-tree?</h3>
+<p>Figure 4-5 shows a lookup of key 251 in a B-tree index. Each level narrows the range, until the leaf page holds the key.</p>
+
+<figure class="book-fig" id="fig-4-5"><div class="fig-frame"><img src="assets/figures/fig-4-5.png" alt="Book figure: a B-tree search for user_id 251. The root page has the keys 100, 200, 300, 400 and 500. The solid path follows the reference for 200 to 300 to a page with keys 210 to 290, then follows 250 to 270 to a leaf that holds keys 250 to 254." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-5</span><b>Following a B-tree lookup for key 251.</b> The root page sends the search to the range 200 to 300. The next page narrows it to 250 to 270. The leaf page holds key 251 with its value.</figcaption>
+<div class="fig-notes"><ol>
+<li>At the top, the search is for user_id = 251.</li>
+<li>In the root page, the solid arrow follows the reference for 200 to 300.</li>
+<li>In the middle page, the solid arrow follows the reference for 250 to 270.</li>
+<li>The bottom leaf holds keys 250 to 254, each with a value. Key 251 is found here.</li>
+<li>Dashed arrows show the other branches. The search does not follow them.</li>
+</ol></div></figure>
+
+<h4 class="q">What are the steps of this lookup?</h4>
+<ol class="steps">
+<li><b>Start at the root.</b> Key 251 lies between the boundaries 200 and 300. Follow the reference between them.</li>
+<li><b>Go down one level.</b> The page for 200 to 300 splits the range further. Key 251 is at least 250 and below 270. Follow that reference.</li>
+<li><b>Read the leaf.</b> The leaf holds keys 250 to 254, each with its value. Key 251 is found here.</li>
+</ol>
+<p>A lookup reads one page per level of the tree. This lookup reads three pages. At each level, there is exactly one child to follow.</p>
+
+<h3 class="q" id="b-tree-updates" data-step="how">How are values updated and keys inserted?</h3>
+<p>To update an existing key, search for the leaf page that holds it. Overwrite that page on disk with a version that has the new value.</p>
+<p>To add a new key, find the page whose range covers it, and add the key there.</p>
+<p>If the page has no free space, split it into two half-full pages. Then update the parent, the page one level up, so it references both. Figure 4-6 shows this.</p>
+
+<figure class="book-fig" id="fig-4-6"><div class="fig-frame"><img src="assets/figures/fig-4-6.png" alt="Book figure: before and after a B-tree page split. Before, one leaf holds 333, 335, 337, 340 and 342. After adding key 334, the leaf splits into a left leaf with 333 to 335 and a right leaf that starts at 337, and the parent page gains the boundary 337." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-6</span><b>Growing a B-tree by splitting a page.</b> Adding key 334 fills the leaf, so it splits in two at boundary 337. A boundary key is where one key range ends and the next begins. The parent gains that boundary and a reference to the right leaf.</figcaption>
+<div class="fig-notes"><ol>
+<li>Top, before: the leaf for 333 to 345 holds five keys, and it has no spare space.</li>
+<li>Bottom, after: the new key 334 goes into the left leaf, with 333, 334 and 335.</li>
+<li>The right leaf starts at 337. The parent page gets 337 as a new boundary.</li>
+<li>Green boxes show the spare space left in each page after the split.</li>
+</ol></div></figure>
+
+<h4 class="q">How does an insert work, step by step?</h4>
+<div class="block how"><b>How an insert works.</b>
+<ol class="steps">
+<li><b>Descend.</b> Start at the root. Follow the references down to the leaf whose range includes the new key.</li>
+<li><b>Write in place.</b> If the leaf has space, add the key and value, and write the page back to the same place on disk.</li>
+<li><b>Split when full.</b> If the leaf has no space, split it into two half-full pages.</li>
+<li><b>Update the parent.</b> Add a boundary key and a reference to the new page. If the parent is full, split it in the same way.</li>
+<li><b>Grow at the root.</b> If the root splits, create a new root above the two halves. This is the only way the tree grows taller.</li>
+</ol>
+</div>
+
+<h4 class="q">Does the tree stay balanced?</h4>
+<p>Yes. This algorithm keeps the tree balanced, so every path from the root to a leaf has the same length.</p>
+<p>A B-tree with <em>n</em> keys always has a depth of O(log n). That means the depth grows slowly as the number of keys grows.</p>
+<p>Most databases fit in a B-tree that is three or four levels deep. For example, a four-level tree of 4 KiB pages with a branching factor of 500 can store up to 250 TB.</p>
+<p>Deleting keys is more complex, because pages (called nodes) may need to be merged.</p>
+
+<div class="example illustrative" data-title="How deep is a ShopNow orders index?">
+<div class="io"><div><b>Input</b>A B-tree index on <code>orders.order_id</code> with 8 KiB pages and a branching factor of about 400, holding one billion orders.</div>
+<div><b>Output</b>Leaves hold about 400 keys each, so one billion orders need about 2.5 million leaf pages. The level above has about 6,250 pages (2.5 million divided by 400). The root has about 16 children, because 16 × 400 covers those 6,250 pages. The tree is four levels deep, so a lookup reads about four pages. The top levels are small enough to stay cached in memory.</div></div>
+</div>
+
+<h3 class="q" id="c-wal" data-def="A write-ahead log is an append-only file to which every modification must be written before it is applied to the pages of a B-tree, so that the tree can be restored to a consistent state after a crash." data-step="problem">What can a crash do to a B-tree?</h3>
+<p>The basic write of a B-tree overwrites a page on disk with new data. The page keeps the same location, so all references to it stay valid.</p>
+<p>Log-structured indexes work differently. They only append, and never overwrite.</p>
+<p>Overwriting several pages at once is risky, for example during a page split. If the database crashes after only some pages are written, the tree is corrupted. An orphan page is a page that has no parent pointing to it.</p>
+<p>For example, the new page may be written while its parent still holds the old version. The new page is then an orphan.</p>
+<p>If the hardware cannot write a whole page at once, a <strong>torn page</strong> can result. A torn page is a page that was only partly written. For example, power may fail halfway through writing an 8 KiB page.</p>
+
+<h4 class="q" data-step="solution">How does a write-ahead log fix this?</h4>
+<p>Most B-tree implementations add a <a data-ref="wal">write-ahead log (WAL)</a>. A WAL is an append-only file, which only grows at the end. Every B-tree change must be written to the WAL before the change is applied to the tree pages.</p>
+<p>After a crash, the WAL restores the B-tree to a consistent state. A consistent state means the tree has no broken or half-finished changes. File systems use the same idea, which they call journaling.</p>
+
+<div class="block how"><b>How a WAL protects a B-tree.</b>
+<ol class="steps">
+<li><b>Describe the change.</b> For example, insert key 334 and split a page.</li>
+<li><b>Append to the WAL.</b> Write the description to the end of the log before you touch any tree page.</li>
+<li><b>Flush.</b> Call <code>fsync</code>, a system call that forces the log record onto the disk. Once it is flushed, the change is durable (it survives a crash), because it can be recovered.</li>
+<li><b>Apply to pages.</b> Change the B-tree pages. For speed, these pages are kept in memory (buffered) and written to disk later.</li>
+<li><b>Recover after a crash.</b> Replay (re-run) the WAL to bring the tree back to a consistent state. A half-finished page split cannot leave the tree corrupted.</li>
+</ol>
+</div>
+
+<p>B-tree implementations do not write every changed page to disk at once. They keep pages in memory for a while. The WAL makes this safe, because anything not yet saved to the tree is already in the log.</p>
+
+<h4 class="q">What happens during an insert and a crash?</h4>
+<p>The sequence below follows one insert, from the log to a crash and recovery.</p>
+<figure class="diagram seq" id="dg-seq-btree-insert" data-seq-why="The log must be flushed before any page changes, so the order is the lesson.">
+<svg class="dg" viewBox="0 0 720 490" role="img" aria-label="Sequence: the client inserts key 334. The B-tree appends the change to the write-ahead log and flushes it with fsync, so it is durable. The full leaf is split at 337 and the parent is updated. Changed pages stay in memory. After a crash the log is replayed.">
+  <rect class="b0" x="60" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i7" x="136" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="150" y="72">Client</text>
+  <rect class="b4" x="270" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="346" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="72">B-tree</text><text class="mid t-sm t-mute" x="360" y="90">pages, in memory</text>
+  <rect class="b3" x="480" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-log" class="ic i3" x="556" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="570" y="72">Write-ahead log</text><text class="mid t-sm t-mute" x="570" y="90">log on disk</text>
+  <path class="life" d="M150 100 V 466"/><path class="life" d="M360 100 V 466"/><path class="life" d="M570 100 V 466"/>
+  <path class="ln1 arr1" d="M150 136 H 352"/><text class="mid t-sm" x="251" y="128">insert key 334</text>
+  <path class="ln3 arr3" d="M366 176 H 566"/><text class="mid t-sm" x="466" y="168">append the change</text>
+  <path class="ln3 arr3" d="M366 216 H 566"/><text class="mid t-sm" x="466" y="208">fsync: flush to disk</text>
+  <rect class="b2" x="480" y="236" width="180" height="30" rx="8"/><text class="mid t-sm" x="570" y="256">now durable</text>
+  <rect class="b0" x="250" y="292" width="220" height="50" rx="8"/><text class="mid t-sm" x="360" y="313">Leaf 333–345 is full:</text><text class="mid t-sm" x="360" y="331">split at 337, update parent</text>
+  <rect class="b0" x="230" y="362" width="260" height="46" rx="8"/><text class="mid t-sm" x="360" y="381">Changed pages stay in memory</text><text class="mid t-sm" x="360" y="399">and reach disk later</text>
+  <path class="ln3 dash arr3" d="M566 440 H 368"/><text class="mid t-sm" x="466" y="432">after a crash: replay</text>
+  <circle class="step" cx="34" cy="136" r="11"/><text class="step-t" x="34" y="140">1</text>
+  <circle class="step" cx="34" cy="176" r="11"/><text class="step-t" x="34" y="180">2</text>
+  <circle class="step" cx="34" cy="216" r="11"/><text class="step-t" x="34" y="220">3</text>
+  <circle class="step" cx="34" cy="316" r="11"/><text class="step-t" x="34" y="320">4</text>
+  <circle class="step" cx="34" cy="440" r="11"/><text class="step-t" x="34" y="444">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Insert key 334, log first.</b> The change is appended to the write-ahead log and flushed with fsync before the page is changed. Changed pages can wait in memory. After a crash, the log is replayed to restore a consistent tree.</figcaption>
+<div class="legend"><span><i class="l4"></i>B-tree</span><span><i class="l3"></i>Log write</span><span><i class="l2"></i>Durable or on disk</span></div>
+</figure>
+
+<h3 class="q" id="b-tree-variants">What are the common B-tree variants?</h3>
+<p>B-trees have been around for so long that many variants (versions) exist. A few of the most important ones are below.</p>
+<ul class="points">
+<li><b>Copy-on-write.</b> Some databases, such as LMDB, do not overwrite pages or keep a WAL. A changed page goes to a new location instead. New copies of its parent pages point to that location.</li>
+<li><b>Abbreviated keys.</b> Pages do not have to store whole keys. Keys in interior (middle) pages only need enough letters to mark range boundaries. More keys per page means a higher branching factor and fewer levels. For example, the boundary between handbag and handsome can be the shorter key hands.</li>
+<li><b>Sequential leaf layout.</b> Some implementations place leaf pages in order on disk, one after another. That speeds up scans and cuts disk seeks (jumps to new positions). But keeping that order is hard as the tree grows.</li>
+<li><b>Sibling pointers.</b> Each leaf can reference its left and right sibling, which is the leaf next to it. This lets you scan keys in order without going back up to the parent pages.</li>
+</ul>
+
+<figure class="diagram arch" id="dg-sibling-leaves">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Architecture: three leaf pages are linked to their left and right siblings by pointers. A range scan moves along the leaves in key order without going back up to the parent.">
+  <text class="t-b" x="20" y="28">Sibling pointers between leaf pages</text>
+  <rect class="b2" x="60" y="54" width="180" height="60" rx="10"/><text class="mid t-b" x="150" y="80">Leaf page 1</text><text class="mid t-sm" x="150" y="100">keys 200 to 249</text>
+  <rect class="b2" x="270" y="54" width="180" height="60" rx="10"/><text class="mid t-b" x="360" y="80">Leaf page 2</text><text class="mid t-sm" x="360" y="100">keys 250 to 299</text>
+  <rect class="b2" x="480" y="54" width="180" height="60" rx="10"/><text class="mid t-b" x="570" y="80">Leaf page 3</text><text class="mid t-sm" x="570" y="100">keys 300 to 349</text>
+  <path class="ln1 arr1" d="M242 76 H 268"/>
+  <path class="ln1 arr1" d="M268 98 H 242"/>
+  <path class="ln1 arr1" d="M452 76 H 478"/>
+  <path class="ln1 arr1" d="M478 98 H 452"/>
+  <path class="ln3 dash arr3" d="M150 116 V 170 H 570 V 118"/>
+  <rect class="b0" x="300" y="158" width="140" height="26" rx="8"/><text class="mid t-sm" x="370" y="175">scan in key order</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Sibling pointers.</b> Each leaf points to its left and right neighbor. A range scan moves from leaf to leaf in key order, without going back up to the parent pages.</figcaption>
+</figure>
+
+<h4 class="q">How does a copy-on-write update work?</h4>
+<p>The modified leaf is written to a free location (an unused spot on disk). Each parent on its path is rewritten to point to the new location. The old pages stay in place, so the previous version of the tree remains intact.</p>
+<p>For example, if one leaf changes in a three-level tree, three pages are written: the new leaf, its parent, and the root.</p>
+<p>This also helps concurrency control (handling many changes safely at the same time), which the chapter on transactions covers. The diagram below shows the update step by step.</p>
+
+<figure class="diagram" id="dg-cow-btree">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Copy-on-write B-tree: before the update, root, internal and three leaf pages. After the update, only the modified leaf, the internal page and the root are new; the other leaves are shared.">
+  <rect class="b0" x="16" y="16" width="330" height="300" rx="12"/>
+  <text class="mid t-b" x="181" y="44">Before the update</text>
+  <rect class="b0" x="116" y="60" width="130" height="36" rx="8"/><text class="mid t-sm" x="181" y="82">Root page (v1)</text>
+  <rect class="b0" x="116" y="124" width="130" height="36" rx="8"/><text class="mid t-sm" x="181" y="146">Internal page (v1)</text>
+  <path class="ln arr" d="M181 96 V 122"/>
+  <path class="ln arr" d="M181 160 L 81 198"/>
+  <path class="ln arr" d="M181 160 V 198"/>
+  <path class="ln arr" d="M181 160 L 281 198"/>
+  <rect class="b0" x="36" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="81" y="222">Leaf A</text>
+  <rect class="b3" x="136" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="181" y="222">Leaf B (old)</text>
+  <rect class="b0" x="236" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="281" y="222">Leaf C</text>
+  <text class="mid t-sm t-mute" x="181" y="268">Leaf B is overwritten in place</text>
+  <text class="mid t-sm t-mute" x="181" y="286">(WAL-based B-tree)</text>
+
+  <rect class="b0" x="374" y="16" width="330" height="300" rx="12"/>
+  <text class="mid t-b" x="539" y="44">After a copy-on-write update</text>
+  <rect class="b1" x="474" y="60" width="130" height="36" rx="8"/><text class="mid t-sm" x="539" y="82">Root page (v2)</text>
+  <rect class="b1" x="474" y="124" width="130" height="36" rx="8"/><text class="mid t-sm" x="539" y="146">Internal page (v2)</text>
+  <path class="ln1 arr1" d="M539 96 V 122"/>
+  <path class="ln1 arr1" d="M539 160 L 439 198"/>
+  <path class="ln1 arr1" d="M539 160 V 198"/>
+  <path class="ln1 arr1" d="M539 160 L 639 198"/>
+  <rect class="b0" x="394" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="439" y="222">Leaf A</text>
+  <rect class="b2" x="494" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="539" y="222">Leaf B (new)</text>
+  <rect class="b0" x="594" y="200" width="90" height="36" rx="8"/><text class="mid t-sm" x="639" y="222">Leaf C</text>
+  <text class="mid t-sm t-mute" x="539" y="264">New leaf B goes to a free location.</text>
+  <text class="mid t-sm t-mute" x="539" y="282">Its parents are rewritten to point at it.</text>
+  <text class="mid t-sm t-mute" x="539" y="300">Leaves A and C are shared.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Copy-on-write B-tree update.</b> The modified leaf and every page on its path to the root are written to new locations. The old pages stay in place, so the previous version of the tree remains intact.</figcaption>
+<div class="legend"><span><i class="l3"></i>Overwritten in place (WAL)</span><span><i class="l1"></i>Rewritten parent pages</span><span><i class="l2"></i>New leaf</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of B-trees?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Lookups and range queries are predictable, with a small, fixed number of page reads per level.</li>
+<li>Keys stay sorted, so ordered scans are efficient.</li>
+<li>Each key is stored in one place, so no merge or compaction is needed to find the latest value.</li>
+<li>Decades of real-world use have made B-trees well understood and well supported.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Writes are random, because a page can be anywhere on disk.</li>
+<li>Each write touches a WAL record and a full page. This increases write amplification (extra disk writes for each change).</li>
+<li>Page splits are expensive, and they must be made crash-safe with a WAL or copy-on-write.</li>
+<li>Pages can become fragmented (scattered and partly empty) over time. The database then needs maintenance to reclaim space.</li>
+</ul></div></div>
+
+<div class="block when"><b>Real-world systems.</b> B-trees are the default index in almost all relational databases. Examples are PostgreSQL (8 KiB pages) and MySQL (16 KiB pages by default). Many nonrelational databases use them too. LMDB, an embedded store, uses the copy-on-write variant.</div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to B-trees?</h3>
+<p>Choose a B-tree when reads and range queries matter most. Choose an LSM-tree when writes are the main load.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>B-tree with a write-ahead log</td><td>Overwrites fixed pages in place; the log guards against crashes</td><td>Reads and range queries are the main work</td></tr>
+<tr><td>Copy-on-write B-tree (for example LMDB)</td><td>Writes changed pages to new places; old versions stay intact</td><td>You need snapshots, or safe changes at the same time</td></tr>
+<tr><td>LSM-tree</td><td>Appends writes and merges sorted files in the background</td><td>Writes are the main load (see the next section)</td></tr>
+<tr><td>Hash index</td><td>An in-memory map with no range queries</td><td>Only point lookups are needed, and keys fit in memory</td></tr>
+</tbody></table>
+
+<h2 id="comparing-b-trees-and-lsm-trees">Comparing B-Trees and LSM-Trees</h2>
+<div class="tldr"><p>LSM-trees usually suit write-heavy work, which means many writes. B-trees usually suit reads. Run a benchmark (a speed test) on both, using your own workload, before you choose.</p></div>
+
+<h3 class="q" data-step="what">What are the two families?</h3>
+<p>A B-tree updates fixed pages in place. An LSM-tree appends writes and merges sorted files in the background. Both keep data sorted, and both use a log for crash recovery.</p>
+<h3 class="q" data-step="why">Why compare them?</h3>
+<p>Most databases use one of these two families. Each choice changes read speed, write speed and disk use. Test both with your own workload before you pick one.</p>
+
+<figure class="diagram arch" id="dg-arch-btree-vs-lsm">
+<svg class="dg" viewBox="0 0 720 480" role="img" aria-label="Architecture: a B-tree has root, internal and leaf pages that are overwritten in place, plus a write-ahead log. An LSM-tree has a memtable, immutable SSTable segments, background compaction and a write-ahead log.">
+  <rect class="zone" x="20" y="16" width="680" height="236" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">B-TREE: UPDATE IN PLACE</text>
+  <rect class="b0" x="60" y="56" width="150" height="84" rx="10"/>
+  <use href="#ic-tree" class="ic i7" x="121" y="62" width="28" height="28"/>
+  <text class="mid t-b" x="135" y="108">Root page</text><text class="mid t-sm t-mute" x="135" y="126">top of the tree</text>
+  <rect class="b0" x="270" y="56" width="150" height="84" rx="10"/>
+  <use href="#ic-page" class="ic i7" x="331" y="62" width="28" height="28"/>
+  <text class="mid t-b" x="345" y="108">Internal pages</text><text class="mid t-sm t-mute" x="345" y="126">range boundaries</text>
+  <rect class="b2" x="480" y="56" width="150" height="84" rx="10"/>
+  <use href="#ic-page" class="ic i2" x="541" y="62" width="28" height="28"/>
+  <text class="mid t-b" x="555" y="108">Leaf pages</text><text class="mid t-sm t-mute" x="555" y="126">holds the values</text>
+  <path class="ln arr" d="M210 98 H 266"/><path class="ln arr" d="M420 98 H 476"/>
+  <rect class="b3" x="480" y="164" width="150" height="76" rx="10"/>
+  <use href="#ic-log" class="ic i3" x="541" y="170" width="28" height="28"/>
+  <text class="mid t-b" x="555" y="212">Write-ahead log</text><text class="mid t-sm" x="555" y="230">for crash recovery</text>
+  <path class="ln3 dash arr3" d="M555 164 V 140"/>
+  <text class="t-sm t-mute" x="60" y="172">pages overwritten in place</text>
+  <rect class="zone" x="20" y="268" width="680" height="196" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="292">LSM-TREE: APPEND, THEN MERGE</text>
+  <rect class="b1" x="60" y="306" width="150" height="84" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="121" y="312" width="28" height="28"/>
+  <text class="mid t-b" x="135" y="358">Memtable</text><text class="mid t-sm t-mute" x="135" y="376">memory, sorted</text>
+  <rect class="b2" x="270" y="306" width="150" height="84" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="331" y="312" width="28" height="28"/>
+  <text class="mid t-b" x="345" y="358">SSTable segments</text><text class="mid t-sm t-mute" x="345" y="376">on disk, immutable</text>
+  <rect class="b4" x="480" y="306" width="150" height="84" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="541" y="312" width="28" height="28"/>
+  <text class="mid t-b" x="555" y="358">Compaction</text><text class="mid t-sm t-mute" x="555" y="376">merges segments</text>
+  <path class="ln arr" d="M210 348 H 266"/><text class="mid t-sm" x="238" y="338">flush</text>
+  <path class="ln arr" d="M420 348 H 476"/><text class="mid t-sm" x="448" y="338">merge</text>
+  <path class="ln dash arr" d="M555 390 V 420 H 345 V 394"/>
+  <text class="mid t-sm t-mute" x="470" y="440">merged segment replaces the inputs</text>
+  <rect class="b3" x="60" y="410" width="150" height="38" rx="10"/>
+  <text class="mid t-b" x="135" y="434">Write-ahead log</text>
+  <text class="t-sm" x="222" y="434">for crash recovery</text>
+  <path class="ln3 dash arr3" d="M135 410 V 390"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two layouts for one job.</b> A B-tree overwrites fixed pages in a tree and keeps a log for crash recovery. An LSM-tree buffers writes in a memtable, writes immutable segments, and merges them in the background.</figcaption>
+<div class="legend"><span><i class="l1"></i>Memory</span><span><i class="l2"></i>Disk</span><span><i class="l3"></i>Log</span><span><i class="l4"></i>Background work</span></div>
+</figure>
+
+<p>As a rule of thumb, LSM-trees suit write-heavy applications. B-trees are faster for reads. Benchmarks depend a lot on the workload, so you must test with your own workload.</p>
+<p>The choice is not strictly one or the other. Some engines mix both ideas, for example by having several B-trees and merging them LSM-style. The rest of this section lists what to check when you measure an engine.</p>
+
+<h3 class="q" data-step="how">How does each family answer a read?</h3>
+<p>In a B-tree, a lookup reads one page at each level. Because there are few levels, reads are fast and predictable.</p>
+<p>In an LSM engine, a read may check several SSTables at different stages of compaction. Bloom filters reduce the number of disk reads. Both approaches can perform well.</p>
+
+<h4 class="q">How does an LSM read skip segments?</h4>
+<p>The engine checks the memtable first, then each segment from newest to oldest. A Bloom filter can rule a segment out without a disk read. The sequence below shows one such read.</p>
+<figure class="diagram seq" id="dg-seq-lsm-read-bloom" data-seq-why="The order of checks decides which segments are read.">
+<svg class="dg" viewBox="0 0 720 510" role="img" aria-label="Sequence: the engine looks in the memtable and misses. The newest segment's Bloom filter has a 0 bit, so that segment is skipped. The older segment's filter says maybe, the block is read and does not hold the key: a false positive.">
+  <rect class="b1" x="60" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="136" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="150" y="72">Memtable</text><text class="mid t-sm t-mute" x="150" y="90">memory, sorted</text>
+  <rect class="b4" x="270" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="346" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="72">LSM engine</text><text class="mid t-sm t-mute" x="360" y="90">reads newest first</text>
+  <rect class="b2" x="480" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="556" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="570" y="72">SSTable segments</text><text class="mid t-sm t-mute" x="570" y="90">on disk</text>
+  <path class="life" d="M150 100 V 480"/><path class="life" d="M360 100 V 480"/><path class="life" d="M570 100 V 480"/>
+  <rect class="act" x="354" y="124" width="12" height="316" rx="3"/>
+  <path class="ln1 arr1" d="M352 146 H 158"/><text class="mid t-sm" x="255" y="138">look up key handheld</text>
+  <path class="ln2 dash arr2" d="M152 186 H 352"/><text class="mid t-sm" x="255" y="178">not in memtable</text>
+  <path class="ln4 arr4" d="M366 236 H 566"/><text class="mid t-sm" x="465" y="228">Bloom check, newest</text>
+  <path class="ln2 dash arr2" d="M568 272 H 368"/><text class="mid t-sm" x="465" y="264">bit is 0: skip segment</text>
+  <path class="ln4 arr4" d="M366 320 H 566"/><text class="mid t-sm" x="465" y="312">Bloom check, older</text>
+  <path class="ln2 dash arr2" d="M568 352 H 368"/><text class="mid t-sm" x="465" y="344">all bits 1: maybe present</text>
+  <path class="ln4 arr4" d="M366 392 H 566"/><text class="mid t-sm" x="465" y="384">read block, look for key</text>
+  <path class="ln2 dash arr2" d="M568 428 H 368"/><text class="mid t-sm" x="465" y="420">key not in block</text>
+  <rect class="b3" x="170" y="444" width="380" height="30" rx="8"/><text class="mid t-sm" x="360" y="463">False positive: one wasted block read</text>
+  <circle class="step" cx="34" cy="146" r="11"/><text class="step-t" x="34" y="150">1</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <circle class="step" cx="34" cy="236" r="11"/><text class="step-t" x="34" y="240">3</text>
+  <circle class="step" cx="34" cy="272" r="11"/><text class="step-t" x="34" y="276">4</text>
+  <circle class="step" cx="34" cy="320" r="11"/><text class="step-t" x="34" y="324">5</text>
+  <circle class="step" cx="34" cy="352" r="11"/><text class="step-t" x="34" y="356">6</text>
+  <circle class="step" cx="34" cy="392" r="11"/><text class="step-t" x="34" y="396">7</text>
+  <circle class="step" cx="34" cy="428" r="11"/><text class="step-t" x="34" y="432">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A read that skips segments.</b> The memtable misses. The newest segment's filter has a 0 bit, so it is skipped with no disk read. The older filter says maybe, so the engine reads a block that does not hold the key. The second answer is an illustrative false positive.</figcaption>
+<div class="legend"><span><i class="l4"></i>Engine step</span><span><i class="l2"></i>Segment reply</span><span><i class="l1"></i>Memtable</span></div>
+</figure>
+
+<h4 class="q">Why are range queries harder in an LSM-tree?</h4>
+<p>Range queries are simple on a B-tree, because it uses its sorted structure. An LSM-tree can also use its sorted SSTables. But it must scan all relevant segments in parallel and combine the results.</p>
+<p>Bloom filters do not help here. You would have to hash every possible key in the range, which is impractical. So range queries cost more than point queries (reads of one key) in an LSM-tree.</p>
+
+<h3 class="q" data-step="problem">What happens under heavy writes?</h3>
+<p>High write throughput (many writes per second) can cause latency spikes in a log-structured engine. A latency spike is a sudden slow response.</p>
+<p>This happens when the memtable fills up faster than it can be written out. Perhaps compaction cannot keep up with the incoming writes.</p>
+<p>Many engines, including RocksDB, apply backpressure. Backpressure means slowing down the input until the system can catch up. In this case, they suspend all reads and writes until the memtable has been written out.</p>
+<p>For example, clients may send 50 MB of writes each second, while the disk can write out only 30 MB each second. The memtable then fills up, and the engine has to pause.</p>
+<p>Modern SSDs (solid-state drives, which have no moving parts) can run many reads in parallel. NVMe (Non-Volatile Memory Express) is a fast interface for SSDs.</p>
+<p>NVMe drives connect over the much faster PCIe bus, not the older SATA bus. Both trees can reach high read throughput. But the engine must be designed to use that parallelism.</p>
+
+<h3 class="q">Are random or sequential writes faster?</h3>
+<p>With a B-tree, scattered keys cause scattered disk operations. The pages to overwrite can be anywhere on disk.</p>
+<p>A log-structured engine writes whole segment files at a time. These files are much bigger than a B-tree page.</p>
+<p>Many small, scattered writes are called <strong>random writes</strong>. Fewer, large writes are called <strong>sequential writes</strong>. Disks write sequentially faster than randomly, so an LSM engine often handles more writes on the same hardware.</p>
+<p>The gap is huge on spinning hard drives (HDDs, which have a moving disk head). On the SSDs most databases use today, it is smaller, but still noticeable.</p>
+
+<figure class="diagram" id="dg-seq-random">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Left: a B-tree makes four small scattered page writes across a disk. Right: an LSM-tree makes one large sequential write of a whole segment file.">
+  <rect class="b0" x="20" y="20" width="330" height="300" rx="12"/>
+  <use href="#ic-tree" class="ic i4" x="171" y="34" width="28" height="28"/>
+  <text class="mid t-b" x="185" y="84">B-tree: scattered page writes</text>
+  <rect class="b0" x="50" y="112" width="270" height="92" rx="6"/>
+  <rect class="b3" x="72" y="126" width="26" height="26" rx="4"/>
+  <rect class="b3" x="134" y="158" width="26" height="26" rx="4"/>
+  <rect class="b3" x="196" y="126" width="26" height="26" rx="4"/>
+  <rect class="b3" x="258" y="158" width="26" height="26" rx="4"/>
+  <text class="mid t-sm" x="185" y="230">Each write lands in a different place</text>
+  <text class="mid t-sm t-mute" x="185" y="250">many small, random writes</text>
+
+  <rect class="b0" x="370" y="20" width="330" height="300" rx="12"/>
+  <use href="#ic-files" class="ic i2" x="521" y="34" width="28" height="28"/>
+  <text class="mid t-b" x="535" y="84">LSM-tree: sequential segment writes</text>
+  <path class="ln2 arr2" d="M400 118 H 670"/>
+  <rect class="b2" x="400" y="128" width="270" height="56" rx="6"/>
+  <use href="#ic-file" class="ic i2" x="412" y="139" width="34" height="34"/>
+  <text class="t-sm t-b" x="456" y="162">one large segment file</text>
+  <text class="mid t-sm" x="535" y="230">Written in one pass, in order</text>
+  <text class="mid t-sm t-mute" x="535" y="250">fewer, larger sequential writes</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Random versus sequential writes.</b> A B-tree touches many pages in different places. An LSM-tree writes a whole segment file in one go, which disks handle faster.</figcaption>
+<div class="legend"><span><i class="l3"></i>Many small random writes</span><span><i class="l2"></i>One large sequential write</span></div>
+</figure>
+
+<h4 class="q">How do SSDs handle sequential and random writes?</h4>
+<div class="block note" data-label="Sidebar: sequential versus random writes on SSDs">
+<p>On spinning hard drives, a random write must move the disk head. It must then wait for the right part of the platter (the disk plate) to pass under it.</p>
+<p>That takes several milliseconds, an eternity for a computer. SSDs, including NVMe drives, have no such mechanical limit.</p>
+<p>SSDs still write in order faster than they write at random. Flash memory is read or written one page (typically 4 KiB) at a time. But it can only be erased one block (typically 512 KiB, a group of many pages) at a time.</p>
+<p>Before a block is erased, the SSD controller (the chip that manages the drive) must move its valid pages elsewhere. Valid pages still hold needed data. This is called <strong>garbage collection (GC)</strong>.</p>
+<p>Sequential writes fill whole blocks with one file. So deleting that file frees the whole block, with no GC needed.</p>
+<p>Random writes mix valid and invalid pages, so GC does more work. GC also uses write bandwidth and wears out the flash faster.</p>
+<p>For example, a 512 KiB block holds 128 pages of 4 KiB. If only one page is still valid, the controller copies that page elsewhere before it erases the block.</p>
+</div>
+
+<h3 class="q" id="c-write-amplification" data-def="Write amplification is the ratio of total bytes written to disk by a storage engine to the bytes an append-only log with no index would have written, so that one application write can turn into several disk writes.">What is write amplification?</h3>
+<p>With any storage engine, one write from the application turns into several I/O operations on disk (reads and writes to the disk). The ratio between disk writes and the application's own writes is the <a data-ref="write-amplification">write amplification</a>. It matters most for write-heavy workloads.</p>
+
+<div class="block definition" data-label="Definition">
+<b>Write amplification.</b> It is the total bytes written to disk for a workload, divided by the bytes a plain append-only log with no index would write. Some people count I/O operations instead of bytes.</div>
+
+<p>For a write-heavy application, the bottleneck can be how fast the disk accepts writes. The higher the write amplification, the fewer writes per second the database can handle. It also affects how fast an SSD wears out.</p>
+
+<h4 class="q">Where does the extra writing come from in an LSM-tree?</h4>
+<p>A value is first written to the log, so that it is durable (safe after a crash). It is written again when the memtable is flushed. It is written again every time the key-value pair takes part in a compaction.</p>
+<p>If values are much larger than keys, you can store the values separately from the keys. Then compaction only rewrites the tables that hold keys and references to values.</p>
+
+<h4 class="q">Where does the extra writing come from in a B-tree?</h4>
+<p>A B-tree must write every piece of data at least twice: once to the write-ahead log, and once to the tree page itself.</p>
+<p>Sometimes a whole page must be written, even if only a few bytes changed. This makes sure the tree can recover correctly after a crash or power failure.</p>
+
+<h4 class="q">Which family has lower write amplification?</h4>
+<p>For typical workloads, LSM-trees have lower write amplification. They do not have to write entire pages, and they can compress chunks of an SSTable. This is another reason LSM engines suit write-heavy workloads.</p>
+<p>Which engine is better depends on the size of your keys and values. It also depends on how often you overwrite keys, rather than insert new ones.</p>
+
+<div class="example illustrative" data-title="Counting the bytes for one 100-byte ShopNow update">
+<div class="io"><div><b>Input</b>An application writes a 100-byte price record. In the LSM engine, the record is written to the log. It is then flushed with the memtable. After that, it is compacted three times as it moves to older levels.</div>
+<div><b>Output</b>LSM: the record is written 1 + 1 + 3 = 5 times. That is 500 bytes for 100 bytes of data, so the write amplification is 5. B-tree: the change is logged (100 bytes), then an 8 KiB page is rewritten (8,192 bytes). That is about 8,300 bytes, so the write amplification is about 83 for this small update. Real engines often batch many changes into one page write, so the B-tree figure is a worst case.</div></div>
+</div>
+
+<figure class="diagram" id="dg-write-amp">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Write amplification for a 100-byte update. In an LSM-tree the value is written to the log, flushed, and compacted three times, which is 500 bytes of disk writes. In a B-tree the change is logged and a whole 8 KiB page is rewritten, which is about 8,300 bytes.">
+  <text class="t-b" x="20" y="30">LSM-tree: one 100-byte write</text>
+  <rect class="b1" x="20" y="44" width="116" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="64" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="78" y="102">App write</text><text class="mid t-sm" x="78" y="120">100 bytes</text>
+  <rect class="b2" x="161" y="44" width="116" height="100" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="205" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="219" y="102">Log</text><text class="mid t-sm" x="219" y="120">100 bytes</text>
+  <rect class="b2" x="302" y="44" width="116" height="100" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="346" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="102">Flush</text><text class="mid t-sm" x="360" y="120">100 bytes</text>
+  <rect class="b4" x="443" y="44" width="116" height="100" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="487" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="501" y="102">Compact ×3</text><text class="mid t-sm" x="501" y="120">300 bytes</text>
+  <rect class="b3" x="584" y="44" width="116" height="100" rx="10"/>
+  <use href="#ic-disk" class="ic i3" x="628" y="52" width="28" height="28"/>
+  <text class="mid t-b" x="642" y="102">Disk total</text><text class="mid t-sm" x="642" y="120">500 bytes</text><text class="mid t-sm t-b" x="642" y="136">= 5×</text>
+  <path class="ln arr" d="M138 94 H 159"/><path class="ln arr" d="M279 94 H 300"/><path class="ln arr" d="M420 94 H 441"/><path class="ln arr" d="M561 94 H 582"/>
+
+  <text class="t-b" x="20" y="186">B-tree: one 100-byte update</text>
+  <rect class="b1" x="20" y="200" width="140" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="76" y="208" width="28" height="28"/>
+  <text class="mid t-b" x="90" y="258">App write</text><text class="mid t-sm" x="90" y="276">100 bytes</text>
+  <rect class="b2" x="200" y="200" width="140" height="100" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="256" y="208" width="28" height="28"/>
+  <text class="mid t-b" x="270" y="258">Log record</text><text class="mid t-sm" x="270" y="276">100 bytes</text>
+  <rect class="b2" x="380" y="200" width="140" height="100" rx="10"/>
+  <use href="#ic-page" class="ic i2" x="436" y="208" width="28" height="28"/>
+  <text class="mid t-b" x="450" y="258">Page rewrite</text><text class="mid t-sm" x="450" y="276">8,192 bytes</text>
+  <rect class="b3" x="560" y="200" width="140" height="100" rx="10"/>
+  <use href="#ic-disk" class="ic i3" x="616" y="208" width="28" height="28"/>
+  <text class="mid t-b" x="630" y="256">Disk total</text><text class="mid t-sm" x="630" y="274">about 8,300 bytes</text><text class="mid t-sm t-b" x="630" y="292">about 83×</text>
+  <path class="ln arr" d="M160 250 H 198"/><path class="ln arr" d="M340 250 H 378"/><path class="ln arr" d="M520 250 H 558"/>
+  <text class="t-sm t-mute" x="20" y="332">Example: one 100-byte update, worst case for the B-tree</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Write amplification in the example.</b> The application writes 100 bytes. The LSM-tree writes 500 bytes to disk, which is 5 times as much. The B-tree writes about 8,300 bytes, about 83 times as much, because it rewrites a whole page for a small change.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application write</span><span><i class="l2"></i>Disk write</span><span><i class="l4"></i>Background compaction</span><span><i class="l3"></i>Disk total</span></div>
+</figure>
+
+<h4 class="q">How should I measure write throughput?</h4>
+<p>Run the test long enough for the effects of write amplification to show. When you write to an empty LSM-tree, no compactions run yet. So all the disk bandwidth (how much data the disk moves per second) goes to new writes.</p>
+<p>As the database grows, new writes must share disk bandwidth with compaction. A short test can hide this.</p>
+
+<h3 class="q">How much disk space does each family use?</h3>
+<p>B-trees can become fragmented over time. If many keys are deleted, the file holds many pages that the tree no longer uses.</p>
+<p>Later inserts can reuse those pages. But the unused pages sit in the middle of the file, so they cannot easily be returned to the operating system.</p>
+<p>So databases need a background process that moves pages around. An example is the vacuum process in PostgreSQL, a clean-up job that reclaims unused space.</p>
+
+<h4 class="q">Do LSM-trees waste less disk space?</h4>
+<p>Usually, yes. Compaction rewrites the data files anyway, and SSTables have no pages with unused space. Blocks of key-value pairs compress well, so files are often smaller than B-tree files.</p>
+<p>Overwritten values use space until a compaction removes them. With leveled compaction this overhead is quite low. Size-tiered compaction uses more space, especially temporarily during a compaction.</p>
+
+<h4 class="q">Can deleted data really disappear?</h4>
+<p>Sometimes it must, for example to follow data protection rules (laws about keeping personal data). In most LSM engines, a deleted record can still exist in higher levels. It stays there until its tombstone has passed through all the compaction levels.</p>
+<p>That may take a long time. Special engine designs can pass on deletions faster.</p>
+
+<h4 class="q">How do snapshots compare?</h4>
+<p>The immutable SSTable files make snapshots easy. A snapshot is a saved copy of the database at one point in time. For example, you might take one for a backup, or to make a copy for testing.</p>
+<p>To take one, write out the memtable and note which segment files existed at that time. As long as you keep those files, you do not need to copy them.</p>
+<p>Taking such a snapshot is harder with a B-tree, whose pages are overwritten in place.</p>
+
+<div class="block key"><b>Rule of thumb.</b> B-trees are generally better for reads. They give predictable latency (steady response times) and efficient range scans. LSM-trees generally give higher write throughput and lower write amplification. They pay for this with background compaction, more work per read, and occasional latency spikes.</div>
+
+<table>
+<thead><tr><th>Aspect</th><th>B-tree</th><th>LSM-tree</th></tr></thead>
+<tbody>
+<tr><td>Typical strength</td><td>Reads and predictable latency</td><td>Write throughput</td></tr>
+<tr><td>Point lookup</td><td>One page read per level</td><td>Check memtable and several SSTables; Bloom filters skip most</td></tr>
+<tr><td>Range query</td><td>Follows the sorted tree structure</td><td>Scans all relevant segments in parallel and merges</td></tr>
+<tr><td>Write pattern</td><td>Random overwrites of pages</td><td>Sequential writes of whole segment files</td></tr>
+<tr><td>Write amplification</td><td>Log plus page; full pages even for small changes</td><td>Usually lower; compaction adds rewrites</td></tr>
+<tr><td>Fragmentation</td><td>Free pages in the middle of the file; needs maintenance</td><td>Low; compaction rewrites files</td></tr>
+<tr><td>Snapshots</td><td>Harder, because pages are overwritten</td><td>Easy, because segments are immutable</td></tr>
+<tr><td>Crash recovery</td><td>Write-ahead log or copy-on-write</td><td>Discard unfinished SSTable; replay log for memtable</td></tr>
+</tbody>
+</table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each family?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>B-tree:</b> predictable reads, efficient range scans, and no merge step to find the latest value.</li>
+<li><b>LSM-tree:</b> high write throughput, lower write amplification, and little fragmentation.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>B-tree:</b> random writes, full-page rewrites for small changes, and fragmentation over time.</li>
+<li><b>LSM-tree:</b> background compaction competes with writes, and reads may check several segments.</li>
+</ul></div></div>
+
+<!-- steps-skip: alternatives: this topic compares the two alternatives, and both are described above. -->
+
+<h2 id="multicolumn-and-secondary-indexes">Multicolumn and Secondary Indexes</h2>
+<div class="tldr"><p>A secondary index finds rows by a column other than the primary key. A concatenated index joins several columns into one key. The order of those columns matters.</p></div>
+
+<p>So far, we have discussed key-value indexes. They are like the primary-key indexes of the relational model, which stores data in tables of rows. A primary key uniquely identifies one row, one document, or one vertex (a node in a graph).</p>
+<p>Other records refer to that row by its primary key. The index is used to find the row behind each reference.</p>
+
+<h3 class="q" id="c-secondary-index" data-def="A secondary index is an index on a column or field other than the primary key, so that rows can be found by values such as a user ID; its indexed values need not be unique." data-step="what">What is a secondary index?</h3>
+<p>Secondary indexes are very common. In a relational database, you can create several on the same table with <code>CREATE INDEX</code>, a SQL command. They let you search by columns other than the primary key.</p>
+<p>For example, in the schema (table design) of Figure 3-1, you would most likely index <code>user_id</code>. Then you can find all the rows that belong to one user in each table.</p>
+
+<h3 class="q" data-step="why">Why do we need a secondary index?</h3>
+<p>Without one, a query on <code>customer_id</code> must read every row in the table. The index lets the engine jump straight to the rows that match.</p>
+
+<figure class="diagram arch" id="dg-arch-secondary-index">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: an application queries a secondary index on customer_id. The index points straight to table rows, or to a primary-key index that finds the row. The table rows live in a heap file.">
+  <rect class="b1" x="40" y="110" width="170" height="92" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="111" y="118" width="26" height="26"/>
+  <text class="mid t-b" x="125" y="164">Application</text><text class="mid t-sm t-mute" x="125" y="182">customer_id = 48213</text>
+  <rect class="b4" x="270" y="110" width="190" height="92" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="352" y="118" width="26" height="26"/>
+  <text class="mid t-b" x="365" y="164">Secondary index</text><text class="mid t-sm t-mute" x="365" y="182">customer_id → row IDs</text>
+  <rect class="b2" x="520" y="110" width="170" height="92" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="592" y="118" width="26" height="26"/>
+  <text class="mid t-b" x="605" y="164">Table rows</text><text class="mid t-sm t-mute" x="605" y="182">heap file, any order</text>
+  <path class="ln1 arr1" d="M212 156 H 266"/>
+  <path class="ln4 arr4" d="M462 156 H 516"/>
+  <rect class="b4" x="270" y="236" width="190" height="92" rx="10"/>
+  <use href="#ic-key" class="ic i4" x="352" y="244" width="26" height="26"/>
+  <text class="mid t-b" x="365" y="290">Primary-key index</text><text class="mid t-sm t-mute" x="365" y="308">order_id → row</text>
+  <path class="ln3 dash arr3" d="M365 202 V 232"/><text class="t-sm" x="378" y="222">row ID</text>
+  <path class="ln3 dash arr3" d="M462 282 H 605 V 204"/><text class="t-sm" x="470" y="274">found by key</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where a secondary index points.</b> The index maps a column value to rows. A solid arrow means the index stores the row's location on disk. A dashed arrow means it stores a row ID, and a primary-key index then finds the row.</figcaption>
+<div class="legend"><span><i class="l1"></i>Query</span><span><i class="l4"></i>Index</span><span><i class="l2"></i>Table rows</span></div>
+</figure>
+
+<h4 class="q">How can one index entry point to many rows?</h4>
+<p>A secondary index can be built much like a key-value index. The main difference is that the indexed values are not unique. Many rows can share one index entry.</p>
+<p>There are two ways to handle this. Either each entry holds a list of matching row IDs. This list is called a postings list, as in a full-text index.</p>
+<p>Or each entry is made unique by adding a row ID to its key. A row ID is a number that names one row.</p>
+<p><a data-ref="b-tree">B-trees</a> and log-structured engines can both implement an index.</p>
+
+<div class="example illustrative" data-title="A secondary index on ShopNow orders">
+<pre><code class="lang-sql">CREATE INDEX idx_orders_customer ON orders (customer_id);
+
+SELECT order_id, placed_at, total
+FROM orders
+WHERE customer_id = 48213;</code></pre>
+<div class="io"><div><b>Input</b>An <code>orders</code> table with 300 million rows. Customer 48213 has 37 orders.</div>
+<div><b>Output</b>Without the index, the engine reads every row. With it, the engine finds the entry for customer 48213, reads its 37 row IDs, and fetches only those rows.</div></div>
+</div>
+
+<h4 class="q" data-step="how">How does a query use the secondary index?</h4>
+<ol class="steps">
+<li><b>Ask the index.</b> The query asks for the orders of customer 48213.</li>
+<li><b>Get the row IDs.</b> The index returns the IDs of the 37 matching orders.</li>
+<li><b>Read only those rows.</b> The engine reads each of the 37 rows from the table, not all 300 million.</li>
+</ol>
+
+<h3 class="q" id="multicolumn-indexes" data-step="what">What is a concatenated index?</h3>
+<p>The most common multicolumn index is the <strong>concatenated index</strong>. It joins several fields into one key by adding one column after another. The order of the fields is part of the index definition.</p>
+<p>This works like an old paper phone book. The book sorts people by (last name, first name) and lists each phone number.</p>
+<p>Because of this order, the index can find everyone with a given last name. It can also find everyone with a given last name and first name.</p>
+<p>It is useless for finding everyone with only a given first name. The first name is not the leading sort key (the first column in the sort order).</p>
+
+<figure class="diagram" id="dg-concat-index">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="A concatenated index sorted by customer_id then placed_at. Query 1 fixes customer_id and uses a date range, so its matching rows are contiguous. Query 2 filters only on placed_at and cannot use the sort order.">
+  <text class="t-b" x="60" y="54">customer_id</text>
+  <text class="t-b" x="220" y="54">placed_at</text>
+  <rect class="b0" x="40" y="66" width="380" height="34" rx="6"/><text class="t-sm" x="60" y="88">48102</text><text class="t-sm" x="220" y="88">2026-10-14</text>
+  <rect class="b0" x="40" y="104" width="380" height="34" rx="6"/><text class="t-sm" x="60" y="126">48213</text><text class="t-sm" x="220" y="126">2026-11-03</text>
+  <rect class="b2" x="40" y="142" width="380" height="34" rx="6"/><text class="t-sm t-b" x="60" y="164">48213</text><text class="t-sm t-b" x="220" y="164">2026-12-02</text>
+  <rect class="b2" x="40" y="180" width="380" height="34" rx="6"/><text class="t-sm t-b" x="60" y="202">48213</text><text class="t-sm t-b" x="220" y="202">2026-12-19</text>
+  <rect class="b0" x="40" y="218" width="380" height="34" rx="6"/><text class="t-sm" x="60" y="240">48377</text><text class="t-sm" x="220" y="240">2026-09-30</text>
+  <rect class="b0" x="40" y="256" width="380" height="34" rx="6"/><text class="t-sm" x="60" y="278">48377</text><text class="t-sm" x="220" y="278">2026-12-05</text>
+  <rect class="b2" x="470" y="66" width="230" height="104" rx="10"/>
+  <text class="t-b" x="486" y="92">Query 1 · uses the index</text>
+  <text class="t-sm" x="486" y="116">customer_id = 48213</text>
+  <text class="t-sm" x="486" y="136">placed_at ≥ 2026-12-01</text>
+  <text class="t-sm" x="486" y="156">matches the green rows</text>
+  <path class="ln2 arr2" d="M470 118 L 424 160"/>
+  <rect class="b3" x="470" y="196" width="230" height="90" rx="10"/>
+  <text class="t-b" x="486" y="222">Query 2 · cannot seek</text>
+  <text class="t-sm" x="486" y="244">placed_at = 2026-12-01</text>
+  <text class="t-sm" x="486" y="264">leading column missing</text>
+  <text class="t-sm t-mute" x="40" y="312">Sorted by customer_id, then placed_at. Values are illustrative.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why column order matters.</b> Query 1 fixes the first column, so its matches sit next to each other in the index. Query 2 filters only on the second column, so the index cannot jump to the right rows.</figcaption>
+<div class="legend"><span><i class="l2"></i>Matches query 1</span><span><i class="l3"></i>Query 2 cannot use the sort order</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Which queries a concatenated index can serve">
+<p>This index sorts orders by customer first, then by date.</p>
+<pre><code class="lang-sql">CREATE INDEX idx_orders_customer_time ON orders (customer_id, placed_at);
+
+-- Uses the index: the leading column is fixed, then a range on the second column
+SELECT order_id FROM orders
+WHERE customer_id = 48213 AND placed_at &gt;= '2026-12-01';
+
+-- Cannot use this index efficiently: the leading column is missing
+SELECT order_id FROM orders
+WHERE placed_at = '2026-12-01';</code></pre>
+</div>
+
+<p>A concatenated index cannot efficiently answer queries that limit two columns at the same time. An example is a map search over latitude and longitude. It asks for restaurants in a small box on the map, which limits both columns.</p>
+<p>For that, you need a <a data-ref="multidimensional-index">multidimensional index</a>. The last section of this chapter covers it.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of secondary indexes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Rows can be found by any indexed column, not only by the primary key.</li>
+<li>Many rows can share one index entry, because a value may repeat.</li>
+<li>A concatenated index answers a query on its first column and a range on the next.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every change to a row must also update each index on that row.</li>
+<li>Each index uses extra disk space.</li>
+<li>A concatenated index helps little when its first column is missing from the query.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a secondary index?</h3>
+<p>Choose a secondary index when queries often filter on a column that is not the primary key.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Secondary index</td><td>Maps a column value to the matching rows</td><td>Queries often filter on that column</td></tr>
+<tr><td>No index (full scan)</td><td>Reads every row and checks each one</td><td>The table is small, or the query needs most rows</td></tr>
+<tr><td>Concatenated index</td><td>One index over several columns, in a fixed order</td><td>Queries always fix the first column</td></tr>
+<tr><td>Multidimensional index</td><td>Handles ranges on several columns at once</td><td>Queries limit two or more columns together</td></tr>
+</tbody></table>
+
+<h2 id="storing-values-within-the-index">Storing Values Within the Index</h2>
+<div class="tldr"><p>An index can store only a pointer to the row, or the whole row. A covering index stores a few extra columns. Some queries can then be answered from the index alone.</p></div>
+
+<h3 class="q" data-step="what">What can an index store besides the key?</h3>
+<p>The key in an index is what queries search by. The index can also store other data, depending on its type. There are three main options.</p>
+<h3 class="q" data-step="why">Why store more than a pointer?</h3>
+<p>A pointer means a second read, because the engine must follow it to reach the row. Storing more data in the index can skip that read for some queries. For covering indexes, the extra copies use disk space and slow writes.</p>
+
+<h3 class="q" id="c-clustered-index" data-def="A clustered index stores the actual row or document inside the index structure itself, so that finding an index entry also finds the data, and a covering index can answer some queries from the index alone." data-step="solution">What is a clustered index?</h3>
+<p>If the actual row, document or vertex is stored inside the index, the index is called a <a data-ref="clustered-index">clustered index</a>. In MySQL's InnoDB storage engine, a table's primary key is always a clustered index. In SQL Server, you can have one clustered index per table.</p>
+<p>For example, a ShopNow <code>orders</code> table can use a clustered index on <code>order_id</code>. Each full order sits in the leaf pages of that index. A lookup for order 1001 reaches the full order in one search, with no extra jump to a separate heap file.</p>
+
+<h3 class="q" data-step="how">What is a heap file?</h3>
+<p>The other option is for the value to be a reference to the data. The reference is either the row's primary key, or a direct location on disk.</p>
+<p>When it is a disk location, the rows are kept in a <strong>heap file</strong>. A heap file stores rows in no particular order.</p>
+<p>It may be append-only (it only grows at the end). Or it may track deleted rows, so their space can be reused.</p>
+<p>InnoDB uses the primary key as the reference in its secondary indexes. PostgreSQL uses the heap-file approach.</p>
+<p>For example, ShopNow's heap file might store order 1001 at byte 4,096. An index entry that uses a direct location would then store 4096 for that order.</p>
+
+<h3 class="q" data-step="solution">What is a covering index?</h3>
+<p>A <strong>covering index</strong>, also called an index with included columns, is a middle ground. It stores some of a table's columns inside the index. The full row is still kept in the heap or in the primary-key index.</p>
+<p>Some queries can then be answered from the index alone. The index is said to <em>cover</em> the query.</p>
+<p>This can make some queries much faster. But the duplicated data uses more disk space and slows writes.</p>
+<div class="example illustrative" data-title="A covering index for product lookups">
+<pre><code class="lang-sql">CREATE INDEX idx_products_id ON products (product_id) INCLUDE (name, price);
+
+SELECT name, price FROM products WHERE product_id = 1001;</code></pre>
+<div class="io"><div><b>Input</b>A query for the name and price of product 1001.</div>
+<div><b>Output</b>The index already holds <code>name</code> and <code>price</code>. The engine answers from the index and never reads the heap row.</div></div>
+</div>
+
+<figure class="diagram arch" id="dg-index-layouts">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Three index layouts. A clustered index stores the full row inside the index. A heap reference index stores a pointer to a row in a heap file. A covering index stores extra columns, so a query can skip the heap">
+  <use href="#ic-tree" class="ic i1" x="20" y="28" width="28" height="28"/>
+  <text class="t-b" x="58" y="44">Clustered</text>
+  <text class="t-sm t-mute" x="58" y="64">the row lives in the index</text>
+  <rect class="b1" x="250" y="24" width="450" height="60" rx="10"/>
+  <text class="mid t-b" x="475" y="50">Index leaf</text>
+  <text class="mid t-sm" x="475" y="70">key 1001 · full row: name, price, stock</text>
+
+  <use href="#ic-key" class="ic i2" x="20" y="148" width="28" height="28"/>
+  <text class="t-b" x="58" y="164">Heap reference</text>
+  <text class="t-sm t-mute" x="58" y="184">the index points to a row</text>
+  <rect class="b2" x="250" y="144" width="200" height="60" rx="10"/>
+  <text class="mid t-b" x="350" y="170">Index entry</text>
+  <text class="mid t-sm" x="350" y="190">key 1001 → row pointer</text>
+  <path class="ln arr" d="M450 174 H498"/>
+  <rect class="b0" x="500" y="144" width="200" height="60" rx="10"/>
+  <text class="mid t-b" x="600" y="170">Heap file</text>
+  <text class="mid t-sm" x="600" y="190">full row, unordered</text>
+
+  <use href="#ic-table" class="ic i3" x="20" y="268" width="28" height="28"/>
+  <text class="t-b" x="58" y="284">Covering</text>
+  <text class="t-sm t-mute" x="58" y="304">extra columns in the index</text>
+  <rect class="b3" x="250" y="264" width="220" height="60" rx="10"/>
+  <text class="mid t-b" x="360" y="290">Index entry</text>
+  <text class="mid t-sm" x="360" y="310">key 1001 | name, price</text>
+  <path class="ln dash" d="M470 294 H498"/>
+  <rect class="b0" x="500" y="264" width="200" height="60" rx="10"/>
+  <text class="mid t-b" x="600" y="290">Heap row</text>
+  <text class="mid t-sm" x="600" y="310">not read by this query</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three ways an index can hold data.</b> A clustered index keeps the whole row in the index, so a match needs no extra lookup. A heap reference index keeps only a pointer, and needs a second read. A covering index keeps a few extra columns, so a query that needs only those columns skips the heap.</figcaption>
+</figure>
+
+<h4 class="q" data-step="how">How does a lookup differ with a heap reference?</h4>
+<ol class="steps">
+<li><b>Look up the key.</b> The index finds key 1001 and its row pointer.</li>
+<li><b>Follow the pointer.</b> The engine reads the full row from the heap file.</li>
+<li><b>Return the columns.</b> The query gets name, price and stock.</li>
+</ol>
+<p>With a covering index, the index already holds name and price. The heap read is skipped.</p>
+
+<h4 class="q">How are updates handled in a heap file?</h4>
+<p>If the new value is not larger than the old one, the record can be overwritten in place. That is simple.</p>
+<p>If the new value is larger, the record probably needs a new place in the heap, with enough space. Then every index that points to the record must be updated. Or a forwarding pointer (a note that points to the new place) must be left in the old location.</p>
+
+<div class="example illustrative" data-title="Updating a ShopNow product description">
+<div class="io"><div><b>Input</b>A product description grows from 200 bytes to 900 bytes. The row is referenced by the primary-key index and by a secondary index on <code>category</code>.</div>
+<div><b>Output</b>The 900-byte row no longer fits in its old heap slot (its space in the file). So it is written to a new place with room. Either both indexes are updated to the new pointer, or a forwarding pointer is left behind. If the secondary indexes store the primary key instead of a heap location, as InnoDB does, the row can move without touching those indexes.</div></div>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each option?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Clustered: a match reaches the full row in one search.</li>
+<li>Heap reference: rows can sit in any order, and deleted space can be reused.</li>
+<li>Covering: some queries are answered from the index alone.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Heap reference: each match needs a second read to fetch the row.</li>
+<li>Covering: duplicated columns use more disk space.</li>
+<li>Covering: duplicated columns also slow down writes.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to each option?</h3>
+<p>Choose the option that matches your most common query. Each one trades read speed against write cost and disk space.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Clustered index</td><td>The full row lives inside the index</td><td>Most reads need the whole row, found in one search</td></tr>
+<tr><td>Heap reference</td><td>The index stores a pointer or primary key; rows sit in a heap file</td><td>Rows may move, and you want fewer index updates</td></tr>
+<tr><td>Covering index</td><td>Extra columns are copied into the index</td><td>A few frequent queries need only those columns</td></tr>
+</tbody></table>
+
+<h2 id="keeping-everything-in-memory">Keeping Everything in Memory</h2>
+<div class="tldr"><p>In-memory databases keep their working data in RAM (fast, temporary memory). They use the disk only to keep data safe, through a log, snapshots, or replicas.</p></div>
+
+<h3 class="q" id="c-in-memory-db" data-def="An in-memory database keeps its working data in RAM, using disk only for durability through a log, periodic snapshots, or replication, while serving reads from memory." data-step="what">What is an in-memory database?</h3>
+<p>Some in-memory key-value stores, such as Memcached, are for caching only. A cache holds a copy of data to make reads faster. For a cache, it is acceptable to lose data when a machine restarts.</p>
+<p>For example, a cache can hold recently viewed product pages. If it restarts, the pages are simply loaded again from the main database.</p>
+<p>Other in-memory databases aim for durability, which means keeping data safe. They do this in one of the ways below.</p>
+
+<h3 class="q" data-step="why">Why keep data in memory?</h3>
+<p>The data structures in this chapter are answers to the limits of disks. Compared with main memory (RAM), disks are awkward to use. Data must be laid out carefully for good reads and writes, on both magnetic disks and SSDs.</p>
+<p>We accept this awkwardness for two reasons. First, disks are durable: their contents survive when the power is off. Second, disks cost less per gigabyte than RAM.</p>
+<p>As RAM gets cheaper, the cost argument weakens. Many datasets are small enough to keep entirely in memory, even spread across several machines. This led to the development of in-memory databases.</p>
+
+<h4 class="q" data-step="how">How can an in-memory database stay durable?</h4>
+<ul class="points">
+<li><b>Special hardware.</b> Battery-powered RAM keeps data through a power cut.</li>
+<li><b>A log of changes.</b> Every change is written to a log on disk. This is the most common choice.</li>
+<li><b>Periodic snapshots.</b> The whole state is written to disk from time to time.</li>
+<li><b>Replication.</b> The in-memory state is copied to other machines, called replicas (copies).</li>
+</ul>
+
+<p>After a restart, the database reloads its state. It reads from disk, or over the network from a replica. Special hardware, such as battery-powered RAM, can skip this step.</p>
+<p>These systems are still called in-memory databases. The disk is used only as an append-only log, and reads are served from memory.</p>
+<p>Files on disk also have practical advantages. They are easy to back up, inspect, and analyze with outside tools.</p>
+
+<div class="example illustrative" data-title="A ShopNow cart kept in RAM"><p>ShopNow keeps each shopping cart in an in-memory database. Every cart change is also appended to a log on disk.</p>
+<div class="io"><div><b>Input</b>Customer 48213 adds product 1001 to the cart.</div>
+<div><b>Output</b>The cart updates in RAM, and the change is appended to the log. After a crash, the log is replayed and the cart comes back.</div></div>
+</div>
+
+<figure class="diagram arch" id="dg-memory-durability">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Data lives in RAM and serves reads. Three durability paths lead out: a log of changes on disk, periodic snapshots on disk, and a replica on another machine.">
+  <rect class="b1" x="200" y="16" width="320" height="66" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="214" y="24" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="44">In-memory data (RAM)</text>
+  <text class="mid t-sm" x="360" y="64">reads are served from here</text>
+  <path class="ln arr" d="M240 82 V 118 H 120 V 150"/>
+  <path class="ln arr" d="M360 82 V 150"/>
+  <path class="ln arr" d="M480 82 V 118 H 600 V 150"/>
+  <rect class="b2" x="20" y="150" width="200" height="96" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="107" y="158" width="26" height="26"/>
+  <text class="mid t-b" x="120" y="206">Log of changes</text>
+  <text class="mid t-sm" x="120" y="226">append-only file on disk</text>
+  <rect class="b2" x="260" y="150" width="200" height="96" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="347" y="158" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="206">Periodic snapshot</text>
+  <text class="mid t-sm" x="360" y="226">full copy written to disk</text>
+  <rect class="b6" x="500" y="150" width="200" height="96" rx="10"/>
+  <use href="#ic-replica" class="ic i6" x="587" y="158" width="26" height="26"/>
+  <text class="mid t-b" x="600" y="206">Replica</text>
+  <text class="mid t-sm" x="600" y="226">copy on another machine</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three ways to keep RAM data durable.</b> The database writes a log or snapshot to disk, or copies the state to a replica. Reads still come from memory.</figcaption>
+<div class="legend"><span><i class="l1"></i>In memory</span><span><i class="l2"></i>On disk</span><span><i class="l6"></i>Copy on another machine (network)</span></div>
+</figure>
+
+<h4 class="q">What happens on a write, a crash and a restart?</h4>
+<p>The sequence below shows a write, a crash, and a restart.</p>
+<figure class="diagram seq" id="dg-seq-inmemory-restart" data-seq-why="The log is replayed in order after a crash, which rebuilds RAM.">
+<svg class="dg" viewBox="0 0 720 530" role="img" aria-label="Sequence: the application writes a key. The database updates RAM and appends the change to a log on disk. Reads are served from memory. After a crash, RAM is lost. On restart the database reads the log in order and rebuilds its state in RAM.">
+  <rect class="b1" x="60" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="136" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="150" y="72">Application</text><text class="mid t-sm t-mute" x="150" y="90">reads and writes</text>
+  <rect class="b4" x="270" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-memory" class="ic i4" x="346" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="360" y="72">In-memory DB</text><text class="mid t-sm t-mute" x="360" y="90">data in RAM</text>
+  <rect class="b2" x="480" y="20" width="180" height="80" rx="10"/>
+  <use href="#ic-log" class="ic i2" x="556" y="26" width="28" height="28"/>
+  <text class="mid t-b" x="570" y="72">Log on disk</text><text class="mid t-sm t-mute" x="570" y="90">append-only</text>
+  <path class="life" d="M150 100 V 502"/><path class="life" d="M360 100 V 502"/><path class="life" d="M570 100 V 502"/>
+  <path class="ln1 arr1" d="M150 136 H 358"/><text class="mid t-sm" x="255" y="128">write key 42 = v2</text>
+  <rect class="b1" x="290" y="156" width="140" height="28" rx="8"/><text class="mid t-sm" x="360" y="175">update RAM</text>
+  <path class="ln3 arr3" d="M360 216 H 568"/><text class="mid t-sm" x="465" y="208">append the change</text>
+  <path class="ln1 arr1" d="M150 276 H 358"/><text class="mid t-sm" x="255" y="268">read key 42</text>
+  <path class="ln2 dash arr2" d="M362 316 H 152"/><text class="mid t-sm" x="255" y="308">value from RAM</text>
+  <rect class="b5" x="250" y="338" width="220" height="30" rx="8"/>
+  <use href="#ic-crash" class="ic i5" x="260" y="341" width="24" height="24"/>
+  <text class="mid t-sm" x="377" y="358">crash: RAM is lost</text>
+  <path class="ln4 arr4" d="M360 408 H 568"/><text class="mid t-sm" x="465" y="400">read the log at restart</text>
+  <path class="ln2 dash arr2" d="M568 448 H 362"/><text class="mid t-sm" x="465" y="440">log entries, in order</text>
+  <rect class="b2" x="160" y="472" width="400" height="30" rx="8"/><text class="mid t-sm" x="360" y="492">RAM is rebuilt, then reads use memory again</text>
+  <circle class="step" cx="34" cy="136" r="11"/><text class="step-t" x="34" y="140">1</text>
+  <circle class="step" cx="34" cy="216" r="11"/><text class="step-t" x="34" y="220">2</text>
+  <circle class="step" cx="34" cy="276" r="11"/><text class="step-t" x="34" y="280">3</text>
+  <circle class="step" cx="34" cy="316" r="11"/><text class="step-t" x="34" y="320">4</text>
+  <circle class="step" cx="34" cy="408" r="11"/><text class="step-t" x="34" y="412">5</text>
+  <circle class="step" cx="34" cy="448" r="11"/><text class="step-t" x="34" y="452">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Write, crash and restart.</b> Each write updates RAM and is appended to the log. Reads come from memory. After a crash, the database rebuilds its state from the log, or from a replica (not shown).</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>In-memory DB</span><span><i class="l3"></i>Log write</span><span><i class="l5"></i>Crash</span></div>
+</figure>
+
+<h4 class="q">Which products work this way?</h4>
+<p>VoltDB, SingleStore, and Oracle TimesTen are in-memory databases with a relational model (tables of rows). Their vendors claim large speed gains. They say this comes from removing the overhead of managing on-disk structures.</p>
+<p>RAMCloud is an open-source, in-memory key-value store with durability. It uses a log-structured approach for data in memory and on disk.</p>
+<p>Redis and Couchbase provide weaker durability. They write to disk asynchronously, which means later, in the background, not at once.</p>
+
+<h3 class="q">Why are in-memory databases fast?</h3>
+<p>It is not because they avoid disk reads. Even a disk-based engine may never read from disk, if it has enough memory. The operating system (OS) keeps recently used disk blocks in memory anyway.</p>
+<p>In-memory databases are faster for another reason. They skip the work of encoding (converting) their data structures into a form that can be written to disk.</p>
+
+<h3 class="q">What can memory make possible?</h3>
+<p>Memory also allows data models that are hard to build on disk-based indexes. For example, Redis offers a database-like interface to data structures, such as priority queues and sets.</p>
+<p>A priority queue is a line where the most urgent item comes first. A set is a collection of unique items.</p>
+<p>Because Redis keeps all its data in memory, its implementation is comparatively simple.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of in-memory databases?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No encoding into an on-disk format, so reads and writes can be very fast.</li>
+<li>Data structures such as priority queues and sets can be offered directly.</li>
+<li>Durability is possible with a log, snapshots, or replicas. Logs can be backed up and analyzed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The dataset must fit in memory, or be spread across several machines.</li>
+<li>Weak durability settings can lose recent writes after a crash.</li>
+<li>RAM costs more per gigabyte than disk, so disks remain the choice for very large data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an in-memory database?</h3>
+<p>Choose an in-memory database when the data fits in RAM and reads must be fast. Choose a disk-based engine when the data is much larger than memory.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>In-memory database</td><td>Data lives in RAM; a log, snapshots or replicas keep it safe</td><td>The dataset fits in memory, or spreads across machines</td></tr>
+<tr><td>Cache-only store (for example Memcached)</td><td>Holds copies; losing data on restart is acceptable</td><td>The data can be loaded again from the main database</td></tr>
+<tr><td>Disk-based engine (B-tree or LSM-tree)</td><td>Data lives on disk; the operating system caches hot blocks</td><td>The data is much larger than memory</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>OLTP storage engines fall into two families. Log-structured engines write immutable (never changed) files, such as SSTables and LSM-trees. Update-in-place engines, such as B-trees, overwrite pages.</li>
+<li>A hash index gives fast point lookups from an in-memory map. It must fit in memory and cannot answer range queries efficiently.</li>
+<li>An LSM-tree buffers writes in a memtable. It flushes sorted SSTable segments to disk, and merges them by compaction. Bloom filters skip segments that cannot contain a key.</li>
+<li>A B-tree divides the data into fixed-size pages, in a balanced tree of depth O(log n). A write-ahead log or copy-on-write makes it safe after a crash.</li>
+<li>B-trees are generally better for reads. LSM-trees usually offer higher write throughput and lower write amplification. Benchmark with your own workload.</li>
+<li>Secondary indexes can be non-unique, concatenated, clustered, or covering. Each choice trades read speed against write cost and disk space.</li>
+<li>In-memory databases are fast because they skip the on-disk format. They stay durable through logs, snapshots, or replication.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="oltp">OLTP</a> · <a data-ref="log">Log</a> · <a data-ref="hash-index">Hash index</a> · <a data-ref="sstable">SSTable</a> · <a data-ref="lsm-tree">LSM-tree</a> · <a data-ref="memtable">Memtable</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="bloom-filter">Bloom filter</a> · <a data-ref="b-tree">B-tree</a> · <a data-ref="wal">Write-ahead log</a> · <a data-ref="write-amplification">Write amplification</a> · <a data-ref="secondary-index">Secondary index</a> · <a data-ref="clustered-index">Clustered index</a> · <a data-ref="in-memory-db">In-memory database</a> · <a data-ref="olap">OLAP</a></p></div>

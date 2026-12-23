@@ -1,0 +1,526 @@
+<h1>Batch Processing with Unix Tools</h1>
+<p class="lead">This page uses one small batch job to show the core ideas of Chapter 11. The job finds the most popular pages in a web server log, using standard Unix command-line tools. The same read, sort, count and write pattern can scale up to clusters, which are groups of many machines that work together.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a batch job, and how is it different from an online request?</li>
+<li>Which field of a web log line holds the URL?</li>
+<li>How does a Unix pipeline find the top five pages?</li>
+<li>How does a short Python program do the same job?</li>
+<li>When is an in-memory hash table better than sorting?</li>
+</ul></div>
+
+<h2 id="what-is-batch-processing">What is batch processing?</h2>
+<div class="tldr"><p>A batch job reads a fixed set of input and writes new output. Nobody waits for the answer in the moment. Its main measure is how much data it handles, not how fast one request returns.</p></div>
+
+<figure class="diagram arch" id="dg-arch-batch-job">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Fixed input data is read by one batch job, which writes new output data. Downstream jobs read the output after the job ends. A fix means running the job again.">
+  <rect class="zone" x="20" y="20" width="680" height="240" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">ONE BATCH RUN</text>
+  <rect class="b2" x="40" y="90" width="128" height="120" rx="10"/><use href="#ic-files" class="ic i2" x="84" y="102" width="40" height="40"/><text class="mid t-b" x="104" y="170">Input data</text><text class="mid t-sm t-mute" x="104" y="190">fixed, read-only</text>
+  <rect class="b4" x="208" y="90" width="128" height="120" rx="10"/><use href="#ic-batch" class="ic i4" x="252" y="102" width="40" height="40"/><text class="mid t-b" x="272" y="170">Batch job</text><text class="mid t-sm t-mute" x="272" y="190">reads every record</text>
+  <rect class="b2" x="376" y="90" width="128" height="120" rx="10"/><use href="#ic-file" class="ic i2" x="420" y="102" width="40" height="40"/><text class="mid t-b" x="440" y="170">Output data</text><text class="mid t-sm t-mute" x="440" y="190">rebuilt each run</text>
+  <rect class="b1" x="544" y="90" width="128" height="120" rx="10"/><use href="#ic-chart" class="ic i1" x="588" y="102" width="40" height="40"/><text class="mid t-b" x="608" y="170">Downstream</text><text class="mid t-sm t-mute" x="608" y="190">reports, databases</text>
+  <path class="ln1 arr1" d="M170 150 H206"/><text class="mid t-sm" x="188" y="140">reads</text>
+  <path class="ln4 arr4" d="M338 150 H374"/><text class="mid t-sm" x="356" y="140">writes</text>
+  <path class="ln arr" d="M506 150 H542"/><text class="mid t-sm t-mute" x="524" y="140">later</text>
+  <path class="ln dash arr" d="M440 88 V62 H272 V88"/><text class="mid t-sm t-mute" x="356" y="54">fix the job and rerun</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Input, job, output.</b> The job reads the fixed input and writes a new output. Downstream jobs read that output only after the job ends. If the job has a bug, you fix it and run it again.</figcaption>
+<div class="legend"><span><i class="l2"></i>Stored data</span><span><i class="l4"></i>Batch job</span><span><i class="l1"></i>Reader of the output</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a batch job?</h3>
+<p id="c-batch-processing" data-def="A batch processing job reads a fixed set of input data and writes new output data, while no user waits for the answer."><dfn>Batch processing</dfn> is work in which a job reads a fixed set of input data and writes new output. Nobody waits for the answer in the moment.</p>
+<p>These jobs are called batch processing jobs. The systems that run them are often called offline systems, because no user waits on them.</p>
+<div class="example illustrative" data-title="A nightly sales report">
+<p>An online shop runs a batch job every night at 2 a.m. The job reads all orders from the previous day. Those orders are fixed by then, so the input does not change during the run.</p>
+<p>The job writes one sales report with the total for each product. No shopper waits for the report, so the job can take an hour.</p>
+</div>
+
+<h3 class="q" data-step="why">Why do we need batch processing?</h3>
+<p>Some work is too big for a request that a user waits for. Examples include training an AI model, converting a huge dataset from one format to another, and computing analytics over a very large dataset.</p>
+<p>Such work can run for minutes, hours, or even days. Batch processing lets it run offline, so no user waits. Jobs may also run on a schedule, such as once per day.</p>
+
+<h3 class="q" data-step="how">What does a batch job do with its data?</h3>
+<p>A batch job treats its input as read-only. It reads the input but never changes it, unlike a database update. Each run writes the output from scratch.</p>
+<p>Because you can rebuild the output from the input, the output is <a data-ref="derived-data">derived data</a>. Derived data is data made from other data. If you do not like the result, you can delete it, fix the job, and run it again.</p>
+
+<h3 class="q" data-step="how">What happens during one run?</h3>
+<p>A record is one item of input, such as one line of a log file. A run has four steps, in this order.</p>
+<ol class="steps">
+<li><strong>Read every record.</strong> The job reads all of the input, record by record.</li>
+<li><strong>Write the whole output.</strong> The job builds a new output from scratch. It does not edit the old one.</li>
+<li><strong>Finish.</strong> The job ends when it has processed the whole input.</li>
+<li><strong>Use the output.</strong> With most frameworks, other jobs can use the output only now, after the run ends.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of batch processing?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li><b>Easy rollback:</b> if the code has a bug, run the job again with the older code. The output is correct again. Most object stores and open table formats support this, called time travel.</li>
+<li><b>Faster change:</b> mistakes are easy to undo, so teams can build features faster. This fits the Agile idea of avoiding changes you cannot undo.</li>
+<li><b>Reusable input:</b> the same files can feed many kinds of jobs. A monitoring job can compare each run’s output with the previous run.</li>
+<li><b>Efficient resources:</b> batch frameworks use computing resources well. Running the same work through <a data-ref="oltp">OLTP</a> (online transaction processing) databases can cost much more.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li><b>Late output:</b> other jobs can use the output only after the whole job finishes.</li>
+<li><b>Costly small changes:</b> even a one-byte change to the input can force the whole dataset to be processed again.</li>
+<li><b>Long runs:</b> a job can take minutes, hours, or even days.</li>
+<li><b>Faults need a plan:</b> some systems abort and restart the whole job. Others keep going when some nodes (machines) crash.</li>
+</ul></div></div>
+<p>The book calls the ability to recover from buggy code <strong>human fault tolerance</strong>. Most databases that accept reads and writes lack it. Rolling back the code does not fix bad data that the buggy code already wrote.</p>
+
+<div class="example illustrative" data-title="A bug that writes bad data">
+<p>A shop’s order code has a bug. It writes every order total as $0 into the database. The team rolls back the code, so the bug stops.</p>
+<p>But the database still holds the wrong $0 totals. With a batch job, the fix is simpler: the job reads the same orders and writes a new output with the fixed code.</p>
+<p>The team can then delete the bad output and keep the new one.</p>
+</div>
+
+<figure class="diagram html-dg" id="dg-rollback-compare">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-code"/></svg>Buggy code<small>writes bad data</small></div>
+<div class="arrow">→</div>
+<div class="node n5"><svg class="ni"><use href="#ic-database"/></svg>Bad data in database<small>stays after rollback</small></div>
+<div class="arrow">→</div>
+<div class="node n5"><svg class="ni"><use href="#ic-version"/></svg>Rollback code<small>does not fix the data</small></div>
+</div>
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-code"/></svg>Buggy code<small>writes bad output</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-gear"/></svg>Fix the code<small>same input, run the job again</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-check"/></svg>Correct output<small>rebuilt from the input</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why rerunning a batch job helps.</b> A database keeps the bad writes after a rollback. A batch job’s input does not change, so a fixed run replaces the bad output.</figcaption>
+<div class="legend"><span><i class="l5"></i>Bad data stays</span><span><i class="l2"></i>Correct output</span></div>
+</figure>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to batch processing?</h3>
+<p>Most of this book is about online systems, which answer a user request right away. A browser asks for a page, and the system answers as quickly as it can. Its main measure is response time (how long the user waits).</p>
+<p>A batch job has a different goal. Its main measure is usually <a data-ref="throughput">throughput</a>: how much data the job processes per unit of time. For example, a job that handles 10 GB in one hour has a higher throughput than one that handles 5 GB in the same hour.</p>
+<p>The line between online and batch systems is not always clear. A long-running database query looks much like a batch job.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Batch processing</td><td>Reads a fixed input and writes new output. Throughput is the main measure.</td><td>The work is large, and the answer can wait until the job ends.</td></tr>
+<tr><td>Online request</td><td>Answers a user request right away. Response time is the main measure.</td><td>A user waits for each answer, such as a web page.</td></tr>
+<tr><td><a data-ref="stream-processing">Stream processing</a></td><td>Keeps watching its input and handles each change soon after it happens.</td><td>Each change must be handled soon, such as a fraud check.</td></tr>
+</tbody></table>
+<p>Batch jobs also help with data integration, which combines several data systems so they can do things that none can do alone. <a data-ref="etl">ETL</a> (extract, transform, load) is one example. It copies data out of one system, reshapes it, and loads it into another.</p>
+<p>For example, a fraud check can flag a card payment seconds after it is made. Chapter 12 covers stream processing.</p>
+
+<h2 id="simple-log-analysis">Simple Log Analysis</h2>
+<div class="tldr"><p>A web server writes one log line for each request it serves. A short Unix pipeline can count the most popular URLs in that log.</p></div>
+
+<h3 class="q" data-step="what">What is one line in a web log?</h3>
+<p>Say you run a web server. Each time it serves a request, it adds one line to a log file.</p>
+<p>NGINX is a popular web server. Here is one line from its access log. The line is split across several lines below for readability, but in the file it is one line.</p>
+
+<div class="example book" data-title="One line of an NGINX access log">
+<pre><code class="lang-text">216.58.210.78 - - [27/Jun/2025:17:55:11 +0000] "GET /css/typography.css HTTP/1.1"
+200 3377 "https://martin.kleppmann.com/" "Mozilla/5.0 (Macintosh; Intel Mac OS X
+10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"</code></pre>
+</div>
+
+<p>Log parsing means reading log lines and pulling out their parts. It might look like a made-up exercise, but many technology companies depend on it every day, from ad pipelines to payment processing.</p>
+<p>The need to process logs at this scale was a driving force behind the rapid adoption of <a data-ref="mapreduce">MapReduce</a> and the “big data” movement. MapReduce is a batch method that Google published in 2004.</p>
+
+<h3 class="q">What does each part of the line mean?</h3>
+<p>A log format definition tells you what each part of the line stands for. The line above follows this format:</p>
+<pre><code class="lang-text">$remote_addr - $remote_user [$time_local] "$request"
+$status $body_bytes_sent "$http_referer" "$http_user_agent"</code></pre>
+<p>Each <code>$name</code> is a variable, a placeholder for one value from the request. The table shows the value this line has for each variable.</p>
+
+<table>
+<thead><tr><th>Format variable</th><th>Value in this line</th><th>What it tells you</th></tr></thead>
+<tbody>
+<tr><td><code>$remote_addr</code></td><td>216.58.210.78</td><td>The client IP address.</td></tr>
+<tr><td><code>$remote_user</code></td><td>-</td><td>The user was not authenticated, so the value is a hyphen.</td></tr>
+<tr><td><code>$time_local</code></td><td>27/Jun/2025:17:55:11 +0000</td><td>June 27, 2025, at 17:55:11 UTC.</td></tr>
+<tr><td><code>$request</code></td><td>"GET /css/typography.css HTTP/1.1"</td><td>A GET request for <code>/css/typography.css</code>.</td></tr>
+<tr><td><code>$status</code></td><td>200</td><td>Success. The request was handled correctly.</td></tr>
+<tr><td><code>$body_bytes_sent</code></td><td>3377</td><td>The response was 3,377 bytes.</td></tr>
+<tr><td><code>$http_referer</code></td><td>"https://martin.kleppmann.com/"</td><td>The page that referenced the file, so the browser loaded it.</td></tr>
+<tr><td><code>$http_user_agent</code></td><td>"Mozilla/5.0 … Chrome/137.0.0.0 Safari/537.36"</td><td>The browser was Chrome 137.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">Which field is the URL?</h3>
+<p>Unix tools split each line into numbered fields, which are pieces of text, one at each space. The timestamp contains a space, so it takes two fields. That pushes the URL to field 7.</p>
+
+<figure class="diagram" id="dg-log-fields">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="The log line split into numbered fields; the URL is field 7">
+  <use href="#ic-user" class="ic i1" x="88" y="8" width="28" height="28"/>
+  <text class="mid t-b" x="102" y="52">$1</text><text class="mid t-b" x="204" y="52">$2</text><text class="mid t-b" x="274" y="52">$3</text><text class="mid t-b" x="407" y="52">$4</text><text class="mid t-b" x="548" y="52">$5</text>
+  <rect class="b7" x="40" y="62" width="124" height="52" rx="10"/><text class="mid t-mono" x="102" y="93">216.58.210.78</text>
+  <rect class="b7" x="174" y="62" width="60" height="52" rx="10"/><text class="mid t-mono" x="204" y="93">-</text>
+  <rect class="b7" x="244" y="62" width="60" height="52" rx="10"/><text class="mid t-mono" x="274" y="93">-</text>
+  <rect class="b7" x="314" y="62" width="186" height="52" rx="10"/><text class="mid t-mono" x="407" y="93">[27/Jun/2025:17:55:11</text>
+  <rect class="b7" x="510" y="62" width="76" height="52" rx="10"/><text class="mid t-mono" x="548" y="93">+0000]</text>
+  <path class="ln" d="M314 122 V130 H586 V122"/><text class="mid t-sm t-mute" x="450" y="148">one timestamp, two fields</text>
+  <text class="mid t-b" x="78" y="176">$6</text><text class="mid t-b t-c3" x="224" y="176">$7 URL</text><text class="mid t-b" x="382" y="176">$8</text><text class="mid t-b" x="480" y="176">$9</text><text class="mid t-b" x="566" y="176">$10</text><text class="mid t-b" x="659" y="176">$11 and up</text>
+  <rect class="b7" x="40" y="186" width="76" height="52" rx="10"/><text class="mid t-mono" x="78" y="217">"GET</text>
+  <rect class="b3" x="126" y="186" width="196" height="52" rx="10"/><text class="mid t-mono" x="224" y="217">/css/typography.css</text>
+  <rect class="b7" x="332" y="186" width="100" height="52" rx="10"/><text class="mid t-mono" x="382" y="217">HTTP/1.1"</text>
+  <rect class="b7" x="442" y="186" width="76" height="52" rx="10"/><text class="mid t-mono" x="480" y="217">200</text>
+  <rect class="b7" x="528" y="186" width="76" height="52" rx="10"/><text class="mid t-mono" x="566" y="217">3377</text>
+  <use href="#ic-browser" class="ic i7" x="645" y="132" width="28" height="28"/>
+  <rect class="b7" x="614" y="186" width="90" height="52" rx="10"/><text class="mid t-sm" x="659" y="208">referrer,</text><text class="mid t-sm" x="659" y="226">browser</text>
+  <path class="ln" d="M40 246 V254 H432 V246"/><text class="mid t-sm t-mute" x="236" y="274">one quoted request, three fields</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fields as Unix tools see them.</b> The line is cut at each space and numbered from 1. The timestamp takes two fields, so the URL lands in field 7. The second row continues the same line.</figcaption>
+<div class="legend"><span><i class="l7"></i>Other fields</span><span><i class="l3"></i>Field 7: the URL</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the pipeline find the top five pages?</h3>
+<p>Suppose you want the five most popular pages on your website.</p>
+<p>You can build this with a Unix shell pipeline. The shell is the command-line window where you type commands. Each command in the pipeline does one small job.</p>
+
+<pre><code class="lang-bash">cat /var/log/nginx/access.log |
+  awk '{print $7}'            |
+  sort                        |
+  uniq -c                     |
+  sort -r -n                  |
+  head -n 5</code></pre>
+
+<p>The vertical bar (<code>|</code>) is a <strong>pipe</strong>. It sends the output of one command into the input of the next. Each command reads from standard input (stdin), the text it receives, and writes to standard output (stdout), the text it sends out.</p>
+
+<ol class="steps">
+<li><strong>Read the log.</strong> <code>cat</code> reads the file and writes its contents to standard output. Strictly speaking, <code>cat</code> is not needed, because <code>awk</code> can read the file directly. It is written this way to make the flow obvious.</li>
+<li><strong>Extract the URL.</strong> <code>awk '{print $7}'</code> splits each line into fields at whitespace and prints only field 7. In the sample line, field 7 is <code>/css/typography.css</code>.</li>
+<li><strong>Sort the URLs.</strong> <code>sort</code> puts the URLs in alphabetical order. For example, a URL requested 3 times now has 3 copies on 3 lines in a row.</li>
+<li><strong>Count the repeats.</strong> <code>uniq</code> checks whether two adjacent lines (lines next to each other) are the same. With <code>-c</code>, it prints each different URL with a count of how often it appeared.</li>
+<li><strong>Sort by count.</strong> <code>sort -r -n</code> sorts on the number at the start of each line. <code>-n</code> means numeric order, and <code>-r</code> reverses it, so the largest count comes first.</li>
+<li><strong>Keep the top five.</strong> <code>head -n 5</code> prints the first five lines and discards the rest.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-unix-pipeline">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Six stages of a Unix pipeline, from cat to head, joined by pipes, with sample data after each stage">
+  <rect class="b1" x="20" y="28" width="190" height="112" rx="10"/><use href="#ic-log" class="ic i1" x="99" y="36" width="32" height="32"/><text class="mid t-b" x="115" y="90">cat</text><text class="mid t-sm" x="115" y="108">read the log file</text><text class="mid t-sm t-mono" x="115" y="126">one line per request</text>
+  <rect class="b1" x="265" y="28" width="190" height="112" rx="10"/><use href="#ic-filter" class="ic i1" x="344" y="36" width="32" height="32"/><text class="mid t-b" x="360" y="90">awk '{print $7}'</text><text class="mid t-sm" x="360" y="108">keep field 7 (the URL)</text><text class="mid t-sm t-mono" x="360" y="126">/css/typography.css</text>
+  <rect class="b3" x="510" y="28" width="190" height="112" rx="10"/><use href="#ic-table" class="ic i3" x="589" y="36" width="32" height="32"/><text class="mid t-b" x="605" y="90">sort</text><text class="mid t-sm" x="605" y="108">group equal URLs</text><text class="mid t-sm t-mono" x="605" y="126">same URLs in a row</text>
+  <rect class="b2" x="510" y="168" width="190" height="112" rx="10"/><use href="#ic-chart" class="ic i2" x="589" y="176" width="32" height="32"/><text class="mid t-b" x="605" y="230">uniq -c</text><text class="mid t-sm" x="605" y="248">count adjacent repeats</text><text class="mid t-sm t-mono" x="605" y="266">915 /css/typography.css</text>
+  <rect class="b3" x="265" y="168" width="190" height="112" rx="10"/><use href="#ic-table" class="ic i3" x="344" y="176" width="32" height="32"/><text class="mid t-b" x="360" y="230">sort -r -n</text><text class="mid t-sm" x="360" y="248">biggest counts first</text><text class="mid t-sm t-mono" x="360" y="266">4189 /favicon.ico</text>
+  <rect class="b7" x="20" y="168" width="190" height="112" rx="10"/><use href="#ic-page" class="ic i7" x="99" y="176" width="32" height="32"/><text class="mid t-b" x="115" y="230">head -n 5</text><text class="mid t-sm" x="115" y="248">keep the first five</text><text class="mid t-sm t-mono" x="115" y="266">the top five pages</text>
+  <path class="ln arr" d="M212 84 H263"/>
+  <path class="ln arr" d="M457 84 H508"/>
+  <path class="ln arr" d="M605 142 V166"/>
+  <path class="ln arr" d="M508 224 H457"/>
+  <path class="ln arr" d="M263 224 H212"/>
+  <text class="mid t-sm t-mute" x="237" y="76">pipe</text><text class="mid t-sm t-mute" x="482" y="76">pipe</text><text class="t-sm t-mute" x="618" y="158">pipe</text><text class="mid t-sm t-mute" x="482" y="216">pipe</text><text class="mid t-sm t-mute" x="237" y="216">pipe</text>
+  <circle class="step" cx="36" cy="28" r="11"/><text class="step-t" x="36" y="32">1</text>
+  <circle class="step" cx="281" cy="28" r="11"/><text class="step-t" x="281" y="32">2</text>
+  <circle class="step" cx="526" cy="28" r="11"/><text class="step-t" x="526" y="32">3</text>
+  <circle class="step" cx="526" cy="168" r="11"/><text class="step-t" x="526" y="172">4</text>
+  <circle class="step" cx="281" cy="168" r="11"/><text class="step-t" x="281" y="172">5</text>
+  <circle class="step" cx="36" cy="168" r="11"/><text class="step-t" x="36" y="172">6</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The log pipeline as a chain of stages.</b> Each box reads lines from standard input and writes lines to standard output. The two sort stages must read all of their input before they write anything. The other stages pass results on as lines arrive.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read or extract</span><span><i class="l2"></i>Count</span><span><i class="l3"></i>Sort</span><span><i class="l7"></i>Output</span></div>
+</figure>
+
+<h3 class="q">Which stages must wait for the others?</h3>
+<p>All stages run at the same time. Each one passes lines to the next as they arrive. Only the two sort stages must wait until all their input has arrived.</p>
+
+<h3 class="q">What does the output look like?</h3>
+<p>Running the pipeline on a real log gives output that looks something like this. Each line starts with a request count, followed by the URL.</p>
+
+<div class="example book" data-title="Top five pages from the access log">
+<pre><code class="lang-text">4189 /favicon.ico
+3631 /2016/02/08/how-to-do-distributed-locking.html
+2124 /2020/11/18/distributed-systems-and-elliptic-curves.html
+1369 /
+ 915 /css/typography.css</code></pre>
+</div>
+
+<p>The pipeline can process gigabytes of log files in seconds. It is also easy to change, as the next table shows.</p>
+
+<h3 class="q">How can you change the report?</h3>
+<table>
+<thead><tr><th>Change</th><th>New <code>awk</code> argument</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td>Leave CSS files out of the report</td><td><code>$7 !~ /\.css$/ {print $7}</code></td><td>Prints the URL only when it does not end in <code>.css</code>.</td></tr>
+<tr><td>Count client IP addresses instead of pages</td><td><code>{print $1}</code></td><td>Prints field 1, the client IP address.</td></tr>
+</tbody>
+</table>
+<p>Many data analyses take only minutes when you combine tools such as <code>awk</code>, <code>sed</code>, <code>grep</code>, <code>sort</code>, <code>uniq</code> and <code>xargs</code>. These tools perform surprisingly well. The book does not explain them in detail, but they are worth learning.</p>
+
+<h3 class="q" data-step="proscons">What are the strengths and limits of the pipeline?</h3>
+<div class="procon"><div class="pro"><ul>
+<li>Very concise: the whole analysis is one line of shell.</li>
+<li>Fast: it handles gigabytes of log files in seconds.</li>
+<li>Easy to adapt: change one argument in one stage.</li>
+<li>Uses tools that are already installed on most Unix-like systems.</li>
+</ul></div><div class="con"><ul>
+<li>Hard to read if you do not know the tools.</li>
+<li>Runs on a single machine, so inputs too large for its memory or disk are a problem.</li>
+</ul></div></div>
+
+<h2 id="chain-of-commands-versus-custom-program">Chain of Commands Versus Custom Program</h2>
+<div class="tldr"><p>A short Python program can give the same top five as the Unix chain. The two differ in how they run, and that difference shows up on very large files.</p></div>
+
+<h3 class="q" data-step="what">What is a chain of commands, and what is a custom program?</h3>
+<p>A chain of commands joins small Unix tools with pipes. Each tool does one step. A custom program does the same job in one file of code.</p>
+<p>Both give the same top five pages. They differ in how the work flows, and that difference shows on large files.</p>
+
+<figure class="diagram arch" id="dg-arch-unix-vs-python">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: the Unix version is a chain of small programs joined by pipes, with two sort stages. The Python version is one program with one loop and one hash table.">
+  <rect class="zone" x="20" y="20" width="680" height="170" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">UNIX CHAIN: SMALL PROGRAMS JOINED BY PIPES</text>
+  <rect class="b1" x="41" y="60" width="110" height="98" rx="10"/><use href="#ic-filter" class="ic i1" x="81" y="66" width="30" height="30"/><text class="mid t-b" x="96" y="116">cat, awk</text><text class="mid t-sm t-mute" x="96" y="136">keeps field 7</text>
+  <rect class="b3" x="173" y="60" width="110" height="98" rx="10"/><use href="#ic-table" class="ic i3" x="213" y="66" width="30" height="30"/><text class="mid t-b" x="228" y="116">sort</text><text class="mid t-sm t-mute" x="228" y="136">group URLs</text>
+  <rect class="b1" x="305" y="60" width="110" height="98" rx="10"/><use href="#ic-chart" class="ic i1" x="345" y="66" width="30" height="30"/><text class="mid t-b" x="360" y="116">uniq -c</text><text class="mid t-sm t-mute" x="360" y="136">count runs</text>
+  <rect class="b3" x="437" y="60" width="110" height="98" rx="10"/><use href="#ic-table" class="ic i3" x="477" y="66" width="30" height="30"/><text class="mid t-b" x="492" y="116">sort -r -n</text><text class="mid t-sm t-mute" x="492" y="136">biggest first</text>
+  <rect class="b1" x="569" y="60" width="110" height="98" rx="10"/><use href="#ic-page" class="ic i1" x="609" y="66" width="30" height="30"/><text class="mid t-b" x="624" y="116">head -n 5</text><text class="mid t-sm t-mute" x="624" y="136">top five</text>
+  <path class="ln arr" d="M151 110 H171"/><path class="ln arr" d="M283 110 H303"/><path class="ln arr" d="M415 110 H435"/><path class="ln arr" d="M547 110 H567"/>
+  <rect class="zone" x="20" y="210" width="680" height="130" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="232">PYTHON: ONE PROGRAM, NO PIPES</text>
+  <rect class="b2" x="41" y="242" width="150" height="84" rx="10"/><use href="#ic-log" class="ic i2" x="102" y="248" width="28" height="28"/><text class="mid t-b" x="116" y="297">Log file</text><text class="mid t-sm t-mute" x="116" y="315">web server log</text>
+  <rect class="b4" x="251" y="242" width="230" height="84" rx="10"/><use href="#ic-code" class="ic i4" x="352" y="248" width="28" height="28"/><text class="mid t-b" x="366" y="297">Python program</text><text class="mid t-sm t-mute" x="366" y="315">one loop, one hash table</text>
+  <rect class="b1" x="521" y="242" width="150" height="84" rx="10"/><use href="#ic-chart" class="ic i1" x="582" y="248" width="28" height="28"/><text class="mid t-b" x="596" y="297">Top five</text><text class="mid t-sm t-mute" x="596" y="315">URLs and counts</text>
+  <path class="ln arr" d="M193 284 H249"/><text class="mid t-sm" x="221" y="276">lines</text>
+  <path class="ln arr" d="M483 284 H519"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two shapes for one job.</b> The Unix version chains small programs with pipes, and the two sort stages wait for their input. The Python version is one program that counts in one hash table, a lookup table with one counter per URL. Both print the same top five.</figcaption>
+<div class="legend"><span><i class="l1"></i>Streams lines</span><span><i class="l3"></i>Waits for all input</span><span><i class="l4"></i>Program with a hash table</span><span><i class="l2"></i>Log file</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How would you write the same analysis in Python?</h3>
+<p>Instead of the chain of Unix commands, you could write a short program that does the same job.</p>
+<p>Python is a common programming language. The program might look like this:</p>
+<pre><code class="lang-python">from collections import defaultdict
+
+counts = defaultdict(int)
+with open('/var/log/nginx/access.log', 'r') as file:
+    for line in file:
+        url = line.split()[6]
+        counts[url] += 1
+
+top5 = sorted(((count, url) for url, count in counts.items()),
+              reverse=True)[:5]
+for count, url in top5:
+    print(f"{count} {url}")</code></pre>
+
+<h3 class="q">What does each line of the program do?</h3>
+<p>Line numbers below count from the top of the listing, blank lines included. The table explains each line or group of lines.</p>
+<table>
+<thead><tr><th>Line</th><th>Code</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>from collections import defaultdict</code></td><td>Imports <code>defaultdict</code>, a kind of dictionary (a lookup table) that gives a new key a default value.</td></tr>
+<tr><td>3</td><td><code>counts = defaultdict(int)</code></td><td>Creates the hash table, a lookup table with one counter per URL. Each new URL starts with a counter of 0.</td></tr>
+<tr><td>4</td><td><code>with open(...) as file:</code></td><td>Opens the log file. The file closes automatically when the indented block ends.</td></tr>
+<tr><td>5</td><td><code>for line in file:</code></td><td>Reads the log one line at a time.</td></tr>
+<tr><td>6</td><td><code>url = line.split()[6]</code></td><td>Splits the line at whitespace and takes item number 6 (its index). That is field 7, because Python counts from 0.</td></tr>
+<tr><td>7</td><td><code>counts[url] += 1</code></td><td>Adds one to the counter for this URL.</td></tr>
+<tr><td>9–10</td><td><code>top5 = sorted(...)[:5]</code></td><td>Turns each entry into a (count, URL) pair, sorts the pairs with the largest count first, and keeps the first five.</td></tr>
+<tr><td>11–12</td><td><code>for ... print(...)</code></td><td>Prints each of the five pairs as a count and a URL.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">What happens over time in the Python program?</h3>
+<p>The loop reads one line at a time and adds to a counter. It repeats this for every line, and only then sorts the counters.</p>
+
+<h3 class="q">Do both versions take the same steps?</h3>
+<p>Yes. Each row below does the same job in both versions. Step 3 is where the two approaches differ most.</p>
+
+<figure class="diagram" id="dg-same-steps">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Five steps shown side by side: the Unix shell commands on the left and the Python lines on the right">
+  <text class="mid t-lg t-b t-c1" x="170" y="34">Unix shell</text><text class="mid t-lg t-b t-c4" x="550" y="34">Python program</text>
+  <rect class="b1" x="40" y="50" width="260" height="60" rx="10"/><use href="#ic-log" class="ic i1" x="54" y="66" width="28" height="28"/><text class="mid t-b" x="191" y="75">Read the log</text><text class="mid t-sm t-mono" x="191" y="95">cat access.log</text>
+  <rect class="b4" x="420" y="50" width="260" height="60" rx="10"/><use href="#ic-log" class="ic i4" x="434" y="66" width="28" height="28"/><text class="mid t-b" x="571" y="75">Read each line</text><text class="mid t-sm t-mono" x="571" y="95">for line in file:</text>
+  <path class="ln dash" d="M300 80 H347"/><path class="ln dash" d="M373 80 H420"/><circle class="step" cx="360" cy="80" r="13"/><text class="step-t" x="360" y="84">1</text>
+  <rect class="b1" x="40" y="124" width="260" height="60" rx="10"/><use href="#ic-filter" class="ic i1" x="54" y="140" width="28" height="28"/><text class="mid t-b" x="191" y="149">Keep the URL</text><text class="mid t-sm t-mono" x="191" y="169">awk '{print $7}'</text>
+  <rect class="b4" x="420" y="124" width="260" height="60" rx="10"/><use href="#ic-filter" class="ic i4" x="434" y="140" width="28" height="28"/><text class="mid t-b" x="571" y="149">Take the URL</text><text class="mid t-sm t-mono" x="571" y="169">line.split()[6]</text>
+  <path class="ln dash" d="M300 154 H347"/><path class="ln dash" d="M373 154 H420"/><circle class="step" cx="360" cy="154" r="13"/><text class="step-t" x="360" y="158">2</text>
+  <rect class="b1" x="40" y="198" width="260" height="60" rx="10"/><use href="#ic-table" class="ic i1" x="54" y="214" width="28" height="28"/><text class="mid t-b" x="191" y="223">Group equal URLs</text><text class="mid t-sm t-mono" x="191" y="243">sort, then uniq -c</text>
+  <rect class="b4" x="420" y="198" width="260" height="60" rx="10"/><use href="#ic-hash" class="ic i4" x="434" y="214" width="28" height="28"/><text class="mid t-b" x="571" y="223">Count in a table</text><text class="mid t-sm t-mono" x="571" y="243">counts[url] += 1</text>
+  <path class="ln dash" d="M300 228 H347"/><path class="ln dash" d="M373 228 H420"/><circle class="step" cx="360" cy="228" r="13"/><text class="step-t" x="360" y="232">3</text>
+  <rect class="b1" x="40" y="272" width="260" height="60" rx="10"/><use href="#ic-chart" class="ic i1" x="54" y="288" width="28" height="28"/><text class="mid t-b" x="191" y="297">Sort by count</text><text class="mid t-sm t-mono" x="191" y="317">sort -r -n</text>
+  <rect class="b4" x="420" y="272" width="260" height="60" rx="10"/><use href="#ic-chart" class="ic i4" x="434" y="288" width="28" height="28"/><text class="mid t-b" x="571" y="297">Sort by count</text><text class="mid t-sm t-mono" x="571" y="317">sorted(..., reverse=True)</text>
+  <path class="ln dash" d="M300 302 H347"/><path class="ln dash" d="M373 302 H420"/><circle class="step" cx="360" cy="302" r="13"/><text class="step-t" x="360" y="306">4</text>
+  <rect class="b1" x="40" y="346" width="260" height="60" rx="10"/><use href="#ic-page" class="ic i1" x="54" y="362" width="28" height="28"/><text class="mid t-b" x="191" y="371">Keep the top five</text><text class="mid t-sm t-mono" x="191" y="391">head -n 5</text>
+  <rect class="b4" x="420" y="346" width="260" height="60" rx="10"/><use href="#ic-page" class="ic i4" x="434" y="362" width="28" height="28"/><text class="mid t-b" x="571" y="371">Keep the top five</text><text class="mid t-sm t-mono" x="571" y="391">[:5], then print</text>
+  <path class="ln dash" d="M300 376 H347"/><path class="ln dash" d="M373 376 H420"/><circle class="step" cx="360" cy="376" r="13"/><text class="step-t" x="360" y="380">5</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same five steps, two forms.</b> Each row does the same job in both versions. Step 3 is the real difference: the Unix chain groups URLs by sorting, while Python counts them in a hash table.</figcaption>
+<div class="legend"><span><i class="l1"></i>Unix shell tools</span><span><i class="l4"></i>Python program</span></div>
+</figure>
+
+<h3 class="q">Which one should you use?</h3>
+<p>The Python program is not as concise as the Unix chain. It is still quite readable. Which one you prefer is partly a matter of taste.</p>
+<p>The syntax differences are small. The important difference is the execution flow (the order in which the work happens), which shows up on a very large file.</p>
+
+<table>
+<thead><tr><th></th><th>Unix chain</th><th>Python program</th></tr></thead>
+<tbody>
+<tr><td><b>Size</b></td><td>One line of shell</td><td>About a dozen lines</td></tr>
+<tr><td><b>Readability</b></td><td>Needs knowledge of Unix tools</td><td>Readable to anyone who knows Python</td></tr>
+<tr><td><b>How it counts</b></td><td>Sorts all the URLs, then counts runs of repeats</td><td>Keeps one counter per URL in memory</td></tr>
+<tr><td><b>Execution flow</b></td><td>Each stage passes lines on; the sorts wait for all input</td><td>One loop reads the file; counts build up as lines arrive</td></tr>
+<tr><td><b>Changing it</b></td><td>Change one argument</td><td>Edit the code</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">What is the Unix philosophy?</h3>
+<p id="c-unix-philosophy" data-def="The Unix philosophy is a design idea: small programs each do one job well, share plain byte streams, and are joined with pipes and the shell.">The <dfn>Unix philosophy</dfn> is a design idea from the Unix operating system. It has three main habits.</p>
+<ul class="points">
+<li><b>Do one thing well</b>Each program solves one small problem. The tools in this pipeline each do one job.</li>
+<li><b>Share a simple interface</b>Pipes carry plain streams of bytes (raw data, usually text lines). Any tool can read the output of any other tool.</li>
+<li><b>Compose tools in the shell</b>The shell is a command language that joins small tools into one workflow.</li>
+</ul>
+<p>The pipeline in this section follows the idea. The tools <code>awk</code>, <code>sort</code>, <code>uniq</code> and <code>head</code> know nothing about web logs. Together, they still answer a question about website traffic.</p>
+
+<div class="example illustrative" data-title="Most common words in a text file">
+<p>The same idea works for other jobs. This chain finds the three most common words in a text file called notes.txt:</p>
+<pre><code class="lang-bash">cat notes.txt |
+  tr -s ' ' '\n' |
+  sort           |
+  uniq -c        |
+  sort -rn       |
+  head -n 3</code></pre>
+<p>Each tool does one small job. <code>tr</code> puts one word on each line. <code>sort</code> and <code>uniq -c</code> count the words, and the second <code>sort</code> ranks them. <code>head</code> keeps the top three.</p>
+</div>
+
+<div class="analogy"><p>An assembly line works the same way. Each station does one job, then passes the item to the next station.</p></div>
+
+<h2 id="sorting-versus-in-memory-aggregation">Sorting Versus In-Memory Aggregation</h2>
+<div class="tldr"><p>A hash table counts URLs in memory while it reads the log once. Sorting groups the URLs first, so it still works when the data is too big for memory.</p></div>
+
+<figure class="diagram arch" id="dg-arch-hash-or-sort">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Architecture: the log file feeds two paths. Path one keeps a hash table in memory and gives one count per URL. Path two sorts chunks in memory, writes sorted segments to disk, merges them, and counts runs of equal URLs.">
+  <rect class="b2" x="36" y="150" width="104" height="90" rx="10"/><use href="#ic-log" class="ic i2" x="74" y="160" width="28" height="28"/><text class="mid t-b" x="88" y="208">Log file</text><text class="mid t-sm t-mute" x="88" y="226">on disk</text>
+  <path class="ln arr" d="M140 180 H158 V105 H174"/>
+  <path class="ln arr" d="M140 220 H158 V245 H174"/>
+  <rect class="b4" x="176" y="60" width="248" height="90" rx="10"/><use href="#ic-hash" class="ic i4" x="286" y="70" width="28" height="28"/><text class="mid t-b" x="300" y="118">Hash table</text><text class="mid t-sm t-mute" x="300" y="136">one counter per URL, in memory</text>
+  <rect class="b3" x="176" y="200" width="104" height="90" rx="10"/><use href="#ic-table" class="ic i3" x="214" y="210" width="28" height="28"/><text class="mid t-b" x="228" y="258">Sort chunk</text><text class="mid t-sm t-mute" x="228" y="276">in memory</text>
+  <rect class="b2" x="316" y="200" width="104" height="90" rx="10"/><use href="#ic-disk" class="ic i2" x="354" y="210" width="28" height="28"/><text class="mid t-b" x="368" y="258">Segments</text><text class="mid t-sm t-mute" x="368" y="276">on disk</text>
+  <rect class="b4" x="456" y="200" width="104" height="90" rx="10"/><use href="#ic-sync" class="ic i4" x="494" y="210" width="28" height="28"/><text class="mid t-b" x="508" y="258">Merge</text><text class="mid t-sm t-mute" x="508" y="276">sorted parts</text>
+  <rect class="b1" x="596" y="200" width="104" height="90" rx="10"/><use href="#ic-chart" class="ic i1" x="634" y="210" width="28" height="28"/><text class="mid t-b" x="648" y="258">Counts</text><text class="mid t-sm t-mute" x="648" y="276">one per URL</text>
+  <path class="ln arr" d="M282 245 H314"/>
+  <path class="ln arr" d="M422 245 H454"/>
+  <path class="ln arr" d="M562 245 H594"/>
+  <path class="ln arr" d="M424 105 H648 V198"/>
+  <text class="mid t-sm t-mute" x="536" y="96">from the table</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the data lives.</b> The hash table keeps one counter per URL in memory. The sort path sorts chunks that fit in memory, writes them to disk as sorted segments, and then merges them.</figcaption>
+<div class="legend"><span><i class="l2"></i>Stored on disk</span><span><i class="l3"></i>Sorting in memory</span><span><i class="l4"></i>Hash table or merge</span><span><i class="l1"></i>Result</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is in-memory aggregation?</h3>
+<p>The Python script keeps an in-memory <dfn>hash table</dfn>. “In memory” means the table lives in the computer’s working memory (RAM). Here it maps each URL to the number of times it was seen.</p>
+<p>A hash table is a lookup table. You give it a key, such as a URL, and it returns the value stored for that key. For example, in the small sample below, the key /favicon.ico has the value 4.</p>
+<p>This is <dfn>in-memory aggregation</dfn>. Aggregation means combining many items into one result, such as a count. The counts build up in the table as the data flows past.</p>
+<p>The Unix pipeline has no hash table. It sorts all the URLs, so repeats sit next to each other. Then it counts each run of identical lines, where a run is a group of the same line in a row.</p>
+
+<figure class="diagram" id="dg-hash-vs-sort">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="Left: a hash table with one counter per URL. Right: sorted lines where equal URLs sit together, one orange square per line">
+  <text class="t-b" x="36" y="36">Hash table in memory</text><use href="#ic-memory" class="ic i4" x="236" y="10" width="26" height="26"/>
+  <text class="t-b" x="396" y="36">Sorted lines, grouped</text><use href="#ic-table" class="ic i3" x="640" y="10" width="26" height="26"/>
+  <rect class="b1" x="36" y="50" width="300" height="40" rx="10"/><text class="t-mono" x="50" y="75">/</text><text class="end t-b" x="322" y="75">2</text>
+  <rect class="b1" x="36" y="98" width="300" height="40" rx="10"/><text class="t-mono" x="50" y="123">/css/typography.css</text><text class="end t-b" x="322" y="123">1</text>
+  <rect class="b1" x="36" y="146" width="300" height="40" rx="10"/><text class="t-mono" x="50" y="171">/favicon.ico</text><text class="end t-b" x="322" y="171">4</text>
+  <rect class="b0" x="380" y="50" width="320" height="40" rx="10"/><text class="t-mono" x="396" y="75">/</text>
+  <rect class="f3" x="560" y="60" width="20" height="20" rx="4"/><rect class="f3" x="586" y="60" width="20" height="20" rx="4"/><text class="end t-b" x="690" y="75">2</text>
+  <rect class="b0" x="380" y="98" width="320" height="40" rx="10"/><text class="t-mono" x="396" y="123">/css/typography.css</text>
+  <rect class="f3" x="560" y="108" width="20" height="20" rx="4"/><text class="end t-b" x="690" y="123">1</text>
+  <rect class="b0" x="380" y="146" width="320" height="40" rx="10"/><text class="t-mono" x="396" y="171">/favicon.ico</text>
+  <rect class="f3" x="560" y="156" width="20" height="20" rx="4"/><rect class="f3" x="586" y="156" width="20" height="20" rx="4"/><rect class="f3" x="612" y="156" width="20" height="20" rx="4"/><rect class="f3" x="638" y="156" width="20" height="20" rx="4"/><text class="end t-b" x="690" y="171">4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to get the same counts.</b> The hash table keeps one counter per URL. After sorting, each URL's copies form one run, and the length of the run is its count.</figcaption>
+<div class="legend"><span><i class="l1"></i>Held in memory</span><span><i class="l3"></i>One line of sorted input</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does the amount of memory matter?</h3>
+<p>The <dfn>working set</dfn> is the memory a job needs for random access. Random access means jumping straight to any item in memory, instead of reading items in order. For most small and medium-sized websites, all the distinct (different) URLs, with one counter each, fit in about 1 GB.</p>
+<p>The working set depends only on the number of distinct URLs. If one URL appears a million times, the table still holds one URL and one counter. With a working set this small, an in-memory hash table works well, even on a laptop.</p>
+
+<h3 class="q" data-step="problem">What goes wrong when the working set is too big?</h3>
+<p>When the working set is larger than memory, the hash table no longer fits in RAM. The job needs another way to count.</p>
+
+<h3 class="q" data-step="how">How does sorting handle data bigger than memory?</h3>
+<p>Sorting can make efficient use of disks. It reads and writes data in long runs, one piece after another (sequential access). It works in three steps.</p>
+<ol class="steps">
+<li><strong>Sort chunks in memory.</strong> Take as much data as fits in memory and sort it.</li>
+<li><strong>Write each sorted chunk to disk.</strong> Each chunk becomes one sorted segment file, which is a sorted file stored on disk.</li>
+<li><strong>Merge the sorted segments.</strong> Merge sort combines sorted pieces into one larger sorted file.</li>
+</ol>
+<p>Sequential access (reading or writing in order) performs well on disks. It also helps on SSDs, which are solid-state drives (flash storage with no moving parts).</p>
+<p>The same idea appears in <a data-ref="lsm-tree">log-structured storage</a>, where sorted <a data-ref="sstable">segment files</a> are merged. There, the merge step is called <a data-ref="compaction">compaction</a>.</p>
+
+<h3 class="q">Can sorting really handle data bigger than memory?</h3>
+<p>The <code>sort</code> command is part of GNU Coreutils, a set of standard Linux tools. When memory is full, it writes extra data to temporary files on disk. It also sorts in parallel, using several CPU cores (the parts of a processor that work at the same time).</p>
+<p>The simple pipeline therefore scales to large data without running out of memory. The likely <b>bottleneck</b> (the slowest step, which limits the whole job) is how fast the input file can be read from disk.</p>
+
+<div class="example illustrative" data-title="Counting with sort and uniq, step by step">
+<div class="io">
+<div><b>Input (after the awk stage)</b><pre><code class="lang-text">/favicon.ico
+/
+/css/typography.css
+/favicon.ico
+/favicon.ico
+/
+/favicon.ico</code></pre></div>
+<div><b>After sort</b><pre><code class="lang-text">/
+/
+/css/typography.css
+/favicon.ico
+/favicon.ico
+/favicon.ico
+/favicon.ico</code></pre></div>
+</div>
+<p>Now <code>uniq -c</code> sees runs of identical lines and prints one line per run: <code>2 /</code>, <code>1 /css/typography.css</code>, <code>4 /favicon.ico</code>. The second sort orders these by count, so <code>/favicon.ico</code> comes first.</p>
+<p>The job never needed a table of counts. It only needed the input grouped, and sorting did that grouping.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each approach?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li><b>Hash table:</b> it reads the log once and keeps one counter per URL. It is simple and fast when the URLs fit in memory.</li>
+<li><b>Sorting:</b> it works when the data is bigger than memory. It writes sorted pieces to disk and merges them.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li><b>Hash table:</b> the working set must fit in memory.</li>
+<li><b>Sorting:</b> it sorts every URL, even repeats. The sorted pieces must go to disk and be read back.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives, and when should you choose each?</h3>
+<p>Both methods give the same counts. The pipeline reaches them without a table, by sorting every URL first. Which one is better depends on whether the working set fits in memory.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>In-memory hash table</td><td>Keeps one counter per URL in memory and reads the log once.</td><td>The working set fits in memory, even on a laptop.</td></tr>
+<tr class="this"><td>Sort, then count runs</td><td>Sorts chunks, writes them to disk, merges them, and counts equal URLs.</td><td>The working set is larger than memory.</td></tr>
+<tr><td>Distributed batch framework</td><td>Runs one batch job across many machines.</td><td>The data is too large for one machine's memory and local disk.</td></tr>
+</tbody></table>
+
+<h3 class="q">What happens on one machine, and what about many?</h3>
+<p>A limitation of Unix tools is that they run on a single machine. Datasets too large for memory or the local disk need a distributed batch framework. That is a system that runs one batch job across many machines.</p>
+<p>The machine that runs these tools already has three parts that work together. A distributed framework has the same parts, spread across many machines.</p>
+
+<figure class="diagram" id="dg-machine-to-cluster">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Three parts of one machine on the left, each matched by a part of a distributed framework on the right">
+  <text class="mid t-lg t-b" x="170" y="36">One machine</text><text class="mid t-lg t-b" x="550" y="36">Distributed framework</text>
+  <rect class="b7" x="40" y="52" width="260" height="68" rx="10"/><use href="#ic-disk" class="ic i7" x="54" y="72" width="28" height="28"/><text class="mid t-b" x="191" y="81">Storage devices</text><text class="mid t-sm" x="191" y="103">accessed via the filesystem</text>
+  <rect class="b6" x="420" y="52" width="260" height="68" rx="10"/><use href="#ic-files" class="ic i6" x="434" y="72" width="28" height="28"/><text class="mid t-b" x="571" y="81">Distributed filesystem</text><text class="mid t-sm" x="571" y="103">spread across many machines</text>
+  <path class="ln dash arr" d="M300 86 H420"/>
+  <rect class="b7" x="40" y="138" width="260" height="68" rx="10"/><use href="#ic-gear" class="ic i7" x="54" y="158" width="28" height="28"/><text class="mid t-b" x="191" y="167">Scheduler</text><text class="mid t-sm" x="191" y="189">decides when processes run</text>
+  <rect class="b6" x="420" y="138" width="260" height="68" rx="10"/><use href="#ic-cluster" class="ic i6" x="434" y="158" width="28" height="28"/><text class="mid t-b" x="571" y="167">Job scheduler</text><text class="mid t-sm" x="571" y="189">runs jobs on many machines</text>
+  <path class="ln dash arr" d="M300 172 H420"/>
+  <rect class="b7" x="40" y="224" width="260" height="68" rx="10"/><use href="#ic-code" class="ic i7" x="54" y="244" width="28" height="28"/><text class="mid t-b" x="191" y="253">Unix programs</text><text class="mid t-sm" x="191" y="275">joined by pipes</text>
+  <rect class="b6" x="420" y="224" width="260" height="68" rx="10"/><use href="#ic-network" class="ic i6" x="434" y="244" width="28" height="28"/><text class="mid t-b" x="571" y="253">Programs that share data</text><text class="mid t-sm" x="571" y="275">via files or other channels</text>
+  <path class="ln dash arr" d="M300 258 H420"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One machine and a distributed framework.</b> Each part of the single machine has a match in a cluster. The book describes a framework as a kind of distributed operating system.</figcaption>
+<div class="legend"><span><i class="l7"></i>One machine</span><span><i class="l6"></i>Across many machines</span></div>
+</figure>
+
+<h3 class="q">How does this preview MapReduce?</h3>
+<p>The same pattern appears in <a data-ref="mapreduce">MapReduce</a>, which Chapter 11 covers later. Its steps are: read the input as records, map, sort, and reduce.</p>
+<p>In the log example, <code>awk '{print $7}'</code> is the mapper, and it turns each line into a URL. The framework does the sort. <code>uniq -c</code> is the reducer, and it counts each URL.</p>
+
+<div class="takeaways"><ul>
+<li>A batch job reads fixed, read-only input and writes new output from scratch. Its main measure is throughput.</li>
+<li>Batch outputs are derived data. You can delete them, fix the job, and run it again.</li>
+<li>In a web log line, the URL is field 7, because the timestamp takes two fields.</li>
+<li>The pipeline <code>cat | awk | sort | uniq -c | sort -r -n | head -n 5</code> finds the top five pages in seconds.</li>
+<li>The Python program gives the same answer. The difference is the execution flow.</li>
+<li>A hash table counts in memory in one pass. It is fastest when the distinct URLs fit in memory.</li>
+<li>Sorting uses disk and merge sort, so it works when the data is larger than memory.</li>
+<li>A single machine is limited. Distributed frameworks copy its parts: storage, a scheduler and data flow between programs.</li>
+<li>The Unix philosophy uses small tools, plain byte streams, pipes and the shell.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="oltp">OLTP</a> · <a data-ref="olap">OLAP</a> · <a data-ref="derived-data">Derived data</a> · <a data-ref="throughput">Throughput</a> · <a data-ref="etl">ETL</a> · <a data-ref="stream-processing">Stream processing</a> · <a data-ref="lsm-tree">LSM-tree</a> · <a data-ref="sstable">SSTable</a> · <a data-ref="compaction">Compaction</a> · <a data-ref="mapreduce">MapReduce</a> · <a data-ref="distributed-filesystem">Distributed filesystem</a> · <a data-ref="job-orchestration">Job orchestration</a></p></div>

@@ -1,0 +1,258 @@
+<h1>LLAMA and Mindful Stacking</h1>
+<p class="lead">Stacking means putting one software layer on top of another, and layers work best when they share information. This page covers LLAMA, which uses what it knows about the Bw-Tree to save space. It also covers Open-Channel SSDs, which skip some layers altogether.</p>
+<div class="block quote" data-label="Epigraph"><p>“Well, you’ll never believe this, but that llama you’re looking at was once a human being. And not just any human being.</p><p>That guy was an emperor. A rich, powerful ball of charisma.”</p><p>Kuzco, from <i>The Emperor’s New Groove</i></p></div>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is LLAMA, and how does it sit under a Bw-Tree?</li>
+<li>What does access-method awareness add to garbage collection?</li>
+<li>How do Open-Channel SSDs skip the flash translation layer and the filesystem?</li>
+<li>What are the pros and cons of showing or hiding complexity?</li>
+</ul></div>
+
+<h2 id="llama-and-bw-trees">LLAMA and Bw-Trees</h2>
+<div class="tldr"><p>LLAMA is the storage layer under a <a data-ref="bw-tree">Bw-Tree</a>. It writes updates to a log instead of changing data in place. Because it knows the tree, it can merge nodes while it cleans up space.</p></div>
+
+<figure class="diagram arch" id="dg-arch-llama-layers">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: a Bw-Tree sits on top of LLAMA. LLAMA holds a mapping table in memory, flush buffers that fill up and go to a log on disk, and garbage collection that relocates live nodes using knowledge of the tree.">
+  <rect class="b4" x="230" y="20" width="260" height="56" rx="10"/>
+  <use href="#ic-tree" class="ic i4" x="246" y="30" width="36" height="36"/>
+  <text class="t-b" x="296" y="46">Bw-Tree</text><text class="t-sm t-mute" x="296" y="66">logical nodes</text>
+  <rect class="zone" x="20" y="110" width="680" height="216" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="132">LLAMA</text>
+  <path class="ln4 arr4" d="M300 76 V96 H160 V150"/><text class="t-sm" x="172" y="90">lookup</text>
+  <rect class="b0" x="50" y="150" width="220" height="76" rx="10"/>
+  <use href="#ic-table" class="ic i7" x="64" y="164" width="34" height="34"/>
+  <text class="t-b" x="106" y="180">Mapping table</text><text class="t-sm t-mute" x="106" y="198">in memory,</text><text class="t-sm t-mute" x="106" y="214">points to disk</text>
+  <rect class="b1" x="300" y="150" width="160" height="76" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="312" y="164" width="34" height="34"/>
+  <text class="t-b" x="354" y="180">Flush buffer</text><text class="t-sm t-mute" x="354" y="198">4 Mb of deltas</text>
+  <rect class="b2" x="486" y="150" width="204" height="76" rx="10"/>
+  <use href="#ic-disk" class="ic i2" x="498" y="164" width="34" height="34"/>
+  <text class="t-b" x="540" y="180">Log on disk</text><text class="t-sm t-mute" x="540" y="198">delta and base nodes</text>
+  <path class="ln3 arr3" d="M462 188 H484"/><text class="mid t-sm" x="473" y="140">flush</text>
+  <path class="ln dash arr" d="M160 226 V252 H650 V228"/><text class="mid t-sm t-mute" x="400" y="246">pointer to latest update</text>
+  <rect class="b4" x="280" y="268" width="220" height="50" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="294" y="278" width="30" height="30"/>
+  <text class="t-b" x="334" y="292">Garbage collection</text><text class="t-sm t-mute" x="334" y="310">knows the Bw-Tree</text>
+  <path class="ln4 dash arr4" d="M500 294 H610 V228"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>LLAMA under a Bw-Tree.</b> The tree sees logical nodes (the nodes as the tree sees them). LLAMA keeps the map to disk, buffers updates, and cleans up space using what it knows about the tree.</figcaption>
+<div class="legend"><span><i class="l4"></i>Bw-Tree and garbage collection</span><span><i class="l1"></i>Flush buffer</span><span><i class="l2"></i>Disk log</span><span><i class="l3"></i>Flush</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is LLAMA?</h3>
+<p>Chapter 6 described the Bw-Tree, an immutable version of the B-Tree. A B-Tree is a sorted tree that helps find data quickly. Immutable means a piece of data is never changed after it is written.</p>
+<p id="c-llama" data-def="LLAMA is the storage layer under Bw-Trees. It is latch-free, log-structured, and access-method aware. It manages pages and garbage collection for the tree.">A Bw-Tree is layered on top of a storage layer called <b>LLAMA</b>. LLAMA stands for <b>latch-free, log-structured, access-method aware</b>. This layering lets Bw-Trees grow and shrink as the data changes.</p>
+<ul class="points">
+<li><b>Latch-free.</b> A latch is a short lock. Latch-free means threads do not wait for these locks. For example, one thread can read a node while another adds an update to it.</li>
+<li><b>Log-structured.</b> A log is a file where new records are added at the end. Log-structured storage never overwrites old data in place.</li>
+<li><b>Access-method aware.</b> An access method is a way to organize and search data, such as a B-Tree. LLAMA knows how the Bw-Tree organizes its data.</li>
+</ul>
+<p>LLAMA handles garbage collection (GC), which frees the space that old data uses. It also handles page management, which means tracking the pages (fixed-size chunks of data). The tree never sees either job.</p>
+<p>The most interesting part is access-method awareness. It shows how layers gain by working together.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>The Bw-Tree wants to add an update to node 7, so it sends the update to LLAMA. LLAMA decides where the update is written on disk. The tree does not need to know where node 7 lives on disk.</p></div></div>
+
+<h3 class="q" data-step="how">How is a Bw-Tree node stored?</h3>
+<p>A logical Bw-Tree node is the node as the tree sees it. In storage, it is a linked list of small pieces called <b>delta nodes</b>. A linked list is a chain where each item points to the next one.</p>
+<p>Each delta node records one update. The <a data-ref="update-chain">update chain</a> runs from the newest update to the oldest. It ends in a <b>base node</b>, which is the oldest piece.</p>
+<p>The tree finds each logical node through a <b>mapping table</b>. The table lives in memory, which means in RAM (the computer’s fast working memory). For each node, it stores where the latest update is on disk.</p>
+<p>Keys and values are added to and removed from logical nodes. The pieces in storage never change. Each new update becomes a new delta node.</p>
+
+<figure class="diagram" id="dg-delta-chain">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="A logical node as a chain. A mapping table points to the newest delta, insert 9. The chain runs through delete 4 and insert 4 to the base node, which is the oldest piece.">
+  <rect class="b4" x="32" y="36" width="230" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i4" x="44" y="46" width="34" height="34"/>
+  <text class="t-b" x="88" y="62">Mapping table</text><text class="t-sm t-mute" x="88" y="80">points to latest update</text>
+  <path class="ln4 arr4" d="M137 92 V128"/>
+  <rect class="b1" x="32" y="128" width="140" height="80" rx="10"/>
+  <use href="#ic-version" class="ic i1" x="89" y="136" width="26" height="26"/>
+  <text class="mid t-b" x="102" y="178">Delta 3</text><text class="mid t-sm" x="102" y="196">insert 9</text>
+  <path class="ln arr" d="M174 168 H202"/>
+  <rect class="b1" x="204" y="128" width="140" height="80" rx="10"/>
+  <use href="#ic-version" class="ic i1" x="261" y="136" width="26" height="26"/>
+  <text class="mid t-b" x="274" y="178">Delta 2</text><text class="mid t-sm" x="274" y="196">delete 4</text>
+  <path class="ln arr" d="M346 168 H374"/>
+  <rect class="b1" x="376" y="128" width="140" height="80" rx="10"/>
+  <use href="#ic-version" class="ic i1" x="433" y="136" width="26" height="26"/>
+  <text class="mid t-b" x="446" y="178">Delta 1</text><text class="mid t-sm" x="446" y="196">insert 4</text>
+  <path class="ln arr" d="M518 168 H546"/>
+  <rect class="b2" x="548" y="128" width="140" height="80" rx="10"/>
+  <use href="#ic-page" class="ic i2" x="605" y="136" width="26" height="26"/>
+  <text class="mid t-b" x="618" y="178">Base node</text><text class="mid t-sm t-mute" x="618" y="196">starting data</text>
+  <path class="ln arr" d="M32 234 H688"/>
+  <text class="t-sm t-mute" x="32" y="256">newest</text>
+  <text class="end t-sm t-mute" x="688" y="256">oldest</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A logical node is a chain of deltas.</b> The newest update is at the front. The chain ends at the base node, which is the oldest piece.</figcaption>
+<div class="legend"><span><i class="l4"></i>Mapping table</span><span><i class="l1"></i>Delta node (one update)</span><span><i class="l2"></i>Base node</span></div>
+</figure>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>Node 4 gets three updates, in this order: insert key 4, delete key 4, and insert key 9. Its chain reads from the newest: insert 9, delete 4, insert 4, then the base node. After node 4 is flushed to disk, its mapping table entry points to where the newest update is stored.</p></div></div>
+
+<h3 class="q" data-step="how">How does LLAMA write delta nodes?</h3>
+<p><b>Log-structured storage (LSS)</b> buffers node updates together. It keeps them in 4 Mb <b>flush buffers</b>, which are memory areas that collect delta nodes.</p>
+<p>A <b>flush</b> means writing a buffer to disk. As soon as a buffer is full, LLAMA flushes it.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>Updates to nodes 2, 7, and 9 all go into the same 4 Mb flush buffer. When the buffer is full, LLAMA writes all of these updates to disk in one write.</p></div></div>
+<p>From time to time, garbage collection runs. It frees the space used by unused delta and base nodes. It also moves the <b>live</b> nodes, which are still in use, to new places.</p>
+<p>A fragmented page holds its data in scattered pieces. Moving the live nodes frees up these fragmented pages.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>Node 4 has an old base node and several old deltas that are no longer used. Garbage collection frees the space they use. Any live pieces of node 4 are moved to new places.</p></div></div>
+
+<h3 class="q" data-step="solution">What does access-method awareness add?</h3>
+<p>Without this awareness, delta nodes are written in the order they were added. So the delta nodes of different logical nodes get mixed together. The diagram below compares the two cases.</p>
+<p>With Bw-Tree awareness, LLAMA can merge several delta nodes into one continuous place on disk. This merge is called <a data-ref="consolidation">consolidation</a>.</p>
+<p>Two updates can cancel each other, such as an insert followed by a delete. LLAMA can consolidate them too. Only the later delete is saved to disk.</p>
+
+<figure class="diagram" id="dg-llama-awareness">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Top row, without access-method awareness: delta nodes for logical nodes A and B are mixed together in the order they were added. Bottom row, with awareness: the deltas of A and of B are each merged into one base node in one continuous place.">
+  <text class="t-b" x="30" y="40">Without access-method awareness</text>
+  <rect class="b1" x="30" y="54" width="110" height="56" rx="8"/>
+  <use href="#ic-version" class="ic i1" x="38" y="68" width="24" height="24"/>
+  <text x="70" y="80" class="t-b">A</text><text x="70" y="96" class="t-sm">delta 1</text>
+  <rect class="b4" x="150" y="54" width="110" height="56" rx="8"/>
+  <use href="#ic-version" class="ic i4" x="158" y="68" width="24" height="24"/>
+  <text x="190" y="80" class="t-b">B</text><text x="190" y="96" class="t-sm">delta 1</text>
+  <rect class="b1" x="270" y="54" width="110" height="56" rx="8"/>
+  <use href="#ic-version" class="ic i1" x="278" y="68" width="24" height="24"/>
+  <text x="310" y="80" class="t-b">A</text><text x="310" y="96" class="t-sm">delta 2</text>
+  <rect class="b4" x="390" y="54" width="110" height="56" rx="8"/>
+  <use href="#ic-version" class="ic i4" x="398" y="68" width="24" height="24"/>
+  <text x="430" y="80" class="t-b">B</text><text x="430" y="96" class="t-sm">delta 2</text>
+  <rect class="b1" x="510" y="54" width="110" height="56" rx="8"/>
+  <use href="#ic-version" class="ic i1" x="518" y="68" width="24" height="24"/>
+  <text x="550" y="80" class="t-b">A</text><text x="550" y="96" class="t-sm">delta 3</text>
+  <text class="t-sm t-mute" x="30" y="132">mixed together, in the order added</text>
+  <text class="t-b" x="30" y="172">With access-method awareness</text>
+  <rect class="b1" x="30" y="186" width="320" height="60" rx="8"/>
+  <use href="#ic-page" class="ic i1" x="44" y="202" width="28" height="28"/>
+  <text x="84" y="212" class="t-b">A</text><text x="84" y="230" class="t-sm">one base node, deltas applied</text>
+  <rect class="b4" x="370" y="186" width="320" height="60" rx="8"/>
+  <use href="#ic-page" class="ic i4" x="384" y="202" width="28" height="28"/>
+  <text x="424" y="212" class="t-b">B</text><text x="424" y="230" class="t-sm">one base node, deltas applied</text>
+  <text class="t-sm t-mute" x="30" y="272">merged, each into one continuous place</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to write the same deltas.</b> Without awareness, deltas of different nodes mix together. With awareness, garbage collection writes each node as one base node.</figcaption>
+<div class="legend"><span><i class="l1"></i>Logical node A</span><span><i class="l4"></i>Logical node B</span></div>
+</figure>
+<div class="example book" data-title="An insert followed by a delete (from the book)">
+<p>An insert followed by a delete cancels out. Their logical consolidation can still be performed, and only the latter delete is saved to disk.</p>
+<p>The node 4 chain above has this pattern: insert 4, then delete 4.</p>
+</div>
+
+<h3 class="q" data-step="why">Why does consolidation during garbage collection help?</h3>
+<p>Garbage collection can also consolidate the contents of a logical node. So it does more than free space. It also greatly reduces the physical fragmentation of the node, which means how scattered its pieces are on disk.</p>
+<p>Consider two weaker options. In the first, garbage collection only copies several delta nodes side by side. The node would still take the same space, and readers would still apply the deltas to the base node.</p>
+<p>In the second, a higher layer merges the nodes and writes them to new places. LSS would still have to garbage collect the old versions.</p>
+<p>The better option is to let garbage collection know what each Bw-Tree update means. It can then write several deltas as one base node. All the deltas are already applied in that base node.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>Node 4 has a base node and three delta nodes. Garbage collection writes one new base node with those three changes already applied. A read of node 4 now needs no delta work.</p></div></div>
+
+<p>This uses less space for the node. It also cuts the latency (the wait time) of reading the page. At the same time, it frees the space of discarded pages.</p>
+<p>When you look closely, stacking brings many benefits. For example, a database on a filesystem on an SSD is a stack of three layers.</p>
+<p>A system does not always need one tightly coupled structure, where all parts are tied tightly together. Good APIs (the rules layers use to talk to each other) and sharing the right information can greatly improve efficiency.</p>
+
+<h2 id="open-channel-ssds">Open-Channel SSDs</h2>
+<div class="tldr"><p>An Open-Channel SSD is a solid-state drive (<a data-ref="ssd">SSD</a>) that shows its inner parts to software. The software can skip the filesystem and the <a data-ref="flash-translation-layer">flash translation layer</a> (FTL), which is the SSD’s internal mapping layer. It can then control data placement, garbage collection, and scheduling itself.</p></div>
+
+<h3 class="q" data-step="what">What is an Open-Channel SSD?</h3>
+<p id="c-open-channel-ssd" data-def="An Open-Channel SSD shows its inner workings to software, so the software can handle data placement, garbage collection, and scheduling without the flash translation layer.">Another option is to skip the extra layers and use the hardware directly. Each extra layer is an indirection layer, which translates one address into another. An <b>Open-Channel SSD</b> makes this possible, because software can avoid the filesystem and the FTL.</p>
+<p>So at least two layers of logs can be skipped. The software then has more control over wear leveling, garbage collection, data placement, and scheduling.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>A key-value store (a database that saves values under keys) runs directly on an Open-Channel SSD. It picks the flash blocks for its new log entries. To free space, it copies live entries out of an old block, then erases (clears) that block.</p></div></div>
+
+<figure class="diagram arch" id="dg-open-channel-stack">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Left: a typical stack of four layers, application, filesystem, flash translation layer, and SSD flash. Right: an Open-Channel stack with only the application and the open-channel SSD. The filesystem and FTL layers on the right are shown as dashed, skipped boxes.">
+  <text class="mid t-b" x="180" y="40">Typical SSD stack</text>
+  <rect class="b1" x="40" y="58" width="280" height="52" rx="8"/>
+  <use href="#ic-database" class="ic i1" x="54" y="66" width="36" height="36"/>
+  <text x="102" y="82" class="t-b">Application</text><text x="102" y="100" class="t-sm t-mute">keeps a log</text>
+  <rect class="b4" x="40" y="122" width="280" height="52" rx="8"/>
+  <use href="#ic-files" class="ic i4" x="54" y="130" width="36" height="36"/>
+  <text x="102" y="146" class="t-b">Filesystem</text><text x="102" y="164" class="t-sm t-mute">keeps a log</text>
+  <rect class="b4" x="40" y="186" width="280" height="52" rx="8"/>
+  <use href="#ic-table" class="ic i4" x="54" y="194" width="36" height="36"/>
+  <text x="102" y="210" class="t-b">Flash translation layer</text><text x="102" y="228" class="t-sm t-mute">maps pages</text>
+  <rect class="b2" x="40" y="250" width="280" height="52" rx="8"/>
+  <use href="#ic-ssd" class="ic i2" x="54" y="258" width="36" height="36"/>
+  <text x="102" y="274" class="t-b">SSD flash</text><text x="102" y="292" class="t-sm t-mute">stores pages</text>
+  <text class="mid t-b" x="540" y="40">Open-Channel stack</text>
+  <rect class="b1" x="400" y="58" width="280" height="52" rx="8"/>
+  <use href="#ic-database" class="ic i1" x="414" y="66" width="36" height="36"/>
+  <text x="462" y="82" class="t-b">Application</text><text x="462" y="100" class="t-sm t-mute">keeps a log, places its data</text>
+  <rect class="b0 dash" x="400" y="122" width="280" height="52" rx="8"/>
+  <use href="#ic-cross" class="ic i7" x="414" y="130" width="36" height="36"/>
+  <text x="462" y="146" class="t-b">Filesystem</text><text x="462" y="164" class="t-sm t-mute">skipped</text>
+  <rect class="b0 dash" x="400" y="186" width="280" height="52" rx="8"/>
+  <use href="#ic-cross" class="ic i7" x="414" y="194" width="36" height="36"/>
+  <text x="462" y="210" class="t-b">Flash translation layer</text><text x="462" y="228" class="t-sm t-mute">skipped</text>
+  <rect class="b2" x="400" y="250" width="280" height="52" rx="8"/>
+  <use href="#ic-ssd" class="ic i2" x="414" y="258" width="36" height="36"/>
+  <text x="462" y="274" class="t-b">Open-Channel SSD</text><text x="462" y="292" class="t-sm t-mute">shows its internals</text>
+  <text class="mid t-sm t-mute" x="540" y="326">exposes internals to software</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Layers in each stack.</b> The typical stack has several layers that keep logs. The Open-Channel stack skips the filesystem and the FTL, so the application manages placement and garbage collection directly.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Bookkeeping layer</span><span><i class="l2"></i>Storage</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does an Open-Channel SSD differ from a normal SSD?</h3>
+<p>In a normal SSD, the flash translation layer (FTL) usually does three jobs:</p>
+<ul class="points">
+<li><b>Data placement.</b> It decides where each piece of data is written.</li>
+<li><b>Garbage collection.</b> It frees the space that old data uses.</li>
+<li><b>Page relocation.</b> It moves pages to new places on the flash.</li>
+</ul>
+<p>For example, when software rewrites page 5, the FTL may write the new copy to a different place.</p>
+<p>An Open-Channel SSD exposes its internals, drive management, and I/O scheduling. So the software can do these jobs itself, without going through the FTL.</p>
+<p>Drive management is the drive’s own internal housekeeping. I/O (input and output) scheduling is the order in which reads and writes are sent to the drive.</p>
+<p>For example, software can keep data that changes often in one block. It can put stable data in another block. Wear leveling spreads writes and erases across blocks, so that no single block wears out first.</p>
+<p>This is similar to the <b>O_DIRECT</b> flag. O_DIRECT is a file option. It skips the kernel’s <a data-ref="page-cache">page cache</a>, a memory area that keeps recently used disk data.</p>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>A database opens its data file with O_DIRECT. Its reads and writes skip the page cache. So the database must manage its own pages.</p></div></div>
+<p>This approach needs much more care from the developer. It may still give big performance gains.</p>
+<p>Two real examples of this approach are:</p>
+<ul class="points">
+<li><b>LOCS</b> is a key-value store built on an Open-Channel SSD. It is based on the <a data-ref="lsm-tree">LSM tree</a>. An LSM tree buffers writes in memory and merges sorted files on disk.</li>
+<li><b>LightNVM</b> is a working Open-Channel SSD implementation in the Linux kernel, which is the core of the Linux operating system.</li>
+</ul>
+
+<h3>What is Software Defined Flash (SDF)?</h3>
+<p><b>Software Defined Flash (SDF)</b> is an Open-Channel SSD system whose hardware and software were designed together. It exposes an asymmetric I/O interface, which means read and write units have different sizes. It also takes SSD details into account.</p>
+
+<figure class="diagram" id="dg-sdf-units">
+<svg class="dg" viewBox="0 0 720 150" role="img" aria-label="Two boxes of different sizes. A small read unit is on the left. A long write unit, which is also the erase unit and one whole block, is on the right.">
+  <text class="mid t-sm t-mute" x="125" y="40">smaller</text>
+  <rect class="b1" x="40" y="50" width="170" height="76" rx="10"/>
+  <use href="#ic-page" class="ic i1" x="111" y="56" width="28" height="28"/>
+  <text class="mid t-b" x="125" y="102">Read unit</text><text class="mid t-sm t-mute" x="125" y="118">a small piece</text>
+  <text class="mid t-sm t-mute" x="465" y="40">larger</text>
+  <rect class="b2" x="250" y="50" width="430" height="76" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="450" y="56" width="30" height="30"/>
+  <text class="mid t-b" x="465" y="102">Write unit = erase unit</text><text class="mid t-sm t-mute" x="465" y="118">one whole block at a time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Read and write units differ.</b> The read unit is a small piece. The write unit is the same as the erase unit, so the drive writes and erases one whole block at a time.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read unit</span><span><i class="l2"></i>Write and erase unit</span></div>
+</figure>
+<ul class="points">
+<li><b>Different unit sizes.</b> Read units and write units have different sizes. A unit is the amount of data handled in one step.</li>
+<li><b>Write unit equals erase unit.</b> The write unit matches the erase unit, which is one <a data-ref="erase-block">erase block</a> (the group of storage cleared at one time). This greatly reduces <a data-ref="write-amplification">write amplification</a>, which is the extra writing the drive does.</li>
+<li><b>One software layer.</b> Only one layer does garbage collection and page relocation. This setup is ideal for log-structured storage.</li>
+<li><b>Internal parallelism.</b> Parallelism means several things happen at the same time. Each channel (a path inside the SSD) is shown as its own block device. A block device is a disk-like unit that the operating system reads and writes in blocks. For example, two writes to two channels can run at once.</li>
+</ul>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>A log-structured store collects many small changes in memory first. It then writes them out as one full write unit, which is one whole block.</p></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives: hiding or exposing complexity?</h3>
+<p>Hiding complexity behind a simple API sounds good. But it can cause problems when two software layers have different meanings for the same operation.</p>
+<p>Showing some inner parts of a system can help the layers work together more smoothly. The right choice depends on how the layers must work together.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Expose complexity (Open-Channel)</td><td>Layers can see inner parts and work together more smoothly. Developers must pay much more attention to detail.</td><td>The layers must share information to be efficient.</td></tr>
+<tr><td>Hide complexity (normal stack)</td><td>A simple API that is easy to use. Layers can have different meanings and cause problems.</td><td>Layers are used independently, and developers should not manage every detail.</td></tr></tbody></table>
+<div class="example illustrative"><div class="example-head">Example</div><div class="example-body"><p>An SSD may move data inside itself to spread wear. A database that cannot see these moves cannot plan its own cleanup around them. If the SSD exposed its internals, the database could plan around the moves.</p></div></div>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>LLAMA is the storage layer under Bw-Trees. It is latch-free, log-structured, and access-method aware.</li>
+<li>A logical Bw-Tree node is a chain of delta nodes. The chain ends in a base node.</li>
+<li>With access-method awareness, garbage collection can merge deltas into one base node. This saves space and speeds up reads.</li>
+<li>Two updates that cancel each other, such as an insert and a later delete, can be consolidated. Only the delete is saved to disk.</li>
+<li>An Open-Channel SSD shows its inner parts to software. Software can then skip the filesystem and the FTL.</li>
+<li>SDF uses an asymmetric interface. Its write unit matches its erase unit.</li>
+<li>Good APIs and shared information can make layered designs more efficient.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="llama">LLAMA</a> · <a data-ref="open-channel-ssd">Open-channel SSD</a> · <a data-ref="log-stacking">Log stacking</a> · <a data-ref="bw-tree">Bw-tree</a> · <a data-ref="update-chain">Update chain</a> · <a data-ref="consolidation">Consolidation</a> · <a data-ref="ssd">SSD</a></p></div>

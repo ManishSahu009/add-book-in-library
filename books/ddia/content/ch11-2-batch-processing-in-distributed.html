@@ -1,0 +1,873 @@
+<h1>Batch Processing in Distributed Systems</h1>
+<p class="lead">A cluster is a group of machines that work as one system. It needs the same parts as a single computer: storage, a scheduler, and a way for programs to pass data. This page covers the storage for batch data, the orchestrators that run jobs, and the faults that long jobs must survive.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How is a cluster like one big operating system?</li>
+<li>How does a distributed filesystem split and copy files?</li>
+<li>How does an object store differ from a filesystem?</li>
+<li>What does a job orchestrator do for each task?</li>
+<li>How do schedulers share a limited cluster fairly?</li>
+<li>How do batch jobs recover when tasks fail or are preempted?</li>
+</ul></div>
+
+<h2 id="from-one-machine-to-a-cluster">From One Machine to a Cluster</h2>
+<div class="tldr"><p>A cluster has the same parts as one computer: storage, a scheduler, and programs that pass data. In a cluster, each part is spread across many machines. A machine in a cluster is called a node.</p></div>
+
+<h3 class="q" data-step="what">What is a cluster?</h3>
+<p>A cluster is a group of machines that work as one system. Each machine in a cluster is called a node. A cluster needs the same parts as one computer: storage, a scheduler, and a way for programs to pass data.</p>
+
+<h3 class="q" data-step="why">Why do we need a distributed framework?</h3>
+<p>The Unix tools on the <a href="ch11-1-batch-processing-with-unix.html#simple-log-analysis">previous page</a> run on one machine. That works until the data no longer fits in one machine's memory or on its local disk. Then you need a distributed batch processing framework, which is software that runs one batch job across many machines.</p>
+
+<figure class="diagram arch" id="dg-arch-cluster-parts">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: batch tasks ask the job orchestrator to run them. The orchestrator places tasks on nodes. Shared storage spreads file blocks across the same nodes.">
+  <rect class="zone" x="20" y="20" width="680" height="290" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">A CLUSTER OF MANY MACHINES</text>
+  <rect class="b1" x="44" y="56" width="170" height="84" rx="10"/><use href="#ic-batch" class="ic i1" x="115" y="64" width="28" height="28"/><text class="mid t-b" x="129" y="108">Batch tasks</text><text class="mid t-sm t-mute" x="129" y="126">read and write files</text>
+  <rect class="b4" x="275" y="56" width="170" height="84" rx="10"/><use href="#ic-gear" class="ic i4" x="346" y="64" width="28" height="28"/><text class="mid t-b" x="360" y="108">Job orchestrator</text><text class="mid t-sm t-mute" x="360" y="126">YARN or Kubernetes</text>
+  <rect class="b2" x="506" y="56" width="170" height="84" rx="10"/><use href="#ic-files" class="ic i2" x="577" y="64" width="28" height="28"/><text class="mid t-b" x="591" y="108">Shared storage</text><text class="mid t-sm t-mute" x="591" y="126">HDFS, S3 or similar</text>
+  <path class="ln arr" d="M216 98 H273"/><text class="mid t-sm" x="245" y="90">submit</text>
+  <path class="ln arr" d="M447 98 H504"/>
+  <path class="ln arr" d="M360 140 V162"/>
+  <path class="ln" d="M139 162 H581"/>
+  <path class="ln arr" d="M139 162 V190"/>
+  <path class="ln arr" d="M360 162 V190"/>
+  <path class="ln arr" d="M581 162 V190"/>
+  <text class="mid t-sm" x="470" y="156">assigns tasks</text>
+  <rect class="b2" x="44" y="190" width="190" height="100" rx="10"/><use href="#ic-server" class="ic i2" x="125" y="198" width="28" height="28"/><text class="mid t-b" x="139" y="246">Node 1</text><text class="mid t-sm" x="139" y="266">task executor</text><text class="mid t-sm" x="139" y="282">holds some blocks</text>
+  <rect class="b2" x="265" y="190" width="190" height="100" rx="10"/><use href="#ic-server" class="ic i2" x="346" y="198" width="28" height="28"/><text class="mid t-b" x="360" y="246">Node 2</text><text class="mid t-sm" x="360" y="266">task executor</text><text class="mid t-sm" x="360" y="282">holds some blocks</text>
+  <rect class="b2" x="486" y="190" width="190" height="100" rx="10"/><use href="#ic-server" class="ic i2" x="567" y="198" width="28" height="28"/><text class="mid t-b" x="581" y="246">Node 3</text><text class="mid t-sm" x="581" y="266">task executor</text><text class="mid t-sm" x="581" y="282">holds some blocks</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One cluster, the same parts.</b> A batch task is submitted to the orchestrator. The orchestrator places tasks on nodes, and each node runs them. Storage spreads file blocks across the same machines.</figcaption>
+<div class="legend"><span><i class="l1"></i>Batch tasks</span><span><i class="l4"></i>Orchestrator</span><span><i class="l2"></i>Nodes and storage</span></div>
+</figure>
+
+<h3 class="q">What parts does one machine have?</h3>
+<p>The Unix log analysis ran on one machine. That machine had three main parts that worked together:</p>
+<ul class="points">
+<li><b>Storage</b>Disks that programs reach through the operating system's filesystem interface.</li>
+<li><b>A scheduler</b>Decides when each process runs and how CPU time is shared between processes.</li>
+<li><b>Unix programs joined by pipes</b>Each program's standard output (stdout, the text it prints) feeds the next program's standard input (stdin, the text it reads).</li>
+</ul>
+
+<h3 class="q" data-step="how">How is a cluster similar?</h3>
+<p>Distributed data processing frameworks have the same parts. You can think of them as distributed operating systems (an operating system manages a computer's hardware and programs). They have filesystems, job schedulers, and programs that send data to one another through files or network channels.</p>
+
+<figure class="diagram" id="dg-one-vs-cluster">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Four rows compare one machine with a cluster: storage, scheduling, data between steps, and units of work">
+  <text class="t-b" x="20" y="28">Role</text>
+  <text class="mid t-b" x="318" y="28">One machine</text>
+  <text class="mid t-b" x="582" y="28">A cluster</text>
+
+  <text class="t-b" x="20" y="79">Storage</text>
+  <rect class="b7" x="190" y="44" width="230" height="60" rx="10"/><use href="#ic-disk" class="ic i7" x="200" y="60" width="28" height="28"/><text class="mid t-b" x="318" y="70">Local disk</text><text class="mid t-sm" x="318" y="88">ext4 or XFS filesystem</text>
+  <rect class="b1" x="440" y="44" width="260" height="60" rx="10"/><use href="#ic-cluster" class="ic i1" x="450" y="60" width="28" height="28"/><text class="mid t-b" x="582" y="70">Distributed filesystem</text><text class="mid t-sm" x="582" y="88">HDFS, or an object store (S3)</text>
+
+  <text class="t-b" x="20" y="153">Scheduling</text>
+  <rect class="b7" x="190" y="118" width="230" height="60" rx="10"/><use href="#ic-gear" class="ic i7" x="200" y="134" width="28" height="28"/><text class="mid t-b" x="318" y="144">Operating system</text><text class="mid t-sm" x="318" y="162">kernel schedules processes</text>
+  <rect class="b1" x="440" y="118" width="260" height="60" rx="10"/><use href="#ic-batch" class="ic i1" x="450" y="134" width="28" height="28"/><text class="mid t-b" x="582" y="144">Job orchestrator</text><text class="mid t-sm" x="582" y="162">YARN or Kubernetes</text>
+
+  <text class="t-b" x="20" y="227">Data between steps</text>
+  <rect class="b7" x="190" y="192" width="230" height="60" rx="10"/><use href="#ic-stream" class="ic i7" x="200" y="208" width="28" height="28"/><text class="mid t-b" x="318" y="218">Pipes</text><text class="mid t-sm" x="318" y="236">stdout feeds the next stdin</text>
+  <rect class="b1" x="440" y="192" width="260" height="60" rx="10"/><use href="#ic-files" class="ic i1" x="450" y="208" width="28" height="28"/><text class="mid t-b" x="582" y="218">Files in shared storage</text><text class="mid t-sm" x="582" y="236">or network transfers</text>
+
+  <text class="t-b" x="20" y="301">Units of work</text>
+  <rect class="b7" x="190" y="266" width="230" height="60" rx="10"/><use href="#ic-cpu" class="ic i7" x="200" y="282" width="28" height="28"/><text class="mid t-b" x="318" y="292">Processes</text><text class="mid t-sm" x="318" y="310">on CPU cores</text>
+  <rect class="b1" x="440" y="266" width="260" height="60" rx="10"/><use href="#ic-server" class="ic i1" x="450" y="282" width="28" height="28"/><text class="mid t-b" x="582" y="292">Tasks</text><text class="mid t-sm" x="582" y="310">on many nodes</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One machine, then a cluster.</b> Each row shows the same role on both sides. In a cluster, every part is spread across many machines.</figcaption>
+<div class="legend"><span><i class="l7"></i>One machine</span><span><i class="l1"></i>A cluster</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens when a job runs on a cluster?</h3>
+<p>A job is one piece of batch work. It is split into tasks, which are smaller parts that can run at the same time, and an orchestrator sends them to nodes. Each task reads and writes data through the distributed filesystem.</p>
+
+<div class="example illustrative" data-title="Counting URLs on three nodes">
+<p>Suppose a month of web server logs is too big for one machine. Split the log into three parts, and give one part to each node.</p>
+<p>Each node counts the URLs in its own part. A last step adds up the counts from the three nodes, giving one total per URL.</p>
+</div>
+
+<h2 id="distributed-filesystems">Distributed Filesystems</h2>
+<div class="tldr"><p>A distributed filesystem spreads a file's blocks across many machines and copies them for safety. A block is one piece of a file. Programs still use a normal file interface, and the design copies a local filesystem at a larger scale.</p></div>
+
+<h3 class="q" data-step="what">What is a distributed filesystem?</h3>
+<p id="c-distributed-filesystem" data-def="A distributed filesystem stores a file's large blocks across many machines, copies them for safety, and offers a normal file interface."><dfn>A distributed filesystem</dfn> (DFS) stores files across a cluster of machines. Programs read and write those files through an interface that looks like a normal filesystem.</p>
+<p>HDFS (the Hadoop Distributed File System) is the classic example. GlusterFS and CephFS are others. The design closely mirrors the filesystem on a single computer, so it helps to start there.</p>
+
+<h3 class="q" data-step="why">Why do we need a distributed filesystem?</h3>
+<p>One machine has a limit on its disk. A batch job with more data than one disk can hold needs storage across many machines. Copies of each block also protect the data when a machine fails.</p>
+<p>A distributed filesystem keeps a normal file interface. Existing batch tools can read and write its files without big changes.</p>
+
+<h3 class="q">How does a local filesystem work, in layers?</h3>
+<p>The filesystem on your computer is built from four layers. Each layer is built on the layer below it.</p>
+<ol class="steps">
+<li><strong>Block device drivers</strong> talk directly to the disk. They let the layers above read and write raw blocks (plain pieces of disk storage).</li>
+<li><strong>The page cache</strong> keeps recently accessed blocks in memory, so repeated reads are fast.</li>
+<li><strong>The filesystem</strong> (for example ext4 or XFS on Linux) breaks large files into blocks. It also tracks metadata, which is data about files. Examples are inodes (the records that describe each file), directories and file names.</li>
+<li><strong>The virtual filesystem (VFS)</strong> offers all of these filesystems through one common API (a set of rules that programs use to call a service). Applications read and write files the same way, whatever is underneath.</li>
+</ol>
+
+<h3 class="q" data-step="how">How does a distributed filesystem copy this design?</h3>
+<p>Distributed filesystems work in much the same way. Files are broken into blocks, and the blocks are spread across many machines. The details differ, and those details matter a great deal at scale.</p>
+
+<figure class="diagram" id="dg-dfs-stack">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Four local filesystem layers on the left, each with a cluster partner on the right: the VFS with a protocol, the filesystem with a metadata service, the page cache with data node caches, and the block driver with data nodes">
+  <text class="mid t-b" x="165" y="26">One machine</text>
+  <text class="mid t-b" x="555" y="26">A cluster</text>
+
+  <rect class="b7" x="30" y="40" width="270" height="56" rx="10"/><use href="#ic-api" class="ic i7" x="42" y="54" width="28" height="28"/><text class="mid t-b" x="180" y="64">Virtual filesystem (VFS)</text><text class="mid t-sm" x="180" y="82">one API for all filesystems</text>
+  <rect class="b1" x="420" y="40" width="270" height="56" rx="10"/><use href="#ic-api" class="ic i1" x="432" y="54" width="28" height="28"/><text class="mid t-b" x="570" y="64">Protocol (S3 API, NFS)</text><text class="mid t-sm" x="570" y="82">one interface for batch tools</text>
+  <path class="ln arr" d="M304 68 H416"/>
+
+  <rect class="b7" x="30" y="116" width="270" height="56" rx="10"/><use href="#ic-files" class="ic i7" x="42" y="130" width="28" height="28"/><text class="mid t-b" x="180" y="140">Filesystem</text><text class="mid t-sm" x="180" y="158">splits files, tracks metadata</text>
+  <rect class="b1" x="420" y="116" width="270" height="56" rx="10"/><use href="#ic-tree" class="ic i1" x="432" y="130" width="28" height="28"/><text class="mid t-b" x="570" y="140">Metadata service</text><text class="mid t-sm" x="570" y="158">tracks block locations</text>
+  <path class="ln arr" d="M304 144 H416"/>
+
+  <rect class="b7" x="30" y="192" width="270" height="56" rx="10"/><use href="#ic-cache" class="ic i7" x="42" y="206" width="28" height="28"/><text class="mid t-b" x="180" y="216">Page cache</text><text class="mid t-sm" x="180" y="234">keeps recent blocks in memory</text>
+  <rect class="b1" x="420" y="192" width="270" height="56" rx="10"/><use href="#ic-cache" class="ic i1" x="432" y="206" width="28" height="28"/><text class="mid t-b" x="570" y="216">Caches on data nodes</text><text class="mid t-sm" x="570" y="234">each node's OS caches blocks</text>
+  <path class="ln arr" d="M304 220 H416"/>
+
+  <rect class="b7" x="30" y="268" width="270" height="56" rx="10"/><use href="#ic-disk" class="ic i7" x="42" y="282" width="28" height="28"/><text class="mid t-b" x="180" y="292">Block device driver</text><text class="mid t-sm" x="180" y="310">reads and writes raw disk blocks</text>
+  <rect class="b1" x="420" y="268" width="270" height="56" rx="10"/><use href="#ic-server" class="ic i1" x="432" y="282" width="28" height="28"/><text class="mid t-b" x="570" y="292">Data nodes</text><text class="mid t-sm" x="570" y="310">store blocks as local files</text>
+  <path class="ln arr" d="M304 296 H416"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Each local layer has a cluster partner.</b> The protocol takes the place of the VFS. The metadata service does the filesystem's job of tracking where data is. Data nodes store the blocks on disk, and their operating systems cache them in memory.</figcaption>
+<div class="legend"><span><i class="l7"></i>One machine</span><span><i class="l1"></i>Cluster</span></div>
+</figure>
+
+<h3 class="q">Why are blocks so much larger?</h3>
+<p>DFS blocks are far larger than local blocks. HDFS defaults to 128 MB.</p>
+<p>JuiceFS and many object stores use 4 MB blocks. A local ext4 block is only 4,096 bytes.</p>
+<p>Larger blocks mean less metadata to track. This matters a lot for datasets of petabytes (a petabyte is a million gigabytes).</p>
+<p>Larger blocks also make seeking cheaper. Seeking means moving to where a block starts. That step takes little time compared with reading the block.</p>
+
+<div class="example book" data-title="A 900 MB file in 128 MB blocks"><p>A 900 MB file stored with 128 MB blocks needs seven blocks that use 128 MB and one block that uses 4 MB.</p></div>
+
+<h3 class="q">Do blocks always fill up completely?</h3>
+<p>Most physical storage devices cannot write a partial block (a block that is only partly filled). So the operating system must write a whole block, even if the data does not fill it.</p>
+<p>Distributed filesystems have larger blocks, and they usually sit on top of operating system filesystems. So they do not have this limit. The last block of the 900 MB file uses only 4 MB.</p>
+
+<figure class="diagram" id="dg-dfs-blocks">
+<svg class="dg" viewBox="0 0 720 236" role="img" aria-label="A 900 MB file split into seven blocks of 128 MB and one block of 4 MB">
+  <text class="t-b" x="40" y="30">A 900 MB file in 128 MB blocks</text><use href="#ic-file" class="ic i1" x="270" y="12" width="24" height="24"/>
+  <rect class="b1" x="40" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="76" y="80">block 1</text><text class="mid t-sm" x="76" y="100">128 MB</text>
+  <rect class="b1" x="118" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="154" y="80">block 2</text><text class="mid t-sm" x="154" y="100">128 MB</text>
+  <rect class="b1" x="196" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="232" y="80">block 3</text><text class="mid t-sm" x="232" y="100">128 MB</text>
+  <rect class="b1" x="274" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="310" y="80">block 4</text><text class="mid t-sm" x="310" y="100">128 MB</text>
+  <rect class="b1" x="352" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="388" y="80">block 5</text><text class="mid t-sm" x="388" y="100">128 MB</text>
+  <rect class="b1" x="430" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="466" y="80">block 6</text><text class="mid t-sm" x="466" y="100">128 MB</text>
+  <rect class="b1" x="508" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="544" y="80">block 7</text><text class="mid t-sm" x="544" y="100">128 MB</text>
+  <rect class="b3" x="586" y="50" width="72" height="70" rx="8"/><text class="mid t-b" x="622" y="80">block 8</text><text class="mid t-sm" x="622" y="100">4 MB</text>
+  <path class="ln" d="M40 136 V128 H580 V136"/>
+  <text class="mid t-sm" x="310" y="152">7 blocks × 128 MB = 896 MB</text>
+  <path class="ln" d="M586 136 V128 H658 V136"/>
+  <text class="mid t-sm" x="622" y="152">1 × 4 MB</text>
+  <text class="mid t-b" x="360" y="186">Total: 896 MB + 4 MB = 900 MB</text>
+  <text class="mid t-sm t-mute" x="360" y="216">For scale: a local ext4 block is 4,096 bytes</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Splitting a file into large blocks.</b> Seven blocks are full. The last block holds only 4 MB, because a DFS does not have to fill a whole block. Each block is also copied to several machines, so the scheduler has choices.</figcaption>
+<div class="legend"><span><i class="l1"></i>Full 128 MB block</span><span><i class="l3"></i>Partial 4 MB block</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does a read reach the right machine?</h3>
+<p>DFS blocks are read by network requests to a machine that stores the block. Each machine runs a daemon, a background program that exposes an API. The API lets programs on other machines read and write blocks as files on that machine's local filesystem.</p>
+<p>HDFS calls these daemons DataNodes. GlusterFS calls them <code>glusterfsd</code> processes. This book calls them <strong>data nodes</strong>.</p>
+
+<figure class="diagram seq" id="dg-seq-read-block" data-seq-why="The order matters: the task must learn where a block is before it can read it.">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Sequence: the task asks the metadata service which machines hold block 1. It gets the list of nodes. The task then asks a data node for block 1, and the data node returns the block.">
+  <rect class="b2" x="60" y="20" width="180" height="44" rx="10"/><use href="#ic-server" class="ic i2" x="70" y="30" width="24" height="24"/><text class="mid t-b" x="150" y="39">Data node</text><text class="mid t-sm t-mute" x="150" y="56">holds a copy</text>
+  <rect class="b1" x="270" y="20" width="180" height="44" rx="10"/><use href="#ic-batch" class="ic i1" x="280" y="30" width="24" height="24"/><text class="mid t-b" x="360" y="39">Task</text><text class="mid t-sm t-mute" x="360" y="56">reads a file</text>
+  <rect class="b4" x="480" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="570" y="39">Metadata service</text><text class="mid t-sm t-mute" x="570" y="56">knows block locations</text>
+  <path class="life" d="M150 64 V320"/><path class="life" d="M360 64 V320"/><path class="life" d="M570 64 V320"/>
+  <rect class="act" x="354" y="100" width="12" height="160" rx="3"/>
+  <path class="ln1 arr1" d="M366 110 H568"/><text class="mid t-sm" x="465" y="102">where is block 1?</text>
+  <path class="ln2 dash arr2" d="M568 150 H368"/><text class="mid t-sm" x="465" y="142">nodes 2 and 3</text>
+  <path class="ln4 arr4" d="M354 210 H152"/><text class="mid t-sm" x="255" y="202">read block 1</text>
+  <path class="ln2 dash arr2" d="M152 250 H352"/><text class="mid t-sm" x="255" y="242">block 1 data</text>
+  <rect class="b3" x="230" y="278" width="260" height="30" rx="8"/><text class="mid t-sm" x="360" y="298">a data node may serve it from memory</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="210" r="11"/><text class="step-t" x="34" y="214">3</text>
+  <circle class="step" cx="34" cy="250" r="11"/><text class="step-t" x="34" y="254">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Reading one block.</b> A simplified read. The metadata service knows which machines hold the block. The task then asks one of those data nodes for the block over the network.</figcaption>
+<div class="legend"><span><i class="l1"></i>Task request</span><span><i class="l4"></i>Read request</span><span><i class="l2"></i>Reply or data</span></div>
+</figure>
+
+<h3 class="q">How does caching work across machines?</h3>
+<p>Distributed filesystems also have a distributed version of the page cache. Each block is stored as a file on a data node. Reads and writes therefore pass through that node's operating system, which caches frequently read blocks in memory.</p>
+<p>For example, a popular input file that many jobs read is likely to stay in the data node's memory after the first read.</p>
+<p>Some systems add more caching layers. JuiceFS, for example, has client-side caching (copies kept near the program that reads the data) and local disk caching.</p>
+
+<h3 class="q">Who keeps track of where the blocks are?</h3>
+<p>A filesystem must track metadata. This includes free space, block locations, directory structures, and permissions. A distributed filesystem must also track which machines hold which blocks.</p>
+<p>For example, the metadata for one file can list its blocks and the machines that hold each block.</p>
+<p>Hadoop uses a service called the NameNode for this job. DeepSeek's 3FS has a metadata service that stores its data in a key-value store (a database of key and value pairs), such as FoundationDB.</p>
+<p>Every client needs metadata. That makes the metadata service a possible bottleneck (a part that can slow down the whole system). So it must be designed with care.</p>
+
+<h3 class="q">How do batch tools plug into a distributed filesystem?</h3>
+<p>The VFS sits above a local filesystem. In batch processing, the close equivalent is the distributed filesystem's <strong>protocol</strong>, its interface for reading and writing files. Any DFS can be used if it follows the protocol, so the protocol is <strong>pluggable</strong>: you can swap one system for another.</p>
+<ul class="points">
+<li><b>Amazon S3 API</b>Widely adopted. Storage systems such as MinIO, Cloudflare's R2, Tigris and Backblaze's B2 implement it, along with many others.</li>
+<li><b>Batch systems with S3 support</b>Can use any of these storage systems.</li>
+</ul>
+
+<h4 class="q">What about POSIX, FUSE and NFS?</h4>
+<p>Some DFSs implement POSIX-compliant filesystems. POSIX is a standard set of rules for how filesystems behave. These systems look like any other filesystem to the operating system.</p>
+<p>Such systems often plug into the VFS through FUSE or the Network File System (NFS) protocol. FUSE stands for Filesystem in Userspace, a tool that lets a program act as a filesystem. NFS was first developed to let several clients (the computers that ask for data) read and write data on a single server.</p>
+<p>Newer services, such as Amazon Elastic File System (EFS) and Archil, offer NFS-compatible systems. These are far more scalable (able to grow to handle more data). Clients still connect to one endpoint (one address), and behind it the system talks to distributed metadata services and data nodes.</p>
+
+<h4 class="q">Why use ordinary machines, and how is data protected?</h4>
+<p>Many distributed filesystems run on commodity hardware. This means standard, low-cost machines. They cost less than enterprise-grade (high-end) hardware, but they fail more often.</p>
+<p>To survive machine and disk failures, file blocks are replicated (copied) to several machines. Replication means keeping copies of the same data on more than one machine, as described in <a data-ref="replication">Chapter 6</a>.</p>
+
+<h3 class="q">How does replication help the scheduler?</h3>
+<p>Replicas (copies) give the scheduler choices. It can run a task on any node that holds a replica of the task's input. This lets the scheduler spread the work more evenly.</p>
+<p>The idea is close to <a data-ref="data-locality">data locality</a>, which means running the work where the data already is.</p>
+
+<figure class="diagram" id="dg-replica-locality">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Four nodes. Nodes 1, 2 and 3 each hold a copy of block 1. Node 2 runs task 1 on its local copy. Node 4 holds no copy.">
+  <text class="t-b" x="20" y="28">Block 1 has copies on several nodes</text>
+
+  <rect class="b0" x="30" y="50" width="140" height="160" rx="10"/><use href="#ic-server" class="ic i7" x="56" y="58" width="28" height="28"/><text class="mid t-b" x="100" y="108">Node 1</text>
+  <rect class="b2" x="42" y="122" width="116" height="34" rx="8"/><text class="mid t-sm" x="100" y="144">block 1 copy</text>
+
+  <rect class="b0" x="200" y="50" width="140" height="160" rx="10"/><use href="#ic-server" class="ic i7" x="226" y="58" width="28" height="28"/><text class="mid t-b" x="270" y="108">Node 2</text>
+  <rect class="b2" x="212" y="122" width="116" height="34" rx="8"/><text class="mid t-sm" x="270" y="144">block 1 copy</text>
+  <rect class="b3" x="212" y="170" width="116" height="34" rx="8"/><use href="#ic-batch" class="ic i3" x="222" y="173" width="28" height="28"/><text class="mid t-sm" x="278" y="192">task 1</text>
+
+  <rect class="b0" x="370" y="50" width="140" height="160" rx="10"/><use href="#ic-server" class="ic i7" x="396" y="58" width="28" height="28"/><text class="mid t-b" x="440" y="108">Node 3</text>
+  <rect class="b2" x="382" y="122" width="116" height="34" rx="8"/><text class="mid t-sm" x="440" y="144">block 1 copy</text>
+
+  <rect class="b0" x="540" y="50" width="140" height="160" rx="10"/><use href="#ic-server" class="ic i7" x="566" y="58" width="28" height="28"/><text class="mid t-b" x="610" y="108">Node 4</text>
+  <text class="mid t-sm t-mute" x="610" y="144">no copy</text>
+  <text class="mid t-sm t-mute" x="610" y="192">idle</text>
+
+  <text class="mid t-sm t-mute" x="360" y="240">The scheduler places task 1 on node 2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Run the task where a copy lives.</b> Block 1 has copies on several nodes. Node 2 holds one, so the scheduler runs task 1 there and reads the block locally. Three copies is only an example. The book says only that a block is replicated on multiple machines.</figcaption>
+<div class="legend"><span><i class="l2"></i>Block copy (replica)</span><span><i class="l3"></i>Task running here</span></div>
+</figure>
+
+<h4 class="q">Are full copies the only option?</h4>
+<p>Replication can mean keeping full copies of the data, as described in Chapter 6. The other option is erasure coding. This is a scheme, such as Reed–Solomon codes, that stores data pieces plus extra recovery pieces.</p>
+<div class="compare">
+<div class="c1"><h4>Full replication</h4><p>Keep several complete copies on different machines.</p></div>
+<div class="c2"><h4>Erasure coding</h4><p>Keep data pieces plus extra recovery pieces. Lost data can be recovered using less extra storage than full replication.</p></div>
+</div>
+<p>These techniques are similar to RAID, which protects data across several disks in one machine. A distributed filesystem does the same across machines. It uses an ordinary datacenter network and no special hardware.</p>
+
+<figure class="diagram" id="dg-replication-vs-erasure">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Two panels. Left: three copies, each holding the whole file. Right: the file is split into two data pieces and one recovery piece, stored on separate nodes.">
+  <rect class="zone" x="20" y="20" width="330" height="230" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">FULL REPLICATION</text>
+  <rect class="b2" x="36" y="96" width="84" height="96" rx="10"/><use href="#ic-replica" class="ic i2" x="64" y="104" width="28" height="28"/><text class="mid t-b" x="78" y="150">Copy 1</text><text class="mid t-sm" x="78" y="170">whole file</text>
+  <rect class="b2" x="144" y="96" width="84" height="96" rx="10"/><use href="#ic-replica" class="ic i2" x="172" y="104" width="28" height="28"/><text class="mid t-b" x="186" y="150">Copy 2</text><text class="mid t-sm" x="186" y="170">whole file</text>
+  <rect class="b2" x="252" y="96" width="84" height="96" rx="10"/><use href="#ic-replica" class="ic i2" x="280" y="104" width="28" height="28"/><text class="mid t-b" x="294" y="150">Copy 3</text><text class="mid t-sm" x="294" y="170">whole file</text>
+  <text class="mid t-sm t-mute" x="185" y="236">Every copy holds the whole file.</text>
+  <rect class="zone" x="370" y="20" width="330" height="230" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="44">ERASURE CODING</text>
+  <rect class="b1" x="384" y="96" width="84" height="96" rx="10"/><use href="#ic-file" class="ic i1" x="412" y="104" width="28" height="28"/><text class="mid t-b" x="426" y="150">Piece 1</text><text class="mid t-sm" x="426" y="170">data</text>
+  <rect class="b1" x="492" y="96" width="84" height="96" rx="10"/><use href="#ic-file" class="ic i1" x="520" y="104" width="28" height="28"/><text class="mid t-b" x="534" y="150">Piece 2</text><text class="mid t-sm" x="534" y="170">data</text>
+  <rect class="b3" x="600" y="96" width="84" height="96" rx="10"/><use href="#ic-shield" class="ic i3" x="628" y="104" width="28" height="28"/><text class="mid t-b" x="642" y="150">Piece 3</text><text class="mid t-sm" x="642" y="170">recovery</text>
+  <text class="mid t-sm t-mute" x="535" y="236">Lost pieces can be rebuilt from the rest.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Whole copies or pieces.</b> Full replication keeps complete copies on several machines. Erasure coding stores pieces plus recovery pieces, which takes less extra space. The pieces here are an illustration, not a specific scheme.</figcaption>
+<div class="legend"><span><i class="l2"></i>Full copy</span><span><i class="l1"></i>Data piece</span><span><i class="l3"></i>Recovery piece</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a distributed filesystem?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>Stores files too large for one machine, by spreading their blocks across many machines.</li>
+<li>Copies of each block protect the data when machines or disks fail.</li>
+<li>Runs on ordinary machines and networks, with no special hardware.</li>
+<li>Keeps a normal file interface, so batch tools need few changes.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li>Every client needs metadata, so the metadata service can become a bottleneck.</li>
+<li>Commodity machines cost less but fail more often.</li>
+<li>Full replication keeps several copies, which uses more storage.</li>
+<li>APIs, performance and consistency differ between systems, so check each one.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a distributed filesystem?</h3>
+<p>Distributed filesystems follow the <a data-ref="shared-nothing">shared-nothing</a> principle. Each machine owns its own disks and works with the others over the network. Two other designs are common.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Distributed filesystem</td><td>Shared-nothing. Each machine owns its disks, and blocks are copied across machines.</td><td>Batch tools need a normal file interface and very large files.</td></tr>
+<tr><td>Shared-disk storage (NAS or SAN)</td><td>One central storage appliance, often with custom hardware and a special network.</td><td>The organization already runs this hardware, and one central box is acceptable.</td></tr>
+<tr><td>Object store</td><td>Stores immutable objects by bucket and key. It has no real directories.</td><td>Data lives in cloud storage, and tools can use the S3 API.</td></tr>
+</tbody></table>
+<p>Shared-disk storage has its own trade-off. The central box can become a bottleneck. A shared-nothing system needs no special hardware, only computers on an ordinary datacenter network.</p>
+
+<figure class="diagram arch" id="dg-shared-disk-vs-nothing">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Shared-disk: three servers connect to one central storage appliance. Shared-nothing: three nodes each have a local disk and talk over an ordinary datacenter network">
+  <line class="grid" x1="360" y1="20" x2="360" y2="250"/>
+  <text class="mid t-b" x="180" y="28">Shared-disk (NAS, SAN)</text>
+  <text class="mid t-b" x="545" y="28">Shared-nothing (distributed FS)</text>
+  <rect class="b0" x="30" y="60" width="110" height="52" rx="8"/><use href="#ic-server" class="ic i7" x="42" y="72" width="28" height="28"/><text class="mid t-sm" x="106" y="92">server 1</text>
+  <rect class="b0" x="30" y="128" width="110" height="52" rx="8"/><use href="#ic-server" class="ic i7" x="42" y="140" width="28" height="28"/><text class="mid t-sm" x="106" y="160">server 2</text>
+  <rect class="b0" x="30" y="196" width="110" height="52" rx="8"/><use href="#ic-server" class="ic i7" x="42" y="208" width="28" height="28"/><text class="mid t-sm" x="106" y="228">server 3</text>
+  <rect class="b3" x="230" y="86" width="110" height="112" rx="10"/><use href="#ic-datacenter" class="ic i3" x="271" y="96" width="28" height="28"/><text class="mid t-b" x="285" y="160">storage</text><text class="mid t-b" x="285" y="178">appliance</text>
+  <path class="ln arr" d="M140 86 L230 110"/>
+  <path class="ln arr" d="M140 154 H230"/>
+  <path class="ln arr" d="M140 222 L230 198"/>
+  <text class="mid t-sm t-mute" x="180" y="266">Custom hardware and a special network</text>
+  <rect class="b2" x="386" y="60" width="96" height="76" rx="8"/><use href="#ic-server" class="ic i2" x="420" y="66" width="28" height="28"/><text class="mid t-b" x="434" y="112">node 1</text><text class="mid t-sm" x="434" y="128">local disk</text>
+  <rect class="b2" x="496" y="60" width="96" height="76" rx="8"/><use href="#ic-server" class="ic i2" x="530" y="66" width="28" height="28"/><text class="mid t-b" x="544" y="112">node 2</text><text class="mid t-sm" x="544" y="128">local disk</text>
+  <rect class="b2" x="606" y="60" width="96" height="76" rx="8"/><use href="#ic-server" class="ic i2" x="640" y="66" width="28" height="28"/><text class="mid t-b" x="654" y="112">node 3</text><text class="mid t-sm" x="654" y="128">local disk</text>
+  <path class="ln" d="M434 136 V152 M544 136 V152 M654 136 V152"/>
+  <path class="ln thick" d="M434 152 H654"/>
+  <text class="mid t-sm" x="544" y="174">ordinary datacenter network</text>
+  <text class="mid t-sm t-mute" x="544" y="228">Commodity machines, data replicated across them</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two ways to share storage.</b> On the left, every server reaches one central appliance. That shared box can become a bottleneck. On the right, each node owns its local disk and nodes cooperate over an ordinary network. Shared-nothing needs no special hardware and grows by adding machines, but it must handle the failure of single machines.</figcaption>
+<div class="legend"><span><i class="l3"></i>Central appliance (possible bottleneck)</span><span><i class="l2"></i>Node with its own disk</span></div>
+</figure>
+
+<h2 id="object-stores">Object Stores</h2>
+<div class="tldr"><p>An object store keeps named objects in buckets and reads or writes whole objects. It is a popular alternative to a distributed filesystem for batch work. It has no real directories, and its renames are not atomic (not all-or-nothing).</p></div>
+
+<figure class="diagram arch" id="dg-arch-object-store">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: batch tasks run on compute machines, separate from the storage. They use put, get and list calls on a bucket. The bucket holds a flat list of objects, each with a key.">
+  <text class="t-sm t-mute t-b" x="40" y="96">COMPUTE</text>
+  <rect class="b1" x="40" y="108" width="160" height="80" rx="10"/><text class="mid t-b" x="120" y="136">Batch tasks</text><text class="mid t-sm t-mute" x="120" y="160">compute, separate</text>
+  <path class="ln arr" d="M200 124 H300"/><text class="mid t-sm" x="250" y="116">put</text>
+  <path class="ln arr" d="M300 156 H200"/><text class="mid t-sm" x="250" y="150">get</text>
+  <path class="ln arr" d="M200 188 H300"/><text class="mid t-sm" x="250" y="182">list prefix</text>
+  <rect class="zone" x="300" y="20" width="400" height="280" rx="12"/>
+  <text class="t-sm t-mute t-b" x="316" y="42">OBJECT STORE: BUCKET my-photo-bucket</text>
+  <rect class="b2" x="330" y="64" width="340" height="36" rx="8"/><use href="#ic-image" class="ic i2" x="340" y="68" width="28" height="28"/><text class="t-mono" x="380" y="87">2025/04/01/birthday.png</text>
+  <rect class="b2" x="330" y="110" width="340" height="36" rx="8"/><use href="#ic-image" class="ic i2" x="340" y="114" width="28" height="28"/><text class="t-mono" x="380" y="133">2025/04/01/cat.jpg</text>
+  <rect class="b2" x="330" y="156" width="340" height="36" rx="8"/><use href="#ic-file" class="ic i2" x="340" y="160" width="28" height="28"/><text class="t-mono" x="380" y="179">2025/05/README.txt</text>
+  <text class="t-sm t-mute" x="330" y="226">Each key is one flat string, slashes included.</text>
+  <text class="t-sm t-mute" x="330" y="250">Objects are immutable: change one by rewriting it.</text>
+  <text class="t-sm t-mute" x="330" y="274">There are no real folders.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Compute apart from storage.</b> Batch tasks run on their own machines. They put, get and list objects in a bucket. The bucket stores each object under a key, and the keys only look like folders.</figcaption>
+<div class="legend"><span><i class="l1"></i>Compute (tasks)</span><span><i class="l2"></i>Stored objects</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is an object store?</h3>
+<p id="c-object-store" data-def="An object store keeps immutable blobs of data, each addressed by a bucket and a key, and is accessed with whole-object get and put operations rather than with a filesystem API."><dfn>An object store</dfn> keeps named objects in buckets (containers for objects). Amazon S3, Google Cloud Storage, Azure Blob Storage and OpenStack Swift are examples. They have become a popular alternative to distributed filesystems for batch processing.</p>
+
+<h3 class="q" data-step="why">Why do batch jobs use object stores?</h3>
+<p>Batch storage is moving from distributed filesystems such as HDFS to object storage such as S3. Object storage is a popular alternative for batch processing jobs.</p>
+<p>Cloud providers run these services at very large scale. Jobs can store large datasets without managing disks themselves.</p>
+
+<h3 class="q">How is a DFS different from an object store?</h3>
+<p>The line between the two is somewhat blurry. FUSE drivers let users treat an object store such as S3 as a filesystem. Some DFSs, such as JuiceFS and Ceph, offer both object storage and filesystem APIs.</p>
+<p>Their APIs, performance and consistency guarantees (the rules for when written data becomes visible) are still very different. Check that a system behaves as expected, even when it seems to offer the API you need.</p>
+
+<h3 class="q">How is an object addressed?</h3>
+<p>Each object has a URL, such as <code>s3://my-photo-bucket/2025/04/01/birthday.png</code>. The bucket name, <code>my-photo-bucket</code>, shows where the object is stored. A bucket's name is globally unique, so no other bucket in the world has it.</p>
+<p>The part after the bucket is the object's key, its name inside the bucket. In this URL, the key is <code>/2025/04/01/birthday.png</code>. Each key must be unique within its bucket.</p>
+
+<figure class="diagram" id="dg-object-url">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="An S3 object URL split into scheme, bucket name and object key">
+  <text class="t-b" x="20" y="28">Anatomy of an object URL</text>
+  <rect class="b7" x="20" y="46" width="110" height="50" rx="10"/><text class="mid t-mono" x="75" y="77">s3://</text>
+  <rect class="b1" x="150" y="46" width="200" height="50" rx="10"/><text class="mid t-mono" x="250" y="77">my-photo-bucket</text>
+  <rect class="b2" x="370" y="46" width="330" height="50" rx="10"/><text class="mid t-mono" x="535" y="77">/2025/04/01/birthday.png</text>
+  <text class="mid t-b" x="75" y="120">scheme</text>
+  <text class="mid t-b" x="250" y="120">bucket</text>
+  <text class="mid t-sm" x="250" y="138">globally unique name</text>
+  <text class="mid t-b" x="535" y="120">object key</text>
+  <text class="mid t-sm" x="535" y="138">unique within the bucket</text>
+  <path class="ln" d="M20 170 H700"/>
+  <text class="t-sm t-mute" x="20" y="196">Slashes are characters in the key, not folders.</text>
+  <text class="t-sm t-mute" x="20" y="216">Object stores have no real directories.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Reading an object URL.</b> The scheme (s3://) is followed by the bucket, a container with a globally unique name. Everything after the bucket name is the object key. The key looks like a path, but it is one flat string.</figcaption>
+<div class="legend"><span><i class="l7"></i>Scheme</span><span><i class="l1"></i>Bucket name</span><span><i class="l2"></i>Object key</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do you read and write an object?</h3>
+<p>Objects are read with a <code>get</code> call (a request to read) and written with a <code>put</code> call (a request to write). An object is <strong>immutable</strong> once written. This means it cannot be changed in place.</p>
+<p>To update an object, you rewrite the whole object with <code>put</code>. This is similar to updating a value in a key-value store. Azure Blob Storage and S3 Express One Zone support appends (adding data to the end of an object), but most other object stores do not.</p>
+<p>Object stores have no file handle APIs, such as <code>fopen</code> and <code>fseek</code>. Those functions open a file and move to a position inside it.</p>
+
+<h3 class="q">Are there real directories in an object store?</h3>
+<p>Objects often look as though they sit in directories. Object stores have no concept of a directory, though. The path structure is only a naming convention, and the slashes are part of the key.</p>
+<div class="analogy"><p>Think of keys as labels on warehouse boxes. A label can say "2025/04/01", but the box is not inside a folder.</p></div>
+
+<h4 class="q">How does a prefix listing work?</h4>
+<p>The convention lets you ask for all objects with a particular prefix (the start of a key, such as <code>2025/04/</code>). This is something like a directory listing. A prefix listing differs from a filesystem listing in two ways:</p>
+<ul>
+<li>It acts like a recursive <code>ls -R</code> on Unix (a command that lists a folder and all its subfolders). It returns every object whose key starts with the prefix. That includes objects in deeper subfolders.</li>
+<li>Empty directories cannot exist. If you delete every object under <code>s3://my-photo-bucket/2025/04/01</code>, then <code>01</code> no longer appears. This happens when you list <code>s3://my-photo-bucket/2025/04</code>.</li>
+</ul>
+<p>A common workaround is a zero-byte object, an object with no data. An empty <code>2025/04/01</code> object keeps the empty folder visible.</p>
+
+<figure class="diagram" id="dg-prefix-listing">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Four object keys in one flat list. The prefix 2025/04/ matches the first three keys, which sit in nested folders. The key 2025/05/README.txt does not match.">
+  <rect class="b1" x="20" y="36" width="250" height="34" rx="8"/><text class="mid t-mono" x="145" y="58">prefix: 2025/04/</text>
+  <text class="t-b" x="20" y="104">All keys in the bucket</text>
+  <rect class="b2" x="20" y="116" width="680" height="34" rx="8"/><text class="t-mono" x="40" y="138">2025/04/01/birthday.png</text><text class="end t-sm" x="684" y="138">matched</text>
+  <rect class="b2" x="20" y="158" width="680" height="34" rx="8"/><text class="t-mono" x="40" y="180">2025/04/01/cat.jpg</text><text class="end t-sm" x="684" y="180">matched</text>
+  <rect class="b2" x="20" y="200" width="680" height="34" rx="8"/><text class="t-mono" x="40" y="222">2025/04/02/invoice.pdf</text><text class="end t-sm" x="684" y="222">matched</text>
+  <rect class="b7" x="20" y="242" width="680" height="34" rx="8"/><text class="t-mono" x="40" y="264">2025/05/README.txt</text><text class="end t-sm" x="684" y="264">not matched</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A prefix listing.</b> The listing returns every key that starts with the prefix. Keys in deeper folders also match, because the slashes are only characters in the key.</figcaption>
+<div class="legend"><span><i class="l2"></i>Matched by the prefix</span><span><i class="l7"></i>Not matched</span></div>
+</figure>
+
+<div class="example illustrative" data-title="A prefix listing">
+<div class="io">
+<div><b>Input: objects in the bucket</b><pre><code class="lang-text">2025/04/01/birthday.png
+2025/04/01/cat.jpg
+2025/04/02/invoice.pdf
+2025/05/README.txt</code></pre></div>
+<div><b>Output: list with prefix 2025/04/</b><pre><code class="lang-text">2025/04/01/birthday.png
+2025/04/01/cat.jpg
+2025/04/02/invoice.pdf</code></pre></div>
+</div>
+<p>The listing includes objects in the nested <code>01</code> and <code>02</code> folders, because they all share the prefix. It omits <code>2025/05/README.txt</code>.</p>
+<p>Nothing was stored in a folder called <code>2025/04/</code>. The prefix simply matched keys.</p>
+</div>
+
+<h3 class="q">What do object stores leave out?</h3>
+<p>Distributed filesystems often support familiar operations. These include hard links (two names for one file), symbolic links (pointers to other paths), file locking and atomic renames. An atomic rename either completes fully or does not happen at all.</p>
+<p>Object stores usually do not offer these features. Links and locks are typically not supported, and a rename is not atomic. A rename copies the object to the new key and then deletes the old object.</p>
+<p>Renaming a directory is even harder. The directory name is part of every key inside it, so each object must be renamed one at a time.</p>
+
+<figure class="diagram" id="dg-rename-copy-delete">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Renaming one object in three states. Before: one old key. During: old and new keys both exist. After: only the new key. Step 1 copies, step 2 deletes the old key.">
+  <text class="t-b" x="20" y="28">Renaming one object: copy, then delete</text>
+
+  <rect class="b0" x="30" y="56" width="180" height="170" rx="12"/>
+  <text class="mid t-b" x="120" y="82">Before</text>
+  <rect class="b7" x="45" y="100" width="150" height="36" rx="8"/><text class="mid t-mono" x="120" y="123">old/a.csv</text>
+  <text class="mid t-sm t-mute" x="120" y="180">one key</text>
+
+  <path class="ln arr" d="M212 130 H268"/>
+  <text class="mid t-sm" x="240" y="120">copy</text>
+  <circle class="step" cx="240" cy="150" r="11"/><text class="step-t" x="240" y="154">1</text>
+
+  <rect class="b0" x="270" y="56" width="180" height="170" rx="12"/>
+  <text class="mid t-b" x="360" y="82">During</text>
+  <rect class="b7" x="285" y="100" width="150" height="36" rx="8"/><text class="mid t-mono" x="360" y="123">old/a.csv</text>
+  <rect class="b3" x="285" y="146" width="150" height="36" rx="8"/><text class="mid t-mono" x="360" y="169">new/a.csv</text>
+  <text class="mid t-sm" x="360" y="210">both keys exist</text>
+
+  <path class="ln arr" d="M452 130 H508"/>
+  <text class="mid t-sm" x="480" y="120">delete</text>
+  <circle class="step" cx="480" cy="150" r="11"/><text class="step-t" x="480" y="154">2</text>
+
+  <rect class="b0" x="510" y="56" width="180" height="170" rx="12"/>
+  <text class="mid t-b" x="600" y="82">After</text>
+  <rect class="b2" x="525" y="100" width="150" height="36" rx="8"/><text class="mid t-mono" x="600" y="123">new/a.csv</text>
+  <text class="mid t-sm t-mute" x="600" y="180">one key</text>
+
+  <text class="mid t-sm t-mute" x="360" y="262">A directory rename repeats this for every object.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Renaming an object.</b> The copy comes first, then the old key is deleted. If a job stops between the two steps, both keys exist and cleanup is needed.</figcaption>
+<div class="legend"><span><i class="l7"></i>Old key</span><span><i class="l3"></i>New key while both exist</span><span><i class="l2"></i>Final key</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Renaming a directory in an object store">
+<p>A dataset is stored as one million objects under <code>s3://shopnow-raw/orders/2025-06/</code>. A job wants the data under <code>s3://shopnow-raw/orders-archive/2025-06/</code>. There is no rename-directory operation.</p>
+<p>So the job copies one million objects to the new prefix, then deletes one million old objects. If the job stops halfway, the dataset exists under both names, and cleanup is needed.</p>
+<p>A filesystem with atomic renames would make this a single metadata change.</p>
+</div>
+
+<h3 class="q">What happens step by step when a directory is renamed?</h3>
+<p>The job cannot rename a directory in one step. It copies every object to the new prefix, and then deletes the old objects.</p>
+
+<figure class="diagram seq" id="dg-seq-dir-rename" data-seq-why="A rename is many steps, so a stop in the middle leaves both names holding the data.">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Sequence: the batch job lists the keys under the old prefix. For each object it copies the object to the new key, then deletes the old key. If the job stops between copy and delete, both keys exist.">
+  <rect class="b2" x="60" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="150" y="39">Old keys</text><text class="mid t-sm t-mute" x="150" y="56">under the old prefix</text>
+  <rect class="b4" x="270" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="360" y="39">Batch job</text><text class="mid t-sm t-mute" x="360" y="56">runs the rename</text>
+  <rect class="b2" x="480" y="20" width="180" height="44" rx="10"/><text class="mid t-b" x="570" y="39">New keys</text><text class="mid t-sm t-mute" x="570" y="56">under the new prefix</text>
+  <path class="life" d="M150 64 V350"/><path class="life" d="M360 64 V350"/><path class="life" d="M570 64 V350"/>
+  <rect class="act" x="354" y="100" width="12" height="150" rx="3"/>
+  <path class="ln1 arr1" d="M354 110 H156"/><text class="mid t-sm" x="255" y="102">list old prefix</text>
+  <path class="ln2 dash arr2" d="M156 150 H354"/><text class="mid t-sm" x="255" y="142">object keys</text>
+  <path class="ln4 arr4" d="M366 200 H568"/><text class="mid t-sm" x="465" y="192">copy each object</text>
+  <path class="ln4 arr4" d="M354 240 H156"/><text class="mid t-sm" x="255" y="232">delete each old key</text>
+  <rect class="b0" x="190" y="268" width="340" height="30" rx="8"/><text class="mid t-sm" x="360" y="288">copy all objects, then delete the old keys</text>
+  <rect class="b5" x="190" y="312" width="340" height="30" rx="8"/><text class="mid t-sm" x="360" y="332">stop partway: both names hold the data</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A directory rename, step by step.</b> The job lists the old keys and copies each object to the new prefix. Only then does it delete the old keys. If the job stops partway, both names hold the data.</figcaption>
+<div class="legend"><span><i class="l4"></i>Job action</span><span><i class="l2"></i>Object keys</span><span><i class="l5"></i>Failure case</span></div>
+</figure>
+
+<h3 class="q">How do filesystems and object stores compare?</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Feature</th><th>Distributed filesystem</th><th>Object store</th></tr></thead>
+<tbody>
+<tr><td>Directories</td><td>Real folder structure</td><td>A naming convention; slashes are part of the key</td></tr>
+<tr><td>Changing data</td><td>Files can be changed</td><td>Objects are immutable; rewrite the whole object</td></tr>
+<tr><td>Renames</td><td>Often atomic</td><td>Copy, then delete; not atomic</td></tr>
+<tr><td>Links and locks</td><td>Often supported</td><td>Usually not supported</td></tr>
+<tr><td>Access calls</td><td>File handles (fopen, fseek)</td><td>get and put calls</td></tr>
+<tr><td>Typical data</td><td>Large objects, from megabytes to gigabytes</td><td>Large objects, from megabytes to gigabytes</td></tr>
+</tbody>
+</table></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an object store?</h3>
+<p>Key-value stores, discussed in Chapter 4, are the main contrast. They are designed for small values, typically kilobytes. They handle frequent reads and writes with low latency (a short delay before each response).</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Object store</td><td>Large immutable objects, read and written whole, each with a bucket and key.</td><td>Batch jobs read large files, and cloud storage fits.</td></tr>
+<tr><td>Distributed filesystem</td><td>Real folders, changes in place, and often atomic renames.</td><td>Programs need a normal filesystem interface.</td></tr>
+<tr><td>Key-value store</td><td>Small values with frequent reads and writes and low latency.</td><td>Your data is many small records, read one at a time.</td></tr>
+</tbody></table>
+<p>Distributed filesystems and object stores are generally designed for large objects, from megabytes to gigabytes. They suit less frequent but larger reads. S3 Express One Zone now offers single-millisecond latency (a delay of only a few milliseconds), which is closer to a key-value store.</p>
+
+<h3 class="q">Should compute run on the storage machines?</h3>
+<p>A distributed filesystem such as HDFS can run a task on the machine that stores a copy of the file it needs. The task reads the file locally and does not send it over the network. This saves network bandwidth (the amount of data a network can carry) when the task's code is smaller than the file it reads.</p>
+<p>Object stores usually keep storage and computation separate. That uses more network bandwidth. Modern datacenter networks are very fast, though, so this is often acceptable.</p>
+<p>The separation also lets CPU and memory grow independently of storage, because the two are kept apart. This is the same <a data-ref="separation-storage-compute">separation of storage and compute</a> that cloud-native systems (systems built for the cloud) use.</p>
+
+<figure class="diagram" id="dg-locality-compare">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Left: a DFS node runs a task on a local file copy, with no network trip. Right: an object store keeps compute and storage apart, so the data crosses the network.">
+  <line class="grid" x1="360" y1="20" x2="360" y2="260"/>
+  <text class="mid t-b" x="180" y="28">Distributed filesystem (HDFS)</text>
+  <text class="mid t-b" x="540" y="28">Object store (S3)</text>
+
+  <rect class="b0" x="50" y="50" width="260" height="190" rx="12"/><use href="#ic-server" class="ic i7" x="166" y="58" width="28" height="28"/>
+  <text class="mid t-b" x="180" y="106">Node 2</text>
+  <rect class="b1" x="80" y="118" width="200" height="50" rx="8"/><text class="mid t-b" x="180" y="139">Task</text><text class="mid t-sm" x="180" y="156">reads the local copy</text>
+  <rect class="b2" x="80" y="182" width="200" height="50" rx="8"/><text class="mid t-b" x="180" y="203">File block copy</text><text class="mid t-sm" x="180" y="221">stored on this node</text>
+  <text class="mid t-sm t-mute" x="180" y="262">Local read: no network trip</text>
+
+  <rect class="b1" x="395" y="100" width="120" height="110" rx="10"/><use href="#ic-cpu" class="ic i1" x="441" y="108" width="28" height="28"/><text class="mid t-b" x="455" y="160">Compute</text><text class="mid t-sm" x="455" y="180">tasks run here</text>
+  <rect class="b2" x="585" y="100" width="110" height="110" rx="10"/><use href="#ic-database" class="ic i2" x="626" y="108" width="28" height="28"/><text class="mid t-b" x="640" y="160">Storage</text><text class="mid t-sm" x="640" y="180">objects stored</text>
+  <path class="ln6 thick arr6" d="M583 160 H517"/>
+  <text class="mid t-sm" x="550" y="150">network</text>
+  <text class="mid t-sm t-mute" x="545" y="262">Data crosses the network</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Compute next to data, or apart.</b> A DFS can run the task on the node that holds its data. An object store usually keeps compute and storage apart, so the data crosses the network.</figcaption>
+<div class="legend"><span><i class="l1"></i>Compute (tasks)</span><span><i class="l2"></i>Stored data</span><span><i class="l6"></i>Network transfer</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of object stores?</h3>
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>Scales to very large datasets.</li>
+<li>Storage and compute scale independently.</li>
+<li>Many systems implement the same S3 API, so tools and data move more easily between providers.</li>
+<li>Table formats built on object stores, such as Delta Lake and Apache Iceberg, can read earlier versions of a table (time travel).</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li>Objects are immutable and most stores do not support appends, so updating data means rewriting it.</li>
+<li>No atomic renames, locks or links, so directory-level operations are slow and can leave partial results.</li>
+<li>Prefix listing is not a directory listing, and empty directories cannot exist.</li>
+<li>Small reads and writes have higher latency than local or key-value access.</li>
+</ul></div></div>
+
+<h2 id="distributed-job-orchestration">Distributed Job Orchestration</h2>
+<div class="tldr"><p>A job orchestrator runs batch jobs across a cluster. It chooses where each task runs, gives it resources, and watches it. On one machine, the kernel (the core part of the operating system) does this work.</p></div>
+
+<h3 class="q" data-step="what">What is job orchestration?</h3>
+<p id="c-job-orchestration" data-def="Job orchestration is software that accepts batch job requests, decides which node runs each task, allocates resources, and starts, monitors and restarts tasks across a cluster."><dfn>Job orchestration</dfn> is the layer that accepts requests to run batch jobs and makes them happen across a cluster.</p>
+<p>The operating system analogy applies here too. Running a Unix batch job means something must start the <code>awk</code>, <code>sort</code>, <code>uniq</code> and <code>head</code> programs (the Unix tools from the previous page). Data must move from one process's output to the next process's input.</p>
+<h3 class="q" data-step="why">Why does a cluster need an orchestrator?</h3>
+<p>Memory must be allocated to each process. Each process's instructions must be scheduled fairly on the CPU. The system must also keep each process inside its memory and I/O (input and output) limits.</p>
+<p>On one machine, the kernel does all of this. In a cluster, the job orchestrator does it.</p>
+
+<div class="analogy"><p>Think of an orchestrator as the kernel of a whole cluster. It does the kernel's jobs, but across many machines.</p></div>
+
+<h3 class="q">What does a job request contain?</h3>
+<p>Batch processing frameworks send a request to an orchestrator's scheduler to run a job. The request contains metadata such as:</p>
+<ul>
+<li>The number of tasks to execute.</li>
+<li>The amount of memory, CPU and disk needed for each task.</li>
+<li>A job identifier and access credentials (the login details the job uses to reach data and services).</li>
+<li>Job parameters, such as the input and output data.</li>
+<li>Required hardware details, such as GPUs (graphics processors) or a particular disk type.</li>
+<li>The location of the job's executable code.</li>
+</ul>
+<p>Orchestrators such as Kubernetes and Hadoop YARN (Yet Another Resource Negotiator) combine this request with metadata about the cluster. Kubernetes is software that runs containers across many machines. They use three main components to run the job, as shown below.</p>
+
+<figure class="diagram arch" id="dg-orchestrator">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="A client sends a job request to the scheduler, which queries the resource manager and assigns tasks to task executors on three nodes">
+  <rect class="b7" x="250" y="20" width="220" height="76" rx="10"/><use href="#ic-user" class="ic i7" x="349" y="26" width="22" height="22"/><text class="mid t-b" x="360" y="64">Client submits a job</text><text class="mid t-sm" x="360" y="82">tasks, resources, code location</text>
+  <path class="ln arr" d="M360 96 V112 H220 V130"/>
+
+  <rect class="b4" x="130" y="130" width="180" height="76" rx="10"/><use href="#ic-gear" class="ic i4" x="206" y="136" width="28" height="28"/><text class="mid t-b" x="220" y="182">Scheduler</text><text class="mid t-sm" x="220" y="198">places tasks on nodes</text>
+  <rect class="b4" x="410" y="130" width="180" height="76" rx="10"/><use href="#ic-cluster" class="ic i4" x="486" y="136" width="28" height="28"/><text class="mid t-b" x="500" y="182">Resource manager</text><text class="mid t-sm" x="500" y="198">global view of the nodes</text>
+  <path class="ln arr" d="M310 150 H408"/>
+  <path class="ln arr" d="M408 176 H310"/>
+  <text class="mid t-sm" x="360" y="144">queries</text>
+  <text class="mid t-sm" x="360" y="192">state</text>
+
+  <path class="ln" d="M220 206 V226"/>
+  <path class="ln" d="M142.5 226 H592.5"/>
+  <path class="ln arr" d="M142.5 226 V250"/>
+  <path class="ln arr" d="M367.5 226 V250"/>
+  <path class="ln arr" d="M592.5 226 V250"/>
+  <text class="t-sm" x="236" y="220">assigns tasks</text>
+
+  <rect class="b2" x="40" y="250" width="205" height="96" rx="10"/><use href="#ic-server" class="ic i2" x="129" y="258" width="28" height="28"/><text class="mid t-b" x="142.5" y="304">node 1</text><text class="mid t-sm" x="142.5" y="322">executor runs tasks</text><text class="mid t-sm" x="142.5" y="338">sends heartbeats</text>
+  <rect class="b2" x="265" y="250" width="205" height="96" rx="10"/><use href="#ic-server" class="ic i2" x="354" y="258" width="28" height="28"/><text class="mid t-b" x="367.5" y="304">node 2</text><text class="mid t-sm" x="367.5" y="322">executor runs tasks</text><text class="mid t-sm" x="367.5" y="338">sends heartbeats</text>
+  <rect class="b2" x="490" y="250" width="205" height="96" rx="10"/><use href="#ic-server" class="ic i2" x="579" y="258" width="28" height="28"/><text class="mid t-b" x="592.5" y="304">node 3</text><text class="mid t-sm" x="592.5" y="322">executor runs tasks</text><text class="mid t-sm" x="592.5" y="338">sends heartbeats</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The three components of an orchestrator.</b> The scheduler decides where tasks run, using the request and the resource manager's state. Each task executor on a node starts its tasks, monitors them, and sends heartbeats. The resource manager records the state of every node and task.</figcaption>
+<div class="legend"><span><i class="l7"></i>Client</span><span><i class="l4"></i>Coordination (scheduler, resource manager)</span><span><i class="l2"></i>Task executor on a node</span></div>
+</figure>
+
+<h3 class="q">What does a task executor do?</h3>
+<p>An executor is a daemon that runs on each node in the cluster. YARN calls it the NodeManager. Kubernetes calls it the kubelet.</p>
+<p>Executors run the job's tasks. They send heartbeats, which are regular signals that show they are alive. They also track task status and resource allocation (how much CPU and memory each task gets) on their node.</p>
+<p>When a task-start request arrives, the executor fetches the job's executable code. It runs a command to start the task, then monitors the process. When the process finishes or fails, the executor updates the task's status metadata.</p>
+
+<figure class="diagram" id="dg-task-lifecycle">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Six numbered steps in the life of one task: the scheduler places it, the executor receives the request, fetches code, starts the command, watches the process, and updates the status">
+  <path class="ln" d="M70 68 V428"/>
+
+  <rect class="b4" x="110" y="40" width="590" height="56" rx="10"/><use href="#ic-gear" class="ic i4" x="124" y="54" width="28" height="28"/><text class="t-b" x="170" y="64">Scheduler places the task</text><text class="t-sm" x="170" y="83">uses the request and the resource manager's state</text>
+  <circle class="step" cx="70" cy="68" r="16"/><text class="step-t" x="70" y="72">1</text>
+
+  <rect class="b2" x="110" y="112" width="590" height="56" rx="10"/><use href="#ic-message" class="ic i2" x="124" y="126" width="28" height="28"/><text class="t-b" x="170" y="136">Executor receives a start request</text><text class="t-sm" x="170" y="155">the task-start request arrives at the node</text>
+  <circle class="step" cx="70" cy="140" r="16"/><text class="step-t" x="70" y="144">2</text>
+
+  <rect class="b2" x="110" y="184" width="590" height="56" rx="10"/><use href="#ic-code" class="ic i2" x="124" y="198" width="28" height="28"/><text class="t-b" x="170" y="208">Executor fetches the job's code</text><text class="t-sm" x="170" y="227">retrieves the job's executable code</text>
+  <circle class="step" cx="70" cy="212" r="16"/><text class="step-t" x="70" y="216">3</text>
+
+  <rect class="b2" x="110" y="256" width="590" height="56" rx="10"/><use href="#ic-cpu" class="ic i2" x="124" y="270" width="28" height="28"/><text class="t-b" x="170" y="280">Executor runs the start command</text><text class="t-sm" x="170" y="299">the command starts the task as a process</text>
+  <circle class="step" cx="70" cy="284" r="16"/><text class="step-t" x="70" y="288">4</text>
+
+  <rect class="b2" x="110" y="328" width="590" height="56" rx="10"/><use href="#ic-search" class="ic i2" x="124" y="342" width="28" height="28"/><text class="t-b" x="170" y="352">Executor watches the process</text><text class="t-sm" x="170" y="371">sends heartbeats to show it is alive</text>
+  <circle class="step" cx="70" cy="356" r="16"/><text class="step-t" x="70" y="360">5</text>
+
+  <rect class="b2" x="110" y="400" width="590" height="56" rx="10"/><use href="#ic-check" class="ic i2" x="124" y="414" width="28" height="28"/><text class="t-b" x="170" y="424">Executor updates the task status</text><text class="t-sm" x="170" y="443">recorded when the process finishes or fails</text>
+  <circle class="step" cx="70" cy="428" r="16"/><text class="step-t" x="70" y="432">6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One task's life on a node.</b> The scheduler picks the node. The executor then fetches the code, starts the task, watches it, and records the result.</figcaption>
+<div class="legend"><span><i class="l4"></i>Scheduler (coordination)</span><span><i class="l2"></i>Task executor on a node</span></div>
+</figure>
+
+<h4 class="q">How do executors isolate tasks?</h4>
+<p>Many executors work with the operating system to provide security and performance isolation. YARN and Kubernetes use Linux cgroups (a Linux feature that limits the CPU and memory a process can use), for example.</p>
+<p>This stops a task from reading data it has no permission to read. It also stops one task from using so many resources that other tasks slow down.</p>
+
+<h3 class="q">What does the resource manager store?</h3>
+<p>The resource manager stores metadata about each node. This includes its available hardware (CPUs, GPUs, memory and disks), the status of its tasks, its network location, and its node status.</p>
+<p>The manager therefore has a global view of the cluster's current state (a full picture of the whole cluster). Because it is one central part, it can limit how far the cluster grows and how often it stays available.</p>
+<p>YARN uses ZooKeeper, and Kubernetes uses etcd, to store cluster state (the current facts about the cluster). These are <a data-ref="coordination-service">coordination services</a> built on <a data-ref="consensus">consensus</a> (a way for machines to agree).</p>
+
+<h3 class="q" data-step="how">How does the scheduler decide where tasks run?</h3>
+<p>Orchestrators usually have a central scheduler, which is one part of the system. It receives requests to start, stop or check on a job. For example, it might receive a request to start a job with 10 tasks.</p>
+<p>Each task uses a specific Docker image (a packaged set of software that runs in a container). The job must run on nodes with a certain type of GPU.</p>
+<p>The scheduler combines the request with the resource manager's state. It decides which tasks run on which nodes. Then the executors begin their work.</p>
+
+<h4 class="q">What about decisions that need application knowledge?</h4>
+<p>Some decisions need application knowledge. For example, an application might add read replicas (extra copies that answer read requests) when queries reach a set limit.</p>
+<p>Application-specific schedulers make these decisions. YARN calls them ApplicationMasters, and Kubernetes calls them operators. The central scheduler and these schedulers work together.</p>
+<p>Each orchestrator uses different terms. You will find these components in nearly all orchestration systems.</p>
+
+<h3 class="q">How are cluster resources shared fairly?</h3>
+<p>Schedulers have a hard job. They must share the cluster's limited resources among jobs that compete for them. Their decisions must balance fairness (each job gets a fair share) against efficiency (the cluster is used well).</p>
+
+<div class="example book" data-title="Two jobs on a 160-core cluster"><p>A small cluster has five nodes and 160 CPU cores (units that each do one piece of work at a time) in total. Its scheduler receives two job requests.</p>
+<p>Each request wants 100 cores to complete its work. What is the best way to schedule the work?</p></div>
+
+<figure class="diagram" id="dg-allocation">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Five ways to share a 160-core cluster between two jobs that each want 100 cores">
+  <text class="t-b" x="20" y="28">Cluster capacity</text>
+  <rect class="b0" x="250" y="10" width="440" height="30" rx="6"/><text class="mid t-sm" x="470" y="30">whole cluster: 160 cores</text>
+
+  <text class="t-b" x="20" y="82">Share evenly</text><text class="t-sm t-mute" x="20" y="100">80 + 80 cores</text>
+  <rect class="b1" x="250" y="64" width="220" height="34" rx="6"/><text class="mid t-sm" x="360" y="86">job 1: 80 cores</text>
+  <rect class="b2" x="470" y="64" width="220" height="34" rx="6"/><text class="mid t-sm" x="580" y="86">job 2: 80 cores</text>
+  <text class="t-sm t-mute" x="250" y="120">Both jobs progress; leftover tasks start later.</text>
+
+  <text class="t-b" x="20" y="158">Gang scheduling</text><text class="t-sm t-mute" x="20" y="176">all 100 cores or none</text>
+  <rect class="b1" x="250" y="140" width="275" height="34" rx="6"/><text class="mid t-sm" x="387.5" y="162">job 1: 100 cores</text>
+  <rect class="b0 dash" x="525" y="140" width="165" height="34" rx="6"/><text class="mid t-sm" x="607.5" y="162">job 2 waits</text>
+  <text class="t-sm t-mute" x="250" y="196">Cores sit idle while waiting; deadlock is possible.</text>
+
+  <text class="t-b" x="20" y="234">Hold capacity back</text><text class="t-sm t-mute" x="20" y="252">for a job that may never come</text>
+  <rect class="b1" x="250" y="216" width="220" height="34" rx="6"/><text class="mid t-sm" x="360" y="238">job 1: 80 cores</text>
+  <rect class="b0 dash" x="470" y="216" width="220" height="34" rx="6"/><text class="mid t-sm" x="580" y="238">reserved, may go unused</text>
+  <text class="t-sm t-mute" x="250" y="272">Capacity is wasted if the second job never arrives.</text>
+
+  <text class="t-b" x="20" y="310">Wait for 100 cores</text><text class="t-sm t-mute" x="20" y="328">job 1 takes free cores first</text>
+  <rect class="b1" x="250" y="292" width="192.5" height="34" rx="6"/><text class="mid t-sm" x="346.25" y="314">job 1: 70 cores</text>
+  <rect class="b0 dash" x="442.5" y="292" width="247.5" height="34" rx="6"/><text class="mid t-sm" x="566.25" y="314">90 free; job 2 needs 100</text>
+  <text class="t-sm t-c5" x="250" y="348">Starvation: job 2 may wait a very long time.</text>
+
+  <text class="t-b" x="20" y="386">Preempt job 1</text><text class="t-sm t-mute" x="20" y="404">job 1 gives up 40 cores</text>
+  <rect class="b1" x="250" y="368" width="165" height="34" rx="6"/><text class="mid t-sm" x="332.5" y="390">job 1: 60 cores</text>
+  <rect class="b2" x="415" y="368" width="275" height="34" rx="6"/><text class="mid t-sm" x="552.5" y="390">job 2: 100 cores</text>
+  <text class="t-sm t-c5" x="250" y="424">Killed tasks must restart later, which costs efficiency.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Five ways to share the same cluster.</b> Both jobs want 100 of the 160 cores. Filled boxes are cores in use. Dashed boxes are work that waits or capacity that is held back. The numbers in the hold-back, starvation and preemption rows are examples.</figcaption>
+<div class="legend"><span><i class="l1"></i>Job 1</span><span><i class="l2"></i>Job 2</span><span><i class="l7"></i>Other jobs</span></div>
+</figure>
+
+<p>The scheduler has several options. Each one has a trade-off (a gain that comes with a cost).</p>
+<ul>
+<li><b>Share evenly.</b> Run 80 tasks for each job. Start the remaining 20 tasks of each job as earlier tasks finish. This shares the cluster between both jobs from the start.</li>
+<li><b>Gang scheduling.</b> Run all of one job's tasks first. Start the second job only when 100 cores are free. This is called <strong>gang scheduling</strong>. If the scheduler holds cores until all 100 are free, nodes sit idle (doing nothing) while they wait. Other jobs that also reserve cores can cause a <strong>deadlock</strong>, where each job waits for the other.</li>
+<li><b>Hold capacity back.</b> If the second request arrives much later, the scheduler has incomplete information. It must decide whether to give all 100 cores to the first job, or hold some back for a future job that might never come.</li>
+<li><b>Wait for 100 cores.</b> Other jobs may grab free cores first. The large job could then wait a very long time. This is <strong>starvation</strong>, when a job waits so long that it may never get to run.</li>
+<li><b>Preempt.</b> The scheduler kills some of the first job's tasks to make room. This is called <strong>preemption</strong> (taking resources back by stopping tasks). It reduces efficiency, because the killed tasks must be restarted later.</li>
+</ul>
+
+<h4 class="q">Why not find the best allocation?</h4>
+<p>With hundreds or millions of job requests, finding the best allocation (the optimal one) is too hard to do in practice. The problem is <strong>NP-hard</strong>. Computing the best solution is too slow, except for the smallest examples.</p>
+<details class="deep"><summary>Deep dive: what NP-hard means</summary><div><p>An NP-hard problem has no known fast method that always finds the best answer. As the problem grows, the time needed grows very quickly.</p></div></details>
+
+<h3 class="q" data-step="alternatives">What do schedulers use instead of the best allocation?</h3>
+<p>Schedulers use heuristics. A heuristic is a sensible rule of thumb that gives a reasonable, though not optimal, decision. Common algorithms include:</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>FIFO</td><td>First-in, first-out queues. Jobs run in the order they arrive.</td><td>Jobs arrive in a fair order, and waiting in line is acceptable.</td></tr>
+<tr><td>DRF</td><td>Dominant resource fairness. Shares are based on the resource each job uses most.</td><td>Jobs need very different mixes of resources.</td></tr>
+<tr><td>Priority queues</td><td>Higher-priority jobs are served first.</td><td>Some jobs matter more than others.</td></tr>
+<tr><td>Capacity or quota</td><td>Each group gets a set share of the cluster.</td><td>Teams must each keep a guaranteed share.</td></tr>
+<tr><td>Bin packing</td><td>Fits tasks onto nodes as tightly as possible, like packing boxes.</td><td>Using each node well matters most.</td></tr>
+</tbody></table>
+<p>For example, under FIFO, a large job that arrives first runs first. Smaller jobs that arrive later wait for it.</p>
+<p>The details of these algorithms are beyond this book. They are an active area of research.</p>
+
+<h3 class="q">What is a workflow of batch jobs?</h3>
+<p>The Unix pipeline in the previous section was a chain of commands. The same pattern appears in distributed batch processing. The output of one job often becomes the input to one or more other jobs.</p>
+<p>Each job may have several inputs, and those inputs may come from other jobs. This chain of dependent jobs (jobs that need other jobs' output first) is called a <strong>workflow</strong>. It can be drawn as a <strong>directed acyclic graph (DAG)</strong> of jobs, which means boxes joined by arrows with no loops.</p>
+
+<figure class="diagram" id="dg-workflow-dag">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A workflow of four batch jobs as a directed acyclic graph: ingest, then clean and join, then two parallel feature jobs, then publish after both finish">
+  <text class="t-b" x="20" y="28">A workflow is a DAG of batch jobs</text>
+  <rect class="b7" x="20" y="112" width="140" height="76" rx="10"/><use href="#ic-log" class="ic i7" x="78" y="120" width="24" height="24"/><text class="mid t-b" x="90" y="162">Ingest</text><text class="mid t-sm" x="90" y="178">raw logs land</text>
+  <rect class="b1" x="200" y="112" width="140" height="76" rx="10"/><use href="#ic-gear" class="ic i1" x="258" y="120" width="24" height="24"/><text class="mid t-b" x="270" y="162">Clean and join</text><text class="mid t-sm" x="270" y="178">dedupe, enrich</text>
+  <rect class="b1" x="380" y="44" width="140" height="76" rx="10"/><use href="#ic-chart" class="ic i1" x="438" y="52" width="24" height="24"/><text class="mid t-b" x="450" y="94">Daily metrics</text><text class="mid t-sm" x="450" y="110">aggregate counts</text>
+  <rect class="b1" x="380" y="188" width="140" height="76" rx="10"/><use href="#ic-table" class="ic i1" x="438" y="196" width="24" height="24"/><text class="mid t-b" x="450" y="238">Feature table</text><text class="mid t-sm" x="450" y="254">per-user features</text>
+  <rect class="b2" x="560" y="112" width="140" height="76" rx="10"/><use href="#ic-globe" class="ic i2" x="618" y="120" width="24" height="24"/><text class="mid t-b" x="630" y="162">Publish</text><text class="mid t-sm" x="630" y="178">waits for both</text>
+  <path class="ln arr" d="M160 150 H200"/>
+  <path class="ln arr" d="M340 150 H360 V82 H380"/>
+  <path class="ln arr" d="M340 150 H360 V226 H380"/>
+  <path class="ln arr" d="M520 82 H540 V150 H560"/>
+  <path class="ln arr" d="M520 226 H540 V150 H560"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A small workflow as a DAG.</b> This example is illustrative. Each box is a batch job, and each arrow shows that one job needs another job's output. "Publish" waits for both feature jobs, so the workflow scheduler starts it only after both succeed. Workflows of 50 to 100 jobs are common, built from the same pieces.</figcaption>
+<div class="legend"><span><i class="l7"></i>Input data</span><span><i class="l1"></i>Batch job</span><span><i class="l2"></i>Published output</span></div>
+</figure>
+
+<div class="block note" data-label="Not the same as durable execution">
+<p>In <a data-ref="durable-execution">durable execution</a> workflow engines (tools that run steps so they can resume after a crash), a workflow is a sequence of steps. Those steps usually make remote procedure calls (calls to other services over the network).</p>
+<p>In batch processing, a workflow is a sequence of batch jobs. Each job reads input data and writes output data, and it normally does not call external services. Durable execution engines usually handle less data per request, although the line between the two is fuzzy.</p>
+</div>
+
+<h3 class="q">Why would a workflow need several jobs?</h3>
+<p>A workflow of several jobs may be needed for three reasons:</p>
+<ul class="points">
+<li><b>One output, many readers</b>The output of one job may feed several jobs maintained by different teams. The first job should write its output where all the others can read it. Each consumer (a job that reads the data) can run when the data updates, or on its own schedule.</li>
+<li><b>Moving between tools</b>Data may need to move from one tool to another. A Spark job (Spark is a batch engine) might write to HDFS. A Python script might then start a Trino SQL query (a query engine). That query processes those files and writes the results to S3.</li>
+<li><b>Several stages</b>One stage may need to shard the data (split it into parts) by one key. The next stage may need a different key. The first stage can then write its output in the form the second stage needs.</li>
+</ul>
+
+<h3 class="q">How does data move from one job to the next?</h3>
+<p>The pipe in the Unix example uses only a small in-memory buffer (a small holding area in memory). It does not write the data to a file.</p>
+<p>If the buffer fills up, the producing process must wait until the consumer has read some data. This waiting is called <strong>backpressure</strong>.</p>
+<p>For example, a fast producer fills a small buffer faster than a slow consumer can empty it. The producer then has to wait.</p>
+
+<figure class="diagram" id="dg-backpressure">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A producer writes into a small buffer that is full. A consumer reads from the buffer slowly. A dashed signal goes back to the producer, which must wait.">
+  <text class="t-b" x="20" y="28">Backpressure: a full buffer makes the producer wait</text>
+  <rect class="b1" x="30" y="60" width="170" height="104" rx="10"/><use href="#ic-batch" class="ic i1" x="101" y="70" width="28" height="28"/><text class="mid t-b" x="115" y="124">Producer</text><text class="mid t-sm" x="115" y="146">writes quickly</text>
+  <rect class="b3" x="275" y="60" width="170" height="104" rx="10"/><use href="#ic-queue" class="ic i3" x="346" y="70" width="28" height="28"/><text class="mid t-b" x="360" y="124">Buffer</text><text class="mid t-sm" x="360" y="146">small and full</text>
+  <rect class="b2" x="520" y="60" width="170" height="104" rx="10"/><use href="#ic-batch" class="ic i2" x="591" y="70" width="28" height="28"/><text class="mid t-b" x="605" y="124">Consumer</text><text class="mid t-sm" x="605" y="146">reads slowly</text>
+  <path class="ln arr" d="M200 112 H273"/><text class="mid t-sm" x="236" y="104">writes</text>
+  <path class="ln arr" d="M445 112 H518"/><text class="mid t-sm" x="481" y="104">reads</text>
+  <path class="ln5 dash arr5" d="M360 164 V208 H115 V168"/>
+  <text class="mid t-sm" x="237" y="230">signal: stop writing for now</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The producer waits for space.</b> The buffer holds only a little data. When it is full, the producer must pause until the consumer reads some data.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producer</span><span><i class="l3"></i>Full buffer</span><span><i class="l2"></i>Consumer</span><span><i class="l5"></i>Wait signal</span></div>
+</figure>
+
+<div class="compare">
+<div class="c1"><h4>Direct handoff</h4><p>Spark, Flink and other batch engines support a similar model. One task's output is passed straight to another task, over the network if they run on different machines.</p></div>
+<div class="c2"><h4>Through shared storage</h4><p>More often, one job writes its output to a DFS or object store. The next job reads it from there. The jobs are independent of each other, so they can run at different times.</p></div>
+</div>
+<p>If a job has several inputs, the workflow scheduler waits until every job that produces an input has finished successfully. Only then does it run the job that reads those inputs.</p>
+
+<h3 class="q">Which scheduler manages a whole workflow?</h3>
+<p>The schedulers inside YARN's ResourceManager and Spark's built-in scheduler work one job at a time. They do not manage entire workflows.</p>
+<p>Dedicated workflow schedulers handle the dependencies between job runs (which jobs must finish before others start). Examples include Airflow, Dagster and Prefect.</p>
+<p>Workflow schedulers have management features. These matter when a large organization maintains many batch jobs. Workflows of 50 to 100 jobs are common in data pipelines.</p>
+<p>Teams may run jobs that read one another's output across many systems. Tool support is therefore important for managing these complex dataflows (the paths that data takes between jobs).</p>
+
+<h3 class="q">Why do long batch jobs fail?</h3>
+<p>Batch jobs often run for long periods. A long job with many parallel tasks (tasks that run at the same time) is likely to see at least one task fail.</p>
+<p>Hardware faults are one cause, and they are more common on commodity hardware. Network interruptions are another. Earlier chapters discuss hardware faults and unreliable networks in more depth.</p>
+<p>A task can also stop because the scheduler <strong>preempts</strong> it, which means killing it on purpose. Preemption is useful when there are several priority levels. Such levels might be cheap low-priority tasks and costly high-priority tasks.</p>
+<p>Low-priority tasks cost less and run on spare capacity (unused computing power). They can be preempted at any moment if a higher-priority task arrives.</p>
+<p>Such cheaper, low-priority virtual machines (software-based computers that run on a larger physical machine) have special names. They are called spot instances on Amazon EC2, spot virtual machines on Azure, and preemptible instances on Google Cloud.</p>
+
+<h4 class="q" data-step="proscons">Is preemption good or bad for batch jobs?</h4>
+<p>Batch jobs are often not time-sensitive (they do not need an answer right away). So they suit low-priority tasks and spot instances, which cut the cost of running jobs.</p>
+<p>The jobs can use spare capacity that would otherwise sit idle. This raises the utilization of the cluster, which means how much of its capacity is in use. For example, a nightly report job can run on spare capacity at night.</p>
+<p>The trade-off is that these tasks are killed more often. Preemptions happen more frequently than hardware faults.</p>
+
+<div class="proscons"><div class="pro"><h4>Advantages</h4><ul>
+<li>Batch jobs are not time-sensitive, so they tolerate preemption well.</li>
+<li>Spot and preemptible instances are cheaper than regular machines.</li>
+<li>Running on otherwise idle capacity raises the utilization of the cluster.</li>
+</ul></div>
+<div class="con"><h4>Disadvantages</h4><ul>
+<li>Preemptions happen more often than ordinary hardware faults, so tasks are killed more frequently.</li>
+<li>Killed tasks must run again. Their partial work is lost unless the framework saved it.</li>
+<li>Completion time is harder to predict.</li>
+</ul></div></div>
+
+<h3 class="q">Why are failed batch tasks easier to handle?</h3>
+<p>Batch jobs rebuild their output from scratch every time they run. This makes a failed task easier to handle than in an online system. An online system answers requests as they arrive, such as a website does.</p>
+<p>The system can delete the unfinished output of the failed attempt. It can then schedule the task to run again on another machine. Rerunning the entire job for one failed task would waste work, though.</p>
+<p>For example, a job has 1,000 tasks and task 412 fails. Only task 412 runs again. The other 999 tasks do not need to run again.</p>
+<p>So <a data-ref="mapreduce">MapReduce</a> (a batch processing model) and the systems that came after it keep parallel tasks independent of each other. Each task can be retried on its own. The unit of retry is one task.</p>
+
+<h3 class="q">How do workflows recover intermediate data?</h3>
+<p><a data-ref="fault-tolerance">Fault tolerance</a> (keeping work correct when parts fail) is harder when one task's output becomes another task's input, as in a workflow. That output is called <strong>intermediate data</strong>. Each engine handles it in a different way.</p>
+
+<figure class="diagram" id="dg-fault-strategies">
+<svg class="dg" viewBox="0 0 720 366" role="img" aria-label="A task fails. Three columns show how MapReduce, Spark and Flink handle the intermediate data that the failed task's neighbours need">
+  <rect class="b5" x="160" y="34" width="400" height="46" rx="10"/><use href="#ic-crash" class="ic i5" x="174" y="44" width="26" height="26"/>
+  <text class="mid t-b" x="360" y="54">A task fails or is preempted</text>
+  <text class="mid t-sm" x="360" y="71">hardware fault, network problem, or preemption</text>
+  <path class="ln" d="M360 80 V98 M128 98 H592"/>
+  <path class="ln arr" d="M128 98 V110"/>
+  <path class="ln arr" d="M360 98 V110"/>
+  <path class="ln arr" d="M592 98 V110"/>
+
+  <rect class="b0" x="20" y="112" width="216" height="234" rx="12"/>
+  <text class="mid t-lg t-b" x="128" y="142">MapReduce</text>
+  <rect class="b2" x="32" y="160" width="192" height="50" rx="8"/><text class="mid t-sm" x="128" y="180">Writes output</text><text class="mid t-sm" x="128" y="196">to the DFS</text>
+  <rect class="b2" x="32" y="222" width="192" height="50" rx="8"/><text class="mid t-sm" x="128" y="242">Next task waits</text><text class="mid t-sm" x="128" y="258">until the write finishes</text>
+  <rect class="b3" x="32" y="284" width="192" height="50" rx="8"/><text class="mid t-sm" x="128" y="304">Many writes to the DFS</text><text class="mid t-sm" x="128" y="320">so it can be inefficient</text>
+
+  <rect class="b0" x="252" y="112" width="216" height="234" rx="12"/>
+  <text class="mid t-lg t-b" x="360" y="142">Spark</text>
+  <rect class="b2" x="264" y="160" width="192" height="50" rx="8"/><text class="mid t-sm" x="360" y="180">Keeps data in memory</text><text class="mid t-sm" x="360" y="196">spills to disk if needed</text>
+  <rect class="b2" x="264" y="222" width="192" height="50" rx="8"/><text class="mid t-sm" x="360" y="242">Records how each result</text><text class="mid t-sm" x="360" y="258">was made (lineage)</text>
+  <rect class="b2" x="264" y="284" width="192" height="50" rx="8"/><text class="mid t-sm" x="360" y="304">Recomputes lost data</text><text class="mid t-sm" x="360" y="320">from the recorded steps</text>
+
+  <rect class="b0" x="484" y="112" width="216" height="234" rx="12"/>
+  <text class="mid t-lg t-b" x="592" y="142">Flink</text>
+  <rect class="b2" x="496" y="160" width="192" height="50" rx="8"/><text class="mid t-sm" x="592" y="180">Periodic checkpoints</text><text class="mid t-sm" x="592" y="196">saved while tasks run</text>
+  <rect class="b2" x="496" y="222" width="192" height="50" rx="8"/><text class="mid t-sm" x="592" y="242">Checkpoint = snapshot</text><text class="mid t-sm" x="592" y="258">of running tasks' state</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How each engine keeps intermediate data safe.</b> MapReduce writes intermediate data to the DFS, which is safe but can be inefficient. Spark keeps data in memory and writes only the final result to the DFS. Flink relies on periodic snapshots (checkpoints) of its tasks.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failure</span><span><i class="l2"></i>Recovery step</span><span><i class="l3"></i>Cost or trade-off</span></div>
+</figure>
+
+<p>MapReduce always writes intermediate data back to the distributed filesystem. It waits for the writing task to complete successfully before other tasks read the data. This works even when preemption is common, but it means many writes to the DFS, which can be inefficient.</p>
+<p>Spark keeps intermediate data in memory. If the data does not fit, it spills (overflows) onto local disk. Spark writes only the final result to the DFS.</p>
+<p>It also records how each intermediate result was computed. This record is called lineage. Spark uses it to recompute (calculate again) any data that is lost.</p>
+<p>For example, if a filtered list of records is lost, Spark can run the filter step again on the original input.</p>
+<p>Flink takes a different approach. It periodically takes a checkpoint (a snapshot of the running tasks' state).</p>
+<p>For example, after a failure, Flink can restart from its latest checkpoint instead of from the start. The <a href="ch11-3-batch-processing-models.html#dataflow-engines">next section</a> looks at dataflow engines in more detail and at how they build on these ideas.</p>
+
+<div class="takeaways"><ul>
+<li>A distributed filesystem such as HDFS splits files into large, replicated blocks across commodity machines. Its design mirrors the layers of a local filesystem.</li>
+<li>Replicas let the scheduler run a task on any node that holds a copy of its input.</li>
+<li>Object stores such as S3 keep immutable objects addressed by bucket and key. Directories are only a naming convention, and a rename is a copy followed by a delete.</li>
+<li>A job orchestrator plays the role of the operating system kernel. Its scheduler, resource manager and task executors decide where tasks run and keep them isolated.</li>
+<li>Allocating resources is NP-hard, so schedulers use heuristics and balance fairness against efficiency.</li>
+<li>A workflow is a DAG of batch jobs. A workflow scheduler starts a job only after all of its inputs have succeeded.</li>
+<li>Batch jobs survive faults by retrying independent tasks. MapReduce writes intermediate data to the DFS, Spark recomputes lost data, and Flink uses checkpoints.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="distributed-filesystem">Distributed filesystems</a> · <a data-ref="object-store">Object stores</a> · <a data-ref="job-orchestration">Job orchestration</a> · <a data-ref="shared-nothing">Shared-nothing architecture</a> · <a data-ref="data-locality">Data locality</a> · <a data-ref="separation-storage-compute">Separation of storage and compute</a> · <a data-ref="replication">Replication</a> · <a data-ref="coordination-service">Coordination services</a> · <a data-ref="durable-execution">Durable execution</a> · <a data-ref="fault-tolerance">Fault tolerance</a> · <a data-ref="mapreduce">MapReduce</a></p></div>

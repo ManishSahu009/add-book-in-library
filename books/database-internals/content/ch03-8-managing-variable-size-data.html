@@ -1,0 +1,450 @@
+<h1>Managing Variable-Size Data</h1>
+<p class="lead">Because <a data-ref="variable-size-data">variable-size data</a> has different sizes, deleting an item leaves a gap of uneven size. This section shows how those gaps are tracked, and how a new item finds room in one.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What happens to a <a data-ref="cell">cell</a> when it is deleted?</li>
+<li>What is the availability list used for?</li>
+<li>How do first fit and best fit choose a gap?</li>
+<li>When does the page defragment?</li>
+<li>Why store keys and values in separate cells?</li>
+<li>How does a <a data-ref="b-tree">B-tree</a> node fit into one <a data-ref="page">page</a>?</li>
+</ul></div>
+
+<h2 id="deleting-a-cell-leaves-a-gap">Deleting a cell leaves a gap</h2>
+<div class="tldr"><p>Deleting a cell does not shift the other cells. The space is marked free and recorded in an availability list, so later inserts can reuse it.</p></div>
+
+<h3 class="q" data-step="what">What happens when a cell is deleted?</h3>
+<p>The database does not remove the cell and shift the others to fill the space. It marks the cell as deleted instead.</p>
+<p id="c-availability-list" data-label="Availability list" data-def="The availability list is an in-memory record of freed segments on a page, holding each segment’s offset and size.">It then updates the <b>availability list</b>. This list lives in memory (RAM), not on disk. It records the amount of freed memory and a pointer to the freed value.</p>
+<p>For example, a 40-byte cell at offset 300 is deleted. The availability list then gets one entry: offset 300 and size 40.</p>
+
+<h3 class="q" data-step="why">Why not shift the other cells instead?</h3>
+<p>Shifting moves every cell after the gap. Each moved cell must be rewritten, and its position changes.</p>
+<p>Marking the cell is cheaper. Only one small entry changes, and the other cells keep their place.</p>
+
+<figure class="diagram" id="dg-delete-mark">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Two ways to handle deleted cell B. Option 1 shifts C and D left, which rewrites them. Option 2 marks B as deleted, leaves C and D in place, and adds one entry to the availability list.">
+<use href="#ic-cross" class="ic i5" x="40" y="12" width="24" height="24"/><text class="t-b" x="74" y="30">Option 1: shift the cells left</text>
+<text class="t-sm t-mute" x="30" y="80">Before</text>
+<rect class="b2" x="100" y="50" width="120" height="48" rx="6"/><text class="mid t-b" x="160" y="79">A</text>
+<rect class="b3" x="232" y="50" width="120" height="48" rx="6"/><text class="mid t-b" x="292" y="79">B</text>
+<rect class="b2" x="364" y="50" width="120" height="48" rx="6"/><text class="mid t-b" x="424" y="79">C</text>
+<rect class="b2" x="496" y="50" width="120" height="48" rx="6"/><text class="mid t-b" x="556" y="79">D</text>
+<text class="t-sm t-mute" x="30" y="154">After</text>
+<rect class="b2" x="100" y="124" width="120" height="48" rx="6"/><text class="mid t-b" x="160" y="153">A</text>
+<rect class="b2" x="232" y="124" width="120" height="48" rx="6"/><text class="mid t-b" x="292" y="153">C</text>
+<rect class="b2" x="364" y="124" width="120" height="48" rx="6"/><text class="mid t-b" x="424" y="153">D</text>
+<rect class="b0 dash" x="496" y="124" width="120" height="48" rx="6"/><text class="mid t-sm t-mute" x="556" y="153">free</text>
+<text class="t-sm" x="100" y="196">C and D move left.</text>
+<text class="t-sm" x="100" y="214">Each moved cell is rewritten.</text>
+<use href="#ic-check" class="ic i2" x="40" y="222" width="24" height="24"/><text class="t-b" x="74" y="240">Option 2: mark cell B as deleted</text>
+<text class="t-sm t-mute" x="30" y="290">After</text>
+<rect class="b2" x="100" y="262" width="120" height="48" rx="6"/><text class="mid t-b" x="160" y="291">A</text>
+<rect class="b3 dash" x="232" y="262" width="120" height="48" rx="6"/><use href="#ic-cross" class="ic i5" x="282" y="266" width="20" height="20"/><text class="mid t-sm" x="292" y="302">deleted</text>
+<rect class="b2" x="364" y="262" width="120" height="48" rx="6"/><text class="mid t-b" x="424" y="291">C</text>
+<rect class="b2" x="496" y="262" width="120" height="48" rx="6"/><text class="mid t-b" x="556" y="291">D</text>
+<text class="t-sm" x="330" y="330">C and D stay where they are.</text>
+<path class="ln6 dash arr6" d="M292 310 V 352"/>
+<rect class="b6" x="100" y="356" width="516" height="50" rx="8"/>
+<use href="#ic-table" class="ic i6" x="116" y="364" width="32" height="32"/>
+<text class="t-b" x="162" y="381">Availability list (in memory)</text>
+<text class="t-sm" x="162" y="399">New entry: offset 300, size 40</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Shifting or marking a deleted cell.</b> Cell B is deleted in both options (illustrative). Shifting rewrites C and D. Marking leaves them in place and adds one list entry.</figcaption>
+<div class="legend"><span><i class="l2"></i>Live cell</span><span><i class="l3"></i>Deleted cell</span><span><i class="l7"></i>Free space</span><span><i class="l6"></i>Availability list</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the availability list track gaps?</h3>
+<ol class="steps">
+<li><b>Mark the cell.</b> The cell is flagged as deleted. Its bytes stay where they are.</li>
+<li><b>Record the gap.</b> The list stores the offset and the size of the freed segment.</li>
+<li><b>Check the list first.</b> A new cell looks for a freed segment where it may fit.</li>
+</ol>
+<p>Gaps like these make the page <a data-ref="fragmentation">fragmented</a>. Its free space is split into many small pieces.</p>
+
+<figure class="book-fig" id="fig-3-9" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-3-9.png" alt="A B-tree page drawn as a row of cells, with four cell pointers on the left. Four filled cells are occupied and two empty boxes are free gaps. Dotted arrows lead from an availability list at the top right toward the row." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 3-9</span><b>A fragmented page and its availability list.</b> The filled boxes are occupied cells. The empty boxes between them are free gaps. The dotted arrows from the availability list point down to the top edge of the cells.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top right. The box labelled “Availability List” has three rows, and each row has a dot on its left.</li>
+<li>Follow one dotted arrow from a row down to the top edge of the row of cells.</li>
+<li>Look at the row of cells. Filled boxes are occupied, and empty boxes are free gaps.</li>
+<li>Look at the four small boxes on the left. Each dot has an arrow that ends at one filled cell.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: how SQLite tracks free space</h3>
+<div class="example book" data-title="SQLite keeps free space in freeblocks">
+<p>SQLite, a small and widely used database engine, calls unoccupied segments <i>freeblocks</i>. It stores a pointer to the first freeblock in the <a data-ref="page-header">page header</a>.</p>
+<p>It also stores the total number of available bytes in the page. This lets SQLite check quickly whether a new element fits after <a data-ref="defragmentation">defragmenting</a>.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of marking a deleted cell?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A delete is cheap. It changes one flag and adds one list entry.</li>
+<li>The other cells keep their place, so their offsets do not change.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Free space splits into small gaps, so the page becomes fragmented.</li>
+<li>A new cell must search the gaps, and some gaps may be too small to use.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to marking a deleted cell?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Mark the cell and record the gap</td><td>Other cells stay in place, and the list tracks the free space</td><td>Deletes are frequent, and rewriting cells would cost too much</td></tr>
+<tr><td>Shift the other cells left</td><td>The page stays packed, with no gaps</td><td>Deletes are rare, and the page must stay compact</td></tr>
+</tbody></table>
+<p>The book describes marking. Shifting avoids gaps, but it moves many cells on each delete.</p>
+
+<h2 id="finding-a-gap-for-a-new-cell">Finding a gap for a new cell</h2>
+<div class="tldr"><p>A new cell needs a gap that is big enough. The page picks one gap using a strategy, either first fit or best fit.</p></div>
+
+<h3 class="q" data-step="what">What is free-space allocation?</h3>
+<p id="c-free-space-allocation" data-def="Free-space allocation is the rule a page uses to pick a free gap for a new cell, such as first fit or best fit.">The rule that picks the gap for a new cell is called <b>free-space allocation</b>. The book describes two strategies: first fit and best fit.</p>
+<p>For example, a page has free gaps of 40, 24, and 30 bytes. A new 22-byte cell fits in all three gaps. The strategy decides which gap is used.</p>
+
+<h3 class="q" data-step="why">Why does the choice of gap matter?</h3>
+<p>The gap that is chosen decides how much space is left over. A small leftover may be too small for any other cell, so it is wasted.</p>
+
+<h3 class="q" data-step="how">How does first fit choose a gap?</h3>
+<p>First fit reuses the first gap that is large enough for the new cell. For example, a 22-byte cell goes into the first gap of 40 bytes.</p>
+<p>This can cause extra overhead. The space left after reuse may be too small to fit any other cell, so it is effectively wasted.</p>
+
+<h3 class="q">How does best fit choose a gap?</h3>
+<p>Best fit looks for the gap where the insertion leaves the smallest remainder. The remainder is the space left over after the new cell is placed.</p>
+<p>For example, the same 22-byte cell goes into a gap of 24 bytes. That leaves a remainder of only 2 bytes.</p>
+
+<figure class="diagram" id="dg-first-vs-best-fit">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three free gaps: A of 40 units, B of 24 and C of 30. First fit puts a 22-unit cell in gap A and leaves 18 units. Best fit puts it in gap B and leaves 2 units.">
+<text class="mid t-sm" x="286" y="72">A (40)</text>
+<text class="mid t-sm" x="451" y="72">B (24)</text>
+<text class="mid t-sm" x="593" y="72">C (30)</text>
+<text class="t-b" x="30" y="116">First fit</text>
+<text class="t-sm" x="30" y="134">takes A</text>
+<rect class="b7 dash" x="190" y="80" width="192" height="60" rx="4"/>
+<rect class="b3" x="190" y="86" width="105.6" height="48" rx="4"/>
+<use href="#ic-file" class="ic i3" x="231.8" y="88" width="22" height="22"/>
+<text class="mid t-b" x="242.8" y="127">22</text>
+<rect class="b0 dash" x="295.6" y="80" width="86.4" height="60" rx="4"/>
+<text class="mid t-sm" x="338.8" y="116">18 left</text>
+<rect class="b7 dash" x="394" y="80" width="115.2" height="60" rx="4"/>
+<rect class="b7 dash" x="521.2" y="80" width="144" height="60" rx="4"/>
+<text class="mid t-sm" x="286" y="182">A (40)</text>
+<text class="mid t-sm" x="451" y="182">B (24)</text>
+<text class="mid t-sm" x="593" y="182">C (30)</text>
+<text class="t-b" x="30" y="226">Best fit</text>
+<text class="t-sm" x="30" y="244">takes B</text>
+<rect class="b7 dash" x="190" y="190" width="192" height="60" rx="4"/>
+<rect class="b7 dash" x="394" y="190" width="115.2" height="60" rx="4"/>
+<rect class="b3" x="394" y="196" width="105.6" height="48" rx="4"/>
+<use href="#ic-file" class="ic i3" x="435.8" y="198" width="22" height="22"/>
+<text class="mid t-b" x="446.8" y="237">22</text>
+<rect class="b0 dash" x="499.6" y="190" width="9.6" height="60" rx="2"/>
+<text class="mid t-sm" x="504.4" y="266">2 left</text>
+<rect class="b7 dash" x="521.2" y="190" width="144" height="60" rx="4"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>First fit versus best fit.</b> Sizes are illustrative units, not numbers from the book. First fit takes gap A. Best fit takes gap B, which leaves the smallest remainder.</figcaption>
+<div class="legend"><span><i class="l3"></i>New cell (22 units)</span><span><i class="l7"></i>Free gap</span><span>“left” is the leftover space</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: one cell, three gaps</h3>
+<div class="example illustrative" data-title="Which gap does a 22-byte cell use? (illustrative)">
+<p>Gap A is 40 bytes, gap B is 24 bytes, and gap C is 30 bytes. A 22-byte cell fits in each of them.</p>
+<p>First fit takes gap A and leaves 18 bytes. Best fit takes gap B and leaves 2 bytes. Gap C would leave 8 bytes, so best fit does not choose it.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the two strategies?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>First fit</b> stops at the first gap that fits, so the search is short.</li>
+<li><b>Best fit</b> leaves the smallest possible leftover in the gap it uses.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>First fit</b> may leave a leftover that no other cell can use.</li>
+<li><b>Best fit</b> must check every gap to find the smallest remainder.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to first fit?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>First fit</td><td>Use the first gap that is big enough</td><td>A quick choice matters more than the size of the leftover</td></tr>
+<tr><td>Best fit</td><td>Use the gap that leaves the smallest remainder</td><td>Small leftovers must be avoided</td></tr>
+<tr><td>Defragment the page first</td><td>Rewrite the cells to make one large gap</td><td>The free bytes add up, but no single gap fits</td></tr>
+</tbody></table>
+<p>Both strategies work. Best fit costs more search time, while first fit can leave small leftovers.</p>
+
+<h2 id="defragmenting-the-page">Defragmenting the page</h2>
+<div class="tldr"><p>Several small gaps can add up to enough room. The page then rewrites its live cells to close those gaps.</p></div>
+
+<h3 class="q" data-step="what">What is defragmentation?</h3>
+<p>Defragmentation rewrites the live cells so that they sit next to each other. The small gaps then merge into one larger free block.</p>
+
+<h3 class="q" data-step="problem">What if the free bytes add up, but no single gap fits?</h3>
+<p>The page first looks for one unbroken run of bytes that is big enough for the new cell. If there is none, but the free bytes add up to enough, the page defragments itself.</p>
+
+<h3 class="q" data-step="how">How does the page defragment?</h3>
+<ol class="steps">
+<li><b>Look for one gap.</b> The page searches for enough consecutive bytes for the new cell.</li>
+<li><b>Count the fragmented bytes.</b> If no single gap fits, the page checks the total of the fragmented bytes.</li>
+<li><b>Rewrite the live cells.</b> The live cells are read and rewritten, which defragments the page.</li>
+<li><b>Reclaim the space.</b> The space freed by defragmentation is available for new writes.</li>
+</ol>
+
+<figure class="diagram" id="dg-defrag-decision">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Decision path for a 22-byte cell. If one gap is big enough, write the cell there. If not, and the free bytes in total are enough, defragment and then write. If not even that, create an overflow page.">
+<rect class="b1" x="40" y="40" width="170" height="96" rx="10"/>
+<use href="#ic-file" class="ic i1" x="107" y="52" width="36" height="36"/>
+<text class="mid t-b" x="125" y="112">New cell</text>
+<text class="mid t-sm t-mute" x="125" y="128">needs 22 bytes</text>
+<rect class="b7" x="262" y="40" width="190" height="96" rx="10"/>
+<use href="#ic-search" class="ic i7" x="339" y="52" width="36" height="36"/>
+<text class="mid t-b" x="357" y="112">One gap big enough?</text>
+<text class="mid t-sm t-mute" x="357" y="128">for the 22-byte cell</text>
+<rect class="b2" x="500" y="40" width="180" height="96" rx="10"/>
+<use href="#ic-check" class="ic i2" x="572" y="52" width="36" height="36"/>
+<text class="mid t-b" x="590" y="112">Write the cell</text>
+<text class="mid t-sm t-mute" x="590" y="128">into that gap</text>
+<path class="ln arr" d="M210 88 H258"/>
+<path class="ln2 arr2" d="M452 88 H496"/>
+<text class="mid t-sm" x="474" y="80">yes</text>
+<path class="ln arr" d="M357 136 V 186"/>
+<text class="t-sm" x="370" y="166">no</text>
+<rect class="b7" x="262" y="190" width="190" height="96" rx="10"/>
+<use href="#ic-chart" class="ic i7" x="339" y="202" width="36" height="36"/>
+<text class="mid t-b" x="357" y="262">Enough free bytes?</text>
+<text class="mid t-sm t-mute" x="357" y="278">all gaps together</text>
+<rect class="b4" x="500" y="190" width="180" height="96" rx="10"/>
+<use href="#ic-sync" class="ic i4" x="572" y="202" width="36" height="36"/>
+<text class="mid t-b" x="590" y="262">Defragment the page</text>
+<text class="mid t-sm t-mute" x="590" y="278">then write the cell</text>
+<path class="ln4 arr4" d="M452 238 H496"/>
+<text class="mid t-sm" x="474" y="230">yes</text>
+<path class="ln arr" d="M357 286 V 326"/>
+<text class="t-sm" x="370" y="314">no</text>
+<rect class="b3" x="262" y="330" width="190" height="90" rx="10"/>
+<use href="#ic-page" class="ic i3" x="342" y="338" width="30" height="30"/>
+<text class="mid t-b" x="357" y="390">Overflow page</text>
+<text class="mid t-sm t-mute" x="357" y="408">store the rest elsewhere</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where does the new cell go?</b> The page checks one gap first, then the total free bytes. An overflow page is the last resort.</figcaption>
+<div class="legend"><span><i class="l7"></i>Check</span><span><i class="l2"></i>Write directly</span><span><i class="l4"></i>Defragment, then write</span><span><i class="l3"></i>Overflow page</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: three 10-byte gaps</h3>
+<div class="example illustrative" data-title="Three small gaps for one 22-byte cell (illustrative)">
+<p>A page has three 10-byte gaps, which is 30 bytes in total. A new cell needs 22 bytes.</p>
+<p>No single gap is big enough, but the 30 free bytes together are. So the page defragments before it writes the cell. Eight bytes stay free afterwards.</p>
+</div>
+
+<figure class="diagram" id="dg-defragment">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Before: four live cells with three 10-byte gaps between them, and a 22-byte new cell below. After: the live cells are packed together, the new cell fits in the free block at the end, and 8 bytes are left.">
+<text class="t-b" x="60" y="46">Before</text>
+<rect class="b2" x="60" y="56" width="120" height="48" rx="6"/><text class="mid t-b" x="120" y="85">A</text>
+<rect class="b0 dash" x="180" y="56" width="40" height="48"/>
+<rect class="b2" x="220" y="56" width="120" height="48" rx="6"/><text class="mid t-b" x="280" y="85">B</text>
+<rect class="b0 dash" x="340" y="56" width="40" height="48"/>
+<rect class="b2" x="380" y="56" width="120" height="48" rx="6"/><text class="mid t-b" x="440" y="85">C</text>
+<rect class="b0 dash" x="500" y="56" width="40" height="48"/>
+<rect class="b2" x="540" y="56" width="120" height="48" rx="6"/><text class="mid t-b" x="600" y="85">D</text>
+<text class="mid t-sm" x="200" y="124">10</text><text class="mid t-sm" x="360" y="124">10</text><text class="mid t-sm" x="520" y="124">10</text>
+<rect class="b3" x="60" y="150" width="88" height="36" rx="6"/><text class="mid t-b" x="104" y="173">22</text>
+<text class="t-sm" x="160" y="173">new cell: 22 bytes</text>
+<path class="ln arr" d="M400 134 V 218"/>
+<text class="t-sm t-mute" x="414" y="180">live cells are rewritten</text>
+<text class="t-b" x="60" y="214">After</text>
+<rect class="b2" x="60" y="226" width="120" height="48" rx="6"/><text class="mid t-b" x="120" y="255">A</text>
+<rect class="b2" x="180" y="226" width="120" height="48" rx="6"/><text class="mid t-b" x="240" y="255">B</text>
+<rect class="b2" x="300" y="226" width="120" height="48" rx="6"/><text class="mid t-b" x="360" y="255">C</text>
+<rect class="b2" x="420" y="226" width="120" height="48" rx="6"/><text class="mid t-b" x="480" y="255">D</text>
+<rect class="b3" x="540" y="226" width="88" height="48" rx="6"/><text class="mid t-b" x="584" y="255">22</text>
+<rect class="b0 dash" x="628" y="226" width="32" height="48"/>
+<text class="mid t-sm" x="644" y="292">8 free</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Defragmenting a page (illustrative).</b> Each gap is 10 bytes. Rewriting the live cells packs them together. The new 22-byte cell then fits in the free block.</figcaption>
+<div class="legend"><span><i class="l2"></i>Live cell</span><span><i class="l3"></i>New cell</span><span><i class="l7"></i>Free space</span></div>
+</figure>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to defragmenting?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Defragment the page</td><td>Rewrite the live cells to close the gaps</td><td>The free bytes add up, but no single gap fits</td></tr>
+<tr><td>Reuse a single gap</td><td>Pick one gap with first fit or best fit, with no rewrite</td><td>One gap is big enough for the new cell</td></tr>
+<tr><td>Create an overflow page</td><td>Store the extra data on another page</td><td>Not enough room is left even after defragmenting</td></tr>
+</tbody></table>
+<p>If there is not enough free space even after defragmentation, the database creates an <a data-ref="overflow-page">overflow page</a>. An overflow page is an extra page that holds data that does not fit in the full page.</p>
+<p>Overflow pages are covered in <a href="ch04-1-page-header.html#overflow-pages">Chapter 4, in the section on the page header</a>.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of defragmenting?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Many small gaps become one block that a large cell can use.</li>
+<li>The page reuses its own space, so no new page is needed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every live cell must be read and rewritten, which costs work.</li>
+<li>It cannot help when the page has too little free space in total.</li>
+</ul></div></div>
+
+<h2 id="keys-and-values-in-separate-cells">Keys and values in separate cells</h2>
+<div class="tldr"><p>Some implementations store keys and values in separate cells on the leaf level. Keeping the keys together can help the search.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to separate keys and values?</h3>
+<p>Some implementations store the keys in one set of cells and the values in another. Both sets sit on the leaf level.</p>
+<p>In the usual layout, a key and its value share one key-value <a data-ref="cell">cell</a>.</p>
+
+<h3 class="q" data-step="why">Why store keys and values apart?</h3>
+<p>To improve locality, some implementations store keys and values separately on the leaf level. Locality means that related data sits close together.</p>
+<p>This helps most when keys are small in size. Keeping keys together can improve locality during the search.</p>
+
+<figure class="diagram" id="dg-keys-together">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Top: each key and its value share one cell, so a search reads whole cells. Bottom: the keys sit in one row and the values in another, so a search reads only the key row.">
+<text class="t-b" x="60" y="40">Together: one cell per key and value</text>
+<rect class="b1" x="60" y="52" width="140" height="52" rx="8"/><text class="mid t-b" x="130" y="76">key 1</text><text class="mid t-sm" x="130" y="94">value 1</text>
+<rect class="b1" x="220" y="52" width="140" height="52" rx="8"/><text class="mid t-b" x="290" y="76">key 2</text><text class="mid t-sm" x="290" y="94">value 2</text>
+<rect class="b1" x="380" y="52" width="140" height="52" rx="8"/><text class="mid t-b" x="450" y="76">key 3</text><text class="mid t-sm" x="450" y="94">value 3</text>
+<rect class="b1" x="540" y="52" width="140" height="52" rx="8"/><text class="mid t-b" x="610" y="76">key 4</text><text class="mid t-sm" x="610" y="94">value 4</text>
+<text class="t-sm" x="60" y="128">A search reads each whole cell, values included.</text>
+<text class="t-b" x="60" y="174">Separate: keys sit together</text>
+<rect class="b2" x="60" y="186" width="140" height="48" rx="8"/><use href="#ic-key" class="ic i2" x="95" y="199" width="22" height="22"/><text class="t-b" x="125" y="216">key 1</text>
+<rect class="b2" x="220" y="186" width="140" height="48" rx="8"/><use href="#ic-key" class="ic i2" x="255" y="199" width="22" height="22"/><text class="t-b" x="285" y="216">key 2</text>
+<rect class="b2" x="380" y="186" width="140" height="48" rx="8"/><use href="#ic-key" class="ic i2" x="415" y="199" width="22" height="22"/><text class="t-b" x="445" y="216">key 3</text>
+<rect class="b2" x="540" y="186" width="140" height="48" rx="8"/><use href="#ic-key" class="ic i2" x="575" y="199" width="22" height="22"/><text class="t-b" x="605" y="216">key 4</text>
+<rect class="b7" x="60" y="256" width="140" height="48" rx="8"/><use href="#ic-file" class="ic i7" x="95" y="269" width="22" height="22"/><text class="t-b" x="125" y="286">value 1</text>
+<rect class="b7" x="220" y="256" width="140" height="48" rx="8"/><use href="#ic-file" class="ic i7" x="255" y="269" width="22" height="22"/><text class="t-b" x="285" y="286">value 2</text>
+<rect class="b7" x="380" y="256" width="140" height="48" rx="8"/><use href="#ic-file" class="ic i7" x="415" y="269" width="22" height="22"/><text class="t-b" x="445" y="286">value 3</text>
+<rect class="b7" x="540" y="256" width="140" height="48" rx="8"/><use href="#ic-file" class="ic i7" x="575" y="269" width="22" height="22"/><text class="t-b" x="605" y="286">value 4</text>
+<text class="t-sm" x="60" y="328">Values are read only after the key is found.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Together or separate.</b> In the top row, a search passes over whole cells. In the bottom rows, the keys sit together, so the search reads only the key row.</figcaption>
+<div class="legend"><span><i class="l1"></i>Key and value in one cell</span><span><i class="l2"></i>Keys together</span><span><i class="l7"></i>Values</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: scanning keys without values</h3>
+<div class="example illustrative" data-title="A leaf with four keys (illustrative)">
+<p>If all four keys of a leaf sit together, a search can scan them without reading any values.</p>
+<p>Only after it finds key 3 does it read value cell 3.</p>
+</div>
+
+<h3 class="q" data-step="how">How is the value found after its key?</h3>
+<ol class="steps">
+<li><b>Search the keys.</b> The search scans the key cells until it finds the key, for example key 3.</li>
+<li><b>Note the index.</b> Key 3 is the third key, so its index is 3.</li>
+<li><b>Read the value at the same index.</b> Value cell 3 holds the value for key 3.</li>
+</ol>
+<p>After the searched key is located, its value is found in a value cell with a corresponding index. With variable-size keys, this requires an additional value cell pointer. The database must calculate and store that pointer.</p>
+
+<figure class="diagram" id="dg-keys-values">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="A row of four key cells on top and a row of four value cells below. The third key is searched, and an arrow with index 3 leads down to the third value cell.">
+<use href="#ic-key" class="ic i1" x="60" y="28" width="24" height="24"/><text class="t-b" x="92" y="46">Keys</text>
+<rect class="b1" x="60" y="70" width="100" height="50"/>
+<text class="mid t-b" x="110" y="100">key 1</text>
+<rect class="b1" x="160" y="70" width="100" height="50"/>
+<text class="mid t-b" x="210" y="100">key 2</text>
+<rect class="b3" x="260" y="70" width="100" height="50"/>
+<text class="mid t-b" x="310" y="100">key 3</text>
+<rect class="b1" x="360" y="70" width="100" height="50"/>
+<text class="mid t-b" x="410" y="100">key 4</text>
+<circle class="step" cx="352" cy="56" r="11"/>
+<text class="step-t" x="352" y="60">1</text>
+<use href="#ic-file" class="ic i2" x="60" y="136" width="24" height="24"/><text class="t-b" x="92" y="154">Value cells</text>
+<rect class="b2" x="60" y="180" width="100" height="50"/>
+<text class="mid t-b" x="110" y="210">value 1</text>
+<rect class="b2" x="160" y="180" width="100" height="50"/>
+<text class="mid t-b" x="210" y="210">value 2</text>
+<rect class="b3" x="260" y="180" width="100" height="50"/>
+<text class="mid t-b" x="310" y="210">value 3</text>
+<rect class="b2" x="360" y="180" width="100" height="50"/>
+<text class="mid t-b" x="410" y="210">value 4</text>
+<path class="ln3 arr3" d="M310 122 V 178"/>
+<circle class="step" cx="296" cy="150" r="11"/>
+<text class="step-t" x="296" y="154">2</text>
+<text class="t-sm" x="322" y="154">same index 3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Finding a value by index (illustrative).</b> Step 1 finds key 3 in the key cells. Step 2 follows the same index to value cell 3.</figcaption>
+<div class="legend"><span><i class="l1"></i>Key cells</span><span><i class="l2"></i>Value cells</span><span><i class="l3"></i>Searched key and its value</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of separate keys and values?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The search reads less data when the keys are small.</li>
+<li>Keys stay close together, so the search has better locality.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>With variable-size keys, an extra value cell pointer must be calculated and stored.</li>
+<li>Finding a value takes one more step, because the value sits in its own cell.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to separate keys and values?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Separate keys and values</td><td>Keys sit together, and each value has its own cell at the same index</td><td>Keys are small, and searches scan them often</td></tr>
+<tr><td>Key and value in one cell</td><td>Each key sits next to its value in one key-value cell</td><td>Keys are large, or each key is always read with its value</td></tr>
+</tbody></table>
+<p>Both layouts work. The better choice depends on how the page is searched.</p>
+
+<h2 id="how-a-b-tree-page-fits-together">How a B-tree page fits together</h2>
+<div class="tldr"><p>To keep the layout simple, each B-tree node occupies a single page. The page has a header, a cell pointer block, and cells.</p></div>
+<!-- steps-skip: proscons,alternatives: This topic is a layout recap. Its trade-offs appear in the defragmenting topic above. -->
+
+<h3 class="q" data-step="what">What is a B-tree node on a page?</h3>
+<p>A <a data-ref="b-tree">B-tree</a> node holds keys and pointers. In this layout, each node is stored in one <a data-ref="page">page</a>.</p>
+<p>A page consists of a fixed-size header, a cell pointer block, and cells. The header has the same fixed size on every page.</p>
+
+<h3 class="q" data-step="why">Why does each node get its own page?</h3>
+<p>To simplify the layout, the book assumes that each node occupies a single page. Every node then has the same structure.</p>
+<p>Reading one page loads one whole node. The reader does not need to combine parts from several pages.</p>
+
+<h3 class="q" data-step="how">How do the parts of a page fit together?</h3>
+<ul class="points">
+<li><b>Header.</b> A fixed-size block at the start of the page.</li>
+<li><b>Cell pointer block.</b> A list of cell offsets. Each offset says where one cell starts in the page.</li>
+<li><b>Cells.</b> They hold keys and pointers. A pointer leads to a child page or to a data record.</li>
+</ul>
+<p>Two kinds of pointer connect the parts. Cell offsets locate cells inside the page. Page identifiers locate child nodes in the tree file.</p>
+
+<figure class="diagram" id="dg-page-anatomy">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="One B-tree page with four parts from left to right: a fixed-size header, a cell pointer block, free space, and cells. A cell offset arrow points from the pointer block to a cell. A page identifier arrow leads out of the page to a child page in the tree file.">
+<text class="t-b" x="40" y="36">One B-tree page</text>
+<rect class="b0" x="40" y="50" width="640" height="140" rx="10"/>
+<rect class="b7" x="60" y="70" width="130" height="100" rx="8"/>
+<use href="#ic-page" class="ic i7" x="110" y="78" width="30" height="30"/>
+<text class="mid t-b" x="125" y="132">Header</text>
+<text class="mid t-sm t-mute" x="125" y="152">fixed size</text>
+<rect class="b1" x="190" y="70" width="130" height="100" rx="8"/>
+<use href="#ic-table" class="ic i1" x="240" y="78" width="30" height="30"/>
+<text class="mid t-b" x="255" y="132">Cell pointer</text>
+<text class="mid t-sm" x="255" y="152">block</text>
+<rect class="b0 dash" x="320" y="70" width="110" height="100" rx="8"/>
+<text class="mid t-sm t-mute" x="375" y="124">free space</text>
+<rect class="b2" x="430" y="70" width="75" height="100" rx="8"/>
+<use href="#ic-file" class="ic i2" x="452" y="78" width="30" height="30"/>
+<text class="mid t-b" x="467" y="140">Cell</text>
+<rect class="b2" x="505" y="70" width="75" height="100" rx="8"/>
+<use href="#ic-file" class="ic i2" x="527" y="78" width="30" height="30"/>
+<text class="mid t-b" x="542" y="140">Cell</text>
+<rect class="b2" x="580" y="70" width="70" height="100" rx="8"/>
+<use href="#ic-file" class="ic i2" x="600" y="78" width="30" height="30"/>
+<text class="mid t-b" x="615" y="140">Cell</text>
+<path class="ln1 arr1" d="M255 170 V 206 H 542 V 170"/>
+<text class="mid t-sm t-c1" x="400" y="226">cell offset (same page)</text>
+<path class="ln4 arr4" d="M615 170 V 250"/>
+<text class="t-sm t-c4" x="628" y="212">page id</text>
+<rect class="b4" x="520" y="250" width="170" height="62" rx="8"/>
+<use href="#ic-page" class="ic i4" x="534" y="266" width="28" height="28"/>
+<text class="t-b" x="572" y="284">child page</text>
+<text class="t-sm t-mute" x="572" y="302">in the tree file</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Anatomy of a B-tree page (illustrative).</b> The header, the cell pointer block, and the cells make up the page. Two pointer types connect the parts.</figcaption>
+<div class="legend"><span><i class="l7"></i>Header</span><span><i class="l1"></i>Cell pointer block and cell offsets</span><span><i class="l2"></i>Cells</span><span><i class="l4"></i>Page identifiers to other pages</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: following a child pointer</h3>
+<div class="example illustrative" data-title="From a cell to a child page (illustrative)">
+<p>A cell in a root page holds the key M and the page identifier 7. The cell offset in the pointer block finds that cell inside the page.</p>
+<p>The reader then uses page identifier 7 to find the child page in the tree file. That child page is the next node down the tree.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>Deleting a cell marks it as deleted, and the other cells stay where they are.</li>
+<li>The availability list records the offset and size of each freed segment.</li>
+<li>SQLite stores freeblocks and a pointer to the first freeblock in the page header.</li>
+<li>First fit takes the first gap that is big enough. Best fit takes the gap that leaves the smallest remainder.</li>
+<li>When fragmented bytes add up, defragmentation rewrites the live cells.</li>
+<li>If defragmentation is not enough, the database creates an overflow page.</li>
+<li>Some implementations store keys and values separately, and find the value by its index.</li>
+<li>A B-tree node fits in one page: a fixed-size header, a cell pointer block, and cells.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="variable-size-data">Variable-size data</a> · <a data-ref="free-space-allocation">Free-space allocation</a> · <a data-ref="availability-list">Availability list</a> · <a data-ref="fragmentation">Fragmentation</a> · <a data-ref="defragmentation">Defragmentation</a> · <a data-ref="overflow-page">Overflow page</a> · <a data-ref="page-header">Page header</a> · <a data-ref="cell">Cell</a> · <a data-ref="page">Page</a> · <a data-ref="b-tree">B-tree</a></p></div>

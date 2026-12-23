@@ -1,0 +1,1393 @@
+<h1>Concurrency Control</h1>
+<p class="lead">Concurrency control lets many transactions run at the same time without damaging the data. A transaction is a group of reads and writes that should work as one unit. This section explains the problems that overlapping transactions can cause, the isolation levels that limit them, and the main techniques that prevent them.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What makes a schedule serializable?</li>
+<li>Which problems, called anomalies, can concurrent transactions cause?</li>
+<li>What does each isolation level allow?</li>
+<li>How do optimistic, multiversion, and pessimistic control differ?</li>
+<li>How do locks, deadlocks, and latches keep data and tree structure safe?</li>
+</ul></div>
+
+<h2 id="concurrency-control-overview">Concurrency control at a glance</h2>
+<div class="tldr"><p>Concurrency control handles transactions that run at the same time. The book groups its techniques into three families: optimistic, multiversion, and pessimistic.</p></div>
+
+<figure class="diagram arch" id="dg-arch-cc-node">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: three transactions on one database node send their reads and writes to the transaction manager. The transaction manager works with the lock manager, and it sends the work to stored data.">
+  <rect class="zone" x="20" y="20" width="680" height="100" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">TRANSACTIONS</text>
+  <rect class="b1" x="50" y="52" width="190" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="62" y="62" width="36" height="36"/><text class="t-b" x="108" y="76">Transaction T1</text><text class="t-sm t-mute" x="108" y="94">reads and writes</text>
+  <rect class="b1" x="265" y="52" width="190" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="277" y="62" width="36" height="36"/><text class="t-b" x="323" y="76">Transaction T2</text><text class="t-sm t-mute" x="323" y="94">reads and writes</text>
+  <rect class="b1" x="480" y="52" width="190" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="492" y="62" width="36" height="36"/><text class="t-b" x="538" y="76">Transaction T3</text><text class="t-sm t-mute" x="538" y="94">reads and writes</text>
+  <rect class="zone" x="20" y="150" width="680" height="190" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="172">ONE DATABASE NODE</text>
+  <rect class="b4" x="230" y="190" width="260" height="56" rx="10"/><use href="#ic-gear" class="ic i4" x="244" y="200" width="36" height="36"/><text class="t-b" x="292" y="214">Transaction manager</text><text class="t-sm t-mute" x="292" y="232">tracks each transaction</text>
+  <rect class="b4" x="40" y="270" width="240" height="56" rx="10"/><use href="#ic-lock" class="ic i4" x="54" y="280" width="36" height="36"/><text class="t-b" x="102" y="294">Lock manager</text><text class="t-sm t-mute" x="102" y="312">grants or makes wait</text>
+  <rect class="b2" x="440" y="270" width="240" height="56" rx="10"/><use href="#ic-database" class="ic i2" x="454" y="280" width="36" height="36"/><text class="t-b" x="502" y="294">Stored data</text><text class="t-sm t-mute" x="502" y="312">records and versions</text>
+  <path class="ln1 arr1" d="M145 108 L300 190"/>
+  <path class="ln1 arr1" d="M360 108 V190"/>
+  <path class="ln1 arr1" d="M575 108 L420 190"/>
+  <path class="ln dash" d="M300 246 L180 270"/>
+  <path class="ln2 arr2" d="M430 246 L540 270"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Who does what on one node.</b> Transactions run at the same time. The transaction manager tracks them and works with the lock manager, which grants locks or makes transactions wait. Reads and writes then reach the stored data.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Coordinator</span><span><i class="l2"></i>Stored data</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is concurrency control?</h3>
+<p>Concurrency control is a set of techniques for managing transactions that overlap in time. Chapter 1 showed that the transaction manager and the lock manager work together to do this.</p>
+<p>The goal is that no transaction sees partial results of another transaction. Each transaction should behave as if it ran alone.</p>
+<p>For example, suppose T1 moves $50 from one account to another. T2 must see both changes or neither change, never just one of them.</p>
+
+<h3 class="q" data-step="why">Why do we need concurrency control?</h3>
+<p>Without control, two overlapping transactions could read or write each other’s partial work. Each one could be correct alone, yet the shared data could still end up wrong.</p>
+<p>Running transactions one after another avoids this. That is simple, but it limits throughput (the number of transactions finished per second).</p>
+
+<h3 class="q" data-step="how">What are the three main groups?</h3>
+<ul class="points">
+<li><b>Optimistic (OCC).</b> Transactions run without waiting for each other. Before a commit, the database checks their histories for conflicts.</li>
+<li><b>Multiversion (MVCC).</b> The database keeps several versions of each record. Each version has a timestamp, a number that marks its time. Reads can see a consistent view of the past.</li>
+<li><b>Pessimistic (PCC).</b> The database finds conflicts while transactions run. It blocks (makes wait) or aborts (cancels) the transactions that would conflict.</li>
+</ul>
+
+<figure class="diagram" id="dg-cc-groups">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Three families of concurrency control shown as three boxes side by side: optimistic, multiversion, and pessimistic.">
+<rect class="b1" x="20" y="30" width="200" height="156" rx="10"/>
+<use href="#ic-check" class="ic i1" x="100" y="40" width="40" height="40"/>
+<text class="mid t-b" x="120" y="102">Optimistic (OCC)</text>
+<text class="mid t-sm" x="120" y="126">Runs without blocking</text>
+<text class="mid t-sm" x="120" y="146">Checks before commit</text>
+<text class="mid t-sm" x="120" y="166">Aborts one on conflict</text>
+<rect class="b2" x="260" y="30" width="200" height="156" rx="10"/>
+<use href="#ic-version" class="ic i2" x="340" y="40" width="40" height="40"/>
+<text class="mid t-b" x="360" y="102">Multiversion (MVCC)</text>
+<text class="mid t-sm" x="360" y="126">Keeps timestamped</text>
+<text class="mid t-sm" x="360" y="146">versions of records</text>
+<text class="mid t-sm" x="360" y="166">Reads see a past view</text>
+<rect class="b3" x="500" y="30" width="200" height="156" rx="10"/>
+<use href="#ic-lock" class="ic i3" x="580" y="40" width="40" height="40"/>
+<text class="mid t-b" x="600" y="102">Pessimistic (PCC)</text>
+<text class="mid t-sm" x="600" y="126">Detects conflicts</text>
+<text class="mid t-sm" x="600" y="146">while running</text>
+<text class="mid t-sm" x="600" y="166">Locks or timestamps</text>
+<use href="#ic-server" class="ic i7" x="206" y="198" width="28" height="28"/>
+<text class="t-sm t-mute" x="242" y="217">Node-local techniques, covered in this section</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three families of concurrency control.</b> Each family handles overlapping transactions in a different way.</figcaption>
+<div class="legend"><span><i class="l1"></i>Optimistic</span><span><i class="l2"></i>Multiversion</span><span><i class="l3"></i>Pessimistic</span></div>
+</figure>
+
+<h3 class="q">Can one technique belong to two families?</h3>
+<p>Yes. A technique can belong to more than one family. MVCC, for example, can be built with validation, with timestamp ordering, or with locks.</p>
+
+<h3 class="q">Which part of the system does this chapter cover?</h3>
+<p>This chapter covers node-local techniques. These run inside one database node, which is one server of the database.</p>
+<p>Chapter 13 covers distributed transactions, which span several nodes. It also covers other approaches, such as the deterministic concurrency control used by <a data-ref="calvin">Calvin</a>.</p>
+
+<h3 class="q" data-step="example">Example: what happens when two transactions need the same item?</h3>
+<p>A lock marks that a transaction is using an item. With lock-based control, the first transaction locks the item and the second one waits. The sequence below shows this (illustrative).</p>
+
+<figure class="diagram seq" id="dg-seq-cc-lock" data-seq-why="T2 must wait for T1 to release the lock, so the order of requests decides the result.">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Sequence: transaction T1 gets a lock on x. Transaction T2 asks for the same lock and must wait. T1 commits and releases the lock. The lock manager then grants the lock to T2, which reads the committed value.">
+  <rect class="b1" x="55" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Transaction T1</text>
+  <rect class="b4" x="285" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="360" y="47">Lock manager</text>
+  <rect class="b1" x="515" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Transaction T2</text>
+  <path class="life" d="M130 64 V392"/><path class="life" d="M360 64 V392"/><path class="life" d="M590 64 V392"/>
+  <rect class="act" x="124" y="96" width="12" height="100" rx="3"/>
+  <rect class="act" x="584" y="296" width="12" height="44" rx="3"/>
+  <path class="ln1 arr1" d="M136 110 H358"/><text class="mid t-sm" x="245" y="102">lock x (write)</text>
+  <path class="ln2 dash arr2" d="M358 144 H136"/><text class="mid t-sm" x="245" y="136">granted</text>
+  <path class="ln1 arr1" d="M584 186 H362"/><text class="mid t-sm" x="475" y="178">lock x</text>
+  <path class="ln3 dash arr3" d="M362 222 H584"/><text class="mid t-sm" x="475" y="214">wait: x is locked</text>
+  <rect class="b3" x="372" y="240" width="208" height="30" rx="8"/><text class="mid t-sm" x="476" y="260">T2 waits until T1 releases x</text>
+  <path class="ln1 arr1" d="M136 292 H358"/><text class="mid t-sm" x="245" y="284">commit, release x</text>
+  <path class="ln2 dash arr2" d="M362 326 H584"/><text class="mid t-sm" x="475" y="318">lock x granted</text>
+  <rect class="b2" x="400" y="346" width="230" height="30" rx="8"/><text class="mid t-sm" x="515" y="366">T2 reads the committed value</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <circle class="step" cx="34" cy="292" r="11"/><text class="step-t" x="34" y="296">3</text>
+  <circle class="step" cx="34" cy="326" r="11"/><text class="step-t" x="34" y="330">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Locks in action (illustrative).</b> T1 holds the lock on x, so T2 must wait. T2 gets the lock only after T1 commits and releases it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Granted</span><span><i class="l3"></i>Waits</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of concurrency control?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Many transactions run at the same time, so the system finishes more work.</li><li>Each transaction still behaves as if it ran alone.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Transactions can wait for locks, or be aborted and run again.</li><li>Tracking locks, versions, or timestamps costs extra work.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to concurrency control?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Serial execution</td><td>Runs one transaction at a time, so nothing overlaps</td><td>The work is small, and speed does not matter much.</td></tr>
+<tr class="this"><td>Concurrency control</td><td>Lets transactions overlap, and keeps results serializable</td><td>Many transactions touch the same data and must run at once.</td></tr>
+<tr><td>Deterministic control (Calvin)</td><td>Fixes the order of transactions before they run</td><td>Distributed systems need the same order on every node. Chapter 13 covers it.</td></tr>
+</tbody></table>
+<p>Serial execution is simple, but it is too slow for most busy systems.</p>
+
+<h2 id="serializability">Serializability</h2>
+<div class="tldr"><p>A serializable schedule gives the same result as running its transactions one after another. This lets transactions overlap in time without losing correct results.</p></div>
+
+<figure class="diagram arch" id="dg-arch-serial-schedule">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: three transactions send their reads, writes, and business logic into one schedule, which is a single list of database operations. The schedule then changes the stored database state.">
+  <rect class="zone" x="20" y="20" width="680" height="110" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">TRANSACTIONS</text>
+  <rect class="b1" x="45" y="54" width="200" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="57" y="64" width="36" height="36"/><text class="t-b" x="103" y="78">Transaction T1</text><text class="t-sm t-mute" x="103" y="96">reads, writes, logic</text>
+  <rect class="b1" x="260" y="54" width="200" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="272" y="64" width="36" height="36"/><text class="t-b" x="318" y="78">Transaction T2</text><text class="t-sm t-mute" x="318" y="96">reads, writes, logic</text>
+  <rect class="b1" x="475" y="54" width="200" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="487" y="64" width="36" height="36"/><text class="t-b" x="533" y="78">Transaction T3</text><text class="t-sm t-mute" x="533" y="96">reads, writes, logic</text>
+  <path class="ln1 arr1" d="M145 110 L250 190"/>
+  <path class="ln1 arr1" d="M360 110 V190"/>
+  <path class="ln1 arr1" d="M575 110 L470 190"/>
+  <rect class="b4" x="200" y="190" width="320" height="56" rx="10"/><use href="#ic-log" class="ic i4" x="214" y="200" width="36" height="36"/><text class="t-b" x="262" y="214">Schedule</text><text class="t-sm t-mute" x="262" y="232">one list of database operations</text>
+  <path class="ln4 arr4" d="M360 246 V282"/>
+  <text class="t-sm" x="374" y="270">only database operations</text>
+  <rect class="b2" x="220" y="282" width="280" height="36" rx="10"/><use href="#ic-database" class="ic i2" x="232" y="286" width="28" height="28"/><text class="t-b" x="272" y="305">Database state</text>
+  <circle class="step" cx="392" cy="150" r="11"/><text class="step-t" x="392" y="154">1</text>
+  <circle class="step" cx="340" cy="264" r="11"/><text class="step-t" x="340" y="268">2</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A schedule is one list of database operations.</b> It mixes the operations of several transactions. A serializable schedule must give the same result as some serial order of the same transactions.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Schedule</span><span><i class="l2"></i>Database state</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is a schedule?</h3>
+<p>A <b>schedule</b> is the list of operations that runs a set of transactions. The database cares only about operations that touch its state. These are reads, writes, commits (saving the changes for good), and aborts (cancelling the changes).</p>
+<p>A transaction mixes reads and writes with business logic. Business logic is the code that changes the values it read, for example by adding 5 to them. Other work, such as calculations, is assumed to have no effect on the database state.</p>
+<p>A schedule is <b>complete</b> when it contains every operation of every transaction in it. For example, one schedule could be: T1 reads A, T2 reads A, T1 writes A, T1 commits, T2 writes A, T2 commits.</p>
+
+<h3 class="q" data-step="what">What is a serializable schedule?</h3>
+<p id="c-serializability" data-def="A schedule is serializable when it gives the same result as running its transactions one after another, in some order.">A schedule is <b>serializable</b> when it is equivalent to some complete serial schedule of the same transactions. Equivalent means it gives the same final result. It produces the same result as running the transactions one after another, in some order.</p>
+<p>This is how a database runs transactions at the same time and still keeps the simple, safe results of serial runs.</p>
+
+<h3 class="q" data-step="example">Example: two additions to one value</h3>
+<div class="example illustrative" data-title="Illustrative: two additions to one value">
+<p>Start with x = 10. T1 adds 1 to x, and T2 adds 5 to x.</p>
+<p>In the serial order T1 then T2, x goes 10, 11, 16. In the serial order T2 then T1, x goes 10, 15, 16.</p>
+<p>A serializable result must end at 16. A schedule that ends at 11 or 15 is not serializable, because it loses one of the updates.</p>
+</div>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n1">Transactions run concurrently<small>operations overlap</small></div><div class="arrow">→</div><div class="node n4">Result must match<small>equivalent to a serial run</small></div><div class="arrow">→</div><div class="node n2">Some serial order<small>one after another</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>From concurrent to serial.</b> A serializable schedule must give the same result as some serial order of the same transactions.</figcaption>
+</figure>
+
+<h3 class="q" data-step="why">Why not run every transaction one at a time?</h3>
+<p>A schedule is <b>serial</b> when its transactions run one at a time. Each transaction finishes before the next one starts. Nothing is mixed together.</p>
+<p>Serial execution is easy to think about, because there is no mixing to consider. Running transactions one after another, however, limits throughput (the number of transactions finished per second). It hurts performance.</p>
+
+<h3 class="q" data-step="how">Can the database reorder operations?</h3>
+<p>Yes, as long as the results stay correct. Parts of a correct schedule can run in parallel, or be reordered to run faster.</p>
+<p>ACID is the set of safety rules for transactions. The reordering must not break these rules, or change the correct result of any single transaction.</p>
+<p>For example, two transactions that touch different accounts can run in parallel. Their results are the same in either order.</p>
+
+<h3 class="q" data-step="how">How many serial orders are possible for three transactions?</h3>
+<p>Figure 5-4 shows three transactions that overlap in time. It also lists their possible serial orders, which are one-after-another histories.</p>
+<p>Three transactions can be arranged in 3 × 2 × 1 = 6 orders. This is written 3! (3 factorial). So six serial orders are possible.</p>
+
+<figure class="book-fig" id="fig-5-4"><div class="fig-frame"><img src="assets/figures/fig-5-4.png" alt="Book figure 5-4. On the left, labelled Concurrent Operations, three bars T1, T2 and T3 overlap in time. On the right, labelled Possible Sequential Histories, six rows each place the three bars end to end in a different order." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-4</span><b>Three overlapping transactions and their six serial orders.</b> On the left, T1, T2 and T3 overlap in time. Each of the six rows on the right runs the same three transactions one after another, in a different order.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start on the left, under the label “Concurrent Operations”. Three bars, T1, T2 and T3, overlap each other.</li>
+<li>Now look at the right side, under “Possible Sequential Histories”. It has six rows.</li>
+<li>Each row shows the same three bars. In each row the bars sit end to end, with no overlap.</li>
+<li>The order changes from row to row. Row 1 runs T1, T2, T3, and row 6 runs T3, T2, T1.</li>
+<li>Three transactions can be ordered in 3 × 2 × 1 = 6 ways, which is why there are six rows.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of serializability?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Results match a simple serial run, so they are easy to trust.</li><li>Transactions can still overlap, so the system keeps its speed.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>The database must coordinate transactions, which costs time.</li><li>Some transactions must wait or abort when their orders conflict.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to serializability?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Serializability</td><td>Results equal the result of some serial order</td><td>Correct results matter more than speed.</td></tr>
+<tr><td>Serial execution</td><td>Runs one transaction at a time, with no overlap</td><td>The workload is small, so waiting is acceptable.</td></tr>
+<tr><td>Weaker isolation levels</td><td>Allow some anomalies, but run faster</td><td>The anomalies they allow are harmless for the task.</td></tr>
+</tbody></table>
+<p>Serializability is the strictest choice. Weaker levels trade safety for speed, as the next topics explain.</p>
+
+<h2 id="transaction-isolation">Transaction isolation</h2>
+<div class="tldr"><p>Isolation decides when a transaction’s changes become visible to other transactions. Stronger isolation prevents more problems. But it needs more coordination, which slows the system down.</p></div>
+
+<figure class="diagram arch" id="dg-arch-isolation">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: transaction T1 writes into uncommitted changes, and a commit moves them to committed data. Transaction T2 reads through the isolation level. The isolation level can reach uncommitted changes only if the level allows dirty reads, and it always reaches committed data.">
+  <rect class="b1" x="30" y="60" width="190" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="40" y="71" width="34" height="34"/><text class="t-b" x="82" y="84">Transaction T1</text><text class="t-sm t-mute" x="82" y="102">writes a new value</text>
+  <rect class="b3" x="280" y="60" width="170" height="56" rx="10"/><use href="#ic-clock" class="ic i3" x="290" y="71" width="34" height="34"/><text class="t-b" x="332" y="84">Uncommitted</text><text class="t-sm t-mute" x="332" y="102">not committed yet</text>
+  <rect class="b2" x="510" y="60" width="190" height="56" rx="10"/><use href="#ic-database" class="ic i2" x="520" y="71" width="34" height="34"/><text class="t-b" x="562" y="84">Committed data</text><text class="t-sm t-mute" x="562" y="102">saved values</text>
+  <path class="ln1 arr1" d="M220 88 H280"/><text class="mid t-sm" x="250" y="80">write</text>
+  <path class="ln2 arr2" d="M450 88 H510"/><text class="mid t-sm" x="480" y="80">commit</text>
+  <rect class="b1" x="30" y="230" width="190" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="40" y="241" width="34" height="34"/><text class="t-b" x="82" y="254">Transaction T2</text><text class="t-sm t-mute" x="82" y="272">reads a value</text>
+  <rect class="b4" x="260" y="230" width="220" height="56" rx="10"/><use href="#ic-filter" class="ic i4" x="270" y="241" width="34" height="34"/><text class="t-b" x="312" y="254">Isolation level</text><text class="t-sm t-mute" x="312" y="272">sets what T2 may read</text>
+  <path class="ln1 arr1" d="M220 258 H260"/><text class="mid t-sm" x="240" y="250">reads</text>
+  <path class="ln3 dash arr3" d="M370 230 V116"/><text class="t-sm" x="382" y="160">dirty reads if allowed</text>
+  <path class="ln2 arr2" d="M480 246 L600 116"/><text class="t-sm" x="548" y="214">committed values</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where uncommitted changes sit.</b> T1 writes uncommitted changes, and a commit makes them committed data. The isolation level decides what T2 may read. Dirty reads of uncommitted changes happen only if the level allows them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l3"></i>Uncommitted</span><span><i class="l2"></i>Committed</span><span><i class="l4"></i>Isolation rule</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is an isolation level?</h3>
+<p id="c-isolation-levels" data-def="An isolation level sets when a transaction’s changes become visible to other transactions, and which read problems can still occur.">An <b>isolation level</b> sets how and when parts of a transaction become visible to other transactions. It describes how well each transaction is shielded from the others. It also says which anomalies (problems) can still happen.</p>
+<p>For example, under read committed, a balance check never reads money from a transfer that has not committed yet.</p>
+<p>Many databases use isolation levels that are weaker than full isolation. They do this to run faster.</p>
+
+<h3 class="q" data-step="why">Why does stronger isolation cost performance?</h3>
+<p>To stop unfinished writes from spreading to other transactions, the database needs extra coordination. Coordination means keeping steps in order, which takes extra work. This slows the system down.</p>
+<p>Each isolation level makes a different trade-off between safety and speed. A trade-off means you gain one thing and give up another. The levels are explained in the <a href="#isolation-levels">isolation levels</a> section below.</p>
+
+<figure class="diagram" id="dg-isolation-dial">
+<svg class="dg" viewBox="0 0 720 222" role="img" aria-label="Four isolation levels from weakest to strongest: read uncommitted, read committed, repeatable read, and serializable. An arrow under them shows that stronger isolation needs more coordination.">
+<rect class="b5" x="20" y="30" width="150" height="112" rx="10"/>
+<text class="mid t-b" x="95" y="64">Read uncommitted</text>
+<text class="mid t-sm" x="95" y="92">Allows dirty reads,</text>
+<text class="mid t-sm" x="95" y="112">nonrepeatable reads,</text>
+<text class="mid t-sm" x="95" y="132">and phantom reads</text>
+<rect class="b3" x="196" y="30" width="150" height="112" rx="10"/>
+<text class="mid t-b" x="271" y="64">Read committed</text>
+<text class="mid t-sm" x="271" y="92">Blocks dirty reads</text>
+<text class="mid t-sm" x="271" y="112">Allows nonrepeatable</text>
+<text class="mid t-sm" x="271" y="132">and phantom reads</text>
+<rect class="b1" x="372" y="30" width="150" height="112" rx="10"/>
+<text class="mid t-b" x="447" y="64">Repeatable read</text>
+<text class="mid t-sm" x="447" y="92">Blocks dirty reads</text>
+<text class="mid t-sm" x="447" y="112">Blocks nonrepeatable</text>
+<text class="mid t-sm" x="447" y="132">Allows phantom reads</text>
+<rect class="b2" x="548" y="30" width="150" height="112" rx="10"/>
+<text class="mid t-b" x="623" y="64">Serializable</text>
+<text class="mid t-sm" x="623" y="92">Blocks dirty reads,</text>
+<text class="mid t-sm" x="623" y="112">nonrepeatable reads,</text>
+<text class="mid t-sm" x="623" y="132">and phantom reads</text>
+<path class="ln arr" d="M20 170 H700"/>
+<text class="t-sm t-mute" x="20" y="196">Weaker isolation</text>
+<text class="mid t-sm t-mute" x="360" y="196">More isolation needs more coordination</text>
+<text class="t-sm t-mute end" x="700" y="196">Stronger isolation</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Isolation levels from weakest to strongest.</b> Each step up prevents more read anomalies, and each step needs more coordination.</figcaption>
+<div class="legend"><span><i class="l5"></i>All three read anomalies allowed</span><span><i class="l3"></i>Two allowed</span><span><i class="l1"></i>Only phantom reads allowed</span><span><i class="l2"></i>None of the three allowed</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What does a transaction see while another one is writing?</h3>
+<p>Under read committed, a transaction reads only committed values. A committed value is one that its writer has saved for good.</p>
+<p>A change becomes readable only after its writer commits. Until then, another transaction keeps reading the old committed value.</p>
+
+<h3 class="q" data-step="example">What does a balance check see during a transfer?</h3>
+<div class="example illustrative" data-title="Illustrative: a balance check during a transfer">
+<p>Account A holds $100 when a transfer starts. The transfer takes $50 out of A, but it has not committed yet.</p>
+<p>Under read committed, a balance check reads the last committed balance, $100. It does not see the uncommitted $50 withdrawal.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of stronger isolation?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Fewer anomalies, so the data is more predictable.</li><li>Results are easier to reason about for the people who write the code.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>More coordination, so transactions wait more.</li><li>Lower throughput, which means fewer transactions finish per second.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to stronger isolation?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Read committed</td><td>Blocks dirty reads, but allows nonrepeatable and phantom reads</td><td>Speed matters more than repeatable results.</td></tr>
+<tr><td>Repeatable read</td><td>Also blocks nonrepeatable reads, but allows phantom reads</td><td>Rows read twice must stay the same.</td></tr>
+<tr><td>Serializable</td><td>Blocks all three read anomalies</td><td>Results must match some serial order.</td></tr>
+</tbody></table>
+<p>Pick the weakest level that keeps your data correct. Each stronger level costs more coordination.</p>
+
+<h2 id="read-and-write-anomalies">Read and write anomalies</h2>
+<div class="tldr"><p>An anomaly is an unwanted result that overlapping transactions can cause. The SQL standard, the official rulebook for SQL, names three read anomalies. The book also lists three write anomalies.</p></div>
+
+<!-- steps-skip: proscons: anomalies are named problems, not a design. The trade-offs of each prevention method are in the topics that follow. -->
+<figure class="diagram arch" id="dg-arch-anomalies">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: two transactions touch the same shared data. Depending on how their reads and writes interleave, read anomalies or write anomalies can occur.">
+  <rect class="zone" x="20" y="20" width="220" height="290" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">TRANSACTIONS</text>
+  <rect class="b1" x="45" y="70" width="170" height="56" rx="10"/><text class="mid t-b" x="130" y="94">Transaction T1</text><text class="mid t-sm t-mute" x="130" y="112">reads and writes</text>
+  <rect class="b1" x="45" y="220" width="170" height="56" rx="10"/><text class="mid t-b" x="130" y="244">Transaction T2</text><text class="mid t-sm t-mute" x="130" y="262">reads and writes</text>
+  <rect class="b2" x="280" y="126" width="160" height="76" rx="10"/><text class="mid t-b" x="360" y="156">Shared data</text><text class="mid t-sm t-mute" x="360" y="176">one value or a range</text><text class="mid t-sm t-mute" x="360" y="192">that both can touch</text>
+  <rect class="zone" x="490" y="20" width="210" height="290" rx="12"/>
+  <text class="t-sm t-mute t-b" x="506" y="42">ANOMALIES</text>
+  <rect class="b5" x="510" y="60" width="170" height="110" rx="10"/><text class="mid t-b" x="595" y="86">Read anomalies</text><text class="mid t-sm" x="595" y="110">dirty read</text><text class="mid t-sm" x="595" y="128">nonrepeatable read</text><text class="mid t-sm" x="595" y="146">phantom read</text>
+  <rect class="b5" x="510" y="200" width="170" height="100" rx="10"/><text class="mid t-b" x="595" y="226">Write anomalies</text><text class="mid t-sm" x="595" y="250">lost update</text><text class="mid t-sm" x="595" y="268">dirty write</text><text class="mid t-sm" x="595" y="286">write skew</text>
+  <path class="ln1 arr1" d="M215 98 L280 150"/>
+  <path class="ln1 arr1" d="M215 248 L280 190"/>
+  <path class="ln5 arr5" d="M440 150 L510 115"/>
+  <path class="ln5 arr5" d="M440 186 L510 245"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the anomalies come from.</b> Two transactions touch the same shared data. Depending on how their reads and writes interleave, one of the anomalies on the right can occur.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Shared data</span><span><i class="l5"></i>Anomaly (a problem)</span></div>
+</figure>
+
+<h3 class="q" data-step="what">What is an anomaly?</h3>
+<p>An anomaly is an unwanted result that overlapping transactions can cause. The result is wrong, but the database reports no error.</p>
+<p>The SQL standard describes three read anomalies: dirty reads, nonrepeatable reads, and phantom reads. Each one lets a transaction see data that another transaction is changing.</p>
+
+<h3 class="q" data-step="why">Why do anomalies matter?</h3>
+<p>Each transaction can look correct when it runs alone. The problem appears only when transactions overlap. Isolation levels decide which anomalies are allowed.</p>
+
+<h3 class="q" data-step="how">How do anomalies happen?</h3>
+<p>Anomalies happen when the reads and writes of two transactions interleave. One transaction then sees, or overwrites, the partial work of the other. The order of operations decides which anomaly appears.</p>
+
+<h3 class="q" id="c-dirty-read" data-def="A dirty read happens when a transaction reads changes from another transaction that has not committed yet.">What is a dirty read?</h3>
+<p>A <b>dirty read</b> happens when a transaction reads uncommitted changes from another transaction. If that transaction aborts (cancels), the value that was read was never saved.</p>
+
+<h3 class="q" data-step="example">What does a dirty read look like in practice?</h3>
+<div class="example book" data-title="A dirty read of a new address (from the book)">
+<p>Transaction T1 updates a user record with a new address. Transaction T2 reads the new address before T1 commits.</p>
+<p>T1 then aborts and rolls back its changes. T2 has already read a value that was never committed.</p>
+</div>
+
+<figure class="diagram seq" id="dg-dirty-read" data-seq-why="The abort comes after the read, so the order of events decides whether the value was ever real.">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Sequence: transaction T1 writes a new address to the stored record. Transaction T2 reads that uncommitted address. T1 then aborts and rolls back. T2 is left holding a value that was never committed.">
+<rect class="b1" x="70" y="20" width="140" height="44" rx="10"/>
+<text class="mid t-b" x="140" y="47">Transaction T1</text>
+<rect class="b2" x="290" y="20" width="140" height="44" rx="10"/>
+<text class="mid t-b" x="360" y="47">Stored record</text>
+<rect class="b1" x="510" y="20" width="140" height="44" rx="10"/>
+<text class="mid t-b" x="580" y="47">Transaction T2</text>
+<path class="ln dash" d="M140 64 V250"/>
+<path class="ln dash" d="M360 64 V250"/>
+<path class="ln dash" d="M580 64 V250"/>
+<path class="ln3 arr3" d="M140 110 H360"/>
+<text class="mid t-sm" x="250" y="102">1 · writes new address</text>
+<path class="ln3 arr3" d="M360 170 H580"/>
+<text class="mid t-sm" x="470" y="162">2 · reads new address</text>
+<path class="ln5 arr5" d="M140 230 H360"/>
+<text class="mid t-sm" x="250" y="222">3 · aborts and rolls back</text>
+<rect class="b5" x="150" y="262" width="420" height="44" rx="10"/>
+<text class="mid t-b" x="360" y="289">T2 read a value that was never committed</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A dirty read, step by step.</b> T2 reads the new address while it is still uncommitted. When T1 rolls back, T2 keeps a value that never existed in the stored record.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Stored record</span><span><i class="l3"></i>Uncommitted change</span><span><i class="l5"></i>Abort and rollback</span></div>
+</figure>
+
+<h3 class="q" id="c-non-repeatable-read" data-def="A nonrepeatable read happens when a transaction reads the same row twice and gets two different results.">What is a nonrepeatable read?</h3>
+<p>A <b>nonrepeatable read</b>, also called a fuzzy read, happens when a transaction reads the same row twice and gets different results.</p>
+<p>For example, transaction T1 reads a row. Transaction T2 then modifies the row and commits. If T1 reads the same row again before it finishes, the result differs from its first read.</p>
+
+<h3 class="q" id="c-phantom-read" data-def="A phantom read happens when a transaction runs the same range query twice and gets a different set of rows.">What is a phantom read?</h3>
+<p>A <b>phantom read</b> happens when a transaction runs the same range query twice and gets a different set of rows. A range query asks for all rows in a range, such as all orders from one hour. A phantom read is similar to a nonrepeatable read, but it applies to a range of records, not to one record.</p>
+<p>The rows that appear between the two queries are the phantom records.</p>
+
+<div class="example illustrative" data-title="Illustrative: an order report that changes between reads">
+<p>A report reads all orders from 9:00 to 10:00 twice in one transaction. The first read returns 4 orders.</p>
+<p>Another transaction then adds a fifth order in that hour and commits. The second read returns 5 orders.</p>
+<div class="io"><div><b>Input</b>Two reads of the same time range in one transaction.</div><div><b>Output</b>Two different row sets. The fifth order is a phantom.</div></div>
+</div>
+
+<figure class="diagram" id="dg-phantom-read">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Two panels of the same range read. The first read sees four orders. The second read sees the same four orders plus a new fifth order, which is the phantom row.">
+  <rect class="zone" x="40" y="50" width="280" height="270" rx="12"/>
+  <text class="t-sm t-mute t-b" x="56" y="74">FIRST READ: 4 ORDERS</text>
+  <rect class="zone" x="400" y="50" width="280" height="270" rx="12"/>
+  <text class="t-sm t-mute t-b" x="416" y="74">SECOND READ: 5 ORDERS</text>
+  <rect class="b1" x="70" y="92" width="220" height="34" rx="8"/><text class="mid" x="180" y="114">Order 101</text>
+  <rect class="b1" x="70" y="134" width="220" height="34" rx="8"/><text class="mid" x="180" y="156">Order 102</text>
+  <rect class="b1" x="70" y="176" width="220" height="34" rx="8"/><text class="mid" x="180" y="198">Order 103</text>
+  <rect class="b1" x="70" y="218" width="220" height="34" rx="8"/><text class="mid" x="180" y="240">Order 104</text>
+  <path class="ln1 arr1" d="M324 180 H396"/><text class="mid t-sm" x="360" y="172">new row</text>
+  <rect class="b1" x="430" y="92" width="220" height="34" rx="8"/><text class="mid" x="540" y="114">Order 101</text>
+  <rect class="b1" x="430" y="134" width="220" height="34" rx="8"/><text class="mid" x="540" y="156">Order 102</text>
+  <rect class="b1" x="430" y="176" width="220" height="34" rx="8"/><text class="mid" x="540" y="198">Order 103</text>
+  <rect class="b1" x="430" y="218" width="220" height="34" rx="8"/><text class="mid" x="540" y="240">Order 104</text>
+  <rect class="b3" x="430" y="260" width="220" height="34" rx="8"/><text class="mid" x="540" y="282">Order 105 (phantom)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A phantom read adds a new row.</b> The same range is read twice. The second read finds the same rows as the first, plus one new row. That new row is the phantom.</figcaption>
+<div class="legend"><span><i class="l1"></i>Seen in both reads</span><span><i class="l3"></i>Phantom: new in second read</span></div>
+</figure>
+
+<h3 class="q">What are the write anomalies?</h3>
+<p>Write anomalies work in a similar way, but they involve writes. The book names three of them: lost updates, dirty writes, and write skew.</p>
+
+<h3 class="q" id="c-lost-update" data-def="A lost update happens when two transactions read the same value and both write back an update, so one update overwrites the other.">What is a lost update?</h3>
+<p>A <b>lost update</b> happens when two transactions read the same value. Both then write back a new value. The second commit overwrites the first one, so the first update is lost.</p>
+<p>The two transactions do not know about each other. If the database lets both commit, the first result is overwritten.</p>
+
+<div class="example illustrative" data-title="Illustrative: two additions to one stock count">
+<p>A shop stores the stock count of one item as V = 10. Both T1 and T2 read 10 first.</p>
+<p>T1 adds 1 item after a delivery. T2 adds 5 items after another delivery.</p>
+<p>If T1 commits 11, and then T2 commits 15, the final count is 15. The correct count is 16, so T1’s delivery of 1 item is lost.</p>
+</div>
+
+
+<h3 class="q">What is a dirty write?</h3>
+<p>A <b>dirty write</b> happens when a transaction takes an uncommitted value, changes it, and saves it. The saved result is based on a value that was never committed.</p>
+<p>For example, T1 writes V = 11 but does not commit yet. T2 reads 11, adds 5, and writes 16.</p>
+<p>Then T1 aborts (cancels). The value 16 was built on 11, which was never committed.</p>
+
+<figure class="diagram html-dg">
+<div class="flow"><div class="node n3"><svg class="ni"><use href="#ic-clock"/></svg>T1 writes 11<small>not committed yet</small></div><div class="arrow">→</div><div class="node n1"><svg class="ni"><use href="#ic-transaction"/></svg>T2 reads 11<small>adds 5 and writes 16</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-warning"/></svg>T1 aborts<small>the 11 is cancelled</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-database"/></svg>16 is saved<small>built on a value that never existed</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A dirty write, in four steps.</b> T2 builds on the uncommitted 11. When T1 aborts, the saved 16 rests on a value that was never committed (illustrative numbers).</figcaption>
+</figure>
+
+<h3 class="q" id="c-write-skew" data-def="Write skew happens when each transaction keeps a rule on its own, but together their changes break the rule.">What is write skew?</h3>
+<p>A <b>write skew</b> happens when each transaction keeps the required rules when it runs alone. Together, their changes break a rule that the database must keep.</p>
+
+<div class="example book" data-title="Two accounts that go negative (from the book)">
+<p>Accounts A1 and A2 start with $100 and $150. The rule is A1 + A2 ≥ 0. Each account may be negative, as long as the total is zero or more.</p>
+<p>T1 withdraws $200 from A1, and T2 withdraws $200 from A2. At the start, $250 is available in total. So each transaction assumes the rule still holds.</p>
+<p>Both commit, leaving A1 at -$100 and A2 at -$50. The total is -$150, which breaks the rule.</p>
+</div>
+
+<figure class="diagram" id="dg-write-skew">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Table with four columns: start, T1 alone, T2 alone, and both commit. Rows show account A1, account A2, their sum, and whether the rule A1 plus A2 at least zero is met. The rule is met in the first three columns and broken in the last.">
+<text class="t-b" x="66" y="46">Account</text>
+<text class="mid t-b" x="240.5" y="46">Start</text>
+<text class="mid t-b" x="373.5" y="46">T1 alone</text>
+<text class="mid t-b" x="506.5" y="46">T2 alone</text>
+<text class="mid t-b" x="639.5" y="46">Both commit</text>
+<rect class="b0" x="20" y="68" width="150" height="44" rx="6"/>
+<use href="#ic-money" class="ic i2" x="30" y="76" width="28" height="28"/>
+<text class="t-b" x="66" y="95">A1</text>
+<rect class="b0" x="20" y="120" width="150" height="44" rx="6"/>
+<use href="#ic-money" class="ic i2" x="30" y="128" width="28" height="28"/>
+<text class="t-b" x="66" y="147">A2</text>
+<rect class="b0" x="20" y="172" width="150" height="44" rx="6"/>
+<text class="t-b" x="66" y="199">A1 + A2</text>
+<rect class="b0" x="20" y="224" width="150" height="44" rx="6"/>
+<use href="#ic-shield" class="ic i3" x="30" y="232" width="28" height="28"/>
+<text class="t-b" x="66" y="251">Rule met?</text>
+<rect class="b0" x="180" y="68" width="121" height="44" rx="6"/><text class="mid t-b" x="240.5" y="95">$100</text>
+<rect class="b0" x="313" y="68" width="121" height="44" rx="6"/><text class="mid t-b" x="373.5" y="95">-$100</text>
+<rect class="b0" x="446" y="68" width="121" height="44" rx="6"/><text class="mid t-b" x="506.5" y="95">$100</text>
+<rect class="b0" x="579" y="68" width="121" height="44" rx="6"/><text class="mid t-b" x="639.5" y="95">-$100</text>
+<rect class="b0" x="180" y="120" width="121" height="44" rx="6"/><text class="mid t-b" x="240.5" y="147">$150</text>
+<rect class="b0" x="313" y="120" width="121" height="44" rx="6"/><text class="mid t-b" x="373.5" y="147">$150</text>
+<rect class="b0" x="446" y="120" width="121" height="44" rx="6"/><text class="mid t-b" x="506.5" y="147">-$50</text>
+<rect class="b0" x="579" y="120" width="121" height="44" rx="6"/><text class="mid t-b" x="639.5" y="147">-$50</text>
+<rect class="b0" x="180" y="172" width="121" height="44" rx="6"/><text class="mid t-b" x="240.5" y="199">$250</text>
+<rect class="b0" x="313" y="172" width="121" height="44" rx="6"/><text class="mid t-b" x="373.5" y="199">$50</text>
+<rect class="b0" x="446" y="172" width="121" height="44" rx="6"/><text class="mid t-b" x="506.5" y="199">$50</text>
+<rect class="b0" x="579" y="172" width="121" height="44" rx="6"/><text class="mid t-b" x="639.5" y="199">-$150</text>
+<rect class="b2" x="180" y="224" width="121" height="44" rx="6"/><text class="mid t-b" x="240.5" y="251">Met</text>
+<rect class="b2" x="313" y="224" width="121" height="44" rx="6"/><text class="mid t-b" x="373.5" y="251">Met</text>
+<rect class="b2" x="446" y="224" width="121" height="44" rx="6"/><text class="mid t-b" x="506.5" y="251">Met</text>
+<rect class="b5" x="579" y="224" width="121" height="44" rx="6"/><text class="mid t-b" x="639.5" y="251">Broken</text>
+</svg>
+<figcaption><span class="fig-tag book">Book example, as a table</span><b>Write skew with two accounts.</b> The T1-alone and T2-alone columns are illustrative. Each transaction alone keeps the rule, but both together break it.</figcaption>
+<div class="legend"><span><i class="l2"></i>Rule holds</span><span><i class="l5"></i>Rule broken</span></div>
+</figure>
+<h3 class="q" data-step="alternatives">What are the alternatives for preventing these anomalies?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it prevents anomalies</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Two-phase locking</td><td>Locks data, so conflicting transactions wait</td><td>Writes are common, and waiting is acceptable.</td></tr>
+<tr><td>Optimistic control</td><td>Checks for conflicts at commit, and retries on conflict</td><td>Conflicts are rare.</td></tr>
+<tr><td>MVCC</td><td>Readers use older committed versions instead of waiting</td><td>Readers must not wait for writers.</td></tr>
+<tr><td>Timestamp ordering</td><td>Aborts operations that arrive out of timestamp order</td><td>Restarts are cheap, and waiting must be avoided.</td></tr>
+</tbody></table>
+<p>No single method is best. Each one trades waiting, retries, or extra storage for correct results.</p>
+
+<h2 id="isolation-levels">Isolation levels</h2>
+<div class="tldr"><p>Each isolation level allows a different set of read anomalies. Read uncommitted allows the most. Serializable prevents all three read anomalies in the book’s table.</p></div>
+
+<h3 class="q" data-step="what">What are the four isolation levels?</h3>
+<p>There are four levels, from weakest to strongest: read uncommitted, read committed, repeatable read, and serializable. Each level blocks some read anomalies and allows others.</p>
+<p>Figure 5-5 below shows which anomalies each level allows.</p>
+
+<figure class="book-fig" id="fig-5-5"><div class="fig-frame"><img src="assets/figures/fig-5-5.png" alt="Book figure 5-5. A table with four isolation levels as rows, from read uncommitted at the top to serializable at the bottom. The columns are dirty, non-repeatable, and phantom reads. Each cell says Allowed, or shows a dash where the anomaly is prevented." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-5</span><b>Isolation levels and the read anomalies they allow.</b> Each row is an isolation level. A dash means the level prevents that anomaly, and Allowed means it can still happen.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the row labels on the left, from weakest at the top to strongest at the bottom.</li>
+<li>The three column headings are the read anomalies: Dirty, Non-Repeatable, and Phantom.</li>
+<li>The top row, Read Uncommitted, says Allowed in all three columns.</li>
+<li>Each row down has one more dash than the row above, so each level prevents more anomalies.</li>
+<li>The bottom row, Serializable, has a dash in every column.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why do weaker levels exist?</h3>
+<p>Stronger levels need more coordination, and coordination slows the system down. So many databases offer weaker levels that run faster.</p>
+<p>Full isolation means running transactions one by one. That would hurt performance a lot.</p>
+
+<h3 class="q" data-step="how">How does each level add protection?</h3>
+<p>Each step up blocks one more kind of read anomaly. Read uncommitted blocks none of them.</p>
+<p>Read committed blocks dirty reads. Repeatable read also blocks nonrepeatable reads. Serializable also blocks phantom reads, so it blocks all three.</p>
+
+<h3 class="q">What does read uncommitted allow?</h3>
+<p>Read uncommitted is the weakest isolation level. One transaction can see the uncommitted changes of other transactions that run at the same time. In other words, dirty reads are allowed.</p>
+<p>For example, a report can read a payment that was never committed. If that payment is later rolled back, the report has used data that never existed.</p>
+<h3 class="q" data-step="example">What does a report see under read uncommitted?</h3>
+<div class="example illustrative" data-title="Illustrative: a sales report that reads an unsaved payment">
+<p>T1 records a payment of $40 but does not commit it yet. A sales report reads the $40 at once.</p>
+<p>T1 then rolls back. The report already used $40, which was never saved.</p>
+</div>
+
+<h3 class="q">What does read committed add?</h3>
+<p>Read committed makes sure that a transaction reads only committed changes. Dirty reads are no longer permitted.</p>
+<p>However, a transaction can still read the same row twice and get different values. If a committed change happens between two reads, the two reads differ.</p>
+<p>So nonrepeatable and phantom reads are still possible.</p>
+
+<h3 class="q">What does repeatable read add?</h3>
+<p>If nonrepeatable reads are also disallowed, the level becomes repeatable read. A row that a transaction reads again returns the same value.</p>
+<p>Phantom reads are still allowed at this level, as Figure 5-5 shows. For example, a new order can appear in a range that the transaction already read.</p>
+
+<h3 class="q">What does serializability add?</h3>
+<p>Serializability is the strongest isolation level. It guarantees that transaction outcomes appear in some order, as if the transactions ran one at a time.</p>
+<p>Transactions can still be reordered and run at the same time, as long as their outcomes match some serial order. Running everything one by one would hurt performance a lot.</p>
+<p>For example, T1 adds 1 and T2 adds 5 to a value that starts at 10. If both commit, the final value must be 16.</p>
+
+<h3 class="q">How is serializability different from linearizability?</h3>
+<p><a data-ref="linearizability">Linearizability</a> is discussed in the distributed systems part of the book. It is a different property. Serializability is a property of multiple operations that can run in any order.</p>
+<p>Serializability does not force any one particular order on transactions. Transactions with no dependencies can run in any order, because their results are independent.</p>
+<p>In ACID terms, isolation means serializability. Building it takes coordination, so conflicting transactions must agree on one serial order.</p>
+
+
+<h3 class="q" id="c-snapshot-isolation" data-def="Snapshot isolation lets a transaction read a snapshot of data committed before it started, and it commits only if the values it changed did not change during its run.">What is snapshot isolation?</h3>
+<p>Some databases use <b>snapshot isolation</b>. A transaction sees all changes that were committed before it started. It takes a snapshot (a fixed copy of the data), and the snapshot does not change while the transaction runs.</p>
+<p>The transaction commits only if the values it changed were not changed by others while it ran. Otherwise, it is aborted (cancelled) and rolled back (undone).</p>
+
+<div class="example illustrative" data-title="Illustrative: a price change during a snapshot">
+<p>A product costs $20 at 9:00. Transaction T1 starts at 9:00 and takes its snapshot. At 9:05, another transaction changes the price to $25 and commits.</p>
+<p>T1 still reads $20 until it ends. A new transaction that starts at 9:06 reads $25.</p>
+</div>
+
+<figure class="diagram arch" id="dg-arch-snapshot">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Architecture of snapshot isolation: committed data is copied into a snapshot at the start. Transaction T1 reads from the snapshot. At commit, a commit check compares the changed values with committed data and aborts if they changed.">
+  <rect class="b2" x="250" y="40" width="180" height="56" rx="10"/><text class="mid t-b" x="340" y="64">Committed data</text><text class="mid t-sm t-mute" x="340" y="82">last saved values</text>
+  <rect class="b4" x="250" y="150" width="180" height="56" rx="10"/><text class="mid t-b" x="340" y="174">Snapshot</text><text class="mid t-sm t-mute" x="340" y="192">reads stay fixed</text>
+  <rect class="b1" x="30" y="150" width="160" height="56" rx="10"/><text class="mid t-b" x="110" y="174">Transaction T1</text><text class="mid t-sm t-mute" x="110" y="192">reads from snapshot</text>
+  <rect class="b3" x="500" y="150" width="180" height="56" rx="10"/><text class="mid t-b" x="590" y="174">Commit check</text><text class="mid t-sm t-mute" x="590" y="192">abort if values changed</text>
+  <path class="ln4 arr4" d="M340 96 V150"/><text class="t-sm" x="352" y="126">copy at start</text>
+  <path class="ln1 arr1" d="M250 178 H190"/><text class="mid t-sm" x="220" y="170">reads</text>
+  <path class="ln1 arr1" d="M110 206 V262 H590 V206"/><text class="mid t-sm" x="340" y="254">commit request</text>
+  <path class="ln2 arr2" d="M590 150 V68 H430"/><text class="mid t-sm" x="510" y="58">commit if unchanged</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Snapshot isolation in parts.</b> A transaction reads from a snapshot taken at its start. At commit, the database checks whether the values it changed were changed by others. If they were, the transaction aborts.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Snapshot</span><span><i class="l2"></i>Committed data</span><span><i class="l3"></i>Commit check</span></div>
+</figure>
+
+<h3 class="q">How does snapshot isolation prevent lost updates?</h3>
+<p>If two transactions try to modify the same value, only one of them can commit. This prevents the lost update problem.</p>
+<p>Both transactions read V from their own snapshot. Whichever transaction tries to commit first succeeds. The other one aborts (cancels) and retries, instead of overwriting the value.</p>
+
+
+<h3 class="q">Does snapshot isolation allow write skew?</h3>
+<p>Yes. If two transactions read from their own view of the data, change different records, and keep their own rules, both can commit. This is the write skew anomaly.</p>
+<p>Chapter 13 discusses snapshot isolation again, for distributed transactions, in the <a data-ref="percolator">Percolator</a> section.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each isolation level?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Weaker levels run faster, because they need less coordination.</li><li>Stronger levels prevent more anomalies, so results are safer.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Weaker levels allow anomalies, so the application may need to handle them.</li><li>Stronger levels make transactions wait more, and they run slower.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to snapshot isolation?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Snapshot isolation</td><td>Reads a fixed snapshot, and commits only if no changed value was changed by others</td><td>Reads must stay stable, and write skew is acceptable or handled elsewhere.</td></tr>
+<tr><td>Serializable</td><td>Also blocks write skew, because results must match some serial order</td><td>Rules that span several rows must always hold.</td></tr>
+<tr><td>Two-phase locking</td><td>Locks the data, so conflicting transactions wait</td><td>Conflicts are frequent.</td></tr>
+</tbody></table>
+
+<h2 id="optimistic-concurrency-control">Optimistic concurrency control</h2>
+<div class="tldr"><p>Optimistic concurrency control assumes that conflicts are rare. Transactions run without locks, and the database checks for conflicts before each one commits.</p></div>
+
+<h3 class="q" data-step="what">What is optimistic concurrency control?</h3>
+<p id="c-optimistic-concurrency-control" data-def="Optimistic concurrency control lets transactions run without locks, then checks for conflicts before they commit.">Optimistic concurrency control (OCC) assumes that conflicts happen rarely. Instead of using locks to block transactions, it checks (validates) them before they commit.</p>
+<p>Validation checks that a transaction does not conflict with other transactions that run at the same time. This keeps the final result serializable. For example, two customers who see the same free seat cannot both book it.</p>
+
+<h3 class="q" data-step="why">Why not use locks for every transaction?</h3>
+<p>Locks make a transaction wait, even when no conflict would happen. If conflicts are rare, much of that waiting is wasted.</p>
+<p>Optimistic control skips the waiting. It checks for conflicts only at the end, before the commit.</p>
+
+<h3 class="q" data-step="example">Example: booking the last free seat</h3>
+<div class="example illustrative" data-title="Illustrative: booking the last free seat">
+<p>Two customers see seat 12A as free. Both start to book it, and neither takes a lock. Customer 1’s transaction validates first and books the seat.</p>
+<p>Customer 2’s validation then finds that seat 12A changed. Its read phase restarts, and it now sees the seat as taken.</p>
+</div>
+
+<figure class="diagram arch" id="dg-arch-occ">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Architecture of optimistic control: a transaction keeps a read set and a write set in private. Validation checks those sets against committed data. A pass lets the write set commit. A conflict sends the transaction back to its read phase.">
+  <rect class="zone" x="20" y="24" width="250" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="46">PRIVATE TO T1</text>
+  <rect class="b1" x="36" y="66" width="218" height="60" rx="10"/><use href="#ic-search" class="ic i1" x="46" y="77" width="34" height="34"/><text class="t-b" x="92" y="90">Read set</text><text class="t-sm t-mute" x="92" y="110">data it depends on</text>
+  <rect class="b1" x="36" y="156" width="218" height="60" rx="10"/><use href="#ic-version" class="ic i1" x="46" y="167" width="34" height="34"/><text class="t-b" x="92" y="180">Write set</text><text class="t-sm t-mute" x="92" y="200">changes it will make</text>
+  <rect class="b3" x="330" y="96" width="150" height="130" rx="10"/><use href="#ic-shield" class="ic i3" x="385" y="106" width="40" height="40"/><text class="mid t-b" x="405" y="168">Validation</text><text class="mid t-sm t-mute" x="405" y="190">checks for conflicts</text><text class="mid t-sm t-mute" x="405" y="208">one commit at a time</text>
+  <rect class="zone" x="510" y="24" width="190" height="262" rx="12"/>
+  <text class="t-sm t-mute t-b" x="526" y="46">DATABASE</text>
+  <rect class="b2" x="540" y="116" width="150" height="80" rx="10"/><use href="#ic-database" class="ic i2" x="599" y="122" width="32" height="32"/><text class="mid t-b" x="615" y="172">Committed data</text><text class="mid t-sm t-mute" x="615" y="190">latest values</text>
+  <path class="ln1 arr1" d="M254 96 L330 130"/>
+  <path class="ln1 arr1" d="M254 186 L330 170"/>
+  <path class="ln2 arr2" d="M480 161 H540"/><text class="mid t-sm" x="510" y="153">commit</text>
+  <path class="ln5 dash arr5" d="M405 226 V252 H28 V96 H36"/>
+  <text class="mid t-sm" x="150" y="274">conflict: restart read phase</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Optimistic control in parts.</b> The read set is the data a transaction depends on. The write set holds the changes it will make. Validation checks both sets against committed work. If validation passes, the write set commits. A conflict sends the transaction back to its read phase.</figcaption>
+<div class="legend"><span><i class="l1"></i>Private work</span><span><i class="l3"></i>Validation</span><span><i class="l2"></i>Committed</span><span><i class="l5"></i>Conflict restart</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What are the three phases?</h3>
+<ol class="steps">
+<li><b>Read phase.</b> The transaction runs its steps in its own private context, a private workspace. No other transaction sees its changes yet. At the end, its read set (the data it depends on) and its write set (the changes it makes) are known.</li>
+<li><b>Validation phase.</b> The read and write sets are checked against transactions that run at the same time. The transaction fails if the data it read is out of date. It also fails if it would overwrite a value that another transaction committed during its read phase.</li>
+<li><b>Write phase.</b> If validation finds no conflict, the transaction saves its write set from its private context to the database.</li>
+</ol>
+
+<figure class="diagram" id="dg-occ-phases">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three boxes in a row for the read phase, the validation phase, and the write phase. A green arrow from validation to write means no conflict. A red loop from validation back to the read phase means a conflict restarts the read phase.">
+<rect class="b1" x="20" y="50" width="170" height="150" rx="10"/>
+<use href="#ic-page" class="ic i1" x="87" y="58" width="36" height="36"/>
+<text class="mid t-b" x="105" y="116">Read phase</text>
+<text class="mid t-sm" x="105" y="138">Private context</text>
+<text class="mid t-sm" x="105" y="158">builds read set</text>
+<text class="mid t-sm" x="105" y="178">and write set</text>
+<rect class="b3" x="275" y="50" width="170" height="150" rx="10"/>
+<use href="#ic-shield" class="ic i3" x="342" y="58" width="36" height="36"/>
+<text class="mid t-b" x="360" y="116">Validation phase</text>
+<text class="mid t-sm" x="360" y="138">Checks for conflicts</text>
+<text class="mid t-sm" x="360" y="158">with concurrent work</text>
+<text class="mid t-sm" x="360" y="178">Atomic with writes</text>
+<rect class="b2" x="530" y="50" width="170" height="150" rx="10"/>
+<use href="#ic-database" class="ic i2" x="597" y="58" width="36" height="36"/>
+<text class="mid t-b" x="615" y="116">Write phase</text>
+<text class="mid t-sm" x="615" y="138">Commits write set</text>
+<text class="mid t-sm" x="615" y="158">to the database</text>
+<path class="ln arr" d="M190 125 H275"/>
+<path class="ln2 arr2" d="M445 125 H530"/>
+<text class="mid t-sm" x="487" y="116">no conflict</text>
+<path class="ln5 arr5" d="M360 200 V236 H105 V200"/>
+<text class="mid t-sm" x="360" y="256">conflict: restart the read phase</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The three phases of optimistic control.</b> A transaction that passes validation commits. A transaction that fails validation starts its read phase again.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read phase</span><span><i class="l3"></i>Validation phase</span><span><i class="l2"></i>Write phase</span><span><i class="l5"></i>Restart on conflict</span></div>
+</figure>
+
+<h3 class="q">What happens when validation fails?</h3>
+<p>If the data is out of date, or a conflict is found, the transaction clears its private workspace. Then it restarts its read phase.</p>
+<p>Validation can compare a transaction with transactions that have already committed. This is called backward-oriented validation, because it looks back at committed work.</p>
+<p>It can also compare it with transactions that are in their validation phase now. This is called forward-oriented validation, because it looks at transactions still in progress.</p>
+
+<h3 class="q">What does a conflict look like step by step?</h3>
+<p>Two transactions read V = 10. T2 validates first (checks for conflicts) and commits. T1 then fails validation, so it restarts its read phase (illustrative numbers: T1 adds 1, T2 adds 5).</p>
+
+<figure class="diagram seq" id="dg-seq-occ" data-seq-why="The conflict is found only at validation, so the retry follows the order of reads and commits.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: T1 and T2 both read V equal to 10. T2 validates and writes 15 first. T1 finds that V changed, so it restarts its read phase, reads 15, validates, and writes 16.">
+  <rect class="b1" x="55" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Transaction T1</text>
+  <rect class="b0" x="285" y="20" width="150" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="298" y="28" width="28" height="28"/><text class="t-b" x="334" y="47">Database</text>
+  <rect class="b1" x="515" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Transaction T2</text>
+  <path class="life" d="M130 64 V462"/><path class="life" d="M360 64 V462"/><path class="life" d="M590 64 V462"/>
+  <rect class="act" x="354" y="96" width="12" height="350" rx="3"/>
+  <path class="ln1 arr1" d="M136 110 H350"/><text class="mid t-sm" x="245" y="102">read V (gets 10)</text>
+  <path class="ln1 arr1" d="M584 150 H368"/><text class="mid t-sm" x="475" y="142">read V (gets 10)</text>
+  <path class="ln2 arr2" d="M584 190 H368"/><text class="mid t-sm" x="475" y="182">validate, write V = 15</text>
+  <path class="ln1 arr1" d="M136 230 H350"/><text class="mid t-sm" x="245" y="222">validate: did V change?</text>
+  <path class="ln5 dash arr5" d="M352 270 H136"/><text class="mid t-sm" x="245" y="262">conflict: V changed</text>
+  <rect class="b3" x="30" y="298" width="200" height="34" rx="8"/><text class="mid t-sm" x="130" y="319">T1 restarts its read phase</text>
+  <path class="ln1 arr1" d="M136 360 H350"/><text class="mid t-sm" x="245" y="352">read V (gets 15)</text>
+  <path class="ln2 arr2" d="M136 400 H350"/><text class="mid t-sm" x="245" y="392">validate, write V = 16</text>
+  <path class="ln2 dash arr2" d="M352 440 H136"/><text class="mid t-sm" x="245" y="432">committed</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">4</text>
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">5</text>
+  <circle class="step" cx="34" cy="360" r="11"/><text class="step-t" x="34" y="364">6</text>
+  <circle class="step" cx="34" cy="400" r="11"/><text class="step-t" x="34" y="404">7</text>
+  <circle class="step" cx="34" cy="440" r="11"/><text class="step-t" x="34" y="444">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Optimistic control in action (illustrative).</b> T2 validates first and commits V = 15. T1 finds that V changed, so it restarts its read phase, reads 15, and commits 16.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read</span><span><i class="l2"></i>Validate and commit</span><span><i class="l5"></i>Conflict</span></div>
+</figure>
+
+<h3 class="q">Why must validation and writes be atomic?</h3>
+<p>The validation and write phases of different transactions must run atomically. Atomically means as one step that cannot be split. No transaction may commit while another one is being validated.</p>
+<p>Validation and write phases are usually shorter than the read phase. So the book treats this rule as an acceptable compromise.</p>
+
+<h3 class="q">When does backward-oriented validation let a transaction commit?</h3>
+<p>Backward-oriented validation checks each pair of transactions, T1 and T2, using three cases. Each case shows that T2 can commit safely. Two sets intersect when they share at least one item.</p>
+<ul class="points">
+<li><b>Committed first.</b> T1 committed before the read phase of T2 began, so T2 is allowed to commit.</li>
+<li><b>No overlap with reads.</b> T1 committed before the write phase of T2. The write set of T1 shares no items with the read set of T2. So T1 wrote no values that T2 should have seen.</li>
+<li><b>Independent data.</b> The read phase of T1 finished before the read phase of T2. The write set of T2 shares no items with the read or write sets of T1, so both can commit.</li>
+</ul>
+
+<figure class="diagram" id="dg-backward-cases">
+<svg class="dg" viewBox="0 0 720 384" role="img" aria-label="Three timelines for T1 and T2. Each timeline shows read, check, and write bars. Case 1: T1 finishes before T2 starts reading. Case 2: T1 commits before T2 writes. Case 3: T1 finishes reading before T2 starts reading.">
+  <text class="t-b" x="36" y="34">Case 1: T1 commits before T2 starts reading</text>
+  <text class="t-sm t-mute" x="36" y="62">T1</text>
+  <rect class="b1" x="100" y="48" width="140" height="26" rx="8"/><text class="mid t-sm t-b" x="170" y="65">read</text>
+  <rect class="b3" x="244" y="48" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="267" y="65">check</text>
+  <rect class="b2" x="294" y="48" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="322" y="65">write</text>
+  <text class="t-sm t-mute" x="36" y="96">T2</text>
+  <rect class="b1" x="380" y="82" width="130" height="26" rx="8"/><text class="mid t-sm t-b" x="445" y="99">read</text>
+  <rect class="b3" x="514" y="82" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="537" y="99">check</text>
+  <rect class="b2" x="564" y="82" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="592" y="99">write</text>
+  <path class="ln dash" d="M352 40 V116"/>
+  <text class="t-sm t-mute" x="358" y="130">T1 commits here</text>
+
+  <text class="t-b" x="36" y="172">Case 2: T1 commits before T2 writes</text>
+  <text class="t-sm t-mute" x="36" y="200">T1</text>
+  <rect class="b1" x="100" y="186" width="200" height="26" rx="8"/><text class="mid t-sm t-b" x="200" y="203">read</text>
+  <rect class="b3" x="304" y="186" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="327" y="203">check</text>
+  <rect class="b2" x="354" y="186" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="382" y="203">write</text>
+  <text class="t-sm t-mute" x="36" y="234">T2</text>
+  <rect class="b1" x="160" y="220" width="260" height="26" rx="8"/><text class="mid t-sm t-b" x="290" y="237">read</text>
+  <rect class="b3" x="424" y="220" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="447" y="237">check</text>
+  <rect class="b2" x="474" y="220" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="502" y="237">write</text>
+
+  <text class="t-b" x="36" y="284">Case 3: T1 finishes reading before T2 reads</text>
+  <text class="t-sm t-mute" x="36" y="312">T1</text>
+  <rect class="b1" x="100" y="298" width="100" height="26" rx="8"/><text class="mid t-sm t-b" x="150" y="315">read</text>
+  <rect class="b3" x="204" y="298" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="227" y="315">check</text>
+  <rect class="b2" x="254" y="298" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="282" y="315">write</text>
+  <text class="t-sm t-mute" x="36" y="350">T2</text>
+  <rect class="b1" x="230" y="334" width="230" height="26" rx="8"/><text class="mid t-sm t-b" x="345" y="351">read</text>
+  <rect class="b3" x="464" y="334" width="46" height="26" rx="8"/><text class="mid t-sm t-b" x="487" y="351">check</text>
+  <rect class="b2" x="514" y="334" width="56" height="26" rx="8"/><text class="mid t-sm t-b" x="542" y="351">write</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three timelines for backward-oriented validation.</b> Time runs left to right. In each case, T2 can commit under the rule listed above. Times are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read phase</span><span><i class="l3"></i>Validation (check)</span><span><i class="l2"></i>Write phase</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of optimistic control?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Transactions do not wait for locks while they run.</li><li>It works well when conflicts are rare.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>A failed transaction must do its work again, and retries cost time.</li><li>Validation and writes still need a short step that runs one at a time.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to optimistic control?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Optimistic control</td><td>Runs without locks, then checks for conflicts before commit</td><td>Conflicts are rare.</td></tr>
+<tr><td>Locks (pessimistic)</td><td>Locks data during the run, so other transactions wait</td><td>Conflicts are common, and retries would cost too much.</td></tr>
+<tr><td>Readers-writer locks</td><td>Many readers share a lock, but a writer needs it alone</td><td>Reads far outnumber writes.</td></tr>
+<tr><td>Upgradeable locks</td><td>A shared lock can change into an exclusive lock when needed</td><td>A transaction reads first and writes only sometimes.</td></tr>
+</tbody></table>
+
+<h3 class="q">When is optimistic control a good choice?</h3>
+<p>It works well when validation usually succeeds. For example, a wiki page that few people edit at once suits it. Retries (running again after a failure) hurt performance a lot, so they should be rare.</p>
+<p>Optimistic concurrency still has a critical section. This is code that only one transaction may enter at a time.</p>
+<p>Another option is readers-writer locks, described later in this section. They allow shared access for readers, so many readers can use the lock at once.</p>
+<p>Upgradeable locks are a related option. They let a shared lock change into an exclusive lock when it is needed.</p>
+
+<h2 id="multiversion-concurrency-control">Multiversion concurrency control</h2>
+<div class="tldr"><p>MVCC (multiversion concurrency control) keeps several versions of each record, and each version has a timestamp. A reader can keep using an older committed version while a writer prepares a new one.</p></div>
+
+<h3 class="q" data-step="what">What is MVCC?</h3>
+<p id="c-mvcc" data-def="MVCC keeps several timestamped versions of each record, so reads and writes can proceed with minimal coordination.">Multiversion concurrency control (MVCC) keeps several timestamped versions of each record. Each version gets a transaction ID or a timestamp, and these numbers always go up. Reads and writes can then run with very little coordination at the storage level.</p>
+<p>A reader can see a consistent view of the database as it was at some point in the past. Reads can keep using older values until the new ones are committed.</p>
+
+<div class="example illustrative" data-title="Illustrative: a stock count with two versions">
+<p>A shop’s stock count for one item has several versions. Version 1 says 12 items and was committed at time 5. Version 2 says 9 items and was committed at time 9.</p>
+<p>A report that reads at time 8 still sees 12 items. A report that reads at time 12 sees 9 items.</p>
+</div>
+
+<h3 class="q" data-step="why">Why keep several versions of a record?</h3>
+<p>If there were only one version, a reader would wait for a writer to finish. Keeping older versions lets readers and writers work side by side.</p>
+
+<h3 class="q" data-step="how">How are committed and uncommitted versions different?</h3>
+<p>MVCC separates committed versions from uncommitted ones (versions not saved yet). The last committed version is the current value. The transaction manager tries to keep at most one uncommitted value at a time.</p>
+<p>Depending on the isolation level, reads may or may not be allowed to see uncommitted values.</p>
+
+<figure class="diagram arch" id="dg-mvcc-versions">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three versions of one record in time order: version 1 committed at time 5, version 2 committed at time 9, and version 3 uncommitted. A reader at time 8 points to version 1.">
+<path class="ln arr" d="M60 66 H690"/>
+<text class="t-sm t-mute" x="60" y="56">older</text>
+<text class="t-sm t-mute end" x="690" y="56">newer</text>
+<rect class="b2" x="60" y="90" width="170" height="80" rx="10"/>
+<text class="mid t-b" x="145" y="118">Version 1</text>
+<text class="mid t-sm" x="145" y="142">committed at time 5</text>
+<rect class="b2" x="275" y="90" width="170" height="80" rx="10"/>
+<text class="mid t-b" x="360" y="118">Version 2</text>
+<text class="mid t-sm" x="360" y="142">committed at time 9</text>
+<rect class="b3" x="490" y="90" width="170" height="80" rx="10"/>
+<text class="mid t-b" x="575" y="118">Version 3</text>
+<text class="mid t-sm" x="575" y="142">not committed (T7)</text>
+<path class="ln1 arr1" d="M145 218 V174"/>
+<text class="t-sm" x="160" y="200">sees version 1</text>
+<rect class="b1" x="60" y="218" width="170" height="40" rx="10"/>
+<text class="mid t-b" x="145" y="243">Reader at time 8</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One record, three versions.</b> A reader at time 8 sees version 1, the newest committed version at or before that time (illustrative).</figcaption>
+<div class="legend"><span><i class="l1"></i>Reader</span><span><i class="l2"></i>Committed version</span><span><i class="l3"></i>Uncommitted version</span></div>
+</figure>
+
+<h3 class="q">How can MVCC be implemented?</h3>
+<p>MVCC can use validation, where only one of the updating or committing transactions wins. It can also use lockless techniques (no locks), such as timestamp ordering. Lock-based techniques, such as two-phase locking, work too.</p>
+
+<figure class="diagram" id="dg-mvcc-methods">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="MVCC at the centre, linked to four boxes: validation, where only one transaction wins; timestamp ordering, which is lockless; two-phase locking, which is lock-based; and snapshot isolation, a major use case.">
+<rect class="b4" x="260" y="125" width="200" height="70" rx="10"/>
+<text class="mid t-b" x="360" y="153">MVCC</text>
+<text class="mid t-sm" x="360" y="176">several versions</text>
+<rect class="b1" x="40" y="20" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="145" y="46">Validation</text>
+<text class="mid t-sm" x="145" y="68">only one transaction wins</text>
+<rect class="b2" x="470" y="20" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="575" y="46">Timestamp ordering</text>
+<text class="mid t-sm" x="575" y="68">lockless</text>
+<rect class="b3" x="40" y="236" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="145" y="262">Two-phase locking</text>
+<text class="mid t-sm" x="145" y="284">lock-based</text>
+<rect class="b6" x="470" y="236" width="210" height="64" rx="10"/>
+<text class="mid t-b" x="575" y="262">Snapshot isolation</text>
+<text class="mid t-sm" x="575" y="284">a major use case</text>
+<path class="ln" d="M145 84 V104 H300 V125"/>
+<path class="ln" d="M575 84 V104 H420 V125"/>
+<path class="ln" d="M145 236 V216 H300 V195"/>
+<path class="ln" d="M575 236 V216 H420 V195"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Ways to build MVCC.</b> Validation, timestamp ordering, and two-phase locking are implementations. Snapshot isolation is a major use of MVCC.</figcaption>
+</figure>
+
+<p>One major use of MVCC is implementing snapshot isolation, described <a data-ref="snapshot-isolation">above</a>.</p>
+
+<h3 class="q" data-step="example">Example: what does a reader see while a writer is committing?</h3>
+<p>The reader keeps using an older committed version. It does not wait for the new version to commit. The sequence below shows this (illustrative times).</p>
+
+<figure class="diagram seq" id="dg-seq-mvcc-read" data-seq-why="The reader never waits, so its result depends on when it reads relative to the commit.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: writer T7 adds version 3 without committing it. A reader at time 8 reads and gets version 1, without waiting. T7 commits version 3. Later, a reader at time 12 gets version 3.">
+  <rect class="b1" x="55" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Writer T7</text>
+  <rect class="b0" x="285" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="360" y="47">Record versions</text>
+  <rect class="b1" x="515" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Reader</text>
+  <path class="life" d="M130 64 V380"/><path class="life" d="M360 64 V380"/><path class="life" d="M590 64 V380"/>
+  <path class="ln3 arr3" d="M136 110 H350"/><text class="mid t-sm" x="245" y="102">adds version 3 (uncommitted)</text>
+  <path class="ln1 arr1" d="M584 150 H368"/><text class="mid t-sm" x="475" y="142">read as of time 8</text>
+  <path class="ln2 dash arr2" d="M368 190 H584"/><text class="mid t-sm" x="475" y="182">returns version 1</text>
+  <rect class="b2" x="372" y="216" width="208" height="30" rx="8"/><text class="mid t-sm" x="476" y="236">reader does not wait for T7</text>
+  <path class="ln2 arr2" d="M136 278 H350"/><text class="mid t-sm" x="245" y="270">commits version 3</text>
+  <path class="ln1 arr1" d="M584 318 H368"/><text class="mid t-sm" x="475" y="310">read as of time 12</text>
+  <path class="ln2 dash arr2" d="M368 354 H584"/><text class="mid t-sm" x="475" y="346">returns version 3</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <circle class="step" cx="34" cy="278" r="11"/><text class="step-t" x="34" y="282">4</text>
+  <circle class="step" cx="34" cy="318" r="11"/><text class="step-t" x="34" y="322">5</text>
+  <circle class="step" cx="34" cy="354" r="11"/><text class="step-t" x="34" y="358">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A reader keeps an older version (illustrative times).</b> The writer adds version 3 but does not commit it yet. The reader at time 8 gets version 1 without waiting. After the commit, a reader at time 12 sees version 3.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read</span><span><i class="l2"></i>Committed version</span><span><i class="l3"></i>Uncommitted version</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of MVCC?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Readers do not wait for writers, so reads run without blocking.</li><li>A reader gets a consistent view of the data as it was at one time.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Old versions take extra storage until they are cleaned up (vacuum, in Chapter 4).</li><li>The database must track timestamps and choose the right version for each read.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to MVCC?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>MVCC</td><td>Keeps several timestamped versions, so readers never wait</td><td>Reads and writes overlap often.</td></tr>
+<tr><td>Two-phase locking</td><td>Keeps one version, and readers and writers wait on locks</td><td>Transactions are short, and one version is enough.</td></tr>
+<tr><td>Optimistic control</td><td>Keeps one version, and checks for conflicts at commit</td><td>Conflicts are rare.</td></tr>
+</tbody></table>
+
+<h2 id="pessimistic-concurrency-control">Pessimistic concurrency control</h2>
+<div class="tldr"><p>Pessimistic control assumes that conflicts are likely. It finds conflicts while transactions run. Then it blocks them or aborts them.</p></div>
+
+<h3 class="q" data-step="what">What is pessimistic concurrency control?</h3>
+<p>Pessimistic concurrency control (PCC) is more cautious than optimistic control. The book also calls it conservative concurrency control.</p>
+<p>These schemes find transaction conflicts while the transactions run. Then they block or abort the transaction that would conflict. For example, if T2 wants a record that T1 is changing, T2 must wait or be aborted.</p>
+<p>Pessimistic control comes in two forms. Lock-based methods hold locks on records.</p>
+<p>Nonlocking methods keep lists of reads and writes. They limit execution based on transactions that are not finished yet.</p>
+<p>Pessimistic schedules can cause deadlocks. A deadlock happens when transactions wait for each other to release locks.</p>
+
+<h3 class="q" data-step="why">Why check for conflicts while transactions run?</h3>
+<p>Optimistic control finds a conflict only at commit, after the work is done. Pessimistic control finds it while the work runs.</p>
+<p>So the conflict is stopped early, and less work is thrown away.</p>
+
+<h3 class="q" data-step="how">What is timestamp ordering?</h3>
+<p>Timestamp ordering is one of the simplest pessimistic schemes, and it does not use locks. Each transaction gets a timestamp, which is a number that puts it in order. An operation may run only if no transaction with an earlier timestamp has already committed.</p>
+<p>For each value, the transaction manager keeps <code>max_read_timestamp</code> and <code>max_write_timestamp</code>. These store the newest read timestamp and the newest write timestamp used so far for that value.</p>
+
+<figure class="diagram arch" id="dg-arch-ts">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture of timestamp ordering: a transaction with its timestamp is compared with the two maximum timestamps kept for one value. The result is one of three outcomes: allowed, aborted, or an outdated write that is ignored.">
+  <rect class="b1" x="40" y="110" width="180" height="80" rx="10"/><text class="mid t-b" x="130" y="140">Transaction</text><text class="mid t-sm t-mute" x="130" y="160">has a timestamp</text><text class="mid t-sm t-mute" x="130" y="178">reads or writes</text>
+  <rect class="zone" x="270" y="40" width="200" height="220" rx="12"/>
+  <text class="t-sm t-mute t-b" x="286" y="62">VALUE X</text>
+  <rect class="b0" x="290" y="80" width="160" height="56" rx="10"/><text class="mid t-sm t-b" x="370" y="102">max_read_timestamp</text><text class="mid t-sm t-mute" x="370" y="124">newest read so far</text>
+  <rect class="b0" x="290" y="160" width="160" height="56" rx="10"/><text class="mid t-sm t-b" x="370" y="182">max_write_timestamp</text><text class="mid t-sm t-mute" x="370" y="204">newest write so far</text>
+  <rect class="b2" x="520" y="60" width="180" height="60" rx="10"/><text class="mid t-b" x="610" y="86">Allowed</text><text class="mid t-sm t-mute" x="610" y="106">update the maximum</text>
+  <rect class="b5" x="520" y="130" width="180" height="60" rx="10"/><text class="mid t-b" x="610" y="156">Abort</text><text class="mid t-sm t-mute" x="610" y="176">restart, new timestamp</text>
+  <rect class="b3" x="520" y="200" width="180" height="60" rx="10"/><text class="mid t-b" x="610" y="226">Ignore write</text><text class="mid t-sm t-mute" x="610" y="246">Thomas Write Rule</text>
+  <path class="ln1 arr1" d="M220 150 H270"/>
+  <path class="ln2 arr2" d="M470 90 H520"/>
+  <path class="ln5 arr5" d="M470 160 H520"/>
+  <path class="ln3 arr3" d="M470 230 H520"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Timestamp ordering for one value.</b> Each value keeps two maximum timestamps. A read or write is compared with them. It is allowed, it aborts the transaction, or an outdated write is ignored.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Allowed</span><span><i class="l5"></i>Abort</span><span><i class="l3"></i>Ignored</span></div>
+</figure>
+
+<h3 class="q">Which reads and writes are rejected?</h3>
+<p>A read with a timestamp lower than <code>max_write_timestamp</code> aborts its transaction. A newer value already exists, and reading an older one would break the transaction order.</p>
+<p>For example, if T20 has already written X, a read by T15 aborts, because 15 is lower than 20.</p>
+<p>A write with a timestamp lower than <code>max_read_timestamp</code> also aborts. It would conflict with a more recent read.</p>
+<p>A write with a timestamp lower than <code>max_write_timestamp</code> is allowed. The database can safely ignore its value, because the value is outdated. This idea is commonly called the Thomas Write Rule.</p>
+
+<figure class="diagram" id="dg-ts-rules">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Table of timestamp ordering rules. A read older than max write timestamp aborts. A write older than max read timestamp aborts. A write older than max write timestamp is ignored. Any other operation is allowed and updates the maximum timestamp.">
+<rect class="b0" x="20" y="20" width="140" height="40" rx="6"/>
+<text class="mid t-b" x="90" y="45">Operation</text>
+<rect class="b0" x="170" y="20" width="260" height="40" rx="6"/>
+<text class="mid t-b" x="300" y="45">When the timestamp is…</text>
+<rect class="b0" x="440" y="20" width="260" height="40" rx="6"/>
+<text class="mid t-b" x="570" y="45">Result</text>
+<rect class="b0" x="20" y="68" width="140" height="52" rx="6"/><text class="mid" x="90" y="99">Read</text>
+<rect class="b0" x="170" y="68" width="260" height="52" rx="6"/><text class="mid t-sm" x="300" y="99">lower than max_write_timestamp</text>
+<rect class="b5" x="440" y="68" width="260" height="52" rx="6"/><text class="mid t-b" x="570" y="99">Abort the transaction</text>
+<rect class="b0" x="20" y="128" width="140" height="52" rx="6"/><text class="mid" x="90" y="159">Write</text>
+<rect class="b0" x="170" y="128" width="260" height="52" rx="6"/><text class="mid t-sm" x="300" y="159">lower than max_read_timestamp</text>
+<rect class="b5" x="440" y="128" width="260" height="52" rx="6"/><text class="mid t-b" x="570" y="159">Abort the transaction</text>
+<rect class="b0" x="20" y="188" width="140" height="52" rx="6"/><text class="mid" x="90" y="219">Write</text>
+<rect class="b0" x="170" y="188" width="260" height="52" rx="6"/><text class="mid t-sm" x="300" y="219">lower than max_write_timestamp</text>
+<rect class="b3" x="440" y="188" width="260" height="52" rx="6"/><text class="mid t-b" x="570" y="219">Ignore the outdated write</text>
+<rect class="b0" x="20" y="248" width="140" height="52" rx="6"/><text class="mid" x="90" y="279">Read or write</text>
+<rect class="b0" x="170" y="248" width="260" height="52" rx="6"/><text class="mid t-sm" x="300" y="279">not lower than the checks above</text>
+<rect class="b2" x="440" y="248" width="260" height="52" rx="6"/><text class="mid t-b" x="570" y="279">Allowed; maxima updated</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Timestamp ordering rules for one value.</b> The third row is the Thomas Write Rule. An aborted transaction restarts with a new timestamp, otherwise it would be aborted again.</figcaption>
+<div class="legend"><span><i class="l5"></i>Abort</span><span><i class="l3"></i>Ignored</span><span><i class="l2"></i>Allowed</span></div>
+</figure>
+
+<h3 class="q">What happens after each read or write?</h3>
+<p>After a read or write runs, the matching maximum timestamp is updated. Aborted transactions restart with a new timestamp.</p>
+<p>Without a new timestamp, an aborted transaction would fail the same check again.</p>
+<h3 class="q" data-step="example">Example: what does a run with four transactions look like?</h3>
+<p>The sequence below uses one value, X, with max read timestamp 10 at the start (illustrative timestamps).</p>
+
+<figure class="diagram seq" id="dg-seq-ts" data-seq-why="Each decision depends on the order of timestamps and on the order in which operations arrive.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence for one value X: transaction 20 writes and is allowed, so max write becomes 20. Transaction 15 reads and aborts, then restarts with timestamp 30 and reads. Transaction 18 writes and is ignored by the Thomas Write Rule.">
+  <rect class="b1" x="50" y="20" width="124" height="44" rx="10"/><text class="mid t-b" x="112" y="39">T15</text><text class="mid t-sm t-mute" x="112" y="56">timestamp 15</text>
+  <rect class="b0" x="218" y="20" width="124" height="44" rx="10"/><text class="mid t-b" x="280" y="39">Value X</text><text class="mid t-sm t-mute" x="280" y="56">max read 10</text>
+  <rect class="b1" x="386" y="20" width="124" height="44" rx="10"/><text class="mid t-b" x="448" y="39">T18</text><text class="mid t-sm t-mute" x="448" y="56">timestamp 18</text>
+  <rect class="b1" x="554" y="20" width="124" height="44" rx="10"/><text class="mid t-b" x="616" y="39">T20</text><text class="mid t-sm t-mute" x="616" y="56">timestamp 20</text>
+  <path class="life" d="M112 64 V380"/><path class="life" d="M280 64 V380"/><path class="life" d="M448 64 V380"/><path class="life" d="M616 64 V380"/>
+  <rect class="act" x="274" y="96" width="12" height="262" rx="3"/>
+  <path class="ln1 arr1" d="M610 110 H288"/><text class="mid t-sm" x="532" y="102">write, allowed</text>
+  <rect class="b3" x="216" y="128" width="128" height="26" rx="8"/><text class="mid t-sm" x="280" y="145">max write = 20</text>
+  <path class="ln1 arr1" d="M118 186 H272"/><text class="mid t-sm" x="196" y="178">read (ts 15)</text>
+  <path class="ln5 dash arr5" d="M272 218 H118"/><text class="mid t-sm" x="196" y="210">abort: 15 &lt; 20</text>
+  <path class="ln1 arr1" d="M442 262 H288"/><text class="mid t-sm" x="364" y="254">write (ts 18)</text>
+  <path class="ln3 dash arr3" d="M286 292 H442"/><text class="mid t-sm" x="364" y="284">ignored</text>
+  <path class="ln1 arr1" d="M118 330 H272"/><text class="mid t-sm" x="196" y="322">read (restart, ts 30)</text>
+  <path class="ln2 dash arr2" d="M272 362 H118"/><text class="mid t-sm" x="196" y="354">allowed</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">2</text>
+  <circle class="step" cx="34" cy="262" r="11"/><text class="step-t" x="34" y="266">3</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">4</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Timestamp ordering in action (illustrative).</b> T20 writes first, so max write becomes 20. T15 is too old to read, so it aborts and restarts with timestamp 30. T18 writes an outdated value, so the write is ignored under the Thomas Write Rule.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Allowed</span><span><i class="l5"></i>Abort</span><span><i class="l3"></i>Ignored</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of pessimistic control?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Conflicts are found early, so less work is thrown away.</li><li>Timestamp ordering uses no locks, so nothing waits on a lock.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Locks make transactions wait, and they can deadlock.</li><li>Timestamp ordering aborts and restarts transactions, which costs time.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to pessimistic control?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Pessimistic control</td><td>Finds conflicts while transactions run, using locks or timestamps</td><td>Conflicts are likely, so stopping them early pays off.</td></tr>
+<tr><td>Optimistic control</td><td>Runs without blocking, then checks for conflicts at commit</td><td>Conflicts are rare.</td></tr>
+<tr><td>Multiversion control</td><td>Keeps several versions, so readers do not wait</td><td>Readers and writers overlap often.</td></tr>
+</tbody></table>
+
+<h2 id="lock-based-concurrency-control">Lock-based concurrency control</h2>
+<div class="tldr"><p>Lock-based control makes transactions take explicit locks on database objects. Two-phase locking is one of the most common versions. Locks can cause deadlocks (transactions stuck waiting for each other), so the database must detect or avoid them.</p></div>
+
+<h3 class="q" data-step="what">What is lock-based concurrency control?</h3>
+<p>Lock-based schemes are a form of pessimistic concurrency control. They use explicit locks on database objects. Timestamp ordering works differently, because it compares timestamps instead.</p>
+<p>Locks have downsides. They can cause contention, which means many transactions wait for the same lock.</p>
+<p>They can also cause scalability problems, where the system slows down as the load grows. For example, one counter row that every order updates can become a point of contention.</p>
+
+<h3 class="q" data-step="why">Why do transactions need locks?</h3>
+<p>Two transactions can change the same record at once. Without locks, one could read the partial result of the other.</p>
+<p>A lock tells other transactions to wait until the first one finishes.</p>
+
+<h3 class="q" data-step="how">What is two-phase locking?</h3>
+<p id="c-two-phase-locking" data-def="Two-phase locking (2PL) acquires locks in a growing phase and releases them in a shrinking phase, and it never acquires a lock after releasing one."><b>Two-phase locking</b> (2PL) is one of the most widespread lock-based techniques. It splits lock use into two phases.</p>
+<ul class="points">
+<li><b>Growing phase.</b> Also called the expanding phase. The transaction gets all the locks it needs, and it releases none. For example, a transfer locks both accounts before it changes either one.</li>
+<li><b>Shrinking phase.</b> The transaction releases all the locks it got during the growing phase.</li>
+</ul>
+
+<h3 class="q">What rule follows from the two phases?</h3>
+<p>A transaction cannot acquire any lock after it has released at least one lock. Once the shrinking phase starts, the growing phase is over.</p>
+
+<h3 class="q" data-step="example">Example: what does a transfer look like under two-phase locking?</h3>
+<div class="example illustrative" data-title="Illustrative: a transfer under two-phase locking">
+<p>A transfer locks account A, then locks account B. It changes both accounts, and then it releases both locks.</p>
+<p>Now suppose the transfer releases A early, and then tries to lock account C. Under plain 2PL this is not allowed, because the shrinking phase has already started.</p>
+</div>
+
+<p>2PL does not stop a transaction from running steps during either phase. Some variants, such as conservative 2PL, do impose these limits.</p>
+
+<figure class="diagram" id="dg-2pl">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Chart of locks held over time for one transaction with three locks. The count rises from 0 to 3 during the growing phase, then falls back to 0 during the shrinking phase.">
+<path class="ln arr" d="M50 270 V60"/>
+<path class="ln arr" d="M50 270 H660"/>
+<text class="t-sm t-mute" x="56" y="52">locks held</text>
+<text class="t-sm t-mute end" x="40" y="275">0</text>
+<text class="t-sm t-mute end" x="40" y="215">1</text>
+<text class="t-sm t-mute end" x="40" y="165">2</text>
+<text class="t-sm t-mute end" x="40" y="115">3</text>
+<text class="t-sm t-mute end" x="660" y="296">time</text>
+<path class="ln dash" d="M390 60 V270"/>
+<text class="mid t-sm t-mute" x="390" y="52">shrinking phase starts</text>
+<path class="ln2 thick" d="M50 270 H140 V210 H220 V160 H300 V110 H390"/>
+<path class="ln3 thick" d="M390 110 V160 H470 V210 H550 V270 H660"/>
+<text class="mid t-b" x="220" y="76">Growing phase</text>
+<text class="mid t-sm" x="220" y="96">acquire locks, release none</text>
+<text class="mid t-b" x="540" y="128">Shrinking phase</text>
+<text class="mid t-sm" x="540" y="146">release locks, acquire none</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Locks held over time.</b> The count rises during the growing phase and falls during the shrinking phase (illustrative, with three locks).</figcaption>
+<div class="legend"><span><i class="l2"></i>Growing phase</span><span><i class="l3"></i>Shrinking phase</span></div>
+</figure>
+
+<div class="block warn" data-label="Not the same as two-phase commit"><p>Two-phase locking is a concurrency control method, often used to implement serializability. <a data-ref="two-phase-commit">Two-phase commit</a> is a protocol for distributed transactions that span several partitions (parts of the data). The names are similar, but the ideas are different.</p></div>
+
+<h3 class="q">What is a deadlock?</h3>
+<p id="c-deadlock" data-def="A deadlock happens when two or more transactions wait for locks that each other holds, so none of them can move forward.">In locking protocols, a transaction asks for locks on database objects. If a lock cannot be granted at once, the transaction waits until it is released.</p>
+<p>Two transactions can end up waiting for each other to release the locks they hold. Each one holds a lock the other needs. This situation is called a <b>deadlock</b>, and neither transaction can move forward.</p>
+
+<figure class="book-fig" id="fig-5-6"><div class="fig-frame"><img src="assets/figures/fig-5-6.png" alt="Book figure 5-6. Two circles, T1 on the left and T2 on the right. A curved arrow above points from T2 to T1 and is labelled Waits for L1. A curved arrow below points from T1 to T2 and is labelled Waits for L2. T1 is labelled Holds L1, and T2 is labelled Holds L2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-6</span><b>An example of a deadlock.</b> T1 holds lock L1 and waits for L2. T2 holds L2 and waits for L1. Neither transaction can move forward.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the two circles. T1 is on the left, and T2 is on the right.</li>
+<li>The labels beside them say what each one holds. “Holds L1” is next to T1, and “Holds L2” is next to T2.</li>
+<li>The upper arrow points from T2 to T1 and is labelled “Waits for L1”.</li>
+<li>The lower arrow points from T1 to T2 and is labelled “Waits for L2”.</li>
+<li>The two arrows form a loop, so each transaction waits for the other.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="Illustrative: a deadlock between two transfers">
+<p>T1 locks account A and then asks for account B. At the same time, T2 locks account B and then asks for account A.</p>
+<p>Each transaction waits for the lock that the other one holds. Neither can finish, so this is a deadlock.</p>
+</div>
+
+<h3 class="q">How are deadlocks handled with timeouts?</h3>
+<p>The simplest way to handle deadlocks is a timeout. If a transaction runs too long, it is aborted. The reason is that it might be stuck in a deadlock.</p>
+<p>Conservative 2PL takes a different route. It makes a transaction get all its locks before it runs any operation. If it cannot, the transaction aborts.</p>
+<p>Both approaches limit concurrency a lot. So database systems mostly use a transaction manager to detect or avoid deadlocks.</p>
+
+<h3 class="q">How does deadlock detection work?</h3>
+<p>Detection uses a <b>waits-for graph</b>. In this graph, each transaction is a node, and each arrow means “waits for.” So the graph shows which transaction each running transaction waits for.</p>
+<p>A cycle (a loop of arrows) in this graph means a deadlock. For example, T1 waits for T2, and T2 waits for T1. Detection can run periodically, once per time interval, or continuously, every time the graph is updated.</p>
+<p>Usually the database aborts one transaction in the cycle. It is often the one that asked for its lock more recently.</p>
+
+<figure class="diagram arch" id="dg-waits-for">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Three transactions T1, T2, and T3 with arrows labelled waits for that form a cycle: T1 waits for T2, T2 waits for T3, and T3 waits for T1. A box at the bottom says a cycle in the graph means deadlock.">
+<circle class="b1" cx="360" cy="90" r="46"/>
+<text class="mid t-xl" x="360" y="97">T1</text>
+<circle class="b1" cx="580" cy="236" r="46"/>
+<text class="mid t-xl" x="580" y="243">T2</text>
+<circle class="b1" cx="140" cy="236" r="46"/>
+<text class="mid t-xl" x="140" y="243">T3</text>
+<path class="ln3 arr3" d="M398 115 L542 211"/>
+<text class="t-sm" x="486" y="150">waits for</text>
+<path class="ln3 arr3" d="M534 236 H188"/>
+<text class="mid t-sm" x="360" y="226">waits for</text>
+<path class="ln3 arr3" d="M178 211 L322 115"/>
+<text class="t-sm" x="212" y="150">waits for</text>
+<rect class="b5" x="200" y="284" width="320" height="34" rx="10"/>
+<text class="mid t-b" x="360" y="306">A cycle in the graph means deadlock</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A cycle in the waits-for graph.</b> Each transaction waits for the next one, so none can finish (illustrative, not from the book).</figcaption>
+</figure>
+
+<p>The sequence below shows how a deadlock forms and how it is broken (illustrative lock names L1 and L2).</p>
+
+<figure class="diagram seq" id="dg-seq-deadlock" data-seq-why="The deadlock forms only in this order of lock requests, and an abort breaks the cycle.">
+<svg class="dg" viewBox="0 0 720 545" role="img" aria-label="Sequence: T1 locks L1 and T2 locks L2. T1 asks for L2 and waits. T2 asks for L1 and waits. The waits-for graph has a cycle, so the database aborts T2, the transaction that asked more recently. T1 then gets L2.">
+  <rect class="b1" x="55" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="130" y="47">Transaction T1</text>
+  <rect class="b4" x="285" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="360" y="47">Lock manager</text>
+  <rect class="b1" x="515" y="20" width="150" height="44" rx="10"/><text class="mid t-b" x="590" y="47">Transaction T2</text>
+  <path class="life" d="M130 64 V530"/><path class="life" d="M360 64 V530"/><path class="life" d="M590 64 V530"/>
+  <path class="ln1 arr1" d="M136 110 H352"/><text class="mid t-sm" x="245" y="102">lock L1</text>
+  <path class="ln2 dash arr2" d="M352 144 H136"/><text class="mid t-sm" x="245" y="136">granted</text>
+  <path class="ln1 arr1" d="M584 190 H368"/><text class="mid t-sm" x="475" y="182">lock L2</text>
+  <path class="ln2 dash arr2" d="M368 224 H584"/><text class="mid t-sm" x="475" y="216">granted</text>
+  <path class="ln1 arr1" d="M136 270 H352"/><text class="mid t-sm" x="245" y="262">lock L2 (held by T2)</text>
+  <path class="ln3 dash arr3" d="M352 304 H136"/><text class="mid t-sm" x="245" y="296">wait</text>
+  <path class="ln1 arr1" d="M584 350 H368"/><text class="mid t-sm" x="475" y="342">lock L1 (held by T1)</text>
+  <path class="ln3 dash arr3" d="M368 384 H584"/><text class="mid t-sm" x="475" y="376">wait</text>
+  <rect class="b5" x="150" y="406" width="420" height="34" rx="10"/><text class="mid t-b" x="360" y="428">Cycle: each waits for the other</text>
+  <path class="ln5 arr5" d="M368 476 H584"/><text class="mid t-sm" x="475" y="468">abort T2, release L2</text>
+  <path class="ln2 dash arr2" d="M352 512 H136"/><text class="mid t-sm" x="245" y="504">L2 granted to T1</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">2</text>
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">3</text>
+  <circle class="step" cx="34" cy="350" r="11"/><text class="step-t" x="34" y="354">4</text>
+  <circle class="step" cx="34" cy="476" r="11"/><text class="step-t" x="34" y="480">5</text>
+  <circle class="step" cx="34" cy="512" r="11"/><text class="step-t" x="34" y="516">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A deadlock, step by step (illustrative).</b> T1 and T2 each hold one lock and ask for the other. The waits-for graph now has a cycle. The database aborts T2, the transaction that asked more recently, so T1 gets L2.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Granted</span><span><i class="l3"></i>Wait</span><span><i class="l5"></i>Abort or cycle</span></div>
+</figure>
+
+<h3 class="q">How can deadlocks be avoided?</h3>
+<p>The transaction manager can use transaction timestamps as priorities. A lower timestamp usually means higher priority, because the transaction started earlier.</p>
+<p>Suppose T1 asks for a lock that T2 holds. T1 has higher priority, because it started first. Then one of two rules can avoid a deadlock.</p>
+<ul class="points">
+<li><b>Wait-die.</b> If the requesting transaction is older, it is allowed to wait for the lock. Otherwise, it is aborted and restarted. In other words, a transaction can be blocked only by a transaction with a higher timestamp.</li>
+<li><b>Wound-wait.</b> If the requesting transaction is older, the younger lock holder is aborted and restarted. This is called wounding. Otherwise, the requesting transaction waits. In other words, a transaction can be blocked only by a transaction with a lower timestamp.</li>
+</ul>
+
+<div class="example illustrative" data-title="Illustrative: wait-die and wound-wait with two timestamps">
+<p>T1 has timestamp 5, and T2 has timestamp 9. So T1 is older and has higher priority. T1 asks for a lock that T2 holds.</p>
+<p>With wait-die, T1 waits for T2. With wound-wait, T2 is aborted, and T1 gets the lock.</p>
+</div>
+
+<figure class="diagram" id="dg-avoid">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Grid comparing wait-die and wound-wait. When an older transaction needs a lock held by a younger one, wait-die makes the older one wait, and wound-wait aborts the younger one. When a younger transaction needs a lock held by an older one, wait-die aborts the younger one, and wound-wait makes it wait.">
+<rect class="b0" x="20" y="20" width="230" height="40" rx="6"/>
+<text class="mid t-b" x="135" y="45">Who needs the lock?</text>
+<rect class="b0" x="260" y="20" width="210" height="40" rx="6"/>
+<text class="mid t-b" x="365" y="45">Wait-die</text>
+<rect class="b0" x="480" y="20" width="220" height="40" rx="6"/>
+<text class="mid t-b" x="590" y="45">Wound-wait</text>
+<rect class="b0" x="20" y="72" width="230" height="110" rx="6"/>
+<text class="mid t-sm" x="135" y="110">Older T1 asks for a lock</text>
+<text class="mid t-sm" x="135" y="130">held by younger T2</text>
+<rect class="b2" x="260" y="72" width="210" height="110" rx="6"/>
+<text class="mid t-b" x="365" y="128">T1 waits for T2</text>
+<rect class="b5" x="480" y="72" width="220" height="110" rx="6"/>
+<text class="mid t-b" x="590" y="118">T2 is aborted</text>
+<text class="mid t-sm" x="590" y="140">and restarted (wounded)</text>
+<rect class="b0" x="20" y="194" width="230" height="110" rx="6"/>
+<text class="mid t-sm" x="135" y="232">Younger T2 asks for a lock</text>
+<text class="mid t-sm" x="135" y="252">held by older T1</text>
+<rect class="b5" x="260" y="194" width="210" height="110" rx="6"/>
+<text class="mid t-b" x="365" y="240">T2 is aborted</text>
+<text class="mid t-sm" x="365" y="262">and restarted</text>
+<rect class="b2" x="480" y="194" width="220" height="110" rx="6"/>
+<text class="mid t-b" x="590" y="246">T2 waits for T1</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Wait-die and wound-wait side by side.</b> Both rules use timestamps. A lower timestamp means higher priority, and T1 is the older transaction in this grid.</figcaption>
+<div class="legend"><span><i class="l2"></i>Waits</span><span><i class="l5"></i>Aborted and restarted</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of lock-based control?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul><li>Locks prevent conflicting access, so results stay correct.</li><li>Two-phase locking is often used to give serializable results.</li></ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul><li>Locks cause contention, where many transactions wait for the same lock.</li><li>Locks can cause deadlocks, which must be detected or avoided.</li></ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to locks?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lock-based control</td><td>Makes transactions take explicit locks on data</td><td>Conflicts are frequent, and correct results matter most.</td></tr>
+<tr><td>Timestamp ordering</td><td>Uses no locks, and aborts operations that come too late</td><td>Waiting must be avoided, and restarts are acceptable.</td></tr>
+<tr><td>Optimistic control</td><td>Checks for conflicts at commit instead of locking during the run</td><td>Conflicts are rare.</td></tr>
+</tbody></table>
+
+<h3 class="q">What is the difference between a lock and a latch?</h3>
+<p>Two transactions can run at the same time and change the same data. Neither one should see partial results of the other. Two threads (parallel workers) inside one transaction must also see the same database contents.</p>
+<p>Transaction processing uses two kinds of protection. <b>Locks</b> guard logical integrity, which means the meaning of the data stays correct. <b>Latches</b> guard physical integrity, which means the stored pages and the tree stay correct.</p>
+<p>The naming is confusing. Systems programmers usually call a latch a lock.</p>
+
+<figure class="diagram arch" id="dg-arch-locks-latches">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture of two protection layers. On the left, transactions use the lock manager to lock database contents for the whole transaction. On the right, threads use latches to protect tree pages and structure for a short time.">
+  <rect class="zone" x="20" y="20" width="330" height="310" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">LOCKS: LOGICAL DATA</text>
+  <rect class="zone" x="370" y="20" width="330" height="310" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="42">LATCHES: PHYSICAL PAGES</text>
+  <rect class="b1" x="45" y="60" width="270" height="56" rx="10"/><use href="#ic-transaction" class="ic i1" x="55" y="71" width="34" height="34"/><text class="t-b" x="100" y="84">Transactions</text><text class="t-sm t-mute" x="100" y="102">need isolation from each other</text>
+  <rect class="b4" x="45" y="150" width="270" height="56" rx="10"/><use href="#ic-lock" class="ic i4" x="55" y="161" width="34" height="34"/><text class="t-b" x="100" y="174">Lock manager</text><text class="t-sm t-mute" x="100" y="192">grants locks on keys and ranges</text>
+  <rect class="b2" x="45" y="240" width="270" height="56" rx="10"/><use href="#ic-database" class="ic i2" x="55" y="251" width="34" height="34"/><text class="t-b" x="100" y="264">Database contents</text><text class="t-sm t-mute" x="100" y="282">held for the whole transaction</text>
+  <rect class="b1" x="395" y="60" width="270" height="56" rx="10"/><use href="#ic-cpu" class="ic i1" x="405" y="71" width="34" height="34"/><text class="t-b" x="450" y="84">Threads</text><text class="t-sm t-mute" x="450" y="102">read or change tree pages</text>
+  <rect class="b4" x="395" y="150" width="270" height="56" rx="10"/><use href="#ic-key" class="ic i4" x="405" y="161" width="34" height="34"/><text class="t-b" x="450" y="174">Latches</text><text class="t-sm t-mute" x="450" y="192">held only while a page is used</text>
+  <rect class="b2" x="395" y="240" width="270" height="56" rx="10"/><use href="#ic-tree" class="ic i2" x="405" y="251" width="34" height="34"/><text class="t-b" x="450" y="264">Tree pages</text><text class="t-sm t-mute" x="450" y="282">the physical B-tree</text>
+  <path class="ln1 arr1" d="M180 116 V150"/>
+  <path class="ln4 arr4" d="M180 206 V240"/>
+  <path class="ln1 arr1" d="M530 116 V150"/>
+  <path class="ln4 arr4" d="M530 206 V240"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two layers of protection.</b> Locks protect logical data for whole transactions. Latches protect physical pages and the tree structure, and they are held only briefly.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transactions and threads</span><span><i class="l4"></i>Lock or latch</span><span><i class="l2"></i>Protected data</span></div>
+</figure>
+
+<div class="compare">
+<div class="c1"><h4>Locks</h4><ul>
+<li>Isolate and schedule overlapping transactions.</li>
+<li>Protect database contents, not the internal storage structure.</li>
+<li>Acquired on keys (even keys that do not exist yet), or on ranges of keys.</li>
+<li>Managed by the database lock manager, outside the tree.</li>
+<li>Heavier (costlier) than latches, and held for the whole transaction.</li>
+</ul></div>
+<div class="c4"><h4>Latches</h4><ul>
+<li>Protect the physical representation: page contents and tree structure.</li>
+<li>Acquired on pages, and held only while a page is read or updated.</li>
+<li>Lockless techniques still need them.</li>
+<li>Latches do not use deadlock avoidance (automatic rules that prevent deadlocks). The programmer must make sure deadlocks cannot happen.</li>
+</ul></div>
+</div>
+
+<div class="example illustrative" data-title="Illustrative: a lock and a latch in one transfer">
+<p>A transfer locks the rows for accounts A and B until it commits. This is a lock. It protects the logical data for the whole transaction.</p>
+<p>While the transfer runs, a thread that splits a tree page holds a latch on that page for a short time. This is a latch. It protects the physical page.</p>
+</div>
+
+<h3 class="q">Which operations need latches?</h3>
+<p>Latches guard the physical shape of the tree. Leaf page contents change during inserts, updates, and deletes. Internal (nonleaf) pages and the tree structure change during splits and merges.</p>
+<p>Splits and merges start when a leaf overflows (gets too full) or underflows (gets too empty). They then propagate up the tree.</p>
+<p>Any page must be latched before concurrent threads access it. To latch a page means to lock it for a short time. A single leaf change can propagate to several levels, so latches may be needed on several levels.</p>
+<p>Queries must not see a page in an inconsistent state. Examples are an incomplete write, or a partial split.</p>
+<p>In a partial split, the data can exist in both the source node and the target node. The parent may also not be updated yet. The same rules apply to parent and sibling pointer updates.</p>
+<p>A general rule is to hold a latch for the shortest possible time. That means only while the page is read or updated. This increases concurrency (work done at the same time).</p>
+
+<h3 class="q">What kinds of interference can happen on a page?</h3>
+<ul class="points">
+<li><b>Concurrent reads.</b> Several threads access the same page without modifying it. For example, two searches read the same leaf page.</li>
+<li><b>Concurrent updates.</b> Several threads try to modify the same page. For example, two inserts try to add a key to the same leaf page.</li>
+<li><b>Reading while writing.</b> One thread modifies a page while another thread reads it. For example, a search reads a leaf page while an insert changes it.</li>
+</ul>
+<p>The same three cases apply when background work overlaps with queries. Background work includes vacuum (background cleanup). See the <a data-ref="vacuum">vacuum</a> section of Chapter 4.</p>
+
+<h3 class="q">What is a readers-writer lock?</h3>
+<p>A simple latch gives exclusive access to one thread at a time. Exclusive access means no other thread can use the page during that time. That is stricter than needed most of the time.</p>
+<p>Reads can share a page safely, so only writers need exclusive access. A <b>readers-writer lock</b> (RW lock) lets many readers access an object at the same time.</p>
+<p>Only writers, which are usually fewer, must obtain exclusive access. Figure 5-7 shows the compatibility table, which shows which lock owners can share the lock. Only readers can share ownership.</p>
+
+<figure class="book-fig" id="fig-5-7"><div class="fig-frame"><img src="assets/figures/fig-5-7.png" alt="Book figure 5-7. A two-by-two table. The row and column headings are Reader and Writer. Only the cell where a reader meets a reader says Shared. The other three cells say Exclusive." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-7</span><b>Readers-writer lock compatibility.</b> Two readers can hold the lock together, so that cell says Shared. Every pair that includes a writer needs Exclusive access.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the row headings down the left side, and the column headings across the top.</li>
+<li>Find the cell where the row is Reader and the column is Reader. It says Shared.</li>
+<li>The other three cells say Exclusive, so those pairs cannot share the lock.</li>
+<li>So a writer always needs the lock on its own. Only readers can share it.</li>
+</ol></div></figure>
+
+<h3 class="q">How do readers and writers wait for each other?</h3>
+<p>In Figure 5-8 (a), several readers access the object. The writer waits, because it cannot modify the page while readers use it.</p>
+<p>In Figure 5-8 (b), writer 1 holds an exclusive lock on the object. Another writer and three readers must wait until it is released.</p>
+
+<figure class="book-fig" id="fig-5-8"><div class="fig-frame"><img src="assets/figures/fig-5-8.png" alt="Book figure 5-8. Two panels, a on the left and b on the right. Each shows a box for a readers-writer lock. In panel a, three readers connect and get in, and the writer on the right is blocked by a cross. In panel b, writer 1 is connected and holds the lock, while writer 2 and the three readers are blocked by crosses." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-8</span><b>Readers-writer locks in two states.</b> In panel a, the readers share the lock, and the writer waits. In panel b, writer 1 holds the exclusive lock, so writer 2 and the readers wait.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with panel a, on the left. Readers 1, 2 and 3 connect to the box and get in together.</li>
+<li>The writer on the right of panel a has a cross on its line. It is blocked while the readers use the lock.</li>
+<li>Now look at panel b, on the right. Writer 1 is connected, so it holds the exclusive lock.</li>
+<li>Readers 1 to 3 and writer 2 all have crosses on their lines. They must wait for writer 1.</li>
+</ol></div></figure>
+
+<p>Two overlapping reads need no special coordination. The only rule is that the <a data-ref="page-cache">page cache</a> must not load the same page from disk twice.</p>
+<p>So reads can run at the same time in shared mode. Once writes come in, they must be kept apart from both reads and other writes.</p>
+
+<h3 class="q">What are busy-wait and queueing techniques?</h3>
+<p>There are two approaches. Blocking algorithms pause a waiting thread and wake it up when it can go on. Busy-wait algorithms let a thread wait for very short periods, without handing control back to the scheduler.</p>
+<p>The scheduler is the part of the system that decides which thread runs next.</p>
+<p>Queueing is usually built with <a data-ref="compare-and-swap">compare-and-swap</a> (CAS) instructions. They make lock acquisition and queue updates atomic, which means each one happens as one indivisible step. If the queue is empty, the thread gets access at once.</p>
+<p>Otherwise, the thread joins the queue. It then spins (checks in a loop) on a variable that only the thread ahead of it can change. This reduces CPU traffic, which means the extra messages between CPU cores, for lock acquisition and release.</p>
+
+<figure class="diagram arch" id="dg-arch-latch-queue">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Architecture of a latch queue: thread 1 holds the latch. Thread 2 waits and spins on a variable that thread 1 updates. Thread 3 waits and spins on thread 2.">
+  <rect class="zone" x="20" y="20" width="680" height="190" rx="12"/>
+  <use href="#ic-queue" class="ic i4" x="34" y="27" width="28" height="28"/>
+  <text class="t-sm t-mute t-b" x="70" y="42">WAIT QUEUE FOR ONE LATCH</text>
+  <rect class="b2" x="40" y="76" width="170" height="64" rx="10"/><use href="#ic-key" class="ic i2" x="50" y="89" width="30" height="30"/><text class="t-b" x="90" y="102">Thread 1</text><text class="t-sm t-mute" x="90" y="122">holds the latch</text>
+  <rect class="b1" x="275" y="76" width="170" height="64" rx="10"/><use href="#ic-cpu" class="ic i1" x="285" y="89" width="30" height="30"/><text class="t-b" x="325" y="102">Thread 2</text><text class="t-sm t-mute" x="325" y="122">spins on Thread 1</text>
+  <rect class="b1" x="510" y="76" width="170" height="64" rx="10"/><use href="#ic-cpu" class="ic i1" x="520" y="89" width="30" height="30"/><text class="t-b" x="560" y="102">Thread 3</text><text class="t-sm t-mute" x="560" y="122">spins on Thread 2</text>
+  <path class="ln3 dash arr3" d="M275 108 H210"/><text class="mid t-sm" x="242" y="100">waits</text>
+  <path class="ln3 dash arr3" d="M510 108 H445"/><text class="mid t-sm" x="477" y="100">waits</text>
+  <rect class="b0" x="200" y="160" width="320" height="34" rx="10"/><text class="mid t-sm" x="360" y="182">Each thread spins on the one ahead</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A queue for one latch.</b> A thread that finds the latch busy joins the queue with compare-and-swap. It spins on a variable that only the thread ahead of it can change. This reduces CPU traffic (illustrative).</figcaption>
+<div class="legend"><span><i class="l2"></i>Holds the latch</span><span><i class="l1"></i>Waiting thread</span><span><i class="l3"></i>Spins on the thread ahead</span></div>
+</figure>
+
+<h3 class="q">What is latch crabbing?</h3>
+<p>The simplest approach is to latch every node from the root down to the target leaf. This creates a bottleneck, a point where many threads wait. It can be avoided in most cases.</p>
+<p>The time a latch is held should be as short as possible. <b>Latch crabbing</b>, also called latch coupling, is a speed-up technique that does this. It releases each latch as soon as the operation no longer needs it.</p>
+<p>On the read path (searching), the parent latch can be released once the child node is found and its latch is acquired.</p>
+<p>During an insert, the parent latch can be released if the child is not full. Then the insert cannot cause a structural change (a split) that reaches the parent. During a delete, the parent latch can be released if the child has enough elements and no merge with a sibling is needed.</p>
+
+<div class="example illustrative" data-title="Illustrative: releasing the parent latch during an insert">
+<p>A thread inserts a key into a leaf that has free space. The leaf is not full, so the insert cannot split it.</p>
+<p>The thread latches the leaf and then releases the latch on its parent. Other threads can now pass through the parent while the insert finishes.</p>
+</div>
+
+<h3 class="q">How does a root-to-leaf insert pass work?</h3>
+<p>Figure 5-9 shows a root-to-leaf pass during an insert.</p>
+<ol class="steps">
+<li><b>Panel a: latch the root.</b> The write latch is taken on the root level.</li>
+<li><b>Panel b: latch the child, release the root.</b> The next-level node is found, and its write latch is taken. The node is checked for possible structural changes. Because it is not full, the root latch can be released.</li>
+<li><b>Panel c: latch the leaf, release the parent.</b> The operation goes down one more level. The write latch on the target leaf is taken. The leaf is checked for possible structural changes. Then the parent latch is released.</li>
+</ol>
+
+<figure class="book-fig" id="fig-5-9"><div class="fig-frame"><img src="assets/figures/fig-5-9.png" alt="Book figure 5-9. Three tree diagrams labelled a, b and c. Each has a root at the top, two child nodes, and four leaves at the bottom. Shaded boxes mark the latched nodes. A closed padlock shows a latch still held, and an open padlock shows a latch released." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-9</span><b>Latch crabbing during an insert.</b> Shaded boxes are latched nodes, and the dark dots show the path being followed. Open padlocks mark latches that were released. The closed padlock marks the one still held.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with panel a. The root at the top is shaded and has a closed padlock, so it is latched.</li>
+<li>In panel b, the root’s padlock is open. The root latch was released after the child was latched.</li>
+<li>In panel b, the right child is shaded with a closed padlock. A dark dot shows the path going to it.</li>
+<li>In panel c, the right child’s padlock is open. The leaf below it is shaded with a closed padlock.</li>
+<li>At the end, only the node that may change is still latched.</li>
+</ol></div></figure>
+
+<p>This approach is optimistic, because it assumes that most inserts and deletes do not change the tree several levels up. The chance of such a change also drops at higher levels.</p>
+<p>Most operations therefore need only the latch on the target node. The cases where the parent latch must be kept are relatively few.</p>
+
+<h3 class="q">What happens if the child page is not in memory yet?</h3>
+<p>If the child page is not loaded in the page cache, the algorithm has two options. It can latch the page while it is being loaded. Or it can release the parent latch and restart the root-to-leaf pass after the page is loaded, which helps reduce contention.</p>
+<p>Restarting a traversal sounds expensive. But it happens rarely. The algorithm can also check whether higher levels changed since the traversal began.</p>
+
+<h3 class="q">What are latch upgrading and pointer chasing?</h3>
+<p>Latch upgrading avoids taking exclusive latches during the whole traversal. Instead, it takes shared latches along the search path. It upgrades (changes) them to exclusive latches only when they are needed.</p>
+<p>Write operations take exclusive latches only at the leaf level first. If the leaf must split or merge, the algorithm walks up the tree. It tries to upgrade the shared latch that the parent holds.</p>
+<p>Several threads may try to get exclusive latches at a higher level. So one of them must wait or restart. A retry that walks the pointers from the root again is called pointer chasing.</p>
+
+<figure class="diagram html-dg" id="dg-latch-upgrade">
+<div class="flow"><div class="node n1">Shared latches<small>down the search path</small></div><div class="arrow">→</div><div class="node n2">Exclusive latch<small>on the leaf only</small></div><div class="arrow">→</div><div class="node n3">Leaf must split or merge?</div><div class="arrow">→</div><div class="node n4">If yes, upgrade<small>the parent’s shared latch</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Latch upgrading, in order.</b> Shared latches are taken on the way down. Only the leaf gets an exclusive latch at first. The parent’s shared latch is upgraded only when the leaf splits or merges.</figcaption>
+</figure>
+
+<h3 class="q">Why is the root a bottleneck, and why is that rarely a problem?</h3>
+<p>Every request passes through the root node, so the root can become a bottleneck. The root is also the last node to split, because all of its children must fill up first.</p>
+<p>So the root can almost always be latched optimistically. This means the algorithm assumes that no retry is needed. The cost of a retry, called pointer chasing, is rarely paid.</p>
+
+<h3 class="q">What are Blink-trees?</h3>
+<p>Blink-trees build on <a data-ref="rebalancing">B*-trees</a>. They add <a data-ref="high-key">high keys</a> and <a data-ref="sibling-pointer">sibling link pointers</a>.</p>
+<p>A high key is the highest possible key in a subtree. A sibling link points to the node on the right, at the same level.</p>
+<p>Every node except the root has two pointers. One is the child pointer from its parent. The other is a sibling link from the node on its left, on the same level.</p>
+<p>For example, a left node holds keys 5, 10, and 15, and its high key is 20.</p>
+
+<h3 class="q">What is a half-split?</h3>
+<p>A Blink-tree node can be in a state called a half-split. This is a short, in-between state during a split.</p>
+<p>The node is already reachable through its sibling link. But the parent’s child pointer does not point to it yet.</p>
+<p>A lookup detects this by comparing its search key with the node’s high key. If the search key is higher than the high key, the tree changed at the same time. The lookup then follows the sibling link to keep searching.</p>
+
+<figure class="diagram arch" id="dg-blink">
+<svg class="dg" viewBox="0 0 720 296" role="img" aria-label="A parent node points to a left node with keys 5, 10, and 15 and high key 20. A sibling link leads from the left node to a new right node with keys 25, 30, and 35. The parent has a dashed pointer to the right node that is not added yet. A search for 25 follows the sibling link.">
+<rect class="b0" x="240" y="20" width="240" height="56" rx="8"/>
+<use href="#ic-tree" class="ic i4" x="256" y="30" width="36" height="36"/>
+<text class="t-b" x="302" y="42">Parent node</text>
+<text class="t-sm t-mute" x="302" y="60">points to left node only</text>
+<path class="ln arr" d="M300 76 V108 H165 V140"/>
+<rect class="b1" x="40" y="140" width="250" height="84" rx="10"/>
+<use href="#ic-node" class="ic i1" x="56" y="152" width="34" height="34"/>
+<text class="t-b" x="102" y="166">Left node</text>
+<text class="t-sm" x="102" y="186">keys 5 · 10 · 15</text>
+<text class="t-sm" x="102" y="206">high key 20</text>
+<path class="ln2 arr2" d="M290 182 H430"/>
+<text class="mid t-sm" x="360" y="176">sibling link</text>
+<path class="ln3 dash arr3" d="M420 76 V108 H555 V140"/>
+<text class="t-sm" x="566" y="104">not added yet</text>
+<rect class="b2" x="430" y="140" width="250" height="84" rx="10"/>
+<use href="#ic-node" class="ic i2" x="446" y="152" width="34" height="34"/>
+<text class="t-b" x="492" y="166">New right node</text>
+<text class="t-sm" x="492" y="186">keys 25 · 30 · 35</text>
+<text class="t-sm" x="492" y="206">high key 40</text>
+<circle class="step" cx="226" cy="92" r="11"/><text class="step-t" x="226" y="96">1</text>
+<circle class="step" cx="262" cy="200" r="11"/><text class="step-t" x="262" y="204">2</text>
+<circle class="step" cx="360" cy="150" r="11"/><text class="step-t" x="360" y="154">3</text>
+<rect class="b3" x="40" y="242" width="640" height="46" rx="8"/>
+<use href="#ic-search" class="ic i3" x="56" y="248" width="34" height="34"/>
+<text class="t-b" x="104" y="264">Search key 25 is above high key 20</text>
+<text class="t-sm" x="104" y="280">so the lookup follows the sibling link</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A half-split in a Blink-tree.</b> The right node exists, and the left node links to it. The parent pointer is missing for now, so a lookup for 25 follows the sibling link (illustrative keys). The numbers show the lookup path.</figcaption>
+<div class="legend"><span><i class="l1"></i>Existing node</span><span><i class="l2"></i>New node</span><span><i class="l3"></i>Pointer not added yet</span></div>
+</figure>
+
+<p>The parent pointer should be added quickly for the best performance. The search does not have to abort and restart, because every element stays reachable.</p>
+<p>Because the new node is visible through its sibling link, a thread can go down without holding the parent lock. The parent pointer can be updated later, without losing correctness.</p>
+<p>This is slightly less efficient, because the search reads an extra page. But splits are relatively rare, and B-trees rarely shrink. So the cost is small.</p>
+
+<h3 class="q">What does a lookup do during a half-split?</h3>
+<p>The lookup does not restart. It compares its search key with the high key, then follows the sibling link. The numbered steps in the figure above show this path (illustrative keys).</p>
+
+<h3 class="q">What do Blink-trees gain?</h3>
+<ul class="points">
+<li><b>Less contention.</b> The parent lock does not need to be held while a child splits.</li>
+<li><b>Few locks during structure changes.</b> The number of locks held during a tree structure change is a constant (fixed) number.</li>
+<li><b>Reads during splits.</b> Reads can run at the same time as structural changes to the tree.</li>
+<li><b>No parent-level deadlocks.</b> The approach prevents deadlocks that would otherwise happen when changes move up to the parent nodes.</li>
+</ul>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>A serializable schedule gives the same result as some serial order of the same transactions.</li>
+<li>Dirty, nonrepeatable, and phantom reads are read anomalies. Lost updates, dirty writes, and write skew are write anomalies.</li>
+<li>Each isolation level prevents a different set of anomalies, and stronger levels need more coordination.</li>
+<li>Snapshot isolation lets a transaction read a snapshot. Of two transactions that modify the same value, only one can commit.</li>
+<li>Optimistic control validates transactions before commit. Pessimistic control finds conflicts while transactions run.</li>
+<li>MVCC keeps timestamped versions, so readers can see a consistent view of the past.</li>
+<li>Timestamp ordering aborts a transaction whose read or write conflicts with newer timestamps, and it ignores some outdated writes.</li>
+<li>Two-phase locking acquires its locks before releasing any. Deadlocks are detected with a waits-for graph or avoided with timestamps.</li>
+<li>Latches protect pages and the tree structure. Latch crabbing releases parent latches early.</li>
+<li>Blink-trees use high keys and sibling links, so reads can continue during splits.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="serializability">Serializability</a> · <a data-ref="isolation-levels">Isolation levels</a> · <a data-ref="dirty-read">Dirty read</a> · <a data-ref="non-repeatable-read">Non-repeatable read</a> · <a data-ref="phantom-read">Phantom read</a> · <a data-ref="lost-update">Lost update</a> · <a data-ref="write-skew">Write skew</a> · <a data-ref="optimistic-concurrency-control">Optimistic concurrency control</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="two-phase-locking">Two-phase locking</a> · <a data-ref="deadlock">Deadlock</a></p></div>

@@ -1,0 +1,347 @@
+<h1>Using the CQRS pattern</h1>
+<p class="lead">Some queries are hard to build with the API composition pattern. CQRS solves them with a read-only view that is built from events. This section explains why CQRS is needed, how it works and what it costs.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Which queries does API composition handle poorly?</li>
+<li>What does CQRS split into two sides?</li>
+<li>How does a query-only service get its data?</li>
+<li>What are the benefits of CQRS?</li>
+<li>What are the drawbacks, such as replication lag?</li>
+</ul></div>
+
+<p>The CQRS pattern is short for Command Query Responsibility Segregation. It separates the code that changes data from the code that reads it.</p>
+<p>Many enterprise applications use an RDBMS (relational database management system) as their main store. The RDBMS supports transactions, which are groups of changes that succeed or fail together.</p>
+<p>These applications often add a text search database, such as Elasticsearch or Solr, for text search queries. Some keep both databases in sync by writing to both at once. Others copy data from the RDBMS to the search engine on a schedule.</p>
+<p>Each setup combines two strengths. The RDBMS gives transactions, and the text database gives text querying.</p>
+<p>CQRS is a generalization of this kind of architecture. A generalization is a broader version of the same idea. CQRS keeps one or more view databases that implement the application's queries.</p>
+<div class="block definition" data-label="Pattern: Command query responsibility segregation"><p>Implement a query that needs data from several services by using events to maintain a read-only view that replicates data from the services.</p><p><code>http://microservices.io/patterns/data/cqrs.html</code></p></div>
+
+<h2 id="motivations-for-using-cqrs">Motivations for using CQRS</h2>
+<div class="tldr"><p>API composition cannot answer some queries well. These queries need a read-only view that is built from events.</p></div>
+
+<h3 class="q" data-step="what">What makes a query hard in a microservice architecture?</h3>
+<p>API composition is a good way to answer many queries that need data from several services. It is only a partial solution, though.</p>
+<p>Some multi-service queries are still inefficient. Some single-service queries are hard too. Both kinds need another approach.</p>
+
+<h3 class="q" data-step="why">Why can API composition not answer findOrderHistory() well?</h3>
+<p>The findOrderHistory() operation returns a consumer's order history. It has three parameters:</p>
+<ul class="points">
+<li><b>consumerId</b>Identifies the consumer.</li>
+<li><b>pagination</b>Chooses the page of results to return.</li>
+<li><b>filter</b>Sets the maximum age of the orders, an optional order status and optional keywords. The keywords match the restaurant name and menu items.</li>
+</ul>
+<p>The Order History view module calls this operation. It gets back an OrderHistory object, which holds a summary of the matching orders, sorted by increasing age.</p>
+<p>The Order History view shows each summary with the order number, order status, order total and estimated delivery time.</p>
+<p>At first, this looks like the findOrder() query. The only difference is that it returns many orders.</p>
+<p>The composer could run the same query on each service and combine the results. In practice, the services do not store the same data:</p>
+<ul class="points">
+<li><b>Keyword filter</b>Only Order Service and Kitchen Service store an Order's menu items. Delivery Service and Accounting Service cannot filter by keyword.</li>
+<li><b>Sorting by date</b>Neither Kitchen Service nor Delivery Service can sort by orderCreationDate.</li>
+</ul>
+
+<h3 class="q" data-step="how">How could the composer still answer the query?</h3>
+<p>The book describes two options. Both have a cost.</p>
+<ul class="points">
+<li><b>In-memory join</b>The composer gets all orders for the consumer from Delivery Service and Accounting Service. It joins them in memory with the orders from the other two services. This can mean retrieving and joining large datasets, which is inefficient.</li>
+<li><b>Fetch by ID</b>The composer gets the matching orders from Order Service and Kitchen Service. Then it asks the other two services for those orders by ID. This works only if they have a bulk fetch API, which returns many items in one call. Single requests cause too much network traffic.</li>
+</ul>
+<p>Both options move database work into application code. The composer must copy the work of a query engine, which is the part of a database that finds and combines data.</p>
+<p>This moves work from the less scalable database to the more scalable application. Even so, it is less efficient. Developers should write business features, not a query engine.</p>
+<figure class="book-fig" id="fig-7-7"><div class="fig-frame"><img src="assets/figures/fig-7-7.png" alt="Diagram of a find orders composer at the top. Four arrows lead to Order Service, Kitchen Service, Delivery Service and Accounting Service, each with a GET request and a consumerId parameter. A dashed box around Delivery Service and Accounting Service has a note: these services do not store the data needed for a keyword search, so they return all of a consumer's orders." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.7</span><b>Why the composer cannot filter here.</b> Delivery Service and Accounting Service do not store the attributes used for filtering. So they return all of a consumer's orders.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The green Find orders composer receives the request for a consumer's orders.</li>
+<li>Four arrows leave the composer. Each one is a GET request to one service.</li>
+<li>Each service box holds its own aggregate: Order, RestaurantOrder, Delivery or Charge.</li>
+<li>The dashed box holds Delivery Service and Accounting Service.</li>
+<li>The note under the dashed box explains that these two services return all of a consumer's orders.</li>
+</ol></div>
+</figure>
+
+<h3 class="q" data-step="example">What makes findAvailableRestaurants() hard?</h3>
+<div class="example book" data-title="Finding restaurants near a delivery address"><div class="example-head"><span class="src-badge book">From the book</span>Finding restaurants near a delivery address</div><div class="example-body">
+<p>The findAvailableRestaurants() query finds the restaurants that can deliver to an address at a given time. The UI module that shows these restaurants calls it.</p>
+<p>Its core is a geospatial search, which finds items within a certain distance of a location. The key challenge is making this search efficient.</p>
+<p>MongoDB, and the Postgres and MySQL geospatial extensions, make this straightforward. Restaurant Service stores a location for each restaurant, and a geospatial index makes the query fast.</p>
+<p>Other databases make it harder. The application must then keep a replica, which is a copy of the restaurant data, in a form built for geospatial queries. The challenge is keeping that replica up to date when the original data changes.</p>
+</div></div>
+<div class="block note" data-label="Note on the book text"><p>The book writes findAvailableRestaurant() in the singular in one sentence. This guide uses the plural name used everywhere else.</p></div>
+
+<h4 class="q">Should Restaurant Service run this query itself?</h4>
+<p>Restaurant Service owns the restaurant data. But its team manages restaurant profiles and menus. A critical, high-volume query is a different job.</p>
+<p>If that team owned the query, it would fear that one change could stop consumers from placing orders. The book suggests a team that owns the Order Service instead. Restaurant Service would only provide the data.</p>
+<p>This is the need to separate concerns. Each service should keep one main job.</p>
+<p>As with findOrderHistory(), the query needs a replica that is <a data-ref="eventual-consistency">eventually consistent</a>. CQRS can keep that replica up to date.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of API composition for these queries?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It works for many queries that need data from several services.</li>
+<li>The book calls it extremely useful, and says to use it whenever possible.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Large in-memory joins are inefficient.</li>
+<li>Services may not store the fields needed for filtering or sorting.</li>
+<li>The composer must copy work that a database query engine does.</li>
+<li>Some single-service queries are hard when the database lacks support for them.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to CQRS for these queries?</h3>
+<p>The book gives a clear rule. Use API composition whenever possible. Use CQRS only when you must.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>CQRS pattern</td><td>A read-only view, built from events, answers the query.</td><td>The query needs a large in-memory join, or the owner's database cannot run it well.</td></tr>
+<tr><td>API composition pattern</td><td>The composer calls the owning services and joins the results.</td><td>The services can filter, sort and join the data within their APIs.</td></tr>
+<tr><td>Query in the owning service</td><td>The owning service runs the query on its own data.</td><td>Its database supports the query well, such as with a geospatial index.</td></tr>
+</tbody></table>
+
+<h2 id="overview-of-cqrs">Overview of CQRS</h2>
+<div class="tldr"><p>CQRS splits a service into a command side that changes data and a query side that reads it. The query side keeps its own database up to date by using events.</p></div>
+<!-- steps-skip: proscons: The advantages and disadvantages of CQRS have their own topics below. -->
+
+<h3 id="c-cqrs" class="q" data-step="what" data-def="The CQRS pattern splits a service into a command side that changes data and a query side that reads it, each with its own database.">What is CQRS?</h3>
+<p><dfn>CQRS</dfn> stands for Command Query Responsibility Segregation. Segregation means separation. So the pattern separates the commands that change data from the queries that read it.</p>
+<p>CQRS splits a persistent data model, and the modules that use it, into two parts:</p>
+<ul class="points">
+<li><b>Command side</b>Handles create, update and delete operations, called CUD. Examples are POST, PUT and DELETE requests sent over HTTP (HyperText Transfer Protocol).</li>
+<li><b>Query side</b>Handles queries that read data. An example is a GET request over HTTP.</li>
+</ul>
+<p>Each side has its own database. For example, the Order History view stores each order as a record keyed by its orderId.</p>
+
+<h3 class="q" data-step="why">Why split a service into two sides?</h3>
+<p>CQRS solves three common problems in microservice queries:</p>
+<ul class="points">
+<li><b>Costly joins</b>API composition joins data from many services in memory. With large datasets, this is expensive.</li>
+<li><b>Wrong database</b>The owning service's database may not support the query efficiently.</li>
+<li><b>Wrong owner</b>The owning service is not always the right place for the query. Separating concerns keeps each service focused.</li>
+</ul>
+<p>The solution to all three problems is the CQRS pattern.</p>
+
+<h3 class="q" data-step="how">How does CQRS restructure a service?</h3>
+<p>A service without CQRS has one domain model and one database. The domain model holds the business rules and the data.</p>
+<p>A few queries may skip the domain model and read the database directly. This shortcut is called a query bypass.</p>
+<p>Figure 7.8 compares the two designs. The left side shows the non-CQRS service. The right side shows the CQRS version.</p>
+<figure class="book-fig" id="fig-7-8"><div class="fig-frame"><img src="assets/figures/fig-7-8.png" alt="Two-part diagram. On the left, a non-CQRS service has one domain model and a query bypass, and both use one database. On the right, the CQRS service has a command-side domain model with its own database, and a query model with a separate query database. Events link the command side to the query model." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.8</span><b>Non-CQRS and CQRS versions of a service.</b> CQRS splits the service into a command side and a query side. Each side has its own database, and events keep the query database up to date.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the left panel first. One database serves all the create, update and delete operations.</li>
+<li>On the right, the command-side domain model handles the CUD operations. It has its own database.</li>
+<li>The query model handles the R operations. Its own query database holds the data for queries.</li>
+<li>The arrow marked Events links the command side to the event handler. The query model updates itself from these events.</li>
+<li>The green arrow between the two panels shows the change from the old design to the new one.</li>
+</ol></div>
+</figure>
+<p>In a CQRS service, the two sides do different jobs:</p>
+<ul class="points">
+<li><b>Command side</b>The domain model handles create, update and delete operations. It may also handle simple lookups by primary key, which is the unique ID of a row. It publishes a <a data-ref="domain-event">domain event</a> whenever its data changes. Events can be published with a framework such as <a data-ref="eventuate-tram">Eventuate Tram</a>, or with <a data-ref="event-sourcing">event sourcing</a>.</li>
+<li><b>Query side</b>A separate query model handles the queries that need more work. It is simpler than the command side, because it does not enforce business rules. It uses whatever database fits its queries. A service can have one query model for each type of query.</li>
+</ul>
+<p>Put simply, a change and its query work like this:</p>
+<ol class="steps">
+<li>A command changes data on the command side.</li>
+<li>The command side publishes a domain event.</li>
+<li>An event handler on the query side receives the event.</li>
+<li>The event handler updates the query database.</li>
+<li>A query reads the query database.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does a query-only service look like?</h3>
+<p>A query service has an API with only query operations. It has no command operations. It answers queries from a database that it keeps up to date by subscribing to events from other services.</p>
+<div class="example book" data-title="Order History Service"><div class="example-head"><span class="src-badge book">From the book</span>Order History Service</div><div class="example-body">
+<p>Order History Service is a query service. It implements the findOrderHistory() query operation. It subscribes to events from several services, such as Order Service, Delivery Service and so on.</p>
+<p>This view does not belong to any one service. So it makes sense to build it as a standalone service.</p>
+<p>Its event handlers update the Order history view database. Figure 7.9 shows the design. The book describes this service in detail in <a href="ch07-4-implementing-a-cqrs-view.html">section 7.4</a>.</p>
+</div></div>
+<figure class="book-fig" id="fig-7-9"><div class="fig-frame"><img src="assets/figures/fig-7-9.png" alt="Diagram of Order History Service. Order Service, Kitchen Service, Delivery Service and Accounting Service each send their events, labelled Order events, Ticket events, Delivery events and Accounting events, to a box called Event handlers. Order History Service offers findOrderHistory() and findOrder(), and it stores its data in the Order history view database." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7.9</span><b>Order History Service.</b> A query-side service. It subscribes to events from several services and updates its own view database.</figcaption>
+<div class="fig-notes"><ol>
+<li>The four blue boxes on the left are the services. Each one has a small circle for its API.</li>
+<li>Each service sends its own kind of events. The labels show Order, Ticket, Delivery and Accounting events.</li>
+<li>All the events arrive at the green Event handlers box.</li>
+<li>The Order History Service on the right offers findOrderHistory() and findOrder().</li>
+<li>The service writes its data to the Order history view database at the bottom.</li>
+</ol></div>
+</figure>
+<div class="example book" data-title="Available Restaurants Service"><div class="example-head"><span class="src-badge book">From the book</span>Available Restaurants Service</div><div class="example-body">
+<p>The FTGO developers can define an Available Restaurants Service. It implements the findAvailableRestaurants() query.</p>
+<p>It subscribes to events from Restaurant Service. It updates a database designed for efficient geospatial queries.</p>
+<p>The view replicates data owned by one service, but it is not part of that service. The need to separate concerns is the reason.</p>
+</div></div>
+<h4 class="q">How is CQRS related to a text search engine?</h4>
+<p>CQRS is an event-based generalization of the RDBMS and text search engine approach. That approach keeps a search engine, such as Elasticsearch, for text queries.</p>
+<p>CQRS uses a wider range of database types, not only text search engines. Its query views update in near real time, by subscribing to events.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the CQRS design?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>CQRS pattern</td><td>A separate query side, with its own database, is kept up to date by events.</td><td>Queries need data from several services, or a database the owner lacks.</td></tr>
+<tr><td>Single model without CQRS</td><td>One domain model and one database serve both commands and queries.</td><td>The queries are simple, and the one database supports them well.</td></tr>
+<tr><td>RDBMS with a text search engine</td><td>The RDBMS holds the data. A search engine copy answers the text queries.</td><td>You need only text queries, and a periodic copy of the data is acceptable.</td></tr>
+<tr><td>Querying the event store</td><td>The event store holds the events, and it supports only primary key-based queries.</td><td>Every lookup uses only the primary key, such as reading one aggregate by its ID.</td></tr>
+</tbody></table>
+<h2 id="the-benefits-of-cqrs">The benefits of CQRS</h2>
+<div class="tldr"><p>CQRS makes cross-service queries efficient. It also supports many kinds of queries, works with event sourcing and separates concerns.</p></div>
+<!-- steps-skip: proscons,alternatives: This topic lists only the benefits. The costs are in the next topic, and the options are compared in the overview. -->
+
+<h3 class="q" data-step="what">What are the benefits of CQRS?</h3>
+<p>The book lists four benefits:</p>
+<ul class="points">
+<li><b>Efficient queries across services</b>A view pre-joins data from two or more services, so no large in-memory join is needed.</li>
+<li><b>Efficient diverse queries</b>Each view can use the database that fits its queries.</li>
+<li><b>Querying in event sourcing</b>Views add the queries that an event store cannot run.</li>
+<li><b>Better separation of concerns</b>The command side and the query side are simpler, because each has one job.</li>
+</ul>
+
+<h3 class="q" data-step="why">Why does each benefit matter?</h3>
+<p>One data model often cannot support every query well. Some NoSQL databases have very limited querying capabilities. A NoSQL database is a non-relational database, such as MongoDB.</p>
+<p>Even when a database has extensions for one kind of query, a specialized database is often more efficient. For example, a text search engine is built for text queries.</p>
+
+<h3 class="q" data-step="how">How does CQRS deliver each benefit?</h3>
+<ul class="points">
+<li><b>Joins across services</b>A view stores the data that a query needs, already joined. The query reads from one place.</li>
+<li><b>Diverse queries</b>Each view implements a specific set of queries. A service can have several views, each with its own database.</li>
+<li><b>Event sourcing</b>An event store supports only primary key lookups. Views of the aggregates are kept up to date from the event stream. So an event sourcing application always uses CQRS.</li>
+<li><b>Separation of concerns</b>The command side and the query side have separate code and schemas. A query service can implement a view of data that another service owns.</li>
+</ul>
+<p>The diagram shows one command side feeding several views. Each view serves one kind of query.</p>
+<figure class="diagram" id="dg-views-per-query">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="One command side publishes events to four query views. Each view serves one kind of query and uses a database that suits it.">
+  <rect class="b1" x="20" y="130" width="200" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="36" y="146" width="40" height="40"/>
+  <text class="t-b" x="88" y="168">Command side</text>
+  <text class="t-sm t-mute" x="88" y="188">publishes events</text>
+  <path class="ln arr" d="M220 180 L290 51"/>
+  <path class="ln arr" d="M220 180 L290 137"/>
+  <path class="ln arr" d="M220 180 L290 223"/>
+  <path class="ln arr" d="M220 180 L290 309"/>
+  <rect class="b2" x="290" y="16" width="410" height="70" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="306" y="32" width="36" height="36"/>
+  <text class="t-b" x="354" y="42">Order history view</text>
+  <text class="t-sm" x="354" y="62">Query: orders by customer</text>
+  <text class="t-sm t-mute" x="354" y="78">Stored as documents</text>
+  <rect class="b2" x="290" y="102" width="410" height="70" rx="10"/>
+  <use href="#ic-search" class="ic i2" x="306" y="118" width="36" height="36"/>
+  <text class="t-b" x="354" y="128">Text search view</text>
+  <text class="t-sm" x="354" y="148">Query: keyword search</text>
+  <text class="t-sm t-mute" x="354" y="164">Stored in a search engine</text>
+  <rect class="b2" x="290" y="188" width="410" height="70" rx="10"/>
+  <use href="#ic-globe" class="ic i2" x="306" y="204" width="36" height="36"/>
+  <text class="t-b" x="354" y="214">Nearby restaurants view</text>
+  <text class="t-sm" x="354" y="234">Query: restaurants nearby</text>
+  <text class="t-sm t-mute" x="354" y="250">Stored with a geospatial index</text>
+  <rect class="b2" x="290" y="274" width="410" height="70" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="306" y="290" width="36" height="36"/>
+  <text class="t-b" x="354" y="300">Reports view</text>
+  <text class="t-sm" x="354" y="320">Query: monthly reports</text>
+  <text class="t-sm t-mute" x="354" y="336">Stored in a relational database</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One view for each kind of query.</b> The command side sends its events to every view. Each view answers one kind of query with a database that suits it. The views and queries are illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Command side</span><span><i class="l2"></i>Query view</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does one service with several views look like?</h3>
+<div class="example illustrative" data-title="A food delivery app with four views"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A food delivery app with four views</div><div class="example-body">
+<p>Suppose the Order Service publishes an event for each order change. Four views subscribe to those events.</p>
+<p>The order history view answers a customer's list of orders. The search view answers keyword searches.</p>
+<p>The restaurant view answers nearby searches. Each view is built for its own query.</p>
+</div></div>
+
+<h2 id="the-drawbacks-of-cqrs">The drawbacks of CQRS</h2>
+<div class="tldr"><p>CQRS adds complexity. Its query side can also lag behind the command side. Use CQRS only when API composition cannot meet the need.</p></div>
+
+<h3 class="q" data-step="what">What are the two main drawbacks?</h3>
+<p>The book names two drawbacks:</p>
+<ul class="points">
+<li><b>A more complex architecture</b>Developers write and run more code and more databases.</li>
+<li><b>Replication lag</b>A delay before the query side shows a change. The next questions explain it.</li>
+</ul>
+<h4 class="q">What makes the architecture more complex?</h4>
+<p>Developers must write the query-side services that update and query the views. The team must also operate the extra datastores. A datastore is any system that stores data.</p>
+<p>An application can use several types of databases. Each type adds more work for developers and for operations staff.</p>
+
+<h3 class="q" data-step="why">Why use CQRS only when you must?</h3>
+<p>The book's advice is clear. Use the API composition pattern whenever possible. Use CQRS only when you must.</p>
+<p>Each drawback adds code and operating work. A simpler design is easier to build and run.</p>
+
+<h3 id="c-replication-lag" class="q" data-step="problem" data-def="Replication lag is the delay between when the command side publishes an event and when the query side processes it and updates its view.">What is replication lag?</h3>
+<p><dfn>Replication lag</dfn> is the delay between a command and the moment the query view shows its result. For example, the command side publishes an event, and the query side processes it later.</p>
+<p>The query view holds a copy of the data, so the copy can be behind. Replication means copying data from one place to another.</p>
+<p>A client that updates an <a data-ref="aggregate">aggregate</a> may then query the view and see the old version. An aggregate is a group of related data that one service manages as a unit.</p>
+
+<h3 class="q" data-step="how">How does a stale view appear?</h3>
+<ol class="steps">
+<li>The client sends a command. The command side saves the change.</li>
+<li>The command side publishes an event to the <a data-ref="message-broker">message broker</a>. The query side has not processed it yet.</li>
+<li>The client queries the view straight away, and gets the old state.</li>
+<li>Later, the query side receives the event and updates the view.</li>
+<li>A query after the update returns the new state.</li>
+</ol>
+<figure class="diagram seq" id="dg-seq-replication-lag" data-seq-why="The client reads the view before the event reaches it. The order of these steps over time is the whole lesson.">
+<svg class="dg" viewBox="0 0 720 450" role="img" aria-label="Sequence: the client cancels an order. The order service saves the change and publishes an event. The client queries the query side at once and gets the old status, PLACED. The broker delivers the event, the query side updates its view, and a later query returns CANCELLED.">
+  <rect class="b1" x="55" y="16" width="130" height="66" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="105" y="22" width="30" height="30"/>
+  <text class="mid t-b" x="120" y="72">Client</text>
+  <rect class="b1" x="215" y="16" width="130" height="66" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="265" y="22" width="30" height="30"/>
+  <text class="mid t-b" x="280" y="72">Order Service</text>
+  <rect class="b6" x="375" y="16" width="130" height="66" rx="10"/>
+  <use href="#ic-queue" class="ic i6" x="425" y="22" width="30" height="30"/>
+  <text class="mid t-b" x="440" y="72">Message broker</text>
+  <rect class="b2" x="535" y="16" width="130" height="66" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="585" y="22" width="30" height="30"/>
+  <text class="mid t-b" x="600" y="72">Query side</text>
+  <path class="life" d="M120 82 V 432"/><path class="life" d="M280 82 V 432"/><path class="life" d="M440 82 V 432"/><path class="life" d="M600 82 V 432"/>
+  <circle class="step" cx="34" cy="120" r="11"/><text class="step-t" x="34" y="124">1</text>
+  <path class="ln1 arr1" d="M120 120 H 276"/><text class="mid t-sm" x="200" y="112">cancel order</text>
+  <circle class="step" cx="34" cy="160" r="11"/><text class="step-t" x="34" y="164">2</text>
+  <path class="ln1 arr1" d="M284 160 H 436"/><text class="mid t-sm" x="360" y="152">publish event</text>
+  <circle class="step" cx="34" cy="210" r="11"/><text class="step-t" x="34" y="214">3</text>
+  <path class="ln1 arr1" d="M124 210 H 596"/><text class="mid t-sm" x="360" y="202">find order at once</text>
+  <circle class="step" cx="34" cy="250" r="11"/><text class="step-t" x="34" y="254">4</text>
+  <path class="ln3 dash arr3" d="M596 250 H 124"/><text class="mid t-sm" x="360" y="242">old status: PLACED</text>
+  <circle class="step" cx="34" cy="296" r="11"/><text class="step-t" x="34" y="300">5</text>
+  <path class="ln2 arr2" d="M444 296 H 596"/><text class="mid t-sm" x="520" y="288">deliver event</text>
+  <circle class="step" cx="34" cy="334" r="11"/><text class="step-t" x="34" y="338">6</text>
+  <text class="mid t-sm t-b" x="520" y="330">view now CANCELLED</text>
+  <circle class="step" cx="34" cy="372" r="11"/><text class="step-t" x="34" y="376">7</text>
+  <path class="ln1 arr1" d="M124 372 H 596"/><text class="mid t-sm" x="360" y="364">find order again</text>
+  <circle class="step" cx="34" cy="412" r="11"/><text class="step-t" x="34" y="416">8</text>
+  <path class="ln2 dash arr2" d="M596 412 H 124"/><text class="mid t-sm" x="360" y="404">status CANCELLED</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A stale read after a command.</b> The client reads the view before the event reaches it, so it sees the old status. The names and values are illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Event or up-to-date reply</span><span><i class="l3"></i>Stale reply</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does replication lag look like for an order?</h3>
+<div class="example illustrative" data-title="A cancelled order that still shows as placed"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A cancelled order that still shows as placed</div><div class="example-body">
+<p>A customer cancels order 1001 in a mobile app. The app then loads the order at once. The query side has not processed the cancel event yet, so the order still shows PLACED.</p>
+<p>After the query side processes the event, the view updates. The next load shows CANCELLED. The order number and status are made up for this example.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of CQRS?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Queries across services run efficiently, without large in-memory joins.</li>
+<li>Each query can use a database that fits it.</li>
+<li>The command side and the query side are simpler, because each has one job.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It needs more code and more databases to build and operate.</li>
+<li>Replication lag: the query side can show old data until it processes the event.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">How can a client cope with replication lag?</h3>
+<p>The book describes several ways. The table compares them.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Plain CQRS query</td><td>The client queries the view and accepts that it may be behind.</td><td>A short delay before users see a change is acceptable.</td></tr>
+<tr><td>Version information and polling</td><td>The command returns a version. The client polls the query side until the view reaches that version.</td><td>The client must show its own change right after making it.</td></tr>
+<tr><td>Client updates its own model</td><td>After a successful command, the UI updates its local model with the command's result. It does not query.</td><td>The client is a native mobile app or a single page JavaScript app.</td></tr>
+</tbody></table>
+<p>The last option has a cost. The UI code may need to duplicate server-side code to update its model. <a href="ch07-3-designing-cqrs-views.html#data-access-module-design">Section 7.3</a> explains version information in more detail.</p>
+
+<div class="takeaways"><ul>
+<li>API composition handles many queries. CQRS handles the queries that it cannot handle well.</li>
+<li>CQRS splits a service into a command side and a query side, each with its own database.</li>
+<li>The query side learns about changes from domain events, so it can lag behind for a while.</li>
+<li>A query service has only query operations. It builds its view from the events of other services.</li>
+<li>CQRS views can use many kinds of database, not only a text search engine.</li>
+<li>The benefits are efficient cross-service queries, diverse queries, queries in event sourcing and separation of concerns.</li>
+<li>The drawbacks are a more complex architecture and replication lag.</li>
+<li>Use API composition whenever possible, and CQRS only when you must.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="api-composition">API composition pattern</a> · <a data-ref="cqrs-view">CQRS view</a> · <a data-ref="event-sourcing">Event sourcing</a> · <a data-ref="event-store">Event store</a> · <a data-ref="domain-event">Domain event</a> · <a data-ref="eventual-consistency">Eventual consistency</a></p></div>

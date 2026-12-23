@@ -1,0 +1,664 @@
+<h1>Unreliable Clocks</h1>
+<p class="lead">Clocks look simple, but they are one of the trickiest parts of a distributed system. Each machine has its own clock, the clocks drift apart, and they can jump backward. This page explains the two kinds of clocks, how much clock synchronization can be trusted, and why timestamps cannot safely order events.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why do programs need clocks, and what do they measure?</li>
+<li>What is the difference between a monotonic clock and a time-of-day clock?</li>
+<li>How wrong can clock synchronization be?</li>
+<li>Why are timestamps dangerous for ordering events?</li>
+<li>How can a process pause break a lease?</li>
+</ul></div>
+
+<h2 id="why-time-is-hard">Why time is hard in distributed systems</h2>
+<div class="tldr"><p>Programs ask clocks two kinds of questions. One asks how long something took.</p>
+<p>The other asks when something happened. Across machines, both questions get harder.</p></div>
+
+<h3 class="q" data-step="what">What is a computer clock?</h3>
+<p>Each machine has its own clock. The clock is a hardware device, usually a quartz crystal oscillator (a small part that ticks at a steady rate).</p>
+<p>Quartz clocks are not perfectly accurate. So each machine’s time may run slightly faster or slower than the others.</p>
+
+<h3 class="q" data-step="why">Why do programs need clocks?</h3>
+<p>Programs depend on clocks to answer many questions. The table sorts eight typical ones into two kinds.</p>
+<table>
+<caption>Eight questions that depend on clocks</caption>
+<thead><tr><th>Question</th><th>Kind</th></tr></thead>
+<tbody>
+<tr><td>1. Has this request timed out yet?</td><td>Duration</td></tr>
+<tr><td>2. What is the 99th percentile response time of this service?</td><td>Duration</td></tr>
+<tr><td>3. How many queries per second did this service handle on average in the last five minutes?</td><td>Duration</td></tr>
+<tr><td>4. How long did the user spend on our site?</td><td>Duration</td></tr>
+<tr><td>5. When was this article published?</td><td>Point in time</td></tr>
+<tr><td>6. At what date and time should the reminder email be sent?</td><td>Point in time</td></tr>
+<tr><td>7. When does this cache entry expire?</td><td>Point in time</td></tr>
+<tr><td>8. What is the timestamp on this error message in the log file?</td><td>Point in time</td></tr>
+</tbody>
+</table>
+<p>Questions 1 to 4 measure <strong>durations</strong>, the interval between two events. For example, the time between sending a request and getting its reply is a duration.</p>
+<p>Questions 5 to 8 describe <strong>points in time</strong>, events that happen on a particular date at a particular time.</p>
+
+<h3 class="q" data-step="problem">Why is time tricky across machines?</h3>
+<p>Communication is not instant. A message takes time to travel from one machine to another. It always arrives after it was sent, but network delays vary, so the arrival time is not fixed.</p>
+<p>This makes it hard to tell which event happened first when several machines are involved.</p>
+
+<h3 class="q" data-step="how">How do machines keep their clocks close?</h3>
+<p>Clocks can be synchronized (set to match each other) to some degree. The most common method is the <dfn>Network Time Protocol</dfn> (NTP). NTP adjusts a computer’s clock to match a group of servers, which get their time from a more accurate source, such as a GPS receiver.</p>
+
+<h3 class="q" data-step="example">Example: two machines, two clocks</h3>
+<p>Node A sends a message at 10:00:00.000 on its own clock. Node B’s clock reads 10:00:00.120 when the message arrives. The two clocks disagree, and the delay is unknown.</p>
+<figure class="diagram arch" id="dg-machines">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="Architecture: two server machines, each with its own clock. Node A sends a message at its clock reading. The message takes an unknown time to reach Node B, whose clock reads a slightly different time">
+  <rect class="b1" x="40" y="46" width="240" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i1" x="60" y="66" width="56" height="56"/>
+  <text class="t-b" x="134" y="88">Node A</text>
+  <use href="#ic-clock" class="ic i1" x="134" y="100" width="20" height="20"/>
+  <text class="t-mono" x="162" y="115">10:00:00.000</text>
+  <rect class="b2" x="440" y="46" width="240" height="100" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="460" y="66" width="56" height="56"/>
+  <text class="t-b" x="534" y="88">Node B</text>
+  <use href="#ic-clock" class="ic i2" x="534" y="100" width="20" height="20"/>
+  <text class="t-mono" x="562" y="115">10:00:00.120</text>
+  <path class="ln6 arr6" d="M284 96 H 436"/>
+  <text class="mid t-sm" x="360" y="84">message</text>
+  <text class="mid t-sm t-mute" x="360" y="118">unknown delay</text>
+  <text class="mid t-sm t-mute" x="360" y="176">Illustrative values</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Each machine has its own clock.</b> Node A sends a message at 10:00:00.000 on its clock. Node B receives it later on its own clock. The clocks do not agree exactly, and the network delay is not fixed, so the order is hard to tell.</figcaption>
+<div class="legend"><span><i class="l1"></i>Node A</span><span><i class="l2"></i>Node B</span><span><i class="l6"></i>Network</span></div>
+</figure>
+<!-- steps-skip: proscons,alternatives: framing topic; the trade-offs of each kind of clock are in the topics that follow -->
+
+<h2 id="monotonic-versus-time-of-day-clocks">Monotonic versus time-of-day clocks</h2>
+<div class="tldr"><p>A time-of-day clock shows calendar time, but it can jump. A monotonic clock only moves forward, so it is the right tool for measuring how long something takes.</p></div>
+
+<h3 class="q" data-step="what">What are the two kinds of clocks?</h3>
+<div class="block definition" id="c-monotonic-clock" data-def="A monotonic clock always moves forward and is used to measure elapsed time. A time-of-day clock shows calendar time, can jump backward, and is comparable across machines only if they are synchronized.">
+<p>A <dfn>monotonic clock</dfn> is the right tool for measuring a duration, such as a timeout or a response time. A <dfn>time-of-day clock</dfn> is the right tool for asking what the date and time are. Both are <strong>physical clocks</strong>, because both measure real elapsed time.</p>
+<p>By contrast, <a data-ref="logical-clock">logical clocks</a>, discussed later, measure only the order of events.</p>
+<p>For example, a 2-second timeout is measured with a monotonic clock. A log entry that says “10:00 on Tuesday” is written with a time-of-day clock.</p>
+</div>
+
+<figure class="diagram arch" id="dg-arch-two-clocks">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: NTP servers set the NTP client on this computer. The NTP client sets the time-of-day clock, which can jump. The quartz oscillator drives the time-of-day clock and the monotonic clock, which only moves forward.">
+  <rect class="b6" x="40" y="24" width="260" height="50" rx="10"/><use href="#ic-server" class="ic i6" x="52" y="31" width="36" height="36"/><text class="t-b" x="100" y="46">NTP servers</text><text class="t-sm t-mute" x="100" y="64">group of servers</text>
+  <rect class="zone" x="20" y="100" width="680" height="210" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="122">THIS COMPUTER</text>
+  <rect class="b6" x="40" y="140" width="260" height="56" rx="10"/><use href="#ic-sync" class="ic i6" x="52" y="150" width="36" height="36"/><text class="t-b" x="100" y="166">NTP client</text><text class="t-sm t-mute" x="100" y="184">sets the time-of-day clock</text>
+  <rect class="b7" x="420" y="140" width="260" height="56" rx="10"/><use href="#ic-cpu" class="ic i7" x="432" y="150" width="36" height="36"/><text class="t-b" x="480" y="166">Quartz oscillator</text><text class="t-sm t-mute" x="480" y="184">hardware, drifts</text>
+  <rect class="b3" x="40" y="240" width="260" height="56" rx="10"/><use href="#ic-clock" class="ic i3" x="52" y="250" width="36" height="36"/><text class="t-b" x="100" y="266">Time-of-day clock</text><text class="t-sm t-mute" x="100" y="284">can jump backward</text>
+  <rect class="b2" x="420" y="240" width="260" height="56" rx="10"/><use href="#ic-clock" class="ic i2" x="432" y="250" width="36" height="36"/><text class="t-b" x="480" y="266">Monotonic clock</text><text class="t-sm t-mute" x="480" y="284">only moves forward</text>
+  <path class="ln6 arr6" d="M170 74 V 140"/>
+  <path class="ln6 arr6" d="M170 196 V 240"/>
+  <path class="ln arr" d="M550 196 V 240"/>
+  <path class="ln arr" d="M420 196 L 280 240"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two clocks, two jobs.</b> The time-of-day clock follows NTP, so it can jump. The monotonic clock only moves forward, and NTP can only change its speed. Use the monotonic clock to measure how long something takes.</figcaption>
+<div class="legend"><span><i class="l6"></i>Network time</span><span><i class="l7"></i>Hardware</span><span><i class="l3"></i>Can jump</span><span><i class="l2"></i>Only forward</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need two kinds of clocks?</h3>
+<p>Programs need two different answers from a clock. They need the date and time for logs and schedules. They also need the length of an interval for timeouts and speed checks.</p>
+<p>One clock cannot give both answers safely. A time-of-day clock can jump, so subtracting its readings can give a wrong length.</p>
+
+<h3 id="time-of-day-clocks" class="q">What is a time-of-day clock?</h3>
+<p>A time-of-day clock shows the current date and time, according to a calendar. It is also called wall-clock time. Linux’s <code>clock_gettime(CLOCK_REALTIME)</code> and Java’s <code>System.currentTimeMillis</code> both return the time since the <dfn>epoch</dfn>, which is the starting point of the count.</p>
+<p>The epoch is midnight UTC (the standard world time) on 1 January 1970, in the Gregorian calendar, not counting leap seconds. Some systems use other reference dates. The Linux name “real-time” has nothing to do with real-time operating systems.</p>
+<p>For example, one second after the epoch is stored as 1 (in seconds) or as 1000 (in milliseconds).</p>
+<p>Time-of-day clocks are usually synchronized with NTP. So a timestamp from one machine should mean the same as one from another. They still have oddities.</p>
+
+<h3 class="q" data-step="problem">What can go wrong with a time-of-day clock?</h3>
+<p>Time-of-day clocks have several oddities.</p>
+<ul class="points">
+<li><b>Forced resets</b>If the local clock is too far ahead of the NTP server, it may be reset. It then appears to jump back to an earlier time. For example, a clock that is 5 seconds fast may be reset and jump back 5 seconds.</li>
+<li><b>Leap seconds</b>A leap second (an extra second added to a minute now and then) causes similar jumps.</li>
+<li><b>Daylight saving time</b>The start and end of daylight saving time (DST, the summer clock change) can cause jumps. Using UTC, which has no DST, avoids them.</li>
+<li><b>Coarse steps</b>Some older Windows systems moved forward in steps of 10 ms. Recent systems are much better.</li>
+</ul>
+<p>Because of these jumps, time-of-day clocks are unsuitable for measuring elapsed time.</p>
+
+<h3 id="monotonic-clocks" class="q" data-step="how">What is a monotonic clock, and how do I use it?</h3>
+<p>A monotonic clock always moves forward. Linux’s <code>clock_gettime(CLOCK_MONOTONIC)</code> and <code>CLOCK_BOOTTIME</code>, and Java’s <code>System.nanoTime</code>, read this kind of clock.</p>
+<p>Use it like a stopwatch to time a task.</p>
+<ol class="steps">
+<li>Read the monotonic clock and keep the value.</li>
+<li>Do the work you want to time.</li>
+<li>Read the monotonic clock again.</li>
+<li>Subtract the first value from the second. For example, reading 5.000 s, then 5.250 s, means the work took 0.25 s.</li>
+</ol>
+<p>The absolute value has no meaning. It might count the nanoseconds since the computer started up (booted), so comparing values from two computers makes no sense.</p>
+<p>On a server with several CPU sockets (the slots that hold CPU chips), each socket may have its own timer. The operating system hides any mismatch, but you should not fully trust that guarantee.</p>
+<p>NTP may adjust the speed of a monotonic clock. This is called <strong>slewing</strong>, which means speeding up or slowing down the clock gently. By default NTP changes the rate by at most 0.05%, and it never makes a monotonic clock jump.</p>
+<p>For example, if the local quartz runs a little fast, NTP slows the clock down slightly instead of setting it back.</p>
+<p>In a distributed system, a monotonic clock is usually fine for timeouts. It needs no synchronization with other nodes.</p>
+<p>On most systems, a monotonic clock can measure intervals in microseconds or less.</p>
+
+<h3 class="q" data-step="example">Example: a clock set back during a measurement</h3>
+<p>Four events are read from both clocks. NTP sets the time-of-day clock back between events 3 and 4, so its duration comes out negative.</p>
+<figure class="diagram" id="dg-clock-jump">
+<svg class="dg" viewBox="0 0 720 392" role="img" aria-label="Four real events read from two clocks. An NTP correction sets the time-of-day clock back, so the duration from event 3 to event 4 comes out negative. The monotonic clock keeps moving forward and gives 0.25 seconds">
+  <text class="t-lg t-b" x="20" y="28">Four events, read from two clocks</text>
+  <circle class="step" cx="150" cy="70" r="11"/><text class="step-t" x="150" y="74">1</text>
+  <circle class="step" cx="290" cy="70" r="11"/><text class="step-t" x="290" y="74">2</text>
+  <circle class="step" cx="430" cy="70" r="11"/><text class="step-t" x="430" y="74">3</text>
+  <circle class="step" cx="570" cy="70" r="11"/><text class="step-t" x="570" y="74">4</text>
+
+  <text class="t-b" x="20" y="116">Time-of-day</text>
+  <rect class="b1" x="90" y="124" width="120" height="40" rx="8"/><text class="mid t-mono" x="150" y="149">10:00:00.000</text>
+  <rect class="b1" x="230" y="124" width="120" height="40" rx="8"/><text class="mid t-mono" x="290" y="149">10:00:00.500</text>
+  <rect class="b1" x="370" y="124" width="120" height="40" rx="8"/><text class="mid t-mono" x="430" y="149">10:00:01.000</text>
+  <rect class="b5" x="510" y="124" width="120" height="40" rx="8"/><text class="mid t-mono" x="570" y="149">09:59:59.800</text>
+  <text class="mid t-sm" x="570" y="184">NTP set the clock back</text>
+
+  <text class="t-b" x="20" y="238">Monotonic</text>
+  <rect class="b2" x="90" y="246" width="120" height="40" rx="8"/><text class="mid t-mono" x="150" y="271">5.000 s</text>
+  <rect class="b2" x="230" y="246" width="120" height="40" rx="8"/><text class="mid t-mono" x="290" y="271">5.500 s</text>
+  <rect class="b2" x="370" y="246" width="120" height="40" rx="8"/><text class="mid t-mono" x="430" y="271">6.000 s</text>
+  <rect class="b2" x="510" y="246" width="120" height="40" rx="8"/><text class="mid t-mono" x="570" y="271">6.250 s</text>
+  <text class="mid t-sm" x="570" y="306">still moving forward</text>
+
+  <text class="t-b" x="20" y="342">Duration from event 3 to event 4</text>
+  <rect class="b5" x="90" y="352" width="270" height="34" rx="8"/><text class="mid t-b" x="225" y="374">Time-of-day: −1.2 s (wrong)</text>
+  <rect class="b2" x="380" y="352" width="250" height="34" rx="8"/><text class="mid t-b" x="505" y="374">Monotonic: 0.25 s (true)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why durations need a monotonic clock.</b> The same four real events are read from both clocks. Between events 3 and 4 the time-of-day clock is set back. Subtracting its readings gives a negative duration. The monotonic clock shows the true 0.25 s. (Values are illustrative.)</figcaption>
+<div class="legend"><span><i class="l1"></i>Time-of-day reading</span><span><i class="l5"></i>Wrong result</span><span><i class="l2"></i>Monotonic reading</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of each clock?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Time-of-day clock: gives a calendar date and time that can match other machines when synced.</li>
+<li>Monotonic clock: never jumps, so it measures intervals reliably.</li>
+<li>Monotonic clock: needs no synchronization between nodes for timeouts.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Time-of-day clock: can jump backward, so it is unsafe for measuring durations.</li>
+<li>Monotonic clock: its absolute value is meaningless, so it cannot be compared across machines.</li>
+<li>Monotonic clock: per-CPU timers may not match, so its steady behaviour needs some caution.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives, and when do I choose each?</h3>
+<table class="alts"><thead><tr><th>Clock</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Time-of-day clock</td><td>Answers “what date and time is it?” Can jump backward after NTP resets, leap seconds or DST changes.</td><td>You need calendar time, such as log timestamps, expiry dates or scheduled emails.</td></tr>
+<tr class="this"><td>Monotonic clock</td><td>Answers “how much time has passed?” Never jumps, but its absolute value means nothing across machines.</td><td>You measure a timeout, a latency or a rate.</td></tr>
+<tr><td>Logical clock</td><td>Counts events instead of time. It captures only the order of events.</td><td>You need only the order of events across nodes.</td></tr>
+</tbody></table>
+
+<h2 id="clock-synchronization-and-accuracy">Clock synchronization and accuracy</h2>
+<div class="tldr"><p>Clock synchronization is never perfect. Drift, network delay, bad servers, leap seconds and virtual machines all add error, and the error is often silent.</p></div>
+
+<h3 class="q" data-step="what">What is NTP?</h3>
+<div class="block definition" id="c-ntp" data-def="NTP, the Network Time Protocol, adjusts a computer’s clock according to the time reported by a group of servers, which get their time from a more accurate source such as a GPS receiver. Its accuracy is limited by network delay.">
+<p><dfn>NTP</dfn>, the Network Time Protocol, is the most common way to synchronize clocks. It adjusts a computer’s clock to match a group of servers. Those servers get their time from a more accurate source, such as a GPS receiver.</p>
+<p>For example, a laptop asks several NTP servers for the time. It ignores any server whose time is far from the rest, and then adjusts its clock to match.</p>
+</div>
+
+<h3 class="q" data-step="why">Why do we need synchronized clocks?</h3>
+<p>Monotonic clocks need no synchronization. Time-of-day clocks must be set from NTP or another time source to be useful.</p>
+<p>But the methods for getting a correct time are less accurate than you might hope. Hardware clocks and NTP can be unreliable.</p>
+
+<h3 class="q" data-step="how">How does a clock get the correct time?</h3>
+<figure class="diagram arch" id="dg-arch-clock-sources">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Architecture: a GPS receiver feeds NTP servers, which feed the NTP client on your computer, which sets your clock. Each link can add error: jamming, wrong servers, network delay and drift.">
+  <rect class="b7" x="20" y="36" width="140" height="92" rx="10"/><use href="#ic-globe" class="ic i7" x="74" y="44" width="32" height="32"/><text class="mid t-b" x="90" y="100">GPS receiver</text><text class="mid t-sm t-mute" x="90" y="116">accurate source</text>
+  <rect class="b6" x="200" y="36" width="140" height="92" rx="10"/><use href="#ic-server" class="ic i6" x="254" y="44" width="32" height="32"/><text class="mid t-b" x="270" y="100">NTP servers</text><text class="mid t-sm t-mute" x="270" y="116">group of servers</text>
+  <rect class="b6" x="380" y="36" width="140" height="92" rx="10"/><use href="#ic-sync" class="ic i6" x="434" y="44" width="32" height="32"/><text class="mid t-b" x="450" y="100">NTP client</text><text class="mid t-sm t-mute" x="450" y="116">adjusts the clock</text>
+  <rect class="b7" x="560" y="36" width="140" height="92" rx="10"/><use href="#ic-clock" class="ic i7" x="614" y="44" width="32" height="32"/><text class="mid t-b" x="630" y="100">Your clock</text><text class="mid t-sm t-mute" x="630" y="116">quartz, drifts</text>
+  <path class="ln6 arr6" d="M160 82 H 200"/>
+  <path class="ln6 arr6" d="M340 82 H 380"/>
+  <path class="ln arr" d="M520 82 H 560"/>
+
+  <path class="ln3 dash" d="M90 128 V 150"/>
+  <rect class="b3" x="20" y="150" width="140" height="36" rx="8"/><text class="mid t-sm" x="90" y="173">can be jammed</text>
+  <path class="ln3 dash" d="M270 128 V 150"/>
+  <rect class="b3" x="200" y="150" width="140" height="36" rx="8"/><text class="mid t-sm" x="270" y="173">some are wrong</text>
+  <path class="ln3 dash" d="M450 128 V 150"/>
+  <rect class="b3" x="380" y="150" width="140" height="36" rx="8"/><text class="mid t-sm" x="450" y="173">network delay</text>
+  <path class="ln3 dash" d="M630 128 V 150"/>
+  <rect class="b3" x="560" y="150" width="140" height="36" rx="8"/><text class="mid t-sm" x="630" y="173">drift, VM pauses</text>
+
+  <rect class="b5" x="200" y="210" width="320" height="36" rx="10"/><text class="mid t-b" x="360" y="233">No crash. Just a wrong time.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A clock gets its time through a chain.</b> Each link can add error, shown in orange. Most of these errors do not stop the computer, so they often go unnoticed.</figcaption>
+<div class="legend"><span><i class="l7"></i>Clock source</span><span><i class="l6"></i>Network time</span><span><i class="l3"></i>Error can enter here</span><span><i class="l5"></i>Silent failure</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What makes a clock drift?</h3>
+<p>The quartz clock in a typical computer is not very accurate. It runs faster or slower than it should, and the drift changes with the machine’s temperature. Google assumes drift of up to 200 ppm (parts per million) for its servers.</p>
+<div class="example book" data-title="How far 200 ppm drift goes">
+<p>A clock that drifts 200 ppm gains 0.2 ms every second. If it syncs every 30 seconds, it is about 6 ms off before each sync.</p>
+<p>If it syncs only once a day, the drift can add up to 17 seconds. So drift limits accuracy, even when everything works.</p>
+</div>
+
+<figure class="diagram" id="dg-clock-drift">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Sawtooth chart of clock error against time. The error grows by 0.2 ms each second, reaching 6 ms just before each 30-second NTP synchronization, which drops it back near zero">
+  <text class="t-b" x="80" y="20">Clock error</text>
+  <path class="ln" d="M80 30 V 270 H 690"/>
+  <path class="ln dash" d="M80 90 H 690"/>
+  <text class="end t-sm" x="70" y="274">0 ms</text>
+  <text class="end t-sm" x="70" y="214">2 ms</text>
+  <text class="end t-sm" x="70" y="154">4 ms</text>
+  <text class="end t-sm" x="70" y="94">6 ms</text>
+  <text class="end t-sm" x="70" y="34">8 ms</text>
+  <text class="mid t-sm" x="80" y="290">0 s</text>
+  <text class="mid t-sm" x="230" y="290">30 s</text>
+  <text class="mid t-sm" x="380" y="290">60 s</text>
+  <text class="mid t-sm" x="530" y="290">90 s</text>
+  <text class="mid t-sm" x="680" y="290">120 s</text>
+  <path class="ln5 thick" d="M80 270 L230 90 L230 270 L380 90 L380 270 L530 90 L530 270 L680 90"/>
+  <text class="t-sm" x="250" y="80">200 ppm: 6 ms after 30 s</text>
+  <text class="t-sm t-mute" x="80" y="310">Error resets at each sync</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Clock drift between synchronizations.</b> A quartz clock drifting at 200 ppm gains 0.2 ms every second. After a 30-second gap it is 6 ms off. The chart idealizes each sync as resetting the error to zero. In practice the error never reaches zero, so drift limits accuracy even when everything works.</figcaption>
+<div class="legend"><span><i class="l5"></i>Clock error</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What else can make synchronization go wrong?</h3>
+<p>Synchronization can fail in several ways. Each one can leave a clock wrong without any alarm.</p>
+<ul class="points">
+<li><b>Refused or forced resets</b>If a clock differs too much from the NTP server, it may refuse to sync or be forcibly reset. Applications may see time go backward or jump forward.</li>
+<li><b>Silent firewalls</b>A node that is blocked by a firewall (a network filter) from its NTP servers may not notice for a while. Its drift can grow into large gaps from other nodes’ clocks. Anecdotal evidence (stories, not studies) suggests this happens in practice.</li>
+<li><b>Network delay</b>NTP is only as accurate as the network delay allows. One experiment reached a minimum error of 35 ms over the internet. Sudden spikes in delay caused errors of around a second, and large delays can make the NTP client give up.</li>
+<li><b>Wrong servers</b>Some NTP servers are wrong or misconfigured, and they can report a time hours off. Clients query several servers and ignore outliers (servers whose times are far from the rest). Still, it is worrying to trust a stranger on the internet.</li>
+<li><b>Leap seconds</b>A leap second makes a minute 59 or 61 seconds long. This breaks systems not designed for it, and leap seconds have crashed many large systems. One approach is <strong>smearing</strong>, where NTP servers spread the extra second over a whole day. For example, that is about 12 microseconds extra in each second. Servers do not all behave the same way. Leap seconds will no longer be used from 2035.</li>
+<li><b>Virtual machines</b>A VM (a computer run inside another computer) can be paused for tens of milliseconds while another VM runs. The clock then seems to jump forward. An NTP client inside the VM may not know about the pause, so it may report the wrong accuracy.</li>
+<li><b>Devices you do not control</b>Phones and embedded devices (small built-in computers) may have clocks you cannot trust. Some users set their clocks wrong on purpose, for example to cheat in games.</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of NTP?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Needs no special hardware, only network access to servers.</li>
+<li>Clients ask several servers and ignore outliers, so one bad server matters less.</li>
+<li>Timestamps from different machines roughly agree.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Accuracy is limited by network delay, and spikes can cause errors of around a second.</li>
+<li>Some servers are wrong, and some report a time hours off.</li>
+<li>A firewall that blocks NTP lets drift grow unnoticed.</li>
+<li>Leap seconds and virtual machine pauses add error that the client may not see.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives, and how accurate can clocks get?</h3>
+<p>Very good accuracy is possible if you invest enough. The European MiFID II regulation covers high-frequency trading firms (firms that trade in fractions of a second).</p>
+<p>These firms must sync their clocks to within 100 microseconds of UTC. This helps debug “flash crashes” (sudden, very fast market drops) and detect market manipulation (illegal tricks that move prices).</p>
+<p>Such accuracy needs special hardware, such as GPS receivers and atomic clocks (very precise clocks based on atoms). It also needs the Precision Time Protocol (PTP) and careful monitoring.</p>
+<p>Relying on GPS alone is risky, because GPS signals can be jammed (drowned out by a stronger signal). Near military facilities, jamming happens often.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>NTP over the network</td><td>Needs no special hardware. Accuracy is limited by network delay.</td><td>Ordinary accuracy is enough, such as for logs and expiry dates.</td></tr>
+<tr><td>GPS or atomic clock with PTP</td><td>Adds an accurate local source and careful monitoring. Needs special hardware.</td><td>You need very high accuracy, such as the MiFID II limit.</td></tr>
+<tr><td>Cloud high-accuracy sync</td><td>Some cloud providers offer it for virtual machines. It still needs care.</td><td>Your cloud provider offers it and plain NTP is not tight enough.</td></tr>
+<tr><td>Logical clocks</td><td>Count events instead of time. They capture only the order of events.</td><td>You need only the order of events, not the time.</td></tr>
+</tbody></table>
+<p>A misconfigured NTP daemon (the background program that runs NTP), or a firewall that blocks NTP traffic, lets drift grow quickly.</p>
+
+<h2 id="relying-on-synchronized-clocks">Relying on synchronized clocks</h2>
+<div class="tldr"><p>Clocks fail quietly. Software that depends on synchronized clocks needs careful monitoring, because a wrong clock usually causes silent data loss rather than a crash.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to rely on a clock?</h3>
+<p>Software relies on a clock when it uses the clock’s reading to decide something. For example, it may decide which write is newer, or whether a lease has expired.</p>
+<p>Synchronized clocks have readings that agree closely. They never agree exactly, so every decision carries some risk.</p>
+
+<h3 class="q" data-step="why">Why are clock errors so easy to miss?</h3>
+<p>Clocks seem simple, but they have many pitfalls. A day does not always have exactly 86,400 seconds, because a leap second makes one day 86,401 seconds long.</p>
+<p>Time-of-day clocks may move backward. One node’s time can differ a lot from another node’s time.</p>
+<p>Networks drop and delay packets, and software must handle that. Clocks are the same. They work well most of the time, but robust software must cope when they are wrong.</p>
+<p>A broken clock is hard to notice. A broken CPU or network usually stops the machine, so the fault is quickly spotted and fixed. A drifting clock lets most things seem to work, so the damage builds up quietly.</p>
+<p>If software relies on an accurately synchronized clock, the result is more likely to be silent, subtle data loss than a dramatic crash.</p>
+
+<h3 class="q" data-step="solution">How should I monitor clocks?</h3>
+<p>If you use software that needs synchronized clocks, monitor the clock offsets between all machines in the cluster. An offset is the gap between one machine’s clock and the others. Any node whose clock drifts too far from the others should be declared dead and removed.</p>
+<p>This monitoring catches faulty clocks before they cause much damage.</p>
+
+<figure class="diagram arch" id="dg-arch-monitor-offsets">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Architecture: a clock monitor compares each node's clock offset with the others. Node 3 has drifted far from the rest, so it is declared dead and removed.">
+  <rect class="b4" x="40" y="110" width="180" height="80" rx="10"/><use href="#ic-chart" class="ic i4" x="54" y="132" width="32" height="32"/><text class="t-b" x="96" y="140">Clock monitor</text><text class="t-sm t-mute" x="96" y="160">compares offsets</text>
+  <rect class="b2" x="340" y="30" width="220" height="52" rx="10"/><use href="#ic-server" class="ic i2" x="354" y="40" width="32" height="32"/><text class="t-b" x="400" y="52">Node 1</text><text class="t-sm t-mute" x="400" y="70">offset +1 ms</text>
+  <rect class="b2" x="340" y="100" width="220" height="52" rx="10"/><use href="#ic-server" class="ic i2" x="354" y="110" width="32" height="32"/><text class="t-b" x="400" y="122">Node 2</text><text class="t-sm t-mute" x="400" y="140">offset −2 ms</text>
+  <rect class="b3" x="340" y="170" width="220" height="52" rx="10"/><use href="#ic-crash" class="ic i5" x="354" y="180" width="32" height="32"/><text class="t-b" x="400" y="192">Node 3</text><text class="t-sm t-mute" x="400" y="210">offset +40 ms</text>
+  <rect class="b2" x="340" y="240" width="220" height="52" rx="10"/><use href="#ic-server" class="ic i2" x="354" y="250" width="32" height="32"/><text class="t-b" x="400" y="262">Node 4</text><text class="t-sm t-mute" x="400" y="280">offset 0 ms</text>
+  <path class="ln4 dash arr4" d="M220 150 L 340 56"/>
+  <path class="ln4 dash arr4" d="M220 150 L 340 126"/>
+  <path class="ln4 dash arr4" d="M220 150 L 340 196"/>
+  <path class="ln4 dash arr4" d="M220 150 L 340 266"/>
+  <path class="ln5 arr5" d="M560 196 H 596"/>
+  <rect class="b5" x="598" y="172" width="112" height="48" rx="8"/><text class="mid t-b" x="654" y="192">Removed</text><text class="mid t-sm" x="654" y="210">declared dead</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Watch every clock.</b> The monitor compares each node’s clock offset with the others. A node that drifts too far from the rest is declared dead and removed. (Offsets are illustrative.)</figcaption>
+<div class="legend"><span><i class="l4"></i>Monitor</span><span><i class="l2"></i>Node in step</span><span><i class="l3"></i>Drifted node</span><span><i class="l5"></i>Removed</span></div>
+</figure>
+
+<h3 id="timestamps-for-ordering-events" class="q" data-step="problem">Can timestamps order events across nodes?</h3>
+<p>Here, clocks are tempting but dangerous. Suppose two clients write to a distributed database.</p>
+<p>Who got there first? Which write is more recent?</p>
+<p>Figure 9-3 shows the danger. It uses a database with multi-leader replication (several nodes each accept writes), similar to the example in the replication chapter. Each write is marked with the timestamp of the clock on the node where it started.</p>
+
+<figure class="book-fig" id="fig-9-3" data-viz="seq" data-seq-why="Shows arrival order against timestamp order across nodes over time, which is the point of the topic"><div class="fig-frame"><img src="assets/figures/fig-9-3.png" alt="Timeline with Client A at the top and Client B at the bottom, and nodes 1 to 3 between them. Client B’s write x = 2, with timestamp 42.003, reaches node 2 before Client A’s write x = 1, with timestamp 42.004" loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-3</span><b>A later write can get an earlier timestamp.</b> Client B’s increment (x = 2, stamped 42.003 on node 3) reaches node 2 before Client A’s write (x = 1, stamped 42.004 on node 1). Node 2 keeps the larger timestamp and drops the increment, with no error.</figcaption>
+<div class="fig-notes"><ol>
+<li>Client A is at the top and Client B at the bottom. Nodes 1 to 3 are the cylinders stacked between them. Time runs from left to right.</li>
+<li>Each clock badge shows that node’s clock reading at that moment.</li>
+<li>The long arrow labelled <i>x = 1, ts = 42.004</i> starts at node 1. It reaches node 3, and then node 2.</li>
+<li>The arrow labelled <i>x = 2, ts = 42.003</i> starts at node 3. It reaches node 2 before the x = 1 arrow does.</li>
+<li>Node 2 ends with x = 1, because 42.004 is the larger timestamp.</li>
+</ol></div></figure>
+
+<h4 class="q" data-step="how">How do the steps play out?</h4>
+<ol class="steps">
+<li>Client A sets x = 1 on node 1. Node 1 stamps the write with its clock reading, 42.004, and sends it to the other nodes.</li>
+<li>The write reaches node 3, and client B increments x there. Node 3’s clock reads 42.003, which is earlier than the write it builds on.</li>
+<li>Node 2 receives both writes. With last write wins (LWW, which keeps the newest timestamp), it keeps x = 1 at 42.004 and discards x = 2 at 42.003.</li>
+<li>The increment is lost, even though it logically came later. Node 2 settles on the wrong value, and no error is reported.</li>
+</ol>
+
+<p>The increment builds on the earlier write of x = 1. So you might expect x = 2 to have the greater timestamp. It does not.</p>
+<p>The write x = 1 has timestamp 42.004 seconds, but the write x = 2 has 42.003 seconds. Client B’s write is causally later (it depends on the earlier write), yet it has the earlier timestamp.</p>
+
+<div class="example book" data-title="The increment that disappears">
+<p>This is the book’s own example. The clock skew (the difference between the two clocks) between node 1 and node 3 is under 3 ms.</p>
+<p>That is probably better than you can expect in practice.</p>
+<div class="io">
+<div><b>Input</b>Write A: x = 1 at ts 42.004 on node 1. Write B: x = x + 1 on node 3 at ts 42.003, after it has seen write A.</div>
+<div><b>Expected output</b>The correct result is x = 2. Node 2 keeps x = 1, because 42.004 is the greatest timestamp, so the increment is silently lost.</div>
+</div>
+</div>
+
+<p>So the idea of “most recent” depends on a local clock, which may well be incorrect.</p>
+<p>Even tightly synced clocks can mislead. A packet sent at 100 ms by the sender’s clock may arrive at 99 ms by the receiver’s clock. It would look as if it arrived before it was sent, which is impossible.</p>
+<p>Could NTP become accurate enough to prevent this? Probably not.</p>
+<p>NTP accuracy is limited by the network round-trip time (the time for a message and its reply) and by quartz drift. You would need the clock error to be much smaller than the network delay, which is not possible.</p>
+
+<h3 class="q" data-step="how">What is last write wins, and how does it fail here?</h3>
+<p>One way to resolve conflicts between values written on different nodes is <a data-ref="last-write-wins">last write wins</a> (LWW). LWW keeps the write with the greatest timestamp for a given key. It discards all writes with older timestamps.</p>
+<p>In the figure, node 2 receives both events. It wrongly concludes that x = 1 is more recent, so it drops x = 2.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of LWW with client clocks?</h3>
+<p>Some systems, including Cassandra and ScyllaDB, use the client clock’s timestamp with LWW. This avoids an extra read round trip (one more request and reply). But the approach has three serious problems.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No extra read is needed before each write.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Writes can disappear.</b> A node with a lagging clock cannot overwrite values from a faster-clock node until the clock skew has passed. Data can be silently dropped, with no error.</li>
+<li><b>LWW cannot tell sequential from concurrent writes.</b> Sequential writes happen one after another. Concurrent writes happen without either writer knowing about the other. In the figure, client B’s increment came after client A’s write, but LWW treats both the same way. Causality tracking, such as version vectors (counters that track which write saw which), is needed.</li>
+<li><b>Timestamps can tie.</b> Two nodes can create writes with the same timestamp, especially with millisecond resolution. A tiebreaker, such as a large random number, is then needed. But that can also break causality.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="solution">What is a safer way to order events?</h3>
+<p><a data-ref="logical-clock">Logical clocks</a> are a safer choice. They are based on counters that go up by one with each event, not on a quartz crystal.</p>
+<p>They do not measure time of day. They capture only the order of events, such as whether one happened before another.</p>
+<p>Logical clocks are covered in the next chapter, and in the discussion of ID generators (tools that create unique IDs).</p>
+
+<table>
+<caption>Physical clocks compared with logical clocks</caption>
+<thead><tr><th></th><th>Physical clock</th><th>Logical clock</th></tr></thead>
+<tbody>
+<tr><td>Based on</td><td>Quartz crystal oscillator</td><td>Incrementing counters</td></tr>
+<tr><td>Measures</td><td>Real elapsed time or calendar time</td><td>Only the order of events</td></tr>
+<tr><td>Safe for ordering across nodes?</td><td>No, not reliably</td><td>Yes</td></tr>
+</tbody>
+</table>
+
+<h3 id="clock-readings-with-a-confidence-interval" class="q" data-step="solution">Should a clock reading be one exact time?</h3>
+<div class="block definition" id="c-clock-skew" data-def="Clock skew is the difference between the readings of two clocks at the same real moment. It is never zero in practice, so a system should treat each clock reading as a confidence interval rather than as an exact point in time.">
+<p><dfn>Clock skew</dfn> is the difference between the readings of two clocks at the same real moment. Drift and imperfect synchronization mean that skew is never exactly zero.</p>
+</div>
+<p>You may be able to read a clock with microsecond or even nanosecond resolution. That does not mean the value is accurate to that precision.</p>
+<p>It most likely is not. Drift can easily reach several milliseconds, even with an NTP server on the local network synced every minute.</p>
+<p>On the public internet, the best accuracy is probably tens of milliseconds. Network congestion can push the error above 100 ms. So a clock reading is better thought of as a range.</p>
+<p>For example, a system may be 95% confident (95% sure) that the time is between 10.3 and 10.5 seconds past the minute. It cannot know more precisely than that. If you know the time only to within ±100 ms, the microsecond digits mean almost nothing.</p>
+<p>The uncertainty depends on the time source. A GPS receiver or atomic clock attached to the machine sets the error bound (the largest possible error). A server’s error includes the drift since the last sync, the server’s own uncertainty, and the network round-trip time.</p>
+<p>Most systems do not expose this uncertainty. A call to <code>clock_gettime</code> does not say whether the error is 5 ms or 5 years.</p>
+<p>Exceptions include Google Spanner’s TrueTime API (a set of functions that programs can call) and Amazon ClockBound. They return <code>[earliest, latest]</code>, the earliest and latest possible current times.</p>
+
+<h3 id="synchronized-clocks-for-global-snapshots" class="q">Can synchronized clocks give a global snapshot?</h3>
+<p>In the transactions chapter we saw multiversion concurrency control (MVCC), which keeps several versions of each value. MVCC lets read-only transactions see a <a data-ref="snapshot-isolation">snapshot</a>, a consistent state at one point in time. It does this without blocking read/write transactions, which suits backups and analytics.</p>
+<p>MVCC needs a monotonically increasing (always going up) transaction ID. A write with a greater ID than the snapshot is invisible to it.</p>
+<p>The ID must also follow causality (cause and effect). For example, if transaction B reads or overwrites a value that transaction A wrote, B needs a higher ID than A. Otherwise the snapshot could be inconsistent.</p>
+<p>On one node, a simple counter is enough. Across many machines and datacenters, a global ID needs coordination, which becomes a bottleneck (a point that slows everything down) with many small transactions.</p>
+<p>Could timestamps from synchronized clocks serve as transaction IDs? They would work if the synchronization were good enough. The problem is the uncertainty about clock accuracy.</p>
+
+<h3 class="q" data-step="how">How does Spanner use confidence intervals?</h3>
+<p>Google Spanner implements snapshot isolation across datacenters this way. Take two confidence intervals, A = [A<sub>earliest</sub>, A<sub>latest</sub>] and B = [B<sub>earliest</sub>, B<sub>latest</sub>]. If they do not overlap, then B definitely happened after A.</p>
+<p>Only overlapping intervals leave the order unknown.</p>
+
+<figure class="diagram" id="dg-confidence-intervals">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two pairs of confidence intervals on a time axis. In case one the intervals A and B do not overlap, so B definitely happened after A. In case two they overlap, so the order is unknown">
+  <text class="t-b" x="20" y="28">Case 1: no overlap, so the order is known</text>
+  <rect class="b1" x="180" y="40" width="120" height="30" rx="6"/><text class="mid t-b" x="240" y="60">A</text>
+  <rect class="b2" x="420" y="40" width="120" height="30" rx="6"/><text class="mid t-b" x="480" y="60">B</text>
+  <text class="mid t-sm" x="360" y="92">B definitely happened after A</text>
+
+  <text class="t-b" x="20" y="128">Case 2: overlap, so the order is unknown</text>
+  <rect class="b1" x="180" y="140" width="240" height="30" rx="6"/><text class="mid t-b" x="300" y="160">A</text>
+  <rect class="b2" x="360" y="140" width="180" height="30" rx="6"/><text class="mid t-b" x="450" y="160">B</text>
+  <path class="ln6 dash" d="M360 134 V 176 M420 134 V 176"/>
+  <text class="mid t-sm" x="390" y="192">overlap: either could be first</text>
+
+  <path class="ln" d="M60 230 H 660"/>
+  <path class="ln" d="M60 224 V 236 M180 224 V 236 M300 224 V 236 M420 224 V 236 M540 224 V 236 M660 224 V 236"/>
+  <text class="mid t-sm" x="60" y="254">10.0 s</text>
+  <text class="mid t-sm" x="180" y="254">10.1 s</text>
+  <text class="mid t-sm" x="300" y="254">10.2 s</text>
+  <text class="mid t-sm" x="420" y="254">10.3 s</text>
+  <text class="mid t-sm" x="540" y="254">10.4 s</text>
+  <text class="mid t-sm" x="660" y="254">10.5 s</text>
+  <text class="t-sm t-mute" x="20" y="290">Illustrative values</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Comparing clock confidence intervals.</b> Each bar is the [earliest, latest] range that a clock reports for an event. Disjoint ranges give a certain order, while overlapping ranges give none.</figcaption>
+<div class="legend"><span><i class="l1"></i>Event A</span><span><i class="l2"></i>Event B</span><span><i class="l6"></i>Overlap</span></div>
+</figure>
+
+<p>To make transaction timestamps reflect causality, Spanner deliberately waits for the length of the confidence interval before it commits (finishes) a read/write transaction. Then any later transaction has an interval that cannot overlap.</p>
+<p>To keep the wait short, the clock uncertainty must stay small. Google deploys a GPS receiver or atomic clock in each datacenter, which keeps clocks within about 7 ms.</p>
+
+<ol class="steps">
+<li>A read/write transaction takes its timestamp from the clock.</li>
+<li>Before committing, it waits for the length of the clock’s confidence interval.</li>
+<li>Later transactions get timestamps whose intervals do not overlap, so the order is clear.</li>
+</ol>
+
+<p>The atomic clocks and GPS receivers are not strictly necessary. What matters is the confidence interval, because accurate clock sources only keep that interval small.</p>
+<p>YugabyteDB can use ClockBound when it runs on AWS. Several other systems also rely on clock synchronization, to various degrees.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to LWW with client clocks?</h3>
+<p>The lost increment in Figure 9-3 can be prevented. Each new value must always get a higher timestamp than the value it replaces, even if that timestamp is ahead of the writer’s clock. The cost is an extra read to find the greatest timestamp.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Client clock with LWW</td><td>The writer’s clock sets the timestamp. No extra read is needed.</td><td>Losing some writes silently is acceptable, and speed matters most.</td></tr>
+<tr><td>Read, then write a higher timestamp</td><td>Each new value gets a timestamp above the one it replaces, even if that is ahead of the writer’s clock.</td><td>Silent write loss is not acceptable, and one extra read per write is affordable.</td></tr>
+<tr><td>Version vectors</td><td>Counters track which write saw which, so concurrent writes can be detected.</td><td>Causality must be preserved and writes can be concurrent.</td></tr>
+<tr><td>Confidence intervals with commit wait</td><td>Clock readings are ranges, and the writer waits out the uncertainty before committing.</td><td>You run a global database and can keep clock uncertainty very small.</td></tr>
+</tbody></table>
+
+<h2 id="process-pauses">Process pauses</h2>
+<div class="tldr"><p>A process can pause for a long time at any point. The rest of the system keeps moving, so a process cannot trust a check it made before the pause.</p></div>
+
+<h3 class="q" data-step="what">What is a process pause?</h3>
+<div class="block definition" id="c-process-pause" data-def="A process pause is an arbitrary interruption of a running thread or process while the rest of the system keeps moving. The paused code cannot tell how long it was stopped unless it checks a clock.">
+<p>A <dfn>process pause</dfn> is an arbitrary interruption (it can happen at any time, for any reason) in the execution of a thread or process. The rest of the system carries on while the code is stopped. The paused code does not notice the gap unless it reads a clock.</p>
+<p>For example, a thread may stop for 15 seconds right after it checks its lease. The other nodes keep running meanwhile.</p>
+</div>
+
+<h3 class="q" data-step="why">Why does a leader need a lease?</h3>
+<p>Say a database has a single leader per shard (a part of the data kept on its own), and only the leader may accept writes. How does a node know that it is still the leader, and that the others have not declared it dead?</p>
+<p>One option is a <a data-ref="lease">lease</a>. A lease is similar to a lock with a timeout (it expires on its own after a set time).</p>
+
+<h3 class="q" data-step="how">How does a lease work?</h3>
+<p>Only one node can hold the lease at a time. A node holding the lease is the leader until the lease expires, and it must renew (extend) the lease before then. If the leader fails, it stops renewing, so another node can take over when the lease expires.</p>
+<p>For example, the lease expiry time may be the current time plus 30 seconds. The leader renews the lease before those 30 seconds pass.</p>
+<figure class="diagram arch" id="dg-arch-lease">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Architecture: other nodes grant a lease. The leader renews the lease. Standby Node 2 takes over when the lease expires. Only one node holds the lease at a time.">
+  <rect class="b4" x="230" y="30" width="260" height="56" rx="10"/><use href="#ic-lock" class="ic i4" x="244" y="42" width="32" height="32"/><text class="t-b" x="288" y="54">Other nodes</text><text class="t-sm t-mute" x="288" y="72">grant one lease at a time</text>
+  <rect class="b2" x="40" y="190" width="260" height="56" rx="10"/><use href="#ic-leader" class="ic i2" x="54" y="202" width="32" height="32"/><text class="t-b" x="98" y="214">This node (leader)</text><text class="t-sm t-mute" x="98" y="232">holds the lease, renews it</text>
+  <rect class="b2" x="420" y="190" width="260" height="56" rx="10"/><use href="#ic-server" class="ic i2" x="434" y="202" width="32" height="32"/><text class="t-b" x="478" y="214">Node 2 (standby)</text><text class="t-sm t-mute" x="478" y="232">takes over when lease expires</text>
+  <path class="ln6 arr6" d="M220 190 L 270 86"/>
+  <text class="end t-sm" x="236" y="136">renew</text>
+  <path class="ln4 dash arr4" d="M420 86 L 500 190"/>
+  <text class="t-sm" x="476" y="136">takes over</text>
+  <rect class="b5" x="160" y="262" width="400" height="30" rx="8"/><text class="mid t-sm" x="360" y="282">Only one node holds the lease at a time</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A lease is a lock with a timeout.</b> The leader renews the lease before it expires. If the leader stops renewing, the lease expires and another node can take over.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinating nodes</span><span><i class="l2"></i>Lease nodes</span><span><i class="l6"></i>Renewal</span><span><i class="l5"></i>Single-holder rule</span></div>
+</figure>
+
+<p>You can imagine the request-handling loop looking like this:</p>
+<pre><code class="lang-js">while (true) {
+    request = getIncomingRequest();
+    // Ensure that the lease always has at least 10 seconds remaining
+    if (lease.expiryTimeMillis - System.currentTimeMillis() &lt; 10000) {
+        lease = lease.renew();
+    }
+    if (lease.isValid()) {
+        process(request);
+    }
+}</code></pre>
+
+<p>The loop does this, one step at a time:</p>
+<ol class="steps">
+<li>Wait for the next incoming request.</li>
+<li>If the lease has less than 10 seconds left, renew it.</li>
+<li>If the lease is still valid, process the request.</li>
+</ol>
+
+<h3 class="q" data-step="problem">What is wrong with this code?</h3>
+<p>There are two problems. First, the code relies on synchronized clocks.</p>
+<p>The lease’s expiry time is set by another machine, and this code compares it with its own clock. If the clocks differ by more than a few seconds, the code may behave wrongly.</p>
+<p>Second, even with only a local monotonic clock, the code assumes little time passes between the check and the processing. Normally the 10-second safety margin is enough. But suppose the thread pauses for 15 seconds right after the check.</p>
+
+<h3 class="q" data-step="problem">Can a thread really pause for that long?</h3>
+<p>Yes. Many things can pause a thread for a long time. Each one can stop a thread at any point, and the thread may never notice.</p>
+<ul class="points">
+<li><b>Contention</b>Threads fight over one shared lock or queue, so many of them wait. They can spend much of their time waiting. This is often worse on machines with more CPU cores, and it is hard to diagnose.</li>
+<li><b>Garbage collection</b>Runtimes such as the JVM (the Java virtual machine) may stop all threads to clean up memory. These “stop-the-world” pauses, where every thread waits, once lasted several minutes. Modern collectors are much better, but pauses are still noticeable.</li>
+<li><b>VM suspension</b>A whole VM can be suspended, with its memory saved to disk, and resumed later. Live migration (moving a running VM to another host) uses this, and the pause depends on how fast the memory changes.</li>
+<li><b>End-user devices</b>Laptops and phones can suspend and resume at any time, for example when the lid closes.</li>
+<li><b>Context switches and steal time</b>The OS or hypervisor (the software that runs VMs) can switch threads or VMs at any point. On a busy machine, a paused thread may wait a long time to run again. CPU time used by other VMs is called steal time. For example, your VM waits while another customer’s VM uses the same core.</li>
+<li><b>Synchronous disk access</b>A thread can wait for a slow disk. Java’s class loader loads files lazily (only when first used), so disk access can happen even when the code does not mention files. On a network disk, such as Amazon EBS, network delays add to the wait.</li>
+<li><b>Paging</b>Paging means the OS swaps memory to disk. A simple memory access can then wait for a disk read. Under memory pressure, the system can thrash (spend its time swapping instead of working). Servers often disable paging for this reason.</li>
+<li><b>SIGSTOP</b>SIGSTOP is a signal that pauses a Unix process. For example, pressing Ctrl-Z in a shell sends it. The process resumes when it receives SIGCONT. An operator may send it by accident.</li>
+</ul>
+<p>All of these can preempt (interrupt) a running thread at any point and resume it later. The thread cannot assume anything about timing, because context switches (switches between running threads) and parallel work can happen at any moment.</p>
+
+<h3 class="q" data-step="example">What happens during a 15-second pause?</h3>
+<figure class="diagram" id="dg-lease-pause">
+<svg class="dg" viewBox="0 0 720 336" role="img" aria-label="Timeline: the lease expires at 30 seconds. This node checks its lease at 20 seconds and then pauses for 15 seconds. It resumes at 35 seconds and processes the request, although Node 2 already became leader at 30 seconds">
+  <text class="t-lg t-b" x="20" y="28">A 15-second pause right after the lease check</text>
+
+  <text class="t-b" x="60" y="68">Lease</text>
+  <use href="#ic-key" class="ic i1" x="108" y="52" width="24" height="24"/>
+  <rect class="b1" x="60" y="76" width="450" height="30" rx="6"/>
+  <text class="mid t-sm" x="285" y="96">held by this node</text>
+  <path class="ln5 dash" d="M510 60 V 290"/>
+  <text class="t-sm t-b" x="520" y="96">expires at 30 s</text>
+
+  <text class="t-b" x="60" y="146">This node</text>
+  <use href="#ic-node" class="ic i2" x="140" y="122" width="24" height="24"/>
+  <rect class="b2" x="60" y="154" width="300" height="30" rx="6"/>
+  <text class="mid t-sm" x="210" y="174">running</text>
+  <rect class="b0" x="360" y="154" width="225" height="30" rx="6"/>
+  <text class="mid t-sm" x="472" y="174">paused 15 s</text>
+  <rect class="b5" x="585" y="154" width="75" height="30" rx="6"/>
+  <text class="mid t-sm" x="622" y="174">resumes</text>
+  <circle class="step" cx="360" cy="204" r="11"/><text class="step-t" x="360" y="208">1</text>
+  <text class="mid t-sm" x="360" y="230">lease check at 20 s: still valid</text>
+  <circle class="step" cx="585" cy="204" r="11"/><text class="step-t" x="585" y="208">2</text>
+  <text class="mid t-sm" x="622" y="230">processes at 35 s</text>
+
+  <text class="t-b" x="60" y="268">Node 2</text>
+  <use href="#ic-server" class="ic i2" x="112" y="252" width="24" height="24"/>
+  <rect class="b2" x="510" y="256" width="150" height="30" rx="6"/>
+  <text class="mid t-sm" x="585" y="276">leader from 30 s</text>
+
+  <path class="ln" d="M60 300 H 690"/>
+  <text class="mid t-sm" x="60" y="318">0 s</text>
+  <text class="mid t-sm" x="210" y="318">10 s</text>
+  <text class="mid t-sm" x="360" y="318">20 s</text>
+  <text class="mid t-sm" x="510" y="318">30 s</text>
+  <text class="mid t-sm" x="660" y="318">40 s</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A pause that outlives a lease.</b> At 20 s the check sees a valid lease with 10 s left. The thread then pauses for 15 s. By the time it processes the request at 35 s, the lease expired at 30 s and Node 2 has taken over.</figcaption>
+<div class="legend"><span><i class="l1"></i>Lease held</span><span><i class="l2"></i>Running or leader</span><span><i class="l5"></i>Unsafe processing</span></div>
+</figure>
+
+<p>The lease has probably expired by then, and another node has taken over. Nothing tells this thread that it was paused for so long. The code does not notice until the next loop, and by then it may already have done something unsafe.</p>
+
+<h3 class="q">How is this different from thread safety on one machine?</h3>
+<p>On one machine, we have good tools for thread safety. They include mutexes (locks), semaphores (counters that limit how many threads can enter), atomic counters, lock-free data structures and blocking queues.</p>
+<p>These tools do not carry over to distributed systems. A distributed system has no shared memory, only messages sent over an unreliable network.</p>
+<table>
+<caption>A single machine compared with a distributed system</caption>
+<thead><tr><th></th><th>One machine</th><th>Distributed system</th></tr></thead>
+<tbody>
+<tr><td>What is shared</td><td>Memory</td><td>Nothing, only messages</td></tr>
+<tr><td>Safety tools</td><td>Mutexes, semaphores, atomic counters</td><td>No direct equivalent. Design for pauses instead</td></tr>
+<tr><td>When a part stops</td><td>The other threads usually see it through shared memory</td><td>The rest of the system keeps moving and may declare the node dead</td></tr>
+</tbody>
+</table>
+<p>So a node must assume that its execution can pause for a significant time at any point, even in the middle of a function. The rest of the world keeps moving during the pause. The node may only notice the gap when it next checks its clock.</p>
+
+<h3 id="limiting-the-impact-of-garbage-collection" class="q" data-step="solution">How can I limit garbage collection pauses?</h3>
+<p>Garbage collection (GC) is the runtime’s work of freeing memory that no program uses. It used to be one of the biggest causes of process pauses. Collection algorithms (step-by-step methods) have improved a lot.</p>
+<p>A well-tuned collector now usually pauses a process for no more than a few milliseconds. The Java runtime offers several collectors, including concurrent mark sweep (CMS), garbage-first (G1), the Z garbage collector (ZGC), Epsilon and Shenandoah. Each suits a different memory pattern, such as many short-lived objects or large heaps (big memory areas for objects).</p>
+<p>Go offers a simpler concurrent mark-and-sweep collector.</p>
+<p>You can avoid GC pauses entirely with a language that has no collector. Swift uses automatic reference counting (counting how many users each object has) to decide when memory can be freed. Rust and Mojo track object lifetimes in the type system, so the compiler knows how long memory is needed.</p>
+<p>In a garbage-collected language, you can still reduce the impact of pauses.</p>
+<ul class="points">
+<li><b>Pools and off-heap memory</b>Reuse objects from pools (sets of ready-made objects) instead of discarding them. Or allocate data off the heap (outside the memory the GC manages).</li>
+<li><b>Planned draining</b>Treat GC pauses like short planned outages. When the runtime warns that GC is coming, stop sending new requests and let the node finish its current ones.</li>
+<li><b>Periodic restarts</b>Use the GC only for short-lived objects (objects used only briefly). Restart each node before long-lived objects build up, one node at a time, after moving traffic away.</li>
+</ul>
+
+<figure class="diagram html-dg" id="dg-gc-drain">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-warning"/></svg>Runtime warns<small>GC is coming soon</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-lb"/></svg>Stop new requests<small>send them to other nodes</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-queue"/></svg>Finish current work<small>wait until it is idle</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-gear"/></svg>Run GC alone<small>no requests in progress</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Hiding GC pauses from clients.</b> By draining the node before collection, clients see no pause, and high percentiles of response time drop.</figcaption>
+</figure>
+
+<p>These measures cannot fully prevent GC pauses. But they reduce their impact on the application.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of limiting pauses this way?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Works with ordinary garbage-collected languages and tools.</li>
+<li>Draining hides GC pauses from clients and reduces high percentiles of response time.</li>
+<li>Far cheaper than hard real-time, which restricts languages, libraries and tools.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It cannot fully prevent GC pauses.</li>
+<li>A node must still assume that it can pause at any point.</li>
+<li>Draining needs the runtime to warn early, and other nodes must take the traffic.</li>
+</ul></div></div>
+
+<h3 id="providing-response-time-guarantees" class="q" data-step="alternatives">Can real-time systems prevent pauses?</h3>
+<p>Many reasons for pauses can be removed if you try hard enough. Some software must respond within a set time, or serious damage follows. Aircraft, rockets, robots and cars must respond quickly and predictably to sensor input.</p>
+<p>These are <strong>hard real-time systems</strong>. Missing the deadline may cause a failure of the entire system. In embedded systems, “real-time” means the system is designed and tested to meet timing guarantees in all conditions.</p>
+<p>On the web, “real-time” means something looser, such as pushing data to clients. In a hard real-time system, the stakes are higher. For example, if a car’s sensors detect a crash, the airbag release must not be delayed by a garbage collection pause.</p>
+<p>Real-time guarantees need support from every layer of the software stack.</p>
+<ul class="points">
+<li><b>A real-time OS</b>A real-time operating system (RTOS) schedules processes with a guaranteed share of CPU time, in set intervals.</li>
+<li><b>Known worst cases</b>Library functions must document their worst-case execution times.</li>
+<li><b>Limited memory allocation</b>Dynamic memory allocation may be restricted or banned. Real-time garbage collectors exist, but the application must not give them too much work.</li>
+<li><b>Heavy testing</b>Teams must measure and test a great deal to confirm the guarantees are met.</li>
+</ul>
+<p>This is expensive, and it restricts the languages, libraries and tools you can use. So real-time systems are mostly used in safety-critical embedded devices (devices where a failure could hurt people).</p>
+<p>Real-time is also not the same as high performance. These systems put timely responses first, so they may have lower throughput (less work done per second).</p>
+<p>For most server-side data systems, real-time guarantees are not economical or appropriate. These systems must live with the pauses and clock instability of a non-real-time environment.</p>
+
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Accept pauses and reduce their impact</td><td>Use pools, planned draining and periodic restarts in a garbage-collected runtime.</td><td>You build most server software, where real-time guarantees are not economical.</td></tr>
+<tr><td>Hard real-time system</td><td>Bounded response times through a real-time OS, limited allocation and heavy testing.</td><td>A late response could seriously harm people or machines, such as an airbag release.</td></tr>
+<tr><td>Language without a garbage collector</td><td>Rust and Mojo track lifetimes in the type system. Swift counts references instead.</td><td>You want to avoid GC pauses entirely and can change languages.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>A monotonic clock only moves forward, so use it for timeouts and durations. A time-of-day clock can jump, so do not subtract its readings to measure elapsed time.</li>
+<li><a data-ref="ntp">NTP</a> keeps clocks roughly aligned, but drift, network delay, misconfiguration, leap seconds, virtual machines and bad servers all add error. The error is usually silent until it causes data loss.</li>
+<li><a data-ref="clock-skew">Clock skew</a> means a reading is a range, not a point. Monitor offsets between machines, and treat a node whose clock is out of line as failed.</li>
+<li>Timestamps from time-of-day clocks cannot reliably order events. Last-write-wins with client clocks can silently drop writes, so causal order needs <a data-ref="logical-clock">logical clocks</a> or version vectors.</li>
+<li>Non-overlapping confidence intervals give a certain order. Spanner uses this with commit wait, which is why it needs very small clock uncertainty.</li>
+<li><a data-ref="process-pause">Process pauses</a> can last seconds or more, from garbage collection, VM suspension, paging, disk I/O or SIGSTOP. A check made before a pause can be stale after it, so a pause must be assumed possible at any point.</li>
+<li>Hard real-time systems bound pauses but are costly and restrictive. Most server software accepts pauses and reduces their impact with pooling, planned draining and periodic restarts.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="monotonic-clock">Monotonic vs time-of-day clocks</a> · <a data-ref="ntp">NTP</a> · <a data-ref="clock-skew">Clock skew</a> · <a data-ref="process-pause">Process pauses</a> · <a data-ref="last-write-wins">Last write wins</a> · <a data-ref="logical-clock">Logical clocks</a> · <a data-ref="lease">Leases</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a></p></div>

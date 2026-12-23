@@ -1,0 +1,266 @@
+<h1>Sharding</h1>
+<p class="lead">Sharding splits a dataset that is too big, or gets too many writes, for one machine into smaller pieces. The pieces, called shards, are spread across many nodes. This chapter shows how to choose where each record goes, how to rebalance, how requests find the right node, and how secondary indexes work.</p>
+
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a shard, and how does it relate to replication?</li>
+<li>Why split a database, and what does it cost?</li>
+<li>How do key-range and hash sharding place each record?</li>
+<li>How does a request find the node that holds its shard?</li>
+<li>How do secondary indexes work when the data is split?</li>
+</ul></div>
+
+<div class="block quote"><p>“Clearly, we must break away from the sequential and not limit the computers. We must state definitions and provide for priorities and descriptions of data. We must state relationships, not procedures.”</p><p>— Grace Murray Hopper, <em>Management and the Computer of the Future</em> (1962)</p></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>A database copies data for safety and splits data for size. Sharding is the split: each record belongs to exactly one shard.</p></div>
+
+<h3 class="q">How does a distributed database spread its data?</h3>
+<p>A distributed database uses two ways to spread data across nodes. Each one solves a different problem.</p>
+<ul class="points">
+<li><b>Replication</b>Stores a copy of the same data on several nodes. This gives fault tolerance. Chapter 6 explains <a data-ref="replication">replication</a> in detail.</li>
+<li><b>Sharding</b>Splits a large dataset into smaller pieces called shards, or partitions. Different shards are stored on different nodes. See <a data-ref="sharding">sharding</a>.</li>
+</ul>
+
+<h3 class="q">What is a shard?</h3>
+<p>Each record, row or document belongs to exactly one shard. Each shard is in effect a small database of its own. Some database systems let one operation touch several shards at the same time.</p>
+
+<h3 class="q">Can sharding and replication work together?</h3>
+<p>Yes. Sharding is usually combined with replication, so each shard has copies on several nodes. A record still belongs to one shard, even though its copies sit on several machines.</p>
+
+<h3 class="q">How are leaders and followers spread across nodes?</h3>
+<p>A node can hold more than one shard. With single-leader replication, each shard has one leader, and its followers live on other nodes. So a node can lead some shards and follow others.</p>
+<p>Each shard still has only one leader. The figure below shows this layout.</p>
+
+<figure class="book-fig" id="fig-7-1"><div class="fig-frame"><img src="assets/figures/fig-7-1.png" alt="Four nodes, each holding three shard replicas, marked Leader or Follower. Coloured arrows run from each leader to its followers on other nodes. A user writes to shard 4 on Node 4." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-1</span><b>Replication and sharding together.</b> Each node leads some shards and follows others. Each shard has one leader. Each arrow is a replication stream, drawn in the colour of its shard.</figcaption>
+<div class="fig-notes"><h4>How to read this figure</h4><ol><li>Read the four large boxes as Node 1 to Node 4. Each holds three shard replicas.</li><li>A bold “Leader” marks the one leader of a shard. Every other copy of that shard is a Follower.</li><li>Follow one colour, for example pink: Shard 1 is led on Node 1, and arrows go to its followers on Node 3 and Node 4.</li><li>The legend at the bottom left explains that each arrow is a replication stream for one shard.</li><li>At the bottom right, a user writes to shard 4. The arrow points at the Shard 4 leader on Node 4.</li></ol></div></figure>
+
+<h4 class="q">How do I read this figure?</h4>
+<ol class="steps">
+<li><b>Find the four nodes.</b> Each node holds three shards. Each shard has its own colour.</li>
+<li><b>Find the leaders.</b> Each shard has one thick-bordered leader. Shard 1 leads on Node 1, Shard 2 on Node 3, Shard 3 on Node 2, and Shard 4 on Node 4.</li>
+<li><b>Follow the arrows.</b> Each arrow is a replication stream from a leader to a follower on a different node.</li>
+<li><b>Find the client.</b> The client writes to Shard 4, so the write goes to the Shard 4 leader on Node 4.</li>
+</ol>
+<div class="block tip"><p>Each shard has three copies, on three different nodes. So losing any one node does not lose a shard. This follows from the figure; the text does not say it.</p></div>
+
+<h3 class="q">What do other systems call a shard?</h3>
+<p>The same idea has many names, depending on the software. This chapter uses the word shard, and also partition where the book does.</p>
+<table>
+<thead><tr><th>System</th><th>Its name for a shard</th></tr></thead>
+<tbody>
+<tr><td>Kafka</td><td>partition</td></tr>
+<tr><td>CockroachDB</td><td>range</td></tr>
+<tr><td>HBase, TiDB</td><td>region</td></tr>
+<tr><td>Couchbase</td><td>vBucket</td></tr>
+<tr><td>Riak</td><td>vnode</td></tr>
+<tr><td>Cassandra</td><td>token range</td></tr>
+<tr><td>Bigtable, YugabyteDB, ScyllaDB</td><td>tablet</td></tr>
+</tbody>
+</table>
+<p>These are only some of the names.</p>
+
+<h3 class="q">Are partitioning and sharding the same thing?</h3>
+<p>It depends on the database. Some systems treat them as two different things. In many other systems, partitioning is just another word for sharding.</p>
+<p>PostgreSQL is an example of the first kind.</p>
+<table>
+<thead><tr><th>Word</th><th>What it means in PostgreSQL</th></tr></thead>
+<tbody>
+<tr><td>Partitioning</td><td>Splits one large table into several files on the same machine. This makes it very fast to delete a whole partition.</td></tr>
+<tr><td>Sharding</td><td>Splits a dataset across multiple machines.</td></tr>
+</tbody>
+</table>
+
+<div class="block warn" data-label="Not the same as a network partition"><p>Partitioning has nothing to do with network partitions (netsplits). Those are faults in the network between nodes. Chapter 9 discusses them.</p></div>
+
+<h3 class="q">Why is it called sharding?</h3>
+<p>The book gives two theories. It does not say which one is correct.</p>
+<ul class="points">
+<li><b>From a game</b>In the online game Ultima Online, a magic crystal shattered into pieces. Each shard showed a copy of the game world. The word came to mean one of many parallel game servers, and later it was used for databases.</li>
+<li><b>From an acronym</b>It may have stood for System for Highly Available Replicated Data. This was reportedly a 1980s database, but its details are lost to history.</li>
+</ul>
+
+<h3 class="q">How do the five sections fit together?</h3>
+<p>The chapter moves from why we shard, to how keys are placed, to how requests and indexes work. The map shows that order.</p>
+
+<figure class="diagram arch" id="dg-ch07-map">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Concept map of Chapter 7: sharding at the centre, branching into five topics">
+  <rect class="b7" x="20" y="100" width="170" height="90" rx="12"/>
+  <text class="mid t-b t-lg" x="105" y="138">Sharding</text>
+  <text class="mid t-sm t-mute" x="105" y="158">split data across nodes</text>
+  <text class="mid t-sm t-mute" x="105" y="174">by partition key</text>
+  <path class="ln" d="M190 145 H225 M225 38 V270 M225 38 H260 M225 96 H260 M225 154 H260 M225 212 H260 M225 270 H260"/>
+  <rect class="b1" x="260" y="16" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="470" y="35">7.1 Pros and cons of sharding</text>
+  <text class="mid t-sm t-mute" x="470" y="52">why shard, and what it costs</text>
+  <rect class="b2" x="260" y="74" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="470" y="93">7.2 Sharding for multitenancy</text>
+  <text class="mid t-sm t-mute" x="470" y="110">one shard, or a group of shards, per tenant</text>
+  <rect class="b3" x="260" y="132" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="470" y="151">7.3 Sharding key-value data</text>
+  <text class="mid t-sm t-mute" x="470" y="168">key range, hash, hot spots, rebalancing</text>
+  <rect class="b4" x="260" y="190" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="470" y="209">7.4 Request routing</text>
+  <text class="mid t-sm t-mute" x="470" y="226">which node owns this key right now?</text>
+  <rect class="b5" x="260" y="248" width="420" height="44" rx="10"/>
+  <text class="mid t-b" x="470" y="267">7.5 Sharding and secondary indexes</text>
+  <text class="mid t-sm t-mute" x="470" y="284">local indexes versus global indexes</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter 7 at a glance.</b> Sharding is the root idea. Each branch is one section page, and the order runs from why we shard, to how data is placed, to how requests and indexes work on top of that placement.</figcaption>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>Five section pages follow one path. Each page answers the next question about sharding.</p></div>
+
+<figure class="diagram html-dg">
+<div class="flow">
+<div class="node">Why shard<small>7.1 Pros and cons</small></div>
+<div class="arrow">→</div>
+<div class="node">Isolate tenants<small>7.2 Multitenancy</small></div>
+<div class="arrow">→</div>
+<div class="node">Place keys<small>7.3 Key-value data</small></div>
+<div class="arrow">→</div>
+<div class="node">Find the node<small>7.4 Request routing</small></div>
+<div class="arrow">→</div>
+<div class="node">Index the data<small>7.5 Secondary indexes</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The reading path.</b> Each step builds on the one before it.</figcaption>
+</figure>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch07-1-pros-and-cons-of.html"><span class="num">7.1</span><span class="title">Pros and Cons of Sharding</span><span class="desc">Why sharding is mainly a scalability tool, and why it adds complexity.</span><span class="subs">Scalability · Partition keys · Distributed transactions · Single-machine sharding</span></a>
+  <a class="sec-card" href="ch07-2-sharding-for-multitenancy.html"><span class="num">7.2</span><span class="title">Sharding for Multitenancy</span><span class="desc">Using shards to isolate customers in SaaS products.</span><span class="subs">Resource isolation · Permission isolation · Cell-based architecture · Per-tenant backup and restore · Regulatory compliance</span></a>
+  <a class="sec-card" href="ch07-3-sharding-of-key-value.html"><span class="num">7.3</span><span class="title">Sharding of Key-Value Data</span><span class="desc">Key-range and hash sharding, consistent hashing, hot spots and rebalancing.</span><span class="subs">Sharding by key range · Sharding by hash of key · Skewed workloads and relieving hot spots · Operations: automatic versus manual rebalancing</span></a>
+  <a class="sec-card" href="ch07-4-request-routing.html"><span class="num">7.4</span><span class="title">Request Routing</span><span class="desc">How a request finds the node that holds its shard.</span><span class="subs">Three routing approaches · Coordination services · Gossip · DNS</span></a>
+  <a class="sec-card" href="ch07-5-sharding-and-secondary-indexes.html"><span class="num">7.5</span><span class="title">Sharding and Secondary Indexes</span><span class="desc">Why secondary indexes do not map neatly to shards.</span><span class="subs">Local secondary indexes · Global secondary indexes</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Sharding spreads a large dataset across nodes. Good key placement, rebalancing, routing and index design keep the load even.</p></div>
+
+<h3 class="q">Why do we shard?</h3>
+<p>Sharding is needed when there is so much data that one machine can no longer store and process it. The goal is to spread the data and the query load evenly across machines.</p>
+<p>This avoids hot spots, which are nodes with much more load than the others. To reach the goal, choose a sharding scheme that suits your data. Then rebalance the shards when nodes join or leave the cluster.</p>
+
+<h3 class="q">How do key-range and hash sharding differ?</h3>
+<p>The chapter covered two main ways to shard by key. The table compares them.</p>
+<table>
+<thead><tr><th></th><th>Key-range sharding</th><th>Hash sharding</th></tr></thead>
+<tbody>
+<tr><td>How keys are placed</td><td>Keys are sorted. A shard owns all keys from a minimum up to a maximum.</td><td>A hash function is applied to each key. A shard owns a range of hash values. (Another consistent hashing algorithm may map hashes to shards.)</td></tr>
+<tr><td>Range queries</td><td>Efficient, because keys stay in order.</td><td>Inefficient, because hashing destroys the key order.</td></tr>
+<tr><td>Load</td><td>Risk of hot spots if the application often accesses keys that are close together in sorted order.</td><td>May distribute load more evenly.</td></tr>
+<tr><td>Rebalancing</td><td>Split a range into two subranges when a shard gets too big.</td><td>Create a fixed number of shards in advance, assign several to each node, and move entire shards. Splitting is also possible.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">What does each approach look like?</h3>
+<p>Both panels use the same eight keys, a to h, and two shards. The layout is illustrative.</p>
+
+<figure class="diagram" id="dg-ch07-placement">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels with the same eight keys a to h and two shards. Key-range panel: keys a to d sit in shard 1 and keys e to h in shard 2. Hash panel: the keys are mixed between shard 1 and shard 2.">
+  <rect class="b0" x="20" y="20" width="330" height="290" rx="12"/>
+  <rect class="b0" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="mid t-lg t-b" x="185" y="50">Key-range sharding</text>
+  <text class="mid t-sm t-mute" x="185" y="70">keys stay in sorted order</text>
+  <text class="mid t-lg t-b" x="535" y="50">Hash sharding</text>
+  <text class="mid t-sm t-mute" x="535" y="70">keys scattered by hash</text>
+
+  <rect class="b1" x="44" y="92" width="282" height="92" rx="10"/>
+  <text class="mid t-b" x="185" y="114">Shard 1</text>
+  <rect class="b0" x="57" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="83" y="151">a</text>
+  <rect class="b0" x="125" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="151" y="151">b</text>
+  <rect class="b0" x="193" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="219" y="151">c</text>
+  <rect class="b0" x="261" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="287" y="151">d</text>
+
+  <rect class="b2" x="44" y="200" width="282" height="92" rx="10"/>
+  <text class="mid t-b" x="185" y="222">Shard 2</text>
+  <rect class="b0" x="57" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="83" y="259">e</text>
+  <rect class="b0" x="125" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="151" y="259">f</text>
+  <rect class="b0" x="193" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="219" y="259">g</text>
+  <rect class="b0" x="261" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="287" y="259">h</text>
+
+  <rect class="b1" x="394" y="92" width="282" height="92" rx="10"/>
+  <text class="mid t-b" x="535" y="114">Shard 1</text>
+  <rect class="b0" x="407" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="433" y="151">b</text>
+  <rect class="b0" x="475" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="501" y="151">d</text>
+  <rect class="b0" x="543" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="569" y="151">e</text>
+  <rect class="b0" x="611" y="126" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="637" y="151">g</text>
+
+  <rect class="b2" x="394" y="200" width="282" height="92" rx="10"/>
+  <text class="mid t-b" x="535" y="222">Shard 2</text>
+  <rect class="b0" x="407" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="433" y="259">a</text>
+  <rect class="b0" x="475" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="501" y="259">c</text>
+  <rect class="b0" x="543" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="569" y="259">f</text>
+  <rect class="b0" x="611" y="234" width="52" height="40" rx="8"/>
+  <text class="mid t-b" x="637" y="259">h</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to place the same keys.</b> Key-range sharding keeps neighbouring keys together, so range queries are easy. Hash sharding scatters them. Load may spread more evenly, but the key order is lost.</figcaption>
+<div class="legend"><span><i class="l1"></i>Shard 1</span><span><i class="l2"></i>Shard 2</span><span>Small boxes = keys</span></div>
+</figure>
+
+<h3 class="q">How do the partition key and the sort order work together?</h3>
+<p>It is common to use the first part of the key as the partition key. The partition key identifies the shard.</p>
+<p>Records inside a shard are sorted by the rest of the key. This keeps efficient range queries among records that share a partition key.</p>
+
+<h3 class="q">How do requests and secondary indexes fit in?</h3>
+<p>The chapter also covered how to route each query to the right shard. A coordination service often tracks which shard lives on which node.</p>
+<p>A secondary index must be sharded too. There are two methods, and the table compares them.</p>
+<table>
+<thead><tr><th></th><th>Local secondary index</th><th>Global secondary index</th></tr></thead>
+<tbody>
+<tr><td>Where the index lives</td><td>In the same shard as the primary key and value.</td><td>Sharded separately, based on the indexed values.</td></tr>
+<tr><td>Cost of a write</td><td>Only a single shard needs updating.</td><td>Several index shards may need updating.</td></tr>
+<tr><td>Cost of a read</td><td>A lookup on the index must read from all shards.</td><td>A read of a postings list (the list of record IDs that match a term) can be served by a single shard. Fetching the records still reads from several shards.</td></tr>
+</tbody>
+</table>
+
+<h3 class="q">Why is a write across several shards harder?</h3>
+<p>Each shard works mostly on its own. That independence lets a sharded database scale across machines. Writes that must touch several shards are harder.</p>
+<p>For example, what happens if the write to one shard succeeds and another fails? The following chapters answer this question, starting with transactions in Chapter 8.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>Thirteen short points cover the whole chapter. Read them, then try the questions below.</p></div>
+  <ul>
+    <li><b>Sharding</b> (partitioning) splits data across nodes when one machine cannot store or write all of it.</li>
+    <li>Sharding is <b>usually combined with replication</b>. Each shard has copies on several nodes, with one leader per shard.</li>
+    <li>Sharding is heavyweight. While one machine can cope, one shard is simpler.</li>
+    <li>Each record belongs to exactly one shard, chosen by its <b>partition key</b>. Lookups by key are fast. Searches without the key must check every shard.</li>
+    <li><b>Key-range sharding</b> keeps keys sorted, so range queries are easy. Sequential keys, such as timestamps, can create hot spots.</li>
+    <li><b>Hash sharding</b> spreads load more evenly, but it destroys key order. Range queries become inefficient.</li>
+    <li><b>Hash mod N</b> moves most keys when N changes. Fixed shards, moved as whole units, avoid most of that movement.</li>
+    <li><b>Consistent hashing</b> keeps the number of keys per shard roughly equal. When the number of shards changes, it moves as few keys as possible.</li>
+    <li><b>Skew</b> means load is unevenly spread. A hot key can be split into many sub-keys, but reads must then combine them all.</li>
+    <li><b>Rebalancing</b> can be automatic or manual. Automatic rebalancing can cause cascading failures, so a human in the loop can help.</li>
+    <li><b>Request routing</b> uses a routing tier, a client that knows the shard assignment, or any node that forwards requests. A coordination service tracks the shard-to-node map.</li>
+    <li><b>Local secondary indexes</b> make writes cheap, but index reads must query every shard.</li>
+    <li><b>Global secondary indexes</b> make index reads cheaper, but a write may update several index shards. Some systems update them asynchronously.</li>
+  </ul>
+  <h4>Key terms</h4>
+  <p><a data-ref="sharding">Sharding</a> · <a data-ref="replication">replication</a> · <a data-ref="key-range-sharding">key-range sharding</a> · <a data-ref="hash-sharding">hash sharding</a> · <a data-ref="consistent-hashing">consistent hashing</a> · <a data-ref="hot-spot">hot spots</a> · <a data-ref="rebalancing">rebalancing</a> · <a data-ref="request-routing">request routing</a> · <a data-ref="coordination-service">coordination services</a> · <a data-ref="local-secondary-index">local secondary index</a> · <a data-ref="global-secondary-index">global secondary index</a> · <a data-ref="multitenancy">multitenancy</a> · <a data-ref="distributed-transaction">distributed transactions</a></p>
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>Why should you avoid sharding while one machine can still handle the load?</summary><div><p>Sharding adds complexity. Records must be placed by a partition key, and the sharding scheme is difficult to change later. Searches that do not use the key must query every shard, and writes across shards need slower distributed transactions.</p></div></details>
+    <details class="deep"><summary>Why does hash mod N move so many keys when the number of nodes changes?</summary><div><p>A key goes to node hash mod N. When N changes, the result changes for most keys, so most keys must move to another node. Moving entire shards between nodes avoids most of this movement.</p></div></details>
+    <details class="deep"><summary>What goes wrong when a timestamp is the first part of the key in a key-range store?</summary><div><p>Writes arrive in time order, so they all go to the shard that holds the current time range. That shard becomes a hot spot. Putting a sensor ID first spreads the writes, but a query over a time range for several sensors then needs one range query per sensor.</p></div></details>
+    <details class="deep"><summary>Why are reads through a local secondary index expensive?</summary><div><p>Each shard indexes only its own records. A search by a value that is not the partition key must go to every shard, and the results are combined. Even parallel queries are prone to tail latency amplification.</p></div></details>
+    <details class="deep"><summary>Why does splitting a hot key into 100 sub-keys not reduce its read load?</summary><div><p>Writes to the key are spread across 100 keys, but a read must fetch all 100 and combine them. The read volume on each shard of the hot key is not reduced. Only the write load is split.</p></div></details>
+    <details class="deep"><summary>What can go wrong with fully automatic rebalancing?</summary><div><p>An overloaded node may respond slowly, so the other nodes may decide it is dead and move its load away. That extra load can overload them too, which is a cascading failure. A human in the loop can help prevent it.</p></div></details>
+  </div>
+</section>

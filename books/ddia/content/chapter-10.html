@@ -1,0 +1,179 @@
+<h1>Consistency and Consensus</h1>
+<p class="lead">Strong consistency lets a replicated system act like one correct copy. Keeping that promise through crashes and network faults takes careful algorithms. This chapter defines linearizability, links IDs and logical clocks to it, and explains consensus, the basis of Raft, Paxos and Zab.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What are the two main philosophies for replicated data?</li>
+<li>What exactly does linearizability promise?</li>
+<li>Why do IDs and logical clocks matter for consistency?</li>
+<li>What is consensus, and why is it hard?</li>
+<li>How do Raft, Paxos and Zab achieve fault-tolerant consensus?</li>
+</ul></div>
+
+<div class="block quote">
+<p>“Never go to sea with two chronometers; take one or three.”</p>
+<p>— Frederick P. Brooks Jr., <em>The Mythical Man-Month: Essays on Software Engineering</em> (1995)</p>
+</div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>Replication helps with faults, but copies can disagree. Systems must choose between eventual consistency and strong consistency.</p></div>
+
+<h3 class="q">Why is replication both useful and risky?</h3>
+<p>Lots of things can go wrong in distributed systems, as Chapter 9 discussed. To keep a service working despite faults, we need fault tolerance. One of the best tools for that is replication.</p>
+<p>But as Chapter 6 showed, multiple copies of data increase the risk of inconsistency. A replica that is not up to date can return stale results. If several replicas accept writes, values written at the same time can conflict.</p>
+
+<h3 class="q">What are the two competing philosophies?</h3>
+<p>At a high level, there are two ways to deal with these issues.</p>
+
+<div class="compare">
+<div class="c1">
+<h4>Eventual consistency</h4>
+<p>The application can see that the data is replicated. The developer must handle the inconsistencies and conflicts that arise.</p>
+<p>This approach is common in multi-leader and leaderless systems. It is unavoidable when users edit data while offline.</p>
+</div>
+<div class="c2">
+<h4>Strong consistency</h4>
+<p>Applications should not need to know about replication. The system should behave as if it were a single node.</p>
+<p>This is simpler for developers. But it costs performance, and some faults that an eventually consistent system tolerates can cause outages here.</p>
+</div>
+</div>
+
+<h3 class="q">Which approach should you choose?</h3>
+<p>It depends on your application. If users can change data while offline, eventual consistency is unavoidable. It is covered in the section on sync engines and local-first software.</p>
+<p>However, eventual consistency is hard for applications to handle. If replicas sit in data centers with fast, reliable links, strong consistency is often worth its cost.</p>
+
+<h3 class="q">What does this chapter cover?</h3>
+<ul class="points">
+<li><b>Linearizability</b>“Strong consistency” is vague. This chapter gives it a precise definition, <a data-ref="linearizability">linearizability</a>.</li>
+<li><b>IDs and timestamps</b>Generating IDs may sound unrelated to consistency, but the two are closely connected.</li>
+<li><b>Consensus</b>Consensus algorithms let a distributed system be linearizable and still fault tolerant.</li>
+</ul>
+<p>Along the way, we will see that there are fundamental limits on what a distributed system can do.</p>
+<p>These topics are notoriously hard to implement correctly. Systems can work fine without faults, then fail under an unlucky mix of faults or message orders.</p>
+<p>Theory helps us reason about those edge cases. This chapter only scratches the surface. It uses informal intuitions, and it avoids algorithm details, formal models and proofs.</p>
+
+<figure class="diagram arch" id="dg-ch10-map">
+<svg class="dg" viewBox="0 0 740 340" role="img" aria-label="Concept map of chapter 10: replication, linearizability, consensus, coordination services, with CAP, Raft, Paxos and Zab, and logical clocks">
+  <rect class="b0" x="20" y="40" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="100" y="66">Replication</text>
+  <text class="mid t-sm" x="100" y="88">copies can disagree</text>
+  <rect class="b1" x="210" y="40" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="290" y="66">Linearizability</text>
+  <text class="mid t-sm" x="290" y="88">one copy, recency</text>
+  <rect class="b2" x="400" y="40" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="480" y="66">Consensus</text>
+  <text class="mid t-sm" x="480" y="88">agree on one value</text>
+  <rect class="b6" x="590" y="40" width="130" height="70" rx="10"/>
+  <text class="mid t-b" x="655" y="66">Coordination</text>
+  <text class="mid t-b" x="655" y="88">services</text>
+  <path class="ln arr" d="M180 75 H206"/>
+  <path class="ln arr" d="M370 75 H396"/>
+  <path class="ln arr" d="M560 75 H586"/>
+  <rect class="b5" x="210" y="180" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="290" y="206">CAP trade-off</text>
+  <text class="mid t-sm" x="290" y="228">CP or AP in a partition</text>
+  <rect class="b4" x="400" y="180" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="480" y="206">Raft, Paxos, Zab</text>
+  <text class="mid t-sm" x="480" y="228">epochs and quorums</text>
+  <rect class="b6" x="590" y="180" width="130" height="70" rx="10"/>
+  <text class="mid t-sm" x="655" y="206">locks, leases,</text>
+  <text class="mid t-sm" x="655" y="226">fencing, discovery</text>
+  <rect class="b7" x="20" y="180" width="160" height="70" rx="10"/>
+  <text class="mid t-b" x="100" y="206">Logical clocks</text>
+  <text class="mid t-sm" x="100" y="228">and ID generators</text>
+  <path class="ln arr" d="M290 112 V176"/>
+  <path class="ln arr" d="M480 112 V176"/>
+  <path class="ln arr" d="M655 112 V176"/>
+  <path class="ln dash arr" d="M100 176 V116"/>
+  <text class="t-sm t-mute" x="110" y="150">causal order, not recency</text>
+  <text class="t-sm t-mute" x="20" y="300">Reading order: left to right, top to bottom</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>The chapter as a concept map.</b> Replication creates the problem. Linearizability defines the goal. Consensus achieves the goal under faults, and coordination services package it for other systems. Logical clocks order events but do not give recency.</figcaption>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The chapter has three sections. Each one goes one step further, from a precise consistency goal to the algorithms that reach it.</p></div>
+<div class="card-grid">
+  <a class="sec-card" href="ch10-1-linearizability.html"><span class="num">10.1</span><span class="title">Linearizability</span><span class="desc">A recency guarantee for one copy of the data, where it is needed, what it costs, and the CAP trade-off</span><span class="subs">What makes a system linearizable? · Relying on linearizability · Implementing linearizable systems · The cost of linearizability</span></a>
+  <a class="sec-card" href="ch10-2-id-generators-and-logical.html"><span class="num">10.2</span><span class="title">ID Generators and Logical Clocks</span><span class="desc">How ID generators decide the order of IDs, and how Lamport and hybrid logical clocks track causality</span><span class="subs">Logical clocks · Linearizable ID generators</span></a>
+  <a class="sec-card" href="ch10-3-consensus.html"><span class="num">10.3</span><span class="title">Consensus</span><span class="desc">One problem in many disguises, and how Raft, Paxos and Zab solve it with epochs and quorums</span><span class="subs">The many faces of consensus · Consensus in practice · Coordination services</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Linearizability gives a single-copy view of data, but it is slow. Consensus makes linearizable, fault-tolerant replication possible, and coordination services package it for other systems.</p></div>
+
+<h3 class="q">What did we learn about linearizability?</h3>
+<p>In this chapter we examined strong consistency in fault-tolerant systems. We looked in depth at linearizability, a popular way to formalize strong consistency. It ensures that replicated data appears as a single copy, with each operation acting on it atomically.</p>
+<p>Linearizability is useful when some data must be up to date when you read it. It also helps when you must resolve a race condition. An example is several nodes creating files with the same name at the same time.</p>
+<p>Linearizability is easy to understand. It makes a database behave like a variable in a single-threaded program.</p>
+<p>But it is slow, especially when network delays are large. Many replication algorithms do not guarantee it, even when they seem to offer strong consistency.</p>
+
+<h3 class="q">How do ID generators fit in?</h3>
+<p>Next, we applied linearizability to ID generators. A single-node autoincrementing counter is linearizable, but it is not fault tolerant.</p>
+<p>Many distributed ID schemes do not keep IDs in the order that events really happened. Logical clocks, such as Lamport and hybrid logical clocks, order events consistently with causality. But they do not ensure linearizability.</p>
+
+<h3 class="q">Why do we need consensus?</h3>
+<p>This led us to consensus algorithms, which make fault-tolerant, linearizable replication possible. Linearizability means the system behaves as if there were one copy of the data. Every operation happens one at a time, in a well-defined order.</p>
+<p>Consensus achieves this by making a group of nodes agree on one sequence of operations. It works even when messages are delayed or some nodes fail. The group then behaves as if a single node ran the operations in order.</p>
+
+<h3 class="q">Which problems are really the same problem?</h3>
+<p>The classic form of consensus decides a single value. All nodes agree on what was decided, and none can change its mind. Many problems reduce to consensus, and they are equivalent to one another:</p>
+<ul>
+<li>Linearizable CAS operations</li>
+<li>Locks and leases</li>
+<li>Uniqueness constraints</li>
+<li>Shared logs</li>
+<li>Atomic transaction commit</li>
+<li>Linearizable fetch-and-add</li>
+</ul>
+<p>These problems are straightforward on one node, or when one node makes all the decisions. That is what happens in a single-leader database. It is why such databases can offer linearizable operations, uniqueness constraints and a replication log.</p>
+
+<h3 class="q">What goes wrong with a single leader?</h3>
+<p>If the leader fails, or a network cut makes it unreachable, the system cannot make progress. It waits until a human performs a manual failover.</p>
+<p>Raft and Paxos are essentially single-leader replication, with automatic leader election and failover built in. They make sure no committed writes are lost during failover. They also prevent split brain, where two nodes accept writes at once.</p>
+<p>To do this, every write and every linearizable read must be confirmed by a quorum, usually a majority. This can be expensive, especially across regions. But it is unavoidable if you want the strong consistency and fault tolerance that consensus provides.</p>
+
+<h3 class="q">When should you use a coordination service?</h3>
+<p>Coordination services such as ZooKeeper and etcd are built on consensus algorithms. They provide locks, leases, failure detection and change notifications. These help manage the state of distributed applications.</p>
+<p>If you need one of these features and want it to be fault tolerant, use a coordination service. It will not guarantee that you get it right, but it will probably help.</p>
+
+<h3 class="q">Is consensus always the right tool?</h3>
+<p>Consensus algorithms are complicated. But a rich body of theory, developed since the 1980s, supports them. This theory makes it possible to tolerate the faults from Chapter 9 without corrupting data.</p>
+<p>Consensus is not always the right tool, though. Some systems do not need strong consistency.</p>
+<p>For them, weaker consistency with higher availability and better performance is better. Leaderless or multi-leader replication, from Chapter 6, is common in those cases. The logical clocks in this chapter help there.</p>
+
+<section class="revision" id="revision">
+<h2>Quick revision</h2>
+<div class="tldr"><p>These are the core facts of the chapter in one place. Use them to check your understanding before the quiz.</p></div>
+<ul>
+<li>Eventual consistency exposes replication to the application, which must handle conflicts. Strong consistency makes the system behave like one node, at a performance cost.</li>
+<li>Linearizability is a recency guarantee: once a write completes, every later read returns that value or a newer one, and each operation appears to take effect atomically at one point in time.</li>
+<li>Linearizability is about reads and writes of one register. Serializability is about transactions over many objects. Strict serializability combines both.</li>
+<li>Leader election, locks and leases, hard uniqueness constraints, and cross-channel races all need linearizability.</li>
+<li>Single-leader and consensus-based replication can be linearizable. Multi-leader and Dynamo-style leaderless replication generally cannot, even with quorums.</li>
+<li>During a network partition, a CP system makes cut-off replicas unavailable to keep linearizability. An AP system stays available and gives up linearizability.</li>
+<li>Linearizable reads and writes have response times at least proportional to the uncertainty of network delays. That is why linearizability is slow.</li>
+<li>Autoincrementing IDs from one node are linearizable but a single point of failure. Random UUIDs, sharded IDs, preallocated blocks and wall-clock IDs scale better but lose reliable ordering.</li>
+<li>A Lamport timestamp is a (counter, node ID) pair. It gives a total order consistent with causality, but it is not linearizable.</li>
+<li>A hybrid logical clock stays close to physical time, never goes backward and respects happens-before. It does not require special hardware.</li>
+<li>A linearizable ID generator can be a replicated single node that persists batches of IDs. Spanner-style generators instead wait out clock uncertainty.</li>
+<li>Consensus requires agreement, integrity, validity and termination. It is equivalent to CAS, shared logs (total order broadcast), atomic commitment and, for only two nodes, fetch-and-add.</li>
+<li>FLP shows that consensus cannot be guaranteed to terminate under crashes in a purely asynchronous system. Practical algorithms use timeouts and still keep their safety properties.</li>
+<li>Raft, Paxos and Zab elect a leader within an epoch, then need a quorum vote for each entry. Overlapping quorums prevent a stale leader from committing.</li>
+<li>Consensus needs a majority, does not scale throughput with more nodes, blocks the minority side of a partition, and needs careful timeout tuning.</li>
+<li>Coordination services such as ZooKeeper and etcd offer locks, leases, fencing tokens, failure detection, change notifications and service discovery on a small, fixed set of nodes.</li>
+</ul>
+
+<h4>Key terms</h4>
+<p><a data-ref="linearizability">Linearizability</a> · <a data-ref="cap-theorem">CAP theorem</a> · <a data-ref="logical-clock">Logical clocks</a> · <a data-ref="lamport-timestamp">Lamport timestamps</a> · <a data-ref="hybrid-logical-clock">Hybrid logical clocks</a> · <a data-ref="id-generator">ID generators</a> · <a data-ref="consensus">Consensus</a> · <a data-ref="atomic-broadcast">Shared logs / total order broadcast</a> · <a data-ref="raft">Raft, Paxos and Zab</a> · <a data-ref="epoch">Epochs and quorums</a> · <a data-ref="coordination-service">Coordination services</a></p>
+
+<h4>Check yourself</h4>
+<div class="quiz">
+<details class="deep"><summary>Two replicas use w + r &gt; n, yet a read can still return an old value after a newer read returned the new one. How is that possible?</summary><div><p>The quorum condition only ensures that each read and the latest write share at least one node. It does not order concurrent operations.</p><p>If a write is still in flight, one reader can see the new value on one replica and the old value on another. A later reader can then get the old value from a different quorum.</p><p>Linearizability needs more, such as synchronous read repair before returning results and a timestamp check before writing. Even then, linearizable CAS still needs consensus.</p></div></details>
+<details class="deep"><summary>What is the difference between linearizability and serializability?</summary><div><p>Serializability is an isolation property of transactions over many objects. It guarantees an equivalent serial order, but that order need not match real time.</p><p>So stale reads are allowed. Linearizability is a recency property of reads and writes on a single register.</p><p>If one operation finishes before another starts, the later one must see at least as new a state. A database that provides both is said to offer strict serializability.</p></div></details>
+<details class="deep"><summary>Why can Lamport timestamps not safely decide a uniqueness conflict on their own?</summary><div><p>A node can pick the lowest timestamp among the requests it knows about. But it cannot know whether another node has generated a lower timestamp that it has not heard about yet.</p><p>To be sure, it must hear from every node that might have generated a timestamp. If one of those nodes has crashed or is unreachable, the system halts.</p><p>Deciding a winner in a fault-tolerant way requires consensus.</p></div></details>
+<details class="deep"><summary>What does choosing CP mean during a network partition?</summary><div><p>It means that replicas cut off from the others stop processing requests, or return errors, rather than answer without linearizability. Consistency is preserved, and the affected clients become unavailable until the network is repaired. Choosing AP means the cut-off replicas keep accepting requests, so the system stays available, but its behavior is no longer linearizable.</p></div></details>
+<details class="deep"><summary>How does a fencing token protect a lock holder that paused for a long time?</summary><div><p>A coordination service issues a token that increases with every lease grant. The client sends the token with each write.</p><p>After a pause, the old holder may still believe it holds the lock and try to write with an old token. The storage service remembers the highest token it has seen.</p><p>It rejects the write, because a newer holder has already used a greater token.</p></div></details>
+<details class="deep"><summary>Why does a Raft or Paxos leader need a quorum vote for each entry, even though it was already elected by a quorum?</summary><div><p>The election shows that the leader is the leader for its epoch. But another node might have been elected in a later epoch, for example during a pause or a partition, without the first leader noticing.</p><p>The per-entry vote checks that no higher epoch has been revealed to a quorum. The two quorums overlap, so a newer leader would be visible to any proposal that tries to commit under an older epoch.</p></div></details>
+</div>
+</section>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="replication">Replication</a> · <a data-ref="eventual-consistency">Eventual consistency</a> · <a data-ref="serializability">Serializability</a> · <a data-ref="quorum">Quorums</a> · <a data-ref="lease">Leases</a> · <a data-ref="fencing-token">Fencing tokens</a> · <a data-ref="network-partition">Network partitions</a> · <a data-ref="happens-before">Happens-before</a> · <a data-ref="system-model">System models</a></p></div>

@@ -1,0 +1,366 @@
+<h1>Hinted Handoff</h1>
+<p class="lead">Hinted handoff repairs a write that a node missed. When the target node is down, another node keeps a hint (a note) and gives the write to the target when it comes back. This section also covers sloppy quorums, which trade consistency (copies that match) for availability (the system keeps answering).</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a hint, and who stores it when a write is not acknowledged (not confirmed)?</li>
+<li>How is a hint replayed to a node that comes back up?</li>
+<li>Why are hinted writes often not counted toward the replication factor (the number of copies a write must reach)?</li>
+<li>What is a sloppy quorum, and how does it use stand-in nodes?</li>
+<li>What is the consistency cost of a sloppy quorum?</li>
+</ul></div>
+
+<h2 id="what-is-hinted-handoff">What is hinted handoff?</h2>
+<div class="tldr"><p>Hinted handoff is a write-side repair mechanism, which means it fixes writes that a node missed. A node that cannot deliver a write keeps a hint, and the hint is replayed to the target when it recovers.</p></div>
+
+<h3 class="q" data-step="what">What is a hint?</h3>
+<p id="c-hinted-handoff" data-def="A write-side repair mechanism. If the target node does not acknowledge a write, a special record called a hint is stored and replayed to the target when it comes back up.">Hinted handoff is another anti-entropy approach. Anti-entropy means a way to make replicas match. Hinted handoff works on writes.</p>
+<p>If the target node does not acknowledge (confirm) the write, the write coordinator or one of the replicas stores a special record. This record is called a hint. The write coordinator is the node that receives the write and passes it on.</p>
+<p>For example, if node C is down, a hint for C is kept on a healthy node.</p>
+
+<h3 class="q" data-step="why">Why do we need hinted handoff?</h3>
+<p>A write can miss a node that is down. Without a repair, that node stays behind until another repair runs. Hinted handoff fixes the missed write as soon as the node is back.</p>
+
+<h3 class="q" data-step="how">How is the hint delivered?</h3>
+<ol class="steps">
+<li>The target node does not acknowledge the write.</li>
+<li>The write coordinator or one of the replicas stores a hint for that target.</li>
+<li>The target node comes back up.</li>
+<li>The hint is replayed to the target node, so the target receives the missed write.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-hint">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: the coordinator sends a write to a target node that is down. A healthy replica keeps a hint for the target, and replays it when the target is back.">
+  <rect class="b4" x="30" y="100" width="170" height="130" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="87" y="114" width="56" height="56"/>
+  <text class="mid t-b" x="115" y="196">Coordinator</text>
+  <text class="mid t-sm t-mute" x="115" y="214">takes the write</text>
+  <rect class="b5" x="400" y="30" width="300" height="110" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="420" y="48" width="56" height="56"/>
+  <text class="t-b" x="496" y="74">Target node</text>
+  <text class="t-sm t-mute" x="496" y="96">down, no acknowledgment</text>
+  <rect class="b3" x="400" y="190" width="300" height="110" rx="10"/>
+  <use href="#ic-server" class="ic i3" x="420" y="208" width="56" height="56"/>
+  <text class="t-b" x="496" y="234">Healthy replica</text>
+  <text class="t-sm t-mute" x="496" y="256">keeps a hint for it</text>
+  <path class="ln5 dash arr5" d="M200 150 H 250 V 85 H 398"/>
+  <text class="mid t-sm" x="325" y="76">write, no ack</text>
+  <circle class="step" cx="325" cy="110" r="11"/><text class="step-t" x="325" y="114">1</text>
+  <path class="ln1 arr1" d="M200 200 H 250 V 245 H 398"/>
+  <text class="mid t-sm" x="325" y="237">write</text>
+  <circle class="step" cx="325" cy="268" r="11"/><text class="step-t" x="325" y="272">2</text>
+  <path class="ln4 dash arr4" d="M600 188 V 142"/>
+  <text class="t-sm" x="614" y="170">replay hint</text>
+  <circle class="step" cx="584" cy="165" r="11"/><text class="step-t" x="584" y="169">3</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A hint waits on a healthy node.</b> (1) The target does not confirm the write. (2) A healthy replica keeps a hint for it. (3) When the target is back, the hint is replayed.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l5"></i>Target node (down)</span><span><i class="l3"></i>Healthy replica with hint</span></div>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-hint-replay" data-seq-why="The topic is a failure followed by a later replay, so the order of events is the point.">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Sequence: the write to the down target gets no acknowledgment. A replica stores a hint. When the target comes back up, the replica replays the hint to it.">
+  <rect class="b4" x="60" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="72" y="24" width="40" height="40"/>
+  <text class="t-b" x="122" y="50">Coordinator</text>
+  <rect class="b2" x="270" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="282" y="24" width="40" height="40"/>
+  <text class="t-b" x="332" y="50">Replica</text>
+  <rect class="b5" x="480" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="492" y="24" width="40" height="40"/>
+  <text class="t-b" x="542" y="41">Target</text>
+  <text class="t-sm t-mute" x="542" y="58">down</text>
+  <path class="life" d="M150 72 V 336"/><path class="life" d="M360 72 V 336"/><path class="life" d="M570 72 V 336"/>
+  <path class="ln5 dash arr5" d="M152 112 H 566"/>
+  <text class="mid t-sm" x="255" y="104">write, no ack</text>
+  <path class="ln1 arr1" d="M152 152 H 358"/>
+  <text class="mid t-sm" x="255" y="144">write</text>
+  <rect class="b3" x="295" y="170" width="130" height="32" rx="8"/><text class="mid t-sm" x="360" y="191">stores a hint</text>
+  <rect class="b2" x="505" y="232" width="130" height="32" rx="8"/><text class="mid t-sm" x="570" y="253">comes back up</text>
+  <path class="ln4 dash arr4" d="M358 300 H 566"/>
+  <text class="mid t-sm" x="465" y="292">replay hint</text>
+  <circle class="step" cx="34" cy="112" r="11"/><text class="step-t" x="34" y="116">1</text>
+  <circle class="step" cx="34" cy="152" r="11"/><text class="step-t" x="34" y="156">2</text>
+  <circle class="step" cx="34" cy="186" r="11"/><text class="step-t" x="34" y="190">3</text>
+  <circle class="step" cx="34" cy="248" r="11"/><text class="step-t" x="34" y="252">4</text>
+  <circle class="step" cx="34" cy="300" r="11"/><text class="step-t" x="34" y="304">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Hint first, replay later.</b> Time flows down. The write to the down target gets no acknowledgment. A replica stores a hint, then replays it after the target comes back up.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l2"></i>Healthy replica</span><span><i class="l5"></i>Target down</span><span><i class="l3"></i>Hint</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a hint look like in practice?</h3>
+<div class="example illustrative" data-title="A hint for a saved photo (illustrative)"><p>A user saves a new photo. Node C is down, so it does not confirm the write.</p>
+<p>Node A is the write coordinator. It stores a hint for node C. When C comes back up, A replays the hint, and C receives the photo.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of hinted handoff?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The missed write is not lost while the target is down.</li>
+<li>The target gets the write as soon as it recovers.</li>
+<li>No full comparison of the data is needed to find the missed write.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Hints take space on the node that keeps them, and they pile up during a long outage.</li>
+<li>If the node holding the hint fails first, the hint can be lost.</li>
+<li>A hint is not a real copy, so reads cannot use it until it is replayed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to hinted handoff?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Hinted handoff</td><td>Keeps the missed write as a hint and replays it.</td><td>A node is down for a short time and writes must not be missed.</td></tr>
+<tr><td><a data-ref="read-repair">Read repair</a></td><td>Fixes differences when a client reads the data.</td><td>Clients often read the data that differs.</td></tr>
+<tr><td><a data-ref="merkle-tree">Merkle tree</a> anti-entropy</td><td>A background process compares whole datasets.</td><td>Data is rarely read, and every difference must be found.</td></tr>
+</tbody></table>
+<p>Hinted handoff fits short outages best. The longer a node stays down, the more hints pile up.</p>
+
+<h2 id="hints-and-the-replication-factor">Do hinted writes count toward replication?</h2>
+<div class="tldr"><p>In Apache Cassandra, hinted writes usually do not count toward the replication factor. A hint is only a catch-up record, not data that reads can use.</p></div>
+
+<h3 class="q" data-step="what">What is the replication factor?</h3>
+<p>The replication factor is the number of copies of the data. A write aims to reach that many copies. It is discussed in <a data-ref="tunable-consistency">tunable consistency</a>.</p>
+<p>A hinted write is different. It is a catch-up record for a node that is down, not a copy that serves reads.</p>
+
+<h3 class="q" data-step="why">Why are hinted writes not counted?</h3>
+<p>In Apache Cassandra, unless the ANY consistency level is in use, hinted writes are not counted toward the replication factor.</p>
+<p>The data in the hint log (the stored list of hints) cannot be read. Hints only help nodes that lag behind catch up.</p>
+
+<details class="deep"><summary>Deep dive: the ANY consistency level</summary><div><p>The book names ANY only in passing. It implies that hinted writes count when ANY is used. Check your database's documentation for the exact rules.</p></div></details>
+
+<h3 class="q" data-step="how">How does the counting work?</h3>
+<ol class="steps">
+<li>The coordinator sends the write to every replica for that data.</li>
+<li>Each replica that confirms the write is counted.</li>
+<li>For a node that does not confirm, the write is kept as a hint. The hint is not counted.</li>
+<li>The hint log is not readable by clients. It is used later to help that node catch up.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-arch-hint-count">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: the coordinator writes to replica 1, which is counted. The write for node 2, which is down, is kept as a hint in the hint log. The hint log is not counted, and reads skip it.">
+  <rect class="b4" x="30" y="40" width="190" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="97" y="52" width="56" height="56"/>
+  <text class="mid t-b" x="125" y="130">Coordinator</text>
+  <text class="mid t-sm t-mute" x="125" y="148">takes the write</text>
+  <rect class="b3" x="30" y="220" width="190" height="110" rx="10"/>
+  <use href="#ic-log" class="ic i3" x="97" y="230" width="56" height="56"/>
+  <text class="mid t-b" x="125" y="306">Hint log</text>
+  <text class="mid t-sm t-mute" x="125" y="324">not counted</text>
+  <path class="ln3 dash arr3" d="M125 160 V 218"/>
+  <text class="t-sm" x="142" y="194">hint stored</text>
+  <circle class="step" cx="106" cy="190" r="11"/><text class="step-t" x="106" y="194">3</text>
+  <rect class="b2" x="270" y="40" width="200" height="120" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="342" y="52" width="56" height="56"/>
+  <text class="mid t-b" x="370" y="130">Replica 1</text>
+  <text class="mid t-sm t-mute" x="370" y="148">acknowledged, counted</text>
+  <rect class="b5" x="270" y="220" width="200" height="110" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="342" y="230" width="56" height="56"/>
+  <text class="mid t-b" x="370" y="306">Node 2 (down)</text>
+  <text class="mid t-sm t-mute" x="370" y="324">no acknowledgment</text>
+  <path class="ln2 arr2" d="M220 100 H 268"/>
+  <text class="mid t-sm" x="244" y="90">write</text>
+  <circle class="step" cx="244" cy="122" r="11"/><text class="step-t" x="244" y="126">1</text>
+  <path class="ln5 dash arr5" d="M220 270 H 268"/>
+  <text class="mid t-sm" x="244" y="262">no ack</text>
+  <circle class="step" cx="244" cy="292" r="11"/><text class="step-t" x="244" y="296">2</text>
+  <rect class="b1" x="510" y="40" width="190" height="120" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="577" y="52" width="56" height="56"/>
+  <text class="mid t-b" x="605" y="130">Client read</text>
+  <text class="mid t-sm t-mute" x="605" y="148">reads replicas only</text>
+  <path class="ln1 arr1" d="M508 100 H 472"/>
+  <text class="mid t-sm" x="491" y="90">read</text>
+  <circle class="step" cx="491" cy="122" r="11"/><text class="step-t" x="491" y="126">4</text>
+  <rect class="b0" x="510" y="220" width="190" height="110" rx="10"/>
+  <use href="#ic-lock" class="ic i7" x="577" y="230" width="56" height="56"/>
+  <text class="mid t-b" x="605" y="306">Reads skip hints</text>
+  <text class="mid t-sm t-mute" x="605" y="324">hint log is not readable</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Hints sit outside the replication count.</b> Replica 1 is counted. The write for the down node is kept as a hint. Reads cannot use the hint log.</figcaption>
+<div class="legend"><span><i class="l2"></i>Counted replica</span><span><i class="l5"></i>Down node</span><span><i class="l3"></i>Hint (not counted)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does this look like with three copies?</h3>
+<div class="example illustrative" data-title="Three copies, one down (illustrative)"><p>The replication factor is 3, so three replicas hold the data: nodes 1, 2 and 3. Node 3 is down.</p>
+<p>Nodes 1 and 2 confirm the write, so two copies are counted. Node 3's write is kept as a hint, and the hint is not counted.</p>
+<p>If the write needed all three confirmations, it would not reach its goal, even though a hint exists.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of not counting hints?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Reads use only real copies, never a hint.</li>
+<li>The count shows only the copies that really hold the data.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A write can miss its goal while a hint for the down node exists.</li>
+<li>The down node stays out of date until the hint is replayed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to counting hints?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Hints not counted (Cassandra's usual rule)</td><td>Hints are catch-up records only. Reads never use them.</td><td>Reads must see only real copies.</td></tr>
+<tr><td>ANY consistency level</td><td>A hint counts toward the write.</td><td>A write must succeed even when replicas are down. The book gives no details.</td></tr>
+<tr><td><a data-ref="sloppy-quorum">Sloppy quorum</a></td><td>Healthy stand-in nodes take the write.</td><td>Availability matters more than fresh reads. See the next topic.</td></tr>
+</tbody></table>
+
+<h2 id="sloppy-quorums">Sloppy quorums: using stand-in nodes</h2>
+<div class="tldr"><p>A sloppy quorum lets a write use healthy nodes that are not its target replicas (the nodes that should hold the write). A stand-in is a healthy node that takes that role. The stand-in stores a hint for the node that was down.</p></div>
+
+<h3 class="q" data-step="what">What is a sloppy quorum?</h3>
+<p id="c-sloppy-quorum" data-def="A quorum in which, when replicas fail, a write may use additional healthy nodes from the node list. These nodes do not have to be the target replicas for the operation.">A quorum is the least number of nodes that must confirm an operation. In a sloppy quorum, extra healthy nodes can count toward it when replicas fail.</p>
+<p>The node list is the list of all nodes in the cluster. The extra nodes do not have to be the usual target replicas.</p>
+<p>For example, in a five-node cluster, a healthy node can stand in for a down replica. Some databases, such as Riak, use sloppy quorums with hinted handoff.</p>
+
+<h3 class="q" data-step="why">Why use stand-in nodes?</h3>
+<p>A strict write needs its usual replicas to answer. If one of them is down, the write can fail. Stand-in nodes keep the write working, so the system stays available.</p>
+
+<h3 class="q" data-step="how">How does a sloppy quorum write work?</h3>
+<ol class="steps">
+<li>The coordinator sends the write to its usual replicas. In the example below, they are A, B and C.</li>
+<li>Node B is down, so it does not answer.</li>
+<li>The coordinator picks a healthy stand-in from the node list, such as node D.</li>
+<li>D stores the write, plus a hint that says the write was meant for B.</li>
+<li>When B recovers, D sends the hint to B.</li>
+<li>After B has the hint, D removes it. This does not reduce the number of replicas.</li>
+</ol>
+
+<figure class="diagram arch" id="dg-sloppy-cluster">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Five nodes A to E in a row. A is the coordinator, B is down, C is a replica, D is a stand-in that holds a hint for B, and E is not used. Arrows show the write going to C and D, and the hint going from D back to B when B recovers.">
+  <rect class="b4" x="40" y="96" width="110" height="124" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="71" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="95" y="180">A</text>
+  <text class="mid t-sm t-mute" x="95" y="202">coordinator</text>
+  <rect class="b5" x="172" y="96" width="110" height="124" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="203" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="227" y="180">B</text>
+  <text class="mid t-sm t-mute" x="227" y="202">down</text>
+  <rect class="b2" x="304" y="96" width="110" height="124" rx="10"/>
+  <use href="#ic-node" class="ic i2" x="335" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="359" y="180">C</text>
+  <text class="mid t-sm t-mute" x="359" y="202">replica</text>
+  <rect class="b3" x="436" y="96" width="110" height="124" rx="10"/>
+  <use href="#ic-node" class="ic i3" x="467" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="491" y="180">D</text>
+  <text class="mid t-sm t-mute" x="491" y="202">stand-in</text>
+  <rect class="b0" x="568" y="96" width="110" height="124" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="599" y="106" width="48" height="48"/>
+  <text class="mid t-b" x="623" y="180">E</text>
+  <text class="mid t-sm t-mute" x="623" y="202">not used</text>
+  <path class="ln1 arr1" d="M110 220 V 250 H 359 V 224"/>
+  <text class="mid t-sm" x="235" y="268">write to C</text>
+  <path class="ln3 arr3" d="M80 220 V 290 H 491 V 224"/>
+  <text class="mid t-sm" x="300" y="312">write to D</text>
+  <path class="ln3 dash arr3" d="M491 96 V 60 H 227 V 94"/>
+  <text class="mid t-sm" x="359" y="46">hint for B, replayed when B recovers</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>A stand-in holds the hint.</b> D takes the write meant for B. When B recovers, D sends the hint back to it.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l5"></i>Down node</span><span><i class="l2"></i>Replica</span><span><i class="l3"></i>Stand-in holding a hint</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: five nodes, one node down</h3>
+<div class="example book" data-title="Five nodes, one node down"><p>Say the cluster has five nodes: {A, B, C, D, E}. Nodes {A, B, C} are the replicas for the write, and node B is down.</p>
+<p>A is the coordinator for the query. It picks node D to satisfy the sloppy quorum. This keeps the availability (answering requests) and durability (data is kept safe) that the system wants.</p></div>
+<p>The data is now replicated to A, D and C. The record at D has a hint in its metadata, which is extra information about the record. The hint says the write was meant for B.</p>
+<p>As soon as B recovers, D tries to send the hint back to it. Once B has the hint, D can remove it safely. This removal does not reduce the total number of replicas.</p>
+
+<figure class="diagram seq" id="dg-seq-sloppy-write" data-seq-why="A failure, a stand-in, and a later replay happen in order, and that order is the point.">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Sequence: the coordinator A writes to down node B, which does not answer. A uses stand-in D, which stores a hint for B. When B comes back up, D replays the hint to B, then removes it.">
+  <rect class="b4" x="60" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="72" y="24" width="40" height="40"/>
+  <text class="t-b" x="122" y="50">Coordinator A</text>
+  <rect class="b5" x="270" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="282" y="24" width="40" height="40"/>
+  <text class="t-b" x="332" y="41">Node B</text>
+  <text class="t-sm t-mute" x="332" y="58">down</text>
+  <rect class="b3" x="480" y="16" width="180" height="56" rx="10"/>
+  <use href="#ic-node" class="ic i3" x="492" y="24" width="40" height="40"/>
+  <text class="t-b" x="542" y="50">Stand-in D</text>
+  <path class="life" d="M150 72 V 396"/><path class="life" d="M360 72 V 396"/><path class="life" d="M570 72 V 396"/>
+  <path class="ln5 dash arr5" d="M152 112 H 358"/>
+  <text class="mid t-sm" x="255" y="104">write, no ack</text>
+  <rect class="b0" x="96" y="128" width="108" height="28" rx="8"/><text class="mid t-sm" x="150" y="146">pick D</text>
+  <path class="ln3 arr3" d="M152 200 H 566"/>
+  <text class="mid t-sm" x="465" y="192">write + hint for B</text>
+  <rect class="b3" x="506" y="216" width="128" height="32" rx="8"/><text class="mid t-sm" x="570" y="237">stores hint for B</text>
+  <rect class="b2" x="296" y="270" width="128" height="32" rx="8"/><text class="mid t-sm" x="360" y="291">B comes back up</text>
+  <path class="ln4 dash arr4" d="M566 330 H 362"/>
+  <text class="mid t-sm" x="465" y="322">replay hint</text>
+  <rect class="b2" x="506" y="350" width="128" height="32" rx="8"/><text class="mid t-sm" x="570" y="371">hint removed</text>
+  <circle class="step" cx="34" cy="112" r="11"/><text class="step-t" x="34" y="116">1</text>
+  <circle class="step" cx="34" cy="142" r="11"/><text class="step-t" x="34" y="146">2</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">3</text>
+  <circle class="step" cx="34" cy="232" r="11"/><text class="step-t" x="34" y="236">4</text>
+  <circle class="step" cx="34" cy="291" r="11"/><text class="step-t" x="34" y="295">5</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">6</text>
+  <circle class="step" cx="34" cy="366" r="11"/><text class="step-t" x="34" y="370">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A stand-in takes the write, then hands the hint back.</b> Time flows down. The coordinator uses node D when B does not answer. D replays the hint after B comes back up, then removes it.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l5"></i>Down node</span><span><i class="l3"></i>Stand-in and hint</span><span><i class="l2"></i>Healthy node</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What goes wrong during a network split?</h3>
+<p>A network partition (a break in the network) can split the cluster. Say nodes {B, C} are briefly cut off from {A, D, E}.</p>
+<p>If the sloppy write went to {A, D, E}, a read on {B, C} right after it may not see the latest write.</p>
+<div class="example illustrative" data-title="An order that a split cluster cannot see yet (illustrative)"><p>During a network split, a customer places an order on the side with A, D and E. The write succeeds, because a sloppy quorum is used.</p>
+<p>A support agent on the side with B and C checks the order right away. The order is not there yet, so the agent sees old data.</p></div>
+
+<figure class="diagram" id="dg-sloppy-tradeoff">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Network split: side 1 has nodes B and C, where a read may return old data. Side 2 has nodes A, D and E, where the sloppy write succeeds.">
+  <text class="mid t-sm t-b" x="360" y="26">network split</text>
+  <path class="ln5 thick dash" d="M360 36 V 270"/>
+  <rect class="zone" x="20" y="44" width="310" height="230" rx="12"/>
+  <text class="t-b" x="40" y="72">Side 1: B and C</text>
+  <use href="#ic-node" class="ic i2" x="74" y="86" width="48" height="48"/>
+  <text class="mid t-b" x="98" y="158">B</text>
+  <use href="#ic-node" class="ic i2" x="204" y="86" width="48" height="48"/>
+  <text class="mid t-b" x="228" y="158">C</text>
+  <use href="#ic-user" class="ic i1" x="40" y="186" width="44" height="44"/>
+  <text class="mid t-sm" x="62" y="248">agent</text>
+  <rect class="b5" x="110" y="184" width="200" height="50" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="120" y="192" width="34" height="34"/>
+  <text class="t-b" x="162" y="207">Read may be stale</text>
+  <text class="t-sm t-mute" x="162" y="224">order not seen yet</text>
+  <rect class="zone" x="390" y="44" width="310" height="230" rx="12"/>
+  <text class="t-b" x="410" y="72">Side 2: A, D and E</text>
+  <use href="#ic-server" class="ic i4" x="418" y="86" width="48" height="48"/>
+  <text class="mid t-b" x="442" y="158">A</text>
+  <use href="#ic-node" class="ic i3" x="500" y="86" width="48" height="48"/>
+  <text class="mid t-b" x="524" y="158">D</text>
+  <use href="#ic-node" class="ic i2" x="582" y="86" width="48" height="48"/>
+  <text class="mid t-b" x="606" y="158">E</text>
+  <use href="#ic-user" class="ic i1" x="412" y="186" width="44" height="44"/>
+  <text class="mid t-sm" x="434" y="248">customer</text>
+  <rect class="b2" x="480" y="184" width="212" height="50" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="490" y="192" width="34" height="34"/>
+  <text class="t-b" x="532" y="207">Write succeeds</text>
+  <text class="t-sm t-mute" x="532" y="224">on A, D and E</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Availability over consistency.</b> The write succeeds on the healthy side of the split. The other side may read old data right after it.</figcaption>
+<div class="legend"><span><i class="l2"></i>Write succeeds</span><span><i class="l5"></i>Read may be stale</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a sloppy quorum?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Writes keep working while some replicas are down, so the system stays available.</li>
+<li>The data is still kept safe on the stand-in, so durability is kept.</li>
+<li>The hint returns the write to its real target after recovery.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Consistency gets weaker. A read may not see the latest write.</li>
+<li>The stand-in holds data that is not one of the usual replicas.</li>
+</ul></div></div>
+<p>In other words, sloppy quorums improve availability at the cost of consistency.</p>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a sloppy quorum?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sloppy quorum with hints</td><td>Healthy stand-in nodes take the write and keep a hint.</td><td>Availability matters most, and weaker consistency is acceptable.</td></tr>
+<tr><td>Strict quorum</td><td>Only the usual replicas count. If too many are down, the write fails.</td><td>Reads must see the latest write, and a failed write is acceptable.</td></tr>
+<tr><td>Strict quorum with hints</td><td>Hints store missed writes, but hints do not count as copies.</td><td>You want strict counting and still need catch-up after an outage.</td></tr>
+</tbody></table>
+<p>Use <a data-ref="tunable-consistency">tunable consistency</a> to choose how many nodes must confirm each request.</p>
+
+<div class="takeaways"><ul>
+<li>Hinted handoff stores a hint when a write to a target node is not acknowledged.</li>
+<li>The coordinator or a replica keeps the hint, and replays it when the target comes back up.</li>
+<li>In Apache Cassandra, hinted writes usually do not count toward the replication factor.</li>
+<li>Hint data is not readable, and it only helps lagging participants catch up.</li>
+<li>A sloppy quorum can use healthy nodes that are not the target replicas.</li>
+<li>In the five-node example, D stores a hint for B and forwards it when B recovers.</li>
+<li>After a hint is replayed, it can be removed without reducing the total number of replicas.</li>
+<li>Sloppy quorums improve availability at the cost of consistency.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="hinted-handoff">Hinted handoff</a> · <a data-ref="sloppy-quorum">Sloppy quorum</a> · <a data-ref="quorum">Quorum</a> · <a data-ref="tunable-consistency">Tunable consistency</a> · <a data-ref="read-repair">Read repair</a></p></div>

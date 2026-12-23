@@ -1,0 +1,657 @@
+<h1>Buffer Management</h1>
+<p class="lead">A database does not read the disk for every request. Instead, it keeps copies of pages (fixed-size blocks of data) in memory, in a page cache. This part explains how the cache answers requests, which pages it drops first, and why it keeps some pages on purpose.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a page cache, and why does a database need one?</li>
+<li>What do dirty, referenced, and pinned pages mean?</li>
+<li>When can a cached page be evicted, and what must happen first?</li>
+<li>Why are the upper levels of a B-tree kept in memory?</li>
+<li>How do FIFO, LRU, CLOCK, and TinyLFU choose the page to evict?</li>
+</ul></div>
+
+<h2 id="what-a-page-cache-does">What a page cache does</h2>
+<div class="tldr"><p>The page cache keeps copies of disk pages in memory. It reads from disk only when a copy is missing. It also holds changes until they are written back to disk.</p></div>
+
+<h3 class="q" data-step="what">What is a page cache?</h3>
+<p id="c-page-cache" data-def="The page cache keeps copies of disk pages in memory, serves reads from them, and holds changes until they reach disk. It is also called the buffer pool.">The more common name for this idea is the <b>page cache</b>. It is also called the <b>buffer pool</b>. Its job is to keep pages that were read from disk in memory.</p>
+<p>For example, when page 7 is read from disk once, later reads of page 7 can come from memory.</p>
+<p>This book uses the name page cache. A buffer is a block of memory that holds one page.</p>
+<p>The name buffer pool suggests a set of empty buffers that get reused. It does not show the whole purpose as clearly.</p>
+<div class="analogy"><p>The operating system (OS) also has a page cache. It uses unused memory to keep copies of disk contents. Programs use system calls (requests to the OS) to read and write files, and the cache makes them faster.</p><p>The database page cache works in a similar way. The difference is that the database manages its own cache. This comparison is illustrative.</p></div>
+
+<h3 class="q" data-step="why">Why does a database keep pages in memory?</h3>
+<p>Most databases use two levels of memory. The lower level is slow persistent storage, called disk. The upper level is fast main memory, called RAM.</p>
+<p>Disk is persistent. This means it keeps its data even when the power is off. RAM is much faster, but it is much smaller.</p>
+<p>To reduce the number of accesses to disk, the database keeps <a data-ref="page">pages</a> in memory. When the storage engine (the part that reads and writes pages) asks for a page again, the cached copy is returned.</p>
+<p>This idea is sometimes called a <b>virtual disk</b>. A read from the virtual disk uses the real disk only when no copy of the page is in memory.</p>
+<p>A cached copy can be reused. This works only if no other process changes the data on disk. The database assumes this is true.</p>
+
+<h3 class="q" data-step="problem">What problem does a limited cache create?</h3>
+<p>Memory is usually much smaller than the whole dataset. So the cache eventually fills up. To load a new page, the cache must first <b>evict</b> (remove) one cached page.</p>
+<p>A page that is not cached yet is <b>paged in</b>. The cache loads it from disk into a free slot (an empty space) in memory.</p>
+<p>If a cached page is changed, it is <b>dirty</b>. Its memory copy no longer matches the disk copy. It stays dirty until the change is <b>flushed</b>, which means it is written back to disk.</p>
+<p>If the database crashes, the cached contents are lost. Changes that were not flushed are lost too, unless the log can rebuild them.</p>
+<p>The log is a file of changes kept on disk. The Recovery section, which comes next, explains it.</p>
+
+<h3 class="q" data-step="how">How does the page cache answer a request?</h3>
+<p>The page cache has five jobs. Each job handles one kind of request.</p>
+<ul class="points">
+<li><b>Keeps pages in memory.</b> It holds the contents of the cached pages.</li>
+<li><b>Buffers changes.</b> Changes go to the cached copies first. So several changes to one page can be grouped together.</li>
+<li><b>Pages in on a miss.</b> A miss means the page is not cached. If there is room, the page is loaded from disk and its cached copy is returned.</li>
+<li><b>Returns cached copies on a hit.</b> A hit means the page is already cached. Its cached copy is returned.</li>
+<li><b>Evicts when full.</b> If there is no room, another page is evicted. Its contents are flushed (written) to disk.</li>
+</ul>
+<p>The sequence below shows one miss, followed by one hit on the same page. A miss means the page is not cached. A hit means it is.</p>
+
+<figure class="diagram seq" id="dg-seq-page-miss-hit" data-seq-why="The order matters: the first request is a miss, and the second is a hit.">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Sequence: the storage engine asks for page 7. The page cache does not have it, so it reads page 7 from disk and returns it. The second request for page 7 is answered from the cache, with no disk read.">
+  <rect class="b1" x="40" y="14" width="150" height="64" rx="10"/><use href="#ic-gear" class="ic i1" x="101" y="20" width="28" height="28"/><text class="mid t-b" x="115" y="66">Storage engine</text>
+  <rect class="b4" x="230" y="14" width="150" height="64" rx="10"/><use href="#ic-cache" class="ic i4" x="291" y="20" width="28" height="28"/><text class="mid t-b" x="305" y="66">Page cache</text>
+  <rect class="b7" x="560" y="14" width="150" height="64" rx="10"/><use href="#ic-disk" class="ic i7" x="621" y="20" width="28" height="28"/><text class="mid t-b" x="635" y="66">Disk</text>
+  <path class="life" d="M115 78 V390"/><path class="life" d="M305 78 V390"/><path class="life" d="M635 78 V390"/>
+  <path class="ln1 arr1" d="M119 112 H301"/><text class="mid t-sm" x="210" y="104">get page 7</text>
+  <path class="ln4 arr4" d="M309 162 H631"/><text class="mid t-sm" x="470" y="154">not cached: read from disk</text>
+  <path class="ln2 dash arr2" d="M631 202 H309"/><text class="mid t-sm" x="470" y="194">page 7 contents</text>
+  <path class="ln2 arr2" d="M301 242 H119"/><text class="mid t-sm" x="210" y="234">return page 7</text>
+  <path class="ln1 arr1" d="M119 292 H301"/><text class="mid t-sm" x="210" y="284">get page 7 again</text>
+  <path class="ln2 dash arr2" d="M301 332 H119"/><text class="mid t-sm" x="210" y="324">return cached copy</text>
+  <rect class="b3" x="380" y="352" width="240" height="34" rx="8"/><text class="mid t-sm" x="500" y="374">second request: no disk read</text>
+  <circle class="step" cx="34" cy="112" r="11"/><text class="step-t" x="34" y="116">1</text>
+  <circle class="step" cx="34" cy="162" r="11"/><text class="step-t" x="34" y="166">2</text>
+  <circle class="step" cx="34" cy="202" r="11"/><text class="step-t" x="34" y="206">3</text>
+  <circle class="step" cx="34" cy="242" r="11"/><text class="step-t" x="34" y="246">4</text>
+  <circle class="step" cx="34" cy="292" r="11"/><text class="step-t" x="34" y="296">5</text>
+  <circle class="step" cx="34" cy="332" r="11"/><text class="step-t" x="34" y="336">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A miss, then a hit.</b> The first request loads page 7 from disk, then the cache returns it. The second request is answered from memory, so the disk is not touched.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l4"></i>Disk read</span></div>
+</figure>
+
+<h3 class="q" data-step="diagram">How do the tree, the cache, and the disk relate?</h3>
+<p>Figure 5-1 shows three views of the same B-tree pages. A B-tree is a tree of pages that keeps data sorted for fast lookups. The three views are the logical tree, the cached copies, and the pages on disk.</p>
+<p>The page cache loads pages into free slots in any order. So the order of pages in memory does not match their order on disk.</p>
+
+<figure class="book-fig" id="fig-5-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-5-1.png" alt="Book figure 5-1, shown in colour: a B-tree on the left with one root, inner pages and leaves. A column of buffer pool slots in the middle holds copies of some of these pages. A column of disk blocks sits on the right. Dotted lines link tree pages to slots and slots to disk blocks." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-1</span><b>Three views of the same pages.</b> The left side is the B-tree. The middle column, labelled <i>Buffer Pool</i>, is the page cache. The right column, labelled <i>Disk</i>, holds the pages on disk. Dotted lines link each tree page to its buffer slot, and each slot to its disk block.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start on the left. The tree has one root at the top, inner pages below it, and leaf pages at the bottom.</li>
+<li>In the middle, the buffer pool holds copies of some of these pages. The copies sit in free slots.</li>
+<li>Follow a dotted line from a tree page to its slot. The top slot holds the root.</li>
+<li>Follow a dotted line from a slot to the right. It leads to the disk block that the copy came from.</li>
+<li>Notice that the slots and disk blocks are not in tree order. The cache fills any free slot.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: two reads of the same row</h3>
+<div class="example illustrative" data-title="Illustrative: two reads of the same row"><p>A user asks for account 42. The row for account 42 is on page 7.</p><p>The first request finds no copy in memory. So the database reads page 7 from disk and keeps it in the cache. A second request finds page 7 in the cache, so no disk read is needed.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a page cache?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Repeated reads of a page need no disk access.</li>
+<li>Several changes to one page can be written to disk together.</li>
+<li>Reads and writes are faster, because memory is much faster than disk.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Changes that are not flushed are lost in a crash, unless the log can rebuild them.</li>
+<li>Memory is smaller than the data, so pages must be evicted.</li>
+<li>Dirty pages must be flushed before they can leave memory.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a database-managed page cache?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Database page cache</td><td>The database keeps its own cache and decides what stays in memory.</td><td>The database needs control over flushes and durability.</td></tr>
+<tr><td>OS page cache (normal I/O)</td><td>The kernel caches file data. The database cannot choose which pages it keeps.</td><td>The database is simple, and the OS manages memory well enough.</td></tr>
+<tr><td>O_DIRECT</td><td>The database skips the OS cache and reads and writes the disk directly.</td><td>The database should own its buffers, with no second copy in the OS cache.</td></tr>
+<tr><td>fadvise</td><td>A hint that asks the kernel which pages to evict. The kernel may ignore it.</td><td>You want some say over the OS cache, and can accept that the kernel decides.</td></tr>
+<tr><td>Memory mapping</td><td>The file is mapped into the program's memory, so no read or write calls are needed.</td><td>You accept losing control over caching in exchange for simpler I/O.</td></tr>
+</tbody></table>
+<p>Choose a database-managed page cache when the database needs control over flushes and durability. Durability means changes survive a crash.</p>
+
+<h3>Why do some databases bypass the kernel page cache?</h3>
+<p>The kernel is the core of the operating system. Many database systems open files with the <b>O_DIRECT</b> flag. A flag is a setting passed when a file is opened.</p>
+<p>This flag lets input/output (I/O) system calls (requests to read and write) skip the operating system page cache. The database then reads and writes the disk directly, with its own buffer management. The figure below compares the two paths.</p>
+
+<figure class="diagram" id="dg-odirect-paths">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Two paths from the database to the disk. Normal I/O goes through the operating system page cache first. With O_DIRECT, the database goes straight to the disk and skips that cache.">
+  <text class="t-b" x="20" y="34">Normal I/O</text>
+  <rect class="b1" x="20" y="46" width="200" height="72" rx="10"/><use href="#ic-database" class="ic i1" x="32" y="62" width="40" height="40"/><text class="t-b" x="84" y="82">Database</text><text class="t-sm t-mute" x="84" y="102">read and write calls</text>
+  <path class="ln arr" d="M222 82 H266"/>
+  <rect class="b4" x="268" y="46" width="200" height="72" rx="10"/><use href="#ic-cache" class="ic i4" x="280" y="62" width="40" height="40"/><text class="t-b" x="332" y="82">OS page cache</text><text class="t-sm t-mute" x="332" y="102">kernel memory</text>
+  <path class="ln arr" d="M470 82 H514"/>
+  <rect class="b2" x="516" y="46" width="184" height="72" rx="10"/><use href="#ic-disk" class="ic i2" x="528" y="62" width="40" height="40"/><text class="t-b" x="580" y="82">Disk</text><text class="t-sm t-mute" x="580" y="102">data files</text>
+  <text class="t-b" x="20" y="166">With O_DIRECT</text>
+  <rect class="b1" x="20" y="180" width="200" height="72" rx="10"/><use href="#ic-database" class="ic i1" x="32" y="196" width="40" height="40"/><text class="t-b" x="84" y="216">Database</text><text class="t-sm t-mute" x="84" y="236">its own buffers</text>
+  <path class="ln thick arr" d="M222 216 H514"/>
+  <text class="mid t-sm" x="368" y="208">skips the OS cache</text>
+  <rect class="b2" x="516" y="180" width="184" height="72" rx="10"/><use href="#ic-disk" class="ic i2" x="528" y="196" width="40" height="40"/><text class="t-b" x="580" y="216">Disk</text><text class="t-sm t-mute" x="580" y="236">data files</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two paths to the disk.</b> Normal I/O passes through the OS page cache. With O_DIRECT, the database reads and writes the disk directly.</figcaption>
+<div class="legend"><span><i class="l1"></i>Database</span><span><i class="l4"></i>OS page cache (kernel)</span><span><i class="l2"></i>Disk</span></div>
+</figure>
+
+<p>Some operating system developers dislike this. Linus Torvalds has criticized O_DIRECT, because it is not asynchronous.</p>
+<p>Asynchronous means a program can keep working while a request is still in progress. O_DIRECT also has no readahead. Readahead means loading pages before they are asked for.</p>
+<p>Until operating systems offer better tools, O_DIRECT is still useful. There are two other options. Each one has a trade-off (a cost you accept for a benefit):</p>
+<ul>
+<li><b>fadvise</b> is a system call that gives the kernel a hint about which pages to evict. It is only a request, so the kernel may ignore it.</li>
+<li><b>Memory mapping</b> maps a file into the program's memory, so I/O needs no system calls. But the database then loses control over what stays cached.</li>
+</ul>
+
+<h2 id="caching-semantics">Caching semantics</h2>
+<div class="tldr"><p>The page cache keeps changes in memory and hands pages to the storage engine. It marks changed pages as dirty until they are written to disk.</p></div>
+
+<h3 class="q" data-step="what">What are caching semantics?</h3>
+<p>Caching semantics are the rules for how the page cache handles reads and writes. The main rule is that changes go to memory first.</p>
+<p>All changes made to buffers stay in memory until they are written back to disk. Then the copy moves one way only: from memory to disk.</p>
+<p>No other process is allowed to change the file on disk. So the disk copy never needs to update the cached copy.</p>
+<p>The page cache is like the operating system's page cache, but it is built for the database. It talks to the disk device directly. It serves a similar purpose.</p>
+
+<h3 class="q" data-step="why">Why keep changes in memory first?</h3>
+<p>Writing to disk is slow. The page cache can hold a change in memory and write it later.</p>
+<p>A <b>logical write</b> is a change made in memory. A <b>physical write</b> is the actual write to disk.</p>
+<p>The page cache separates the two. So the database can record a change now and write it later.</p>
+
+<h3 class="q" data-step="problem">What is the risk of changes that exist only in memory?</h3>
+<p>If a page is modified, for example by appending a cell to it, the page is marked <b>dirty</b>. A cell is one stored record inside a page. The dirty flag means the cached contents no longer match the disk.</p>
+<p>A dirty page must be flushed to disk for <b>durability</b>. Durability means that a change is not lost when the database crashes.</p>
+<div class="compare">
+<div><h4>Clean page</h4><p>Its contents match the disk. It can be evicted (removed from memory) when it is not pinned or referenced.</p></div>
+<div><h4>Dirty page</h4><p>Its contents differ from the disk. It must be flushed before it can be evicted.</p></div>
+</div>
+
+<h3 class="q" data-step="solution">How does the page cache help a B-tree?</h3>
+<p>Caching keeps part of the tree in memory. The tree algorithm does not need to change. The database also does not need to build tree objects in memory.</p>
+<p>The <a data-ref="storage-engine">storage engine</a> has one change to make. Each disk access becomes a call to the page cache.</p>
+
+<h3 class="q" data-step="how">How does a page request reach the cache?</h3>
+<p>The storage engine first checks whether the page is already in the cache. The figure below shows the path for one request.</p>
+
+<figure class="diagram" id="dg-page-request">
+<svg class="dg" viewBox="0 0 720 236" role="img" aria-label="A request flow. The storage engine asks for a page. The cache checks whether the page is in memory. If yes, it returns the cached copy. If no, it translates the address, loads the page from disk, and returns it. Both paths end with the buffer returned, and the buffer is handed back when done.">
+  <rect class="b1" x="22" y="66" width="108" height="104" rx="10"/><use href="#ic-api" class="ic i1" x="60" y="76" width="32" height="32"/><text class="mid t-b" x="76" y="130">Request</text><text class="mid t-sm" x="76" y="148">for a page</text>
+  <rect class="b4" x="164" y="66" width="108" height="104" rx="10"/><use href="#ic-memory" class="ic i4" x="202" y="76" width="32" height="32"/><text class="mid t-b" x="218" y="130">Cached?</text><text class="mid t-sm" x="218" y="148">in memory?</text>
+  <rect class="b3" x="306" y="66" width="108" height="104" rx="10"/><use href="#ic-disk" class="ic i3" x="344" y="76" width="32" height="32"/><text class="mid t-b" x="360" y="130">Translate</text><text class="mid t-sm" x="360" y="148">load from disk</text>
+  <rect class="b2" x="448" y="66" width="108" height="104" rx="10"/><use href="#ic-page" class="ic i2" x="486" y="76" width="32" height="32"/><text class="mid t-b" x="502" y="130">Return</text><text class="mid t-sm" x="502" y="148">the buffer</text>
+  <rect class="b7" x="590" y="66" width="108" height="104" rx="10"/><use href="#ic-check" class="ic i7" x="628" y="76" width="32" height="32"/><text class="mid t-b" x="644" y="130">Hand back</text><text class="mid t-sm" x="644" y="148">when done</text>
+  <path class="ln arr" d="M132 118 H162"/>
+  <path class="ln arr" d="M274 118 H304"/><text class="mid t-b" x="289" y="110">no</text>
+  <path class="ln arr" d="M416 118 H446"/>
+  <path class="ln arr" d="M558 118 H588"/>
+  <path class="ln2 arr2" d="M218 66 V40 H502 V64"/>
+  <text class="mid t-b" x="360" y="26">yes: returned from memory</text>
+  <path class="ln dash arr" d="M502 170 V194"/>
+  <text class="mid t-sm t-mute" x="502" y="216">changed? mark it dirty</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Serving a page request.</b> A cache hit returns the copy in memory. A miss loads the page from disk first. Either way, the buffer is referenced until the storage engine hands it back.</figcaption>
+<div class="legend"><span><i class="l1"></i>Storage engine</span><span><i class="l4"></i>Check</span><span><i class="l3"></i>Disk read</span><span><i class="l2"></i>Result</span><span><i class="l7"></i>Cleanup</span></div>
+</figure>
+
+<ol class="steps">
+<li><b>Check the cache</b>If the contents are cached, they are returned right away.</li>
+<li><b>Find the disk address</b>If not, the cache translates the logical page number into a physical address (the place on disk).</li>
+<li><b>Load and return</b>The cache loads the contents into memory and returns the cached version.</li>
+<li><b>Hand the buffer back</b>The returned buffer is <b>referenced</b>, which means a program is using it. The storage engine must hand it back (dereference it) when it is done.</li>
+</ol>
+<p>The page cache can also be told to keep a page in memory. This is called <b>pinning</b>. The section Locking pages in cache explains it later.</p>
+
+<h3 class="q" data-step="diagram">Who holds what in memory?</h3>
+<p>The storage engine talks to the page cache. The page cache talks to the disk. The figure shows clean, dirty and pinned pages.</p>
+
+<figure class="diagram arch" id="dg-arch-page-cache-states">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: the storage engine talks only to the page cache. Inside the page cache in memory, one page is clean, one is dirty, and one is pinned. Changes flow one way, from the cache to the data pages on disk, and a read from disk happens on a miss.">
+  <rect class="zone" x="262" y="20" width="240" height="270" rx="12"/>
+  <text class="t-sm t-mute t-b" x="276" y="42">PAGE CACHE (MEMORY)</text>
+  <rect class="zone" x="548" y="20" width="152" height="270" rx="12"/>
+  <text class="t-sm t-mute t-b" x="562" y="42">DISK</text>
+  <rect class="b1" x="30" y="118" width="140" height="92" rx="10"/><use href="#ic-gear" class="ic i1" x="85" y="124" width="30" height="30"/><text class="mid t-b" x="100" y="176">Storage engine</text><text class="mid t-sm t-mute" x="100" y="194">asks for pages</text>
+  <rect class="b2" x="280" y="56" width="200" height="50" rx="8"/><use href="#ic-page" class="ic i2" x="292" y="66" width="30" height="30"/><text class="t-b" x="334" y="78">Page 7 · clean</text><text class="t-sm t-mute" x="334" y="95">matches the disk</text>
+  <rect class="b3" x="280" y="122" width="200" height="50" rx="8"/><use href="#ic-page" class="ic i3" x="292" y="132" width="30" height="30"/><text class="t-b" x="334" y="144">Page 4 · dirty</text><text class="t-sm t-mute" x="334" y="161">differs from the disk</text>
+  <rect class="b4" x="280" y="188" width="200" height="50" rx="8"/><use href="#ic-lock" class="ic i4" x="292" y="198" width="30" height="30"/><text class="t-b" x="334" y="210">Page 9 · pinned</text><text class="t-sm t-mute" x="334" y="227">kept in memory</text>
+  <rect class="b7" x="564" y="110" width="124" height="92" rx="10"/><use href="#ic-disk" class="ic i7" x="608" y="118" width="36" height="36"/><text class="mid t-b" x="626" y="174">Data pages</text><text class="mid t-sm t-mute" x="626" y="192">on disk</text>
+  <path class="ln1 arr1" d="M170 150 H262"/><text class="mid t-sm" x="216" y="142">request</text>
+  <path class="ln2 arr2 dash" d="M262 182 H170"/><text class="mid t-sm" x="216" y="200">return</text>
+  <path class="ln4 arr4" d="M502 146 H564"/><text class="mid t-sm" x="533" y="140">flush</text>
+  <path class="ln dash arr" d="M564 168 H502"/><text class="mid t-sm" x="533" y="186">read</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Who holds what.</b> The storage engine talks only to the page cache. The cache holds clean, dirty and pinned pages. Changes flow one way, from memory to disk, and pages are read from disk only on a miss.</figcaption>
+<div class="legend"><span><i class="l1"></i>Storage engine</span><span><i class="l2"></i>Clean page</span><span><i class="l3"></i>Dirty page</span><span><i class="l4"></i>Pinned page</span><span><i class="l7"></i>Disk</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: ten changes, one disk write</h3>
+<div class="example illustrative" data-title="Illustrative: ten changes, one write"><p>Suppose ten rows on page 7 change, one after another. The cache keeps page 7 in memory and marks it dirty each time.</p><p>Later, one flush writes page 7 to disk. The disk gets one write instead of ten.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of keeping changes in memory first?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Several changes to one page can be written with one disk write.</li>
+<li>The database decides when each change reaches the disk.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The disk copy lags behind the memory copy until the flush.</li>
+<li>A crash loses unflushed changes, unless the log can rebuild them.</li>
+<li>Flushes must follow the rules of the checkpoint process.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to keeping changes in memory first?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Write-back (this design)</td><td>Changes stay in memory and reach disk later, in batches.</td><td>Write speed matters, and a log can rebuild lost changes.</td></tr>
+<tr><td>Write-through</td><td>Every change is written to disk at once.</td><td>A lost change is not acceptable, and extra disk writes are affordable.</td></tr>
+</tbody></table>
+<p>The book's design is write-back. The log protects each change until its page is flushed.</p>
+
+<h2 id="cache-eviction">Cache eviction</h2>
+<div class="tldr"><p>A full cache must drop a page before it can load a new one. A dirty page must be flushed to disk before it is dropped.</p></div>
+
+<h3 class="q" data-step="what">What is cache eviction?</h3>
+<p id="c-cache-eviction" data-def="Cache eviction removes a page from memory to make room for a new page. A dirty page must be flushed to disk before it is removed.">Removing a page from the cache to make room for a new one is called <b>cache eviction</b>. The cache has a limited size, so old pages must be evicted sooner or later.</p>
+<p>For example, a cache that holds four pages must drop one page before it can load a fifth.</p>
+
+<h3 class="q" data-step="why">Why does the cache need to evict pages?</h3>
+<p>Keeping the cache full is good for speed. More reads are served from memory. More writes to the same page can be grouped together.</p>
+<p>The cache can hold only so many pages. So a full cache must drop one page before it loads another.</p>
+
+<h3 class="q" data-step="problem">Why not flush a dirty page every time it is evicted?</h3>
+<p>A dirty page must be flushed before it can leave memory. Flushing on every eviction can slow the database down.</p>
+
+<h3 class="q" data-step="problem">How does durability limit eviction?</h3>
+<p>If the database crashes, all data that was not flushed is lost. So flushes must be coordinated with the log, which is a file of changes kept on disk. The <a data-ref="checkpoint">checkpoint process</a> (a process that flushes dirty pages to disk and marks progress in the log) does this job.</p>
+<p>The checkpoint process controls the <a data-ref="wal">write-ahead log (WAL)</a> and the page cache. It keeps the two in lockstep, which means they move together, step by step. A log record can be discarded only after the cached pages it changed are flushed.</p>
+<p>So dirty pages cannot be evicted until this process completes. For example, if log record 5 changed page A, page A must be flushed before record 5 can leave the WAL.</p>
+
+<h3 class="q" data-step="solution">How does a background flush writer help?</h3>
+<p>Some databases run a separate background process. It cycles through the dirty pages that are likely to be evicted soon. It updates their copies on disk ahead of time.</p>
+<p>For example, PostgreSQL, a popular open-source database, has a background flush writer that does this.</p>
+
+<figure class="diagram html-dg"><div class="flow"><div class="node n4"><svg class="ni"><use href="#ic-page"/></svg>Dirty page likely to be evicted<small>in the page cache</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-sync"/></svg>Background flush writer<small>separate process</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-disk"/></svg>Disk copy updated<small>page is clean now</small></div><div class="arrow">→</div><div class="node n1"><svg class="ni"><use href="#ic-cache"/></svg>Eviction<small>does not have to trigger a flush</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>Flushing ahead of eviction.</b> The background writer does the disk write early. The eviction itself does not have to start the flush.</figcaption></figure>
+
+<h3 class="q" data-step="how">Which pages can be evicted right away?</h3>
+<p>A page can be evicted right away when its contents match the disk. It must also be neither pinned (locked in the cache) nor referenced (in use by a program right now).</p>
+<table>
+<thead><tr><th>Page state</th><th>Can it be evicted now?</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Clean, not pinned, not referenced</td><td>Yes, right away</td><td>The disk already has the same contents.</td></tr>
+<tr><td>Dirty</td><td>Only after a flush</td><td>The disk copy is out of date, so it must be written first.</td></tr>
+<tr><td>Referenced</td><td>Not while in use</td><td>Another thread (a unit of work in a running program) is using the page.</td></tr>
+<tr><td>Pinned</td><td>No, it is kept longer</td><td>The page cache was told to avoid evicting it.</td></tr>
+</tbody>
+</table>
+
+<figure class="diagram" id="dg-eviction-flow">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A decision flow for one candidate page. Pick a candidate. If it is in use or pinned, skip it and try the next page. If not, check whether it is dirty. A clean page is evicted now. A dirty page is flushed to disk first, and then evicted.">
+  <rect class="b1" x="20" y="50" width="140" height="80" rx="10"/><use href="#ic-search" class="ic i1" x="77" y="58" width="26" height="26"/><text class="mid t-b" x="90" y="100">Pick a candidate</text><text class="mid t-sm t-mute" x="90" y="117">page to evict</text>
+  <rect class="b4" x="200" y="50" width="140" height="80" rx="10"/><use href="#ic-lock" class="ic i4" x="257" y="58" width="26" height="26"/><text class="mid t-b" x="270" y="100">In use or pinned?</text><text class="mid t-sm t-mute" x="270" y="117">pinned or referenced</text>
+  <rect class="b4" x="380" y="50" width="140" height="80" rx="10"/><use href="#ic-file" class="ic i4" x="437" y="58" width="26" height="26"/><text class="mid t-b" x="450" y="100">Is it dirty?</text><text class="mid t-sm t-mute" x="450" y="117">changed in memory</text>
+  <rect class="b3" x="560" y="50" width="140" height="80" rx="10"/><use href="#ic-disk" class="ic i3" x="617" y="58" width="26" height="26"/><text class="mid t-b" x="630" y="100">Flush to disk</text><text class="mid t-sm t-mute" x="630" y="117">before eviction</text>
+  <rect class="b7" x="200" y="180" width="140" height="80" rx="10"/><use href="#ic-sync" class="ic i7" x="257" y="188" width="26" height="26"/><text class="mid t-b" x="270" y="230">Skip this page</text><text class="mid t-sm t-mute" x="270" y="247">try another one</text>
+  <rect class="b2" x="380" y="180" width="140" height="80" rx="10"/><use href="#ic-check" class="ic i2" x="437" y="188" width="26" height="26"/><text class="mid t-b" x="450" y="230">Evict now</text><text class="mid t-sm t-mute" x="450" y="247">disk copy is current</text>
+  <rect class="b2" x="560" y="180" width="140" height="80" rx="10"/><use href="#ic-cache" class="ic i2" x="617" y="188" width="26" height="26"/><text class="mid t-b" x="630" y="230">Evict the page</text><text class="mid t-sm t-mute" x="630" y="247">then load new page</text>
+  <path class="ln arr" d="M160 90 H200"/>
+  <path class="ln arr" d="M270 130 V180"/><text class="t-b" x="282" y="160">yes</text>
+  <path class="ln arr" d="M340 90 H380"/><text class="mid t-b" x="360" y="82">no</text>
+  <path class="ln arr" d="M200 220 H90 V130"/><text class="mid t-sm t-mute" x="145" y="212">next page</text>
+  <path class="ln arr" d="M450 130 V180"/><text class="t-b" x="462" y="160">no</text>
+  <path class="ln arr" d="M520 90 H560"/><text class="mid t-b" x="540" y="82">yes</text>
+  <path class="ln arr" d="M630 130 V180"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing a page to evict.</b> A page in use or pinned is skipped. A clean page can be evicted at once. A dirty page must be flushed first.</figcaption>
+<div class="legend"><span><i class="l1"></i>Start</span><span><i class="l4"></i>Decision</span><span><i class="l7"></i>Skip</span><span><i class="l2"></i>Evict</span><span><i class="l3"></i>Flush first</span></div>
+</figure>
+
+<h3 class="q" data-step="diagram">How does the checkpoint keep the log and the cache in step?</h3>
+<p>The checkpoint process is the coordinator. It flushes dirty pages to disk. It discards a log record only after the page that record changed is flushed.</p>
+
+<figure class="diagram arch" id="dg-checkpoint-lockstep">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: the checkpoint process sits at the top. It flushes dirty pages from the page cache in memory to the data pages on disk. It discards records from the write-ahead log on disk only after those flushes. A dashed line shows that the page cache and the log work in lockstep.">
+  <rect class="b4" x="250" y="18" width="220" height="56" rx="10"/><use href="#ic-sync" class="ic i4" x="264" y="32" width="28" height="28"/><text class="t-b" x="302" y="44">Checkpoint process</text><text class="t-sm" x="302" y="62">keeps them in step</text>
+  <rect class="zone" x="20" y="110" width="310" height="202" rx="12"/><text class="t-sm t-mute t-b" x="34" y="132">MEMORY</text>
+  <rect class="zone" x="370" y="110" width="330" height="202" rx="12"/><text class="t-sm t-mute t-b" x="384" y="132">DISK</text>
+  <rect class="b1" x="50" y="150" width="250" height="110" rx="10"/><use href="#ic-cache" class="ic i1" x="64" y="186" width="34" height="34"/><text class="t-b" x="110" y="200">Page cache</text><text class="t-sm" x="110" y="220">dirty pages wait for a flush</text>
+  <rect class="b7" x="390" y="150" width="210" height="52" rx="10"/><use href="#ic-disk" class="ic i7" x="402" y="161" width="30" height="30"/><text class="t-b" x="444" y="175">Data pages</text><text class="t-sm t-mute" x="444" y="193">on disk</text>
+  <rect class="b2" x="390" y="226" width="210" height="56" rx="10"/><use href="#ic-log" class="ic i2" x="402" y="239" width="30" height="30"/><text class="t-b" x="444" y="252">Log (WAL)</text><text class="t-sm" x="444" y="270">flushed records</text>
+  <path class="ln arr" d="M300 74 V112 H175 V150"/><text class="t-sm" x="310" y="100">flush dirty pages</text>
+  <path class="ln4 arr4" d="M300 176 H390"/><text class="mid t-sm" x="345" y="168">write</text>
+  <path class="ln arr" d="M470 46 H650 V254 H600"/><text class="mid t-sm" x="560" y="38">discard flushed records</text>
+  <path class="ln dash" d="M175 260 V280 H390"/><text class="mid t-sm t-mute" x="282" y="298">in lockstep</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One coordinator, two structures.</b> The checkpoint process flushes dirty pages to disk. It discards log records only after those pages are safely written. The page cache and the log move together.</figcaption>
+<div class="legend"><span><i class="l4"></i>Coordinator</span><span><i class="l1"></i>Page cache (memory)</span><span><i class="l7"></i>Data pages (disk)</span><span><i class="l2"></i>Log (disk)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: making room for page 9</h3>
+<div class="example illustrative" data-title="Illustrative: making room for page 9"><p>A cache has room for four pages, and it is full. A request for page 9 arrives, and page 9 is not cached. The cache evicts one page, for example clean page 4, to make room.</p><p>Then the cache reads page 9 from disk and returns it. If the evicted page had been dirty, it would have to be flushed first.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of flushing early or late?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Postponing a flush saves a disk write now.</li>
+<li>Flushing early makes the next eviction quick, because the page is already clean.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Postponing a flush risks losing changes if the database crashes.</li>
+<li>Flushing early can waste work if the page changes again.</li>
+</ul></div></div>
+
+<h3>What trade-offs does the cache balance?</h3>
+<p>A trade-off means a gain on one goal costs something on another. The page cache has five goals. Some of them pull against each other:</p>
+<ul class="points">
+<li><b>Postpone flushes</b>Wait before writing to disk. This reduces the number of disk accesses.</li>
+<li><b>Flush early</b>Write pages to disk before they are needed, so eviction is quick.</li>
+<li><b>Order well</b>Pick pages to evict, and write them to disk in the best order.</li>
+<li><b>Stay in bounds</b>Keep the cache size within its memory limits.</li>
+<li><b>Do not lose data</b>Avoid losing data that is not yet saved in primary storage (the main data files on disk).</li>
+</ul>
+<p>Techniques improve the first three goals. Those techniques must still stay within the limits of the last two.</p>
+<div class="example illustrative" data-title="Illustrative: postponing a flush"><p>Postponing a flush saves a disk write now. Suppose the database crashes before that flush happens.</p><p>The change then survives only if the log can rebuild it.</p></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to flushing dirty pages only when evicting?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Evict on demand, flush first</td><td>When room is needed, a dirty page is flushed, then dropped.</td><td>Writes are light, and simple code matters more than speed.</td></tr>
+<tr><td>Background flush writer</td><td>A separate process writes dirty pages to disk early.</td><td>Evictions must be quick, and the disk has spare capacity.</td></tr>
+<tr><td>Checkpoint-driven flushing</td><td>The checkpoint flushes pages and trims the log in step.</td><td>Recovery must stay fast, and the log must not grow without limit.</td></tr>
+</tbody></table>
+<p>The first option is the default. The other two spread the disk work over time.</p>
+
+<h2 id="locking-pages-in-cache">Locking pages in cache</h2>
+<div class="tldr"><p>The pages near the top of a B-tree are used most. Pinning keeps such pages in memory, so the database does not have to read them from disk again and again.</p></div>
+
+<h3 class="q" data-step="what">What is pinning?</h3>
+<p id="c-page-pinning" data-def="Pinning locks a page in the cache so that it stays in memory longer and is not evicted.">Locking pages in the cache is called <b>pinning</b>. The database pins pages that have a high chance of being used soon.</p>
+<p>Pinned pages stay in memory for longer. This reduces disk accesses and improves performance.</p>
+<p>For example, the database can pin the root page, so that every lookup finds it in memory.</p>
+
+<h3 class="q" data-step="why">Why keep pages in memory at all?</h3>
+<p>Reading and writing the disk on every request is too slow. Later reads may ask for the same page again. Later writes may change the same page again.</p>
+<p>A B-tree gets narrower toward the top. So the higher-level nodes, which are closer to the root, serve most of the reads.</p>
+<p><a data-ref="node-split">Splits</a> and <a data-ref="node-merge">merges</a> also reach the higher-level nodes over time. A split divides a full node in two. A merge joins two nodes into one.</p>
+<p>So at least part of the tree always benefits from caching.</p>
+
+<h3 class="q" data-step="how">Why can the upper levels stay in memory?</h3>
+<p>Each lower level of the tree has exponentially more nodes than the level above it. Exponentially more means the number grows by a multiplying factor at each level. So the higher levels are only a small fraction of the tree.</p>
+<p>This small part can stay in memory all the time. Other parts are paged in on demand, when a query needs them.</p>
+<p>A lookup then does not need <i>h</i> disk reads, where <i>h</i> is the height of the tree (its number of levels). It reads from disk only the lower levels, which are not cached. (See the B-tree lookup cost in Chapter 2.)</p>
+
+<h3 class="q" data-step="diagram">How are the tree levels split between memory and disk?</h3>
+<p>The top levels are pinned in memory. The lower levels are paged in only when a lookup needs them.</p>
+
+<figure class="diagram arch" id="dg-pinned-levels">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Architecture: a B-tree with a root, three upper-level nodes, four lower-level nodes and four leaves. The root and upper level sit in a memory zone and are pinned. The lower levels and leaves sit in a disk zone and are paged in when needed. One lower node and one leaf are orange, because a single lookup reads them from disk.">
+  <rect class="zone" x="20" y="20" width="680" height="172" rx="12"/><use href="#ic-memory" class="ic i1" x="32" y="26" width="20" height="20"/><text class="t-sm t-mute t-b" x="58" y="40">MEMORY (PINNED)</text>
+  <rect class="zone" x="20" y="212" width="680" height="150" rx="12"/><use href="#ic-disk" class="ic i7" x="32" y="218" width="20" height="20"/><text class="t-sm t-mute t-b" x="58" y="232">DISK (PAGED IN ON DEMAND)</text>
+  <path class="ln" d="M340 98 L180 130 M360 98 V130 M380 98 L540 130"/>
+  <path class="ln" d="M170 174 L130 250 M190 174 L290 250 M370 174 L430 250 M550 174 L590 250"/>
+  <path class="ln" d="M130 290 V312 M290 290 V312 M430 290 V312 M590 290 V312"/>
+  <rect class="b1" x="300" y="50" width="120" height="48" rx="10"/><text class="mid t-b" x="360" y="72">Root</text><text class="mid t-sm t-mute" x="360" y="90">pinned</text>
+  <rect class="b1" x="115" y="130" width="130" height="44" rx="10"/><text class="mid t-b" x="180" y="150">Upper node</text><text class="mid t-sm t-mute" x="180" y="166">pinned</text>
+  <rect class="b1" x="295" y="130" width="130" height="44" rx="10"/><text class="mid t-b" x="360" y="150">Upper node</text><text class="mid t-sm t-mute" x="360" y="166">pinned</text>
+  <rect class="b1" x="475" y="130" width="130" height="44" rx="10"/><text class="mid t-b" x="540" y="150">Upper node</text><text class="mid t-sm t-mute" x="540" y="166">pinned</text>
+  <rect class="b7" x="70" y="250" width="120" height="40" rx="10"/><text class="mid t-b" x="130" y="275">Lower node</text>
+  <rect class="b7" x="230" y="250" width="120" height="40" rx="10"/><text class="mid t-b" x="290" y="275">Lower node</text>
+  <rect class="b3" x="370" y="250" width="120" height="40" rx="10"/><text class="mid t-b" x="430" y="275">Lower node</text>
+  <rect class="b7" x="530" y="250" width="120" height="40" rx="10"/><text class="mid t-b" x="590" y="275">Lower node</text>
+  <rect class="b7" x="70" y="312" width="120" height="36" rx="10"/><text class="mid t-b" x="130" y="335">Leaf</text>
+  <rect class="b7" x="230" y="312" width="120" height="36" rx="10"/><text class="mid t-b" x="290" y="335">Leaf</text>
+  <rect class="b3" x="370" y="312" width="120" height="36" rx="10"/><text class="mid t-b" x="430" y="335">Leaf</text>
+  <rect class="b7" x="530" y="312" width="120" height="36" rx="10"/><text class="mid t-b" x="590" y="335">Leaf</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Pin the top, page in the bottom.</b> The root and upper levels stay in memory. The lower levels and leaves are read from disk when a query needs them. The number of nodes is illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Pinned, stays in memory</span><span><i class="l7"></i>On disk, paged in when needed</span><span><i class="l3"></i>Read from disk for this lookup</span></div>
+</figure>
+
+<h3>Can the cache load pages before they are needed?</h3>
+<p>Yes. The page cache lets the storage engine control <b>prefetching</b>, which means loading pages before they are accessed. It also controls <b>eviction</b>, which means removing pages from the cache.</p>
+<p>A range scan reads a run of neighbouring leaves (the bottom-level pages that hold the data), one after another. During a range scan, the next leaves can be preloaded. For example, while leaf 1 is read, leaves 2 and 3 can be loaded in advance.</p>
+
+<figure class="diagram" id="dg-prefetch">
+<svg class="dg" viewBox="0 0 720 190" role="img" aria-label="Six leaf pages in a row, with an arrow above them showing the range scan moves to the right. Leaf 1 is being read now in orange. Leaves 2 and 3 are preloaded in blue. Leaves 4 to 6 are not loaded yet in slate.">
+<path class="ln arr" d="M40 40 H690"/>
+<text class="t-sm t-mute" x="40" y="30">range scan moves right</text>
+<rect class="b3" x="40" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i3" x="72" y="62" width="30" height="30"/><text class="mid t-b" x="86" y="118">leaf 1</text><text class="mid t-sm" x="86" y="136">read now</text>
+<rect class="b1" x="152" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i1" x="184" y="62" width="30" height="30"/><text class="mid t-b" x="198" y="118">leaf 2</text><text class="mid t-sm" x="198" y="136">preloaded</text>
+<rect class="b1" x="264" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i1" x="296" y="62" width="30" height="30"/><text class="mid t-b" x="310" y="118">leaf 3</text><text class="mid t-sm" x="310" y="136">preloaded</text>
+<rect class="b7" x="376" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i7" x="408" y="62" width="30" height="30"/><text class="mid t-b" x="422" y="118">leaf 4</text><text class="mid t-sm" x="422" y="136">not loaded</text>
+<rect class="b7" x="488" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i7" x="520" y="62" width="30" height="30"/><text class="mid t-b" x="534" y="118">leaf 5</text><text class="mid t-sm" x="534" y="136">not loaded</text>
+<rect class="b7" x="600" y="50" width="92" height="110" rx="10"/><use href="#ic-page" class="ic i7" x="632" y="62" width="30" height="30"/><text class="mid t-b" x="646" y="118">leaf 6</text><text class="mid t-sm" x="646" y="136">not loaded</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Prefetching during a range scan (illustrative).</b> While leaf 1 is read, the next leaves are loaded ahead of time. This example is illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l3"></i>Read now</span><span><i class="l1"></i>Preloaded in cache</span><span><i class="l7"></i>Not loaded yet</span></div>
+</figure>
+
+<p>A maintenance process (a background task that keeps the database healthy) can also load a page. That page can be evicted as soon as the process finishes. It is unlikely to help the queries that are running now.</p>
+<p>This is called <b>immediate eviction</b>. It removes a page as soon as no query needs it.</p>
+<p>PostgreSQL uses a circular buffer for large sequential scans (reads of many pages in order). In other words, it uses a FIFO (first in, first out) page replacement policy. The next section explains FIFO.</p>
+<div class="example illustrative" data-title="Illustrative: a maintenance check"><p>A maintenance job reads every page of one table once, to check it. No query is expected to need these pages soon.</p><p>So each page can be evicted as soon as the job finishes with it.</p></div>
+
+<h3>Why buffer structural changes in memory?</h3>
+<p>Operations on one part of the tree can work against each other. For example, several deletes may cause merges, and then writes may cause splits. The reverse order can also happen.</p>
+<p>Structural changes from different subtrees (parts of the tree) can also happen close together in time. Structural changes alter the shape of the tree. The cache can hold them in memory and apply them together.</p>
+<p>Then one disk write can replace several writes. This spreads, or <b>amortizes</b>, the cost of the operations. To amortize means to share a cost across many operations.</p>
+
+<figure class="diagram html-dg"><div class="flow"><div class="node n4"><svg class="ni"><use href="#ic-tree"/></svg>Several deletes<small>cause merges</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-tree"/></svg>Writes<small>cause splits</small></div><div class="arrow">→</div><div class="node n1"><svg class="ni"><use href="#ic-memory"/></svg>Changes applied<small>in memory</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-disk"/></svg>One disk write<small>instead of several</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>Buffering structural changes.</b> The changes can come in either order. They are applied in memory, and the disk then gets one write.</figcaption></figure>
+
+<h3 class="q" data-step="example">Example: pinning the root</h3>
+<div class="example illustrative" data-title="Illustrative: pinning the root"><p>Every lookup in a tree starts at the root. The database pins the root, so it stays in memory.</p><p>Each lookup then finds the root in memory and does not read it from disk.</p></div>
+<div class="example illustrative" data-title="Illustrative: a larger tree"><p>Take a tree with 1 root, 10 nodes below it, 100 nodes below those, and 1,000 leaves. The numbers are illustrative. The top two levels hold 11 nodes, which is about 1% of the 1,111 nodes.</p><p>If those 11 nodes are pinned, a lookup reads only the two lower levels from disk.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of pinning?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The top levels of a B-tree stay in memory, so lookups need fewer disk reads.</li>
+<li>Pinned pages stay longer, which reduces disk accesses.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A pinned page cannot be evicted, so other pages get less room.</li>
+<li>A pin on a page that is rarely used wastes memory.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to pinning?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Pinning</td><td>Chosen pages stay in memory, and the eviction policy cannot remove them.</td><td>The database can tell which pages will be needed soon.</td></tr>
+<tr><td>Let the eviction policy decide</td><td>No pins. Pages used often stay, because LRU or CLOCK keeps recent pages.</td><td>Access patterns are hard to predict.</td></tr>
+<tr><td>Immediate eviction</td><td>A page is dropped as soon as its job ends.</td><td>A page is loaded for one job only, such as a maintenance check.</td></tr>
+</tbody></table>
+<p>Pinning suits the upper B-tree levels. Most reads use those levels, so pinning them pays off.</p>
+
+<h2 id="page-replacement">Page replacement</h2>
+<div class="tldr"><p>When the cache is full, the page-replacement policy picks the page to evict. A good policy keeps the pages that are most likely to be needed soon.</p></div>
+
+<h3 class="q" data-step="what">What is a page-replacement policy?</h3>
+<p id="c-page-replacement" data-def="A page-replacement policy is the rule that chooses which cached page to evict, aiming to keep the pages that will be needed soon.">The rule that picks the page to evict is called the <b>eviction policy</b>, or the <b>page-replacement policy</b>. It tries to find pages that are least likely to be accessed again soon.</p>
+<p>When a page is evicted, the new page is loaded in its place.</p>
+
+<h3 class="q" data-step="why">Why does the choice of page matter?</h3>
+<p>For a page cache to be fast, it needs an efficient page-replacement algorithm (a method for choosing pages to evict). If the policy evicts the wrong pages, the database loads them again and again. Each reload costs a disk read, so the choice matters.</p>
+<div class="example illustrative" data-title="Illustrative: why the root must stay"><p>Almost every lookup uses the root. A good policy keeps the root in the cache.</p><p>A poor policy might evict it. Then the next lookup must read the root from disk again.</p></div>
+
+<h3 class="q" data-step="problem">Can a perfect policy predict the future?</h3>
+<p>An ideal policy would know the future. It would evict only the pages that will not be touched for the longest time.</p>
+<p>Requests do not follow one fixed pattern, so exact prediction is hard. A good strategy still reduces the number of evictions.</p>
+
+<h3 class="q" data-step="problem">Does a bigger cache always mean fewer misses?</h3>
+<p>It seems logical, but it is not always true. A known example is <b>Bélády's anomaly</b>. It is a case where a bigger cache causes more misses, which means more page loads from disk.</p>
+<p>This can happen when the algorithm is not the best possible one. Pages that are needed soon get evicted and loaded again. They then compete for space in the cache.</p>
+<p>So the algorithm matters as much as the cache size.</p>
+
+<h3 class="q" data-step="how">How does a page get replaced on a miss?</h3>
+<p>The sequence below shows a miss when the cache is full. The policy picks a victim, which is the page to remove.</p>
+
+<figure class="diagram seq" id="dg-seq-replace-on-miss" data-seq-why="The order matters: pick a victim, flush it if dirty, then read the new page.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: the storage engine asks for page 9, which is not cached, and the cache is full. The cache asks the replacement policy for a victim. The policy returns page 4. If page 4 is dirty it is flushed first. Then page 9 is read from disk and returned, and it takes page 4's slot.">
+  <rect class="b1" x="40" y="14" width="140" height="80" rx="10"/><use href="#ic-gear" class="ic i1" x="97" y="22" width="26" height="26"/><text class="mid t-b" x="110" y="66">Storage engine</text>
+  <rect class="b4" x="210" y="14" width="140" height="80" rx="10"/><use href="#ic-cache" class="ic i4" x="267" y="22" width="26" height="26"/><text class="mid t-b" x="280" y="66">Page cache</text>
+  <rect class="b0" x="390" y="14" width="140" height="80" rx="10"/><use href="#ic-judge" class="ic" x="447" y="22" width="26" height="26"/><text class="mid t-b" x="460" y="66">Replacement</text><text class="mid t-sm t-mute" x="460" y="82">policy</text>
+  <rect class="b7" x="560" y="14" width="140" height="80" rx="10"/><use href="#ic-disk" class="ic i7" x="617" y="22" width="26" height="26"/><text class="mid t-b" x="630" y="66">Disk</text>
+  <path class="life" d="M110 94 V440"/><path class="life" d="M280 94 V440"/><path class="life" d="M460 94 V440"/><path class="life" d="M630 94 V440"/>
+  <path class="ln1 arr1" d="M114 126 H276"/><text class="mid t-sm" x="195" y="118">get page 9</text>
+  <rect class="b7" x="120" y="148" width="150" height="34" rx="8"/><text class="mid t-sm" x="195" y="169">cache is full</text>
+  <path class="ln1 arr1" d="M284 216 H456"/><text class="mid t-sm" x="370" y="208">choose a victim</text>
+  <path class="ln2 dash arr2" d="M456 256 H284"/><text class="mid t-sm" x="370" y="248">victim: page 4</text>
+  <path class="ln3 dash arr3" d="M284 296 H626"/><text class="mid t-sm" x="370" y="288">if dirty: flush page 4</text>
+  <path class="ln4 arr4" d="M284 336 H626"/><text class="mid t-sm" x="545" y="328">read page 9</text>
+  <path class="ln2 dash arr2" d="M626 376 H284"/><text class="mid t-sm" x="545" y="368">page 9 contents</text>
+  <path class="ln2 arr2" d="M276 416 H114"/><text class="mid t-sm" x="195" y="408">return page 9</text>
+  <rect class="b2" x="40" y="444" width="420" height="32" rx="8"/><text class="mid t-sm" x="250" y="465">Page 9 takes the slot that page 4 leaves.</text>
+  <circle class="step" cx="34" cy="126" r="11"/><text class="step-t" x="34" y="130">1</text>
+  <circle class="step" cx="34" cy="165" r="11"/><text class="step-t" x="34" y="169">2</text>
+  <circle class="step" cx="34" cy="216" r="11"/><text class="step-t" x="34" y="220">3</text>
+  <circle class="step" cx="34" cy="256" r="11"/><text class="step-t" x="34" y="260">4</text>
+  <circle class="step" cx="34" cy="296" r="11"/><text class="step-t" x="34" y="300">5</text>
+  <circle class="step" cx="34" cy="336" r="11"/><text class="step-t" x="34" y="340">6</text>
+  <circle class="step" cx="34" cy="376" r="11"/><text class="step-t" x="34" y="380">7</text>
+  <circle class="step" cx="34" cy="416" r="11"/><text class="step-t" x="34" y="420">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A miss on a full cache.</b> The policy picks a victim. A dirty victim is flushed first. Then the new page is read from disk into the freed slot.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l3"></i>Only if dirty</span><span><i class="l4"></i>Disk read</span></div>
+</figure>
+
+<h3>How does FIFO choose a page?</h3>
+<p>The simplest policy is <b>first in, first out (FIFO)</b>. It keeps a queue of page IDs in the order they were loaded. New pages join the tail (back) of the queue.</p>
+<p>When the cache is full, FIFO takes the page at the head (front) of the queue. That is the page that was paged in the longest time ago.</p>
+<p>FIFO counts only page-in events (when a page was loaded). It ignores later accesses. So the root and the top-level pages, which were loaded first, are evicted first.</p>
+<p>But they are likely to be needed again soon. So FIFO is impractical for most real systems.</p>
+<div class="example illustrative" data-title="Illustrative: FIFO evicts a page that was just used"><p>A cache has 3 slots. It holds pages A, B and C, in that order. Page A is used again.</p><p>Then page D is requested, and the cache is full. FIFO evicts A, because it was loaded first. It does not matter that A was just used.</p></div>
+
+<h3>How does LRU improve on FIFO?</h3>
+<p>The <b>least-recently used (LRU)</b> policy builds on FIFO. It evicts the page that was used least recently. It also keeps a queue in insertion order.</p>
+<p>The difference is that each repeated access moves the page back to the tail. The page is treated as if it were paged in again.</p>
+<p>The cost is that updating references (links to the pages) and relinking nodes on every access can be expensive. This is worse when many threads (units of work in a program) run at once.</p>
+<div class="example illustrative" data-title="Illustrative: the same cache under LRU"><p>Start with the same cache: A, B and C, in that order. This time, page A is used again before page D arrives.</p><p>Under LRU, using A moves it to the back of the queue. The queue is now B, C, A, so B is at the front.</p><p>LRU evicts B, the page used least recently. A stays in the cache.</p></div>
+
+<figure class="diagram" id="dg-fifo-lru">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two rows of four cells, showing the same four cached pages. In the FIFO row, the root is the oldest page and is evicted next, even though it was used again. In the LRU row, the root was moved to the tail after use, so inner node 1 at the head is evicted instead.">
+<text class="t-b" x="20" y="98">FIFO</text>
+<text class="t-sm t-mute" x="20" y="116">page-in order</text>
+<text class="mid t-sm t-mute" x="212" y="60">used again: no change</text>
+<rect class="b5" x="150" y="70" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i5" x="162" y="86" width="24" height="24"/><text class="t-b" x="196" y="106">root</text>
+<text class="mid t-sm t-mute" x="212" y="146">oldest: evicted next</text>
+<rect class="b7" x="290" y="70" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i7" x="302" y="86" width="24" height="24"/><text class="t-b" x="336" y="106">inner 1</text>
+<rect class="b7" x="430" y="70" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i7" x="442" y="86" width="24" height="24"/><text class="t-b" x="476" y="106">inner 2</text>
+<rect class="b7" x="570" y="70" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i7" x="582" y="86" width="24" height="24"/><text class="t-b" x="616" y="106">leaf 1</text>
+<text class="mid t-sm t-mute" x="632" y="146">newest</text>
+<text class="t-b" x="20" y="238">LRU</text>
+<text class="t-sm t-mute" x="20" y="256">moved to tail</text>
+<text class="mid t-sm t-mute" x="632" y="200">moved to tail</text>
+<rect class="b5" x="150" y="210" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i5" x="162" y="226" width="24" height="24"/><text class="t-b" x="196" y="246">inner 1</text>
+<text class="mid t-sm t-mute" x="212" y="286">oldest: evicted next</text>
+<rect class="b7" x="290" y="210" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i7" x="302" y="226" width="24" height="24"/><text class="t-b" x="336" y="246">inner 2</text>
+<rect class="b7" x="430" y="210" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i7" x="442" y="226" width="24" height="24"/><text class="t-b" x="476" y="246">leaf 1</text>
+<rect class="b1" x="570" y="210" width="124" height="56" rx="8"/><use href="#ic-page" class="ic i1" x="582" y="226" width="24" height="24"/><text class="t-b" x="616" y="246">root</text>
+<text class="mid t-sm t-mute" x="632" y="286">just used</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same accesses, two policies (illustrative).</b> Four pages are cached, and the root is used again. FIFO still evicts the root, because it was paged in first. LRU moves the root to the tail, so inner node 1 is evicted instead. This example is illustrative, not from the book.</figcaption>
+<div class="legend"><span><i class="l5"></i>Evicted next</span><span><i class="l1"></i>Moved to tail (LRU)</span><span><i class="l7"></i>Other pages</span></div>
+</figure>
+
+<h3>What are the other LRU-based policies?</h3>
+<ul class="points">
+<li><b>2Q (Two-Queue LRU)</b>A page first goes into one queue. Later accesses move it to a second queue, called the hot queue. This separates recently used pages from often used pages.</li>
+<li><b>LRU-K</b>It keeps the times of each page's last K accesses (K is a chosen number). It uses these times to find often used pages and to estimate when each page will be needed.</li>
+</ul>
+<div class="example illustrative" data-title="Illustrative: 2Q with a page read twice"><p>A page is read once for a lookup. It goes into the first queue. If the page is read again later, it moves to the hot queue.</p><p>A page that is read only once never reaches the hot queue.</p></div>
+
+<h3>Why use CLOCK instead of LRU?</h3>
+<p>Sometimes efficiency matters more than precision. CLOCK variants are simple methods that approximate LRU.</p>
+<p>They are compact (they need little extra space) and cache-friendly (they make good use of the CPU cache). They also work well when many threads run at once.</p>
+<p>Linux uses a variant of the CLOCK algorithm.</p>
+
+<h3>How does the CLOCK-sweep work?</h3>
+<p>CLOCK-sweep keeps the pages in a circular buffer, which is a ring of slots. Each page has an access bit, a flag with the value 0 or 1. Every access sets the page's access bit to 1.</p>
+<p>Some variants use counters instead of bits, to count how often a page is used.</p>
+<p>The clock hand (a pointer) goes around the circular buffer and checks each access bit:</p>
+<ol class="steps">
+<li><b>Bit is 1, page not referenced</b>Set the bit to 0, and move to the next page.</li>
+<li><b>Bit is already 0</b>The page becomes a candidate and is scheduled for eviction.</li>
+<li><b>Page is referenced</b>Leave the bit unchanged. The sweep treats a referenced page as if its bit can never be 0, so it cannot be evicted. This makes referenced pages less likely to be replaced.</li>
+</ol>
+
+<figure class="book-fig" id="fig-5-2" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-5-2.png" alt="Book figure 5-2, shown in colour: twelve square slots in a ring, each showing an access bit of 0 or 1. Five slots are shaded orange, meaning referenced. A hand in the centre points at one pink slot that shows 0 and is not referenced." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-2</span><b>A CLOCK-sweep state.</b> Each square is a cached page, and the number inside is its access bit. The hand points at the square it will check next. Its bit is 0 and the page is not referenced, so it becomes a candidate for eviction.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the squares as a ring. Each number is the access bit of one cached page.</li>
+<li>The shaded squares, orange in the colour version, are referenced. A program is using these pages now.</li>
+<li>The hand moves around the ring, one square at a time.</li>
+<li>A square with bit 1 that is not referenced gets bit 0, and the hand moves on.</li>
+<li>The hand stops at a square with bit 0 that is not referenced. That page is the candidate to evict.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="The CLOCK-sweep state in Figure 5-2 (from the book)"><p>The hand points at a slot whose bit is 0 and that is not referenced. So that page is a candidate for eviction.</p></div>
+
+<h3>Why is the circular buffer useful?</h3>
+<p>The clock hand and the slot contents can both change with compare-and-swap operations. This means no extra locks (rules that make other threads wait) are needed.</p>
+<p>Compare-and-swap is an atomic update. It is one step that other threads cannot split up. It changes a value only if the value still holds the expected value.</p>
+<p>The algorithm is easy to understand and to implement. It appears in textbooks and in real systems.</p>
+
+<h3>Is recency always the best signal?</h3>
+<p>LRU is not always the best strategy for a database. Sometimes frequency (how often a page is used) is a better guide than recency (how recently it was used).</p>
+<p>Under heavy load, recency can say little. It only records the order in which pages were accessed.</p>
+<div class="example illustrative" data-title="Illustrative: recency versus frequency"><p>Page A was read once, one second ago. Page B was read 100 times in the last hour, most recently one minute ago.</p><p>Recency keeps A, because A was used most recently. Frequency keeps B, because B was used far more often.</p></div>
+
+<h3 class="q" data-step="how">How does LFU count usage?</h3>
+<p>To improve on this, the cache should count page <b>reference</b> events (each time a page is used), not page-in events. One approach tracks the <b>least-frequently used (LFU)</b> pages. LFU evicts the page that is used the fewest times.</p>
+<div class="example illustrative" data-title="Illustrative: LFU counts uses"><p>Page 9 has been used 5 times. Page 4 has been used once. The cache needs room, so LFU evicts page 4.</p></div>
+
+<h3 class="q" data-step="solution">What is TinyLFU?</h3>
+<p><b>TinyLFU</b> is a page eviction policy based on frequency (how often a page is used). It orders pages by how often they are used, not by when they were paged in. It is implemented in Caffeine, a popular Java library.</p>
+<p>TinyLFU uses a <b>frequency histogram</b>. This is a compact record of how often items were used. Keeping the entire history would cost too much.</p>
+
+<h4 class="q">How do the three queues work?</h4>
+<ul class="points">
+<li><b>Admission</b>Holds newly added items. It uses the LRU policy.</li>
+<li><b>Probation</b>Holds the items most likely to be evicted.</li>
+<li><b>Protected</b>Holds the items that are kept for a longer time.</li>
+</ul>
+
+<figure class="book-fig" id="fig-5-3" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-5-3.png" alt="Book figure 5-3, shown in colour: four parts in a row. Admission is a small queue. A Frequency filter box comes next. Then Probation, a queue with arrows going both ways to Protected, a long queue. An arrow from Probation points down to Eviction." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-3</span><b>The three TinyLFU queues.</b> New items enter Admission. The Frequency filter lets an item into Probation only if it is used more often than the item it would push out.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left, in the small Admission queue. New items enter here.</li>
+<li>The large Frequency filter box decides whether an item may move on.</li>
+<li>Items that pass the filter enter Probation, the queue most likely to be evicted.</li>
+<li>An item used again in Probation can move right, into Protected. It can also move back.</li>
+<li>The arrow down from Probation shows the items that are evicted.</li>
+</ol></div></figure>
+
+<p>TinyLFU does not choose which item to evict each time. It chooses which items to promote (move up) and keep. An item moves into probation only if its frequency is higher than that of the item it would push out.</p>
+<div class="example illustrative" data-title="Illustrative: a frequency check"><p>A new item has been used 3 times. The item it would push out has been used once. Since 3 is more than 1, the new item moves into probation.</p></div>
+<p>On later accesses, an item can move from probation to protected. If protected is full, one of its items may move back to probation.</p>
+<p>Frequently used items have a better chance of staying. Rarely used items are more likely to be evicted.</p>
+
+<h3 class="q" data-step="example">Example: the same 12 requests with 3 and 4 slots</h3>
+<div class="example illustrative" data-title="Illustrative: the same requests with 3 and 4 slots"><p>Take these 12 page requests in order: 1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5. Use FIFO, and count the requests that miss. A miss means the page is not in the cache and must be read from disk.</p><p>With 3 cache slots, 9 requests miss. With 4 cache slots, 10 requests miss. The bigger cache has more misses.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of page-replacement policies?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A good policy keeps pages that are likely to be used again.</li>
+<li>CLOCK is compact and works well when many threads run at once.</li>
+<li>Frequency-based policies such as TinyLFU use usage counts, not only the last access.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>No policy can predict every request.</li>
+<li>FIFO ignores later accesses, so busy pages can be evicted.</li>
+<li>LRU updates links on every access, which is costly when many threads run at once.</li>
+<li>Some policies, such as FIFO, can cause more misses with a bigger cache.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives, and when should each be used?</h3>
+<table class="alts"><thead><tr><th>Policy</th><th>How it chooses</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>FIFO</td><td>Evicts the page that was paged in the longest time ago. Ignores later accesses.</td><td>Large sequential scans read each page once, as PostgreSQL does.</td></tr>
+<tr><td>LRU</td><td>Evicts the least recently used page. Each access moves the page to the tail.</td><td>Recently used pages are likely to be used again, and few threads compete.</td></tr>
+<tr><td>2Q</td><td>Two queues. Pages read again move to the hot queue.</td><td>Pages read once must not push out often used pages.</td></tr>
+<tr><td>LRU-K</td><td>Tracks the last K accesses of each page to estimate reuse.</td><td>You want to estimate when each page will be needed.</td></tr>
+<tr><td>CLOCK</td><td>Approximates LRU with one access bit per page on a ring.</td><td>Many threads run at once, and you need a compact method.</td></tr>
+<tr><td>LFU and TinyLFU</td><td>Ranks pages by how often they are used.</td><td>Frequency predicts reuse better than recency, such as under heavy load.</td></tr>
+</tbody></table>
+<p>No single policy is best for every database. Pick the policy that fits the access pattern of the workload.</p>
+
+<div class="takeaways">
+<h4>Key takeaways</h4>
+<ul>
+<li>The page cache keeps copies of disk pages in memory. It serves reads and buffers writes.</li>
+<li>A changed page is dirty until it is flushed to disk.</li>
+<li>A clean page that is not pinned or referenced can be evicted right away. A dirty page must be flushed first.</li>
+<li>The checkpoint process keeps the page cache and the WAL working in lockstep.</li>
+<li>Pinning keeps the upper levels of a B-tree in memory. A lookup then reads only the lower levels from disk.</li>
+<li>Structural changes can be buffered in memory and written to disk once.</li>
+<li>FIFO ignores later accesses. LRU moves a page to the tail on each access.</li>
+<li>CLOCK approximates LRU cheaply, using one access bit per page.</li>
+<li>LFU and TinyLFU rank pages by how often they are used.</li>
+<li>A bigger cache does not always mean fewer misses, because of Bélády's anomaly.</li>
+</ul>
+</div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="page-cache">Page cache</a> · <a data-ref="cache-eviction">Cache eviction</a> · <a data-ref="page-replacement">Page replacement policy</a> · <a data-ref="page-pinning">Locking pages in cache (pinning)</a> · <a data-ref="b-tree">B-tree</a> · <a data-ref="wal">WAL</a> · <a data-ref="checkpoint">Checkpoint</a></p></div>

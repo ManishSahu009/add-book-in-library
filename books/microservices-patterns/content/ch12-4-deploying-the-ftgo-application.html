@@ -1,0 +1,779 @@
+<h1>Deploying the FTGO application with Kubernetes</h1>
+<p class="lead">Kubernetes runs containers on a group of machines and keeps your services running. This section shows how to deploy the FTGO Restaurant Service with Kubernetes. It also covers zero-downtime updates and the Istio service mesh.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is Kubernetes, and how does it manage containers?</li>
+<li>How do a deployment and a service run the Restaurant Service?</li>
+<li>How does Kubernetes know whether a service instance is healthy?</li>
+<li>How can you update a service with zero downtime?</li>
+<li>How does Istio separate deployment from release?</li>
+</ul></div>
+<div class="block note" data-label="About this section"><p>The book shows Kubernetes only from a developer's point of view. Kubernetes is a large topic, so the book recommends <i>Kubernetes in Action</i> by Marko Luksa (Manning, 2018) for more detail.</p></div>
+
+<h2 id="overview-of-kubernetes">Overview of Kubernetes</h2>
+<div class="tldr"><p>Kubernetes is a Docker orchestration framework. It treats many machines as one pool and keeps the right number of service instances running.</p></div>
+
+<h3 id="c-kubernetes" class="q" data-step="what" data-def="Kubernetes is a Docker orchestration framework: a layer of software on top of Docker that turns a set of machines into a single pool of resources for running services.">What is Kubernetes?</h3>
+<p><dfn>Kubernetes</dfn> is a Docker orchestration framework. It is a layer of software that runs on top of <a data-ref="docker">Docker</a>.</p>
+<p>Kubernetes turns a set of machines into one pool of resources. You tell it to run N instances of a service, and it handles the rest.</p>
+<div class="example illustrative" data-title="Three copies of a service"><p>For example, you ask Kubernetes for three copies of a service. It picks machines with spare resources and starts the three copies on them.</p><p>If one copy stops, Kubernetes starts a replacement, so three copies keep running.</p></div>
+
+<h3 class="q" data-step="why">Why do we need an orchestration framework?</h3>
+<p>Docker orchestration frameworks are an increasingly popular way to deploy applications. Docker Compose is great for development and testing. But to run containers reliably in production, you need a stronger runtime.</p>
+<p>Kubernetes is that runtime. Containers are easy to start and move. Kubernetes adds the management that many containers need.</p>
+<p>The book calls the mix of container agility and Kubernetes sophistication a compelling way to deploy services.</p>
+
+<h3 class="q" data-step="how">How does a Docker orchestration framework work?</h3>
+<p>A Docker orchestration framework has three main functions. Figure 12.9 shows them as layers above the machines.</p>
+<ul class="points">
+<li><b>Resource management</b>It treats a cluster of machines as one pool of CPU, memory and storage volumes.</li>
+<li><b>Scheduling</b>It picks the machine that runs each container. By default, it checks each container's resource needs against each machine's free resources. It can also place containers together (affinity) or apart (anti-affinity).</li>
+<li><b>Service management</b>It names and versions services. Each one maps to a service in the microservice architecture. It keeps the desired number of healthy instances running. It spreads requests across them. It can update services step by step, or roll back to an old version.</li>
+</ul>
+<figure class="book-fig" id="fig-12-9"><div class="fig-frame"><img src="assets/figures/fig-12-9.png" alt="Three containers labelled SVC A, SVC B and SVC C sit at the top. A large box, the Docker orchestration framework, holds three layers: service management, scheduling and resource management. Three orange machines at the bottom each run Docker on an operating system." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-9</span><b>A Docker orchestration framework turns machines into a cluster.</b> It assigns containers to machines. It keeps the desired number of healthy containers running at all times.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. Three containers hold services A, B and C.</li>
+<li>The large box in the middle is the orchestration framework.</li>
+<li>Read its three layers from top to bottom: service management, scheduling and resource management.</li>
+<li>At the bottom, three orange machines each run Docker on an operating system.</li>
+<li>The framework sits between the containers and the machines. It decides where each container runs.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">What are the parts of a Kubernetes cluster?</h3>
+<p>A Kubernetes cluster runs on a group of machines. Each machine is either a master or a node. A typical cluster has one or a few masters and many nodes.</p>
+<p>A master manages the cluster. A node runs one or more pods, which hold the containers of your services. Pods are explained in the next topic.</p>
+<p>A master runs these components:</p>
+<ul class="points">
+<li><b>API server</b>The REST API for deploying and managing services. REST is a web style that uses HTTP requests. The kubectl command-line tool uses this API.</li>
+<li><b>etcd</b>A key-value NoSQL database that stores the cluster data. NoSQL means the database does not use SQL tables.</li>
+<li><b>Scheduler</b>It selects a node to run each pod.</li>
+<li><b>Controller manager</b>It runs controllers that keep the cluster in its intended state. A replication controller starts or stops instances to keep the desired number running.</li>
+</ul>
+<p>Each node runs these components:</p>
+<ul class="points">
+<li><b>Kubelet</b>It creates and manages the pods on its node.</li>
+<li><b>Kube-proxy</b>It manages networking, including load balancing across pods. It routes requests to pods, either as a proxy or by configuring iptables rules built into the Linux kernel.</li>
+<li><b>Pods</b>The pods run the application services.</li>
+</ul>
+<figure class="book-fig" id="fig-12-10"><div class="fig-frame"><img src="assets/figures/fig-12-10.png" alt="Diagram of a Kubernetes cluster. At the top left, a developer and a deployment pipeline send commands through the kubectl CLI to the API server in the Kubernetes master. The master also holds the scheduler, controller management and etcd. Two Kubernetes nodes at the bottom each hold a Kubelet, a kube-proxy and a pod. An application user sends requests to the kube-proxies." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-10</span><b>A master manages the cluster. Nodes run the services.</b> Developers and the deployment pipeline talk to the API server. Each node runs a Kubelet and a kube-proxy.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top left. A developer and the deployment pipeline send commands through the kubectl CLI.</li>
+<li>The large box at the top is the Kubernetes master. Its API server receives the commands.</li>
+<li>The master also holds the scheduler, controller management and etcd, the cluster database.</li>
+<li>The two boxes at the bottom are Kubernetes nodes. Each has a Kubelet and a kube-proxy.</li>
+<li>The application user sends requests to the kube-proxies, which route them to the pods (SVC).</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">What happens when a node stops working?</h3>
+<div class="example illustrative" data-title="A node stops"><p>Suppose one node stops. The pods on that node stop running with it.</p><p>The controller manager sees fewer running instances than desired. Kubernetes then starts replacement pods on the healthy nodes.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Kubernetes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It turns many machines into one pool of resources.</li>
+<li>It keeps the desired number of healthy instances running.</li>
+<li>It load balances requests and supports rolling upgrades and rollbacks.</li>
+<li>It has a massive open source community, according to the book.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It is much more complex to set up and administer than Docker Swarm.</li>
+<li>It defines many object types, so there is a lot to learn.</li>
+<li>Covering it fully is beyond the scope of this book.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to Kubernetes?</h3>
+<p>The book calls Kubernetes much more sophisticated than Docker Swarm. Docker Swarm is easier to set up and use.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Kubernetes</td><td>A full orchestration framework. It manages machines, scheduling and service updates.</td><td>You run many services in production and need sophisticated management.</td></tr>
+<tr><td>Docker Swarm</td><td>Part of the Docker engine. Easy to set up and use.</td><td>You want easy setup and already use Docker.</td></tr>
+<tr><td>Docker Compose</td><td>Great for development and testing. The book says it is not enough to run containers reliably in production.</td><td>You develop or test services.</td></tr>
+<tr><td>Hosted container service</td><td>A cloud service, such as Google Container Engine or AWS ECS, runs the container infrastructure.</td><td>You want less infrastructure to administer.</td></tr>
+</tbody></table>
+
+<h2 id="deploying-the-restaurant-service-on-kubernetes">Deploying the Restaurant service on Kubernetes</h2>
+<div class="tldr"><p>A deployment keeps the pods of a service running. A Kubernetes service gives those pods one stable name. Together, they let other services call the Restaurant Service.</p></div>
+
+<h3 id="c-pod" class="q" data-step="what" data-def="A pod is the basic unit of deployment in Kubernetes. It holds one or more containers that share an IP address and storage volumes.">What is a pod?</h3>
+<p>A <dfn>pod</dfn> is the basic unit of deployment in Kubernetes. It holds one or more containers that share an IP address and storage volumes.</p>
+<p>A pod often holds one container, such as a container that runs the Java virtual machine (JVM). Some pods also hold a <a data-ref="sidecar">sidecar</a> container, which adds a supporting function.</p>
+<p>For example, an NGINX web server can have a sidecar. The sidecar runs git pull now and then to download the newest website files.</p>
+<p>A pod is ephemeral, which means short-lived. Its containers or its node can crash, and then the pod is gone.</p>
+
+<h3 class="q" data-step="what">What are the other key Kubernetes objects?</h3>
+<p>Kubernetes has many object types. For a developer, the four most important are pods, deployments, services and ConfigMaps.</p>
+<ul class="points">
+<li><b>Deployment</b>A declarative specification of a pod. "Declarative" means you describe the result you want. A deployment keeps the desired number of pod instances running. It supports versioning, rolling upgrades and rollbacks. Each service in the microservice architecture is one Kubernetes deployment.</li>
+<li><b>Service</b>It gives clients a static, stable network location. It is a form of infrastructure-provided service discovery. It has an IP address and a DNS name. The Domain Name System (DNS) turns the name into that IP address. It load balances TCP and UDP traffic across one or more pods. TCP and UDP are two network protocols for sending data.</li>
+<li><b>ConfigMap</b>A named set of name-value pairs for <a data-ref="externalized-configuration">externalized configuration</a>. A pod can use it for environment variables or configuration files. A Secret is a ConfigMap for sensitive data, such as passwords.</li>
+</ul>
+<p>By default, a service is reachable only inside the cluster. Later, this section shows how to reach a service from outside.</p>
+
+<h3 class="q" data-step="why">Why do you need a deployment object?</h3>
+<p>Pods get IP addresses when they start. A pod can also stop at any time. A deployment does its best to keep the pods running.</p>
+<p>To deploy a service, you define a deployment. The easiest way is to write a YAML file. YAML is a plain-text format for configuration files.</p>
+
+<h3 class="q" data-step="how">How do you deploy the Restaurant Service?</h3>
+<ol class="steps">
+<li>Write a YAML file for a deployment with two replicas. A replica is one copy of the pod.</li>
+<li>Create the Secret that holds the database user name and password.</li>
+<li>Run <code>kubectl apply</code> on the YAML file. The API server creates the deployment and its pods.</li>
+</ol>
+<p>The Secret must exist before the deployment starts. The book's quick command for it is insecure. The book points to the Kubernetes documentation for safer ways.</p>
+<pre><code class="lang-bash">kubectl create secret generic ftgo-db-secret \
+  --from-literal=username=mysqluser --from-literal=password=mysqlpw</code></pre>
+<p>This command creates a Secret named ftgo-db-secret. It holds the database user ID and password that you type on the command line.</p>
+<pre><code class="lang-bash">kubectl apply -f ftgo-restaurant-service/src/deployment/kubernetes/ftgo-restaurant-service.yml</code></pre>
+<p>This command sends the YAML file to the Kubernetes API server. The server creates the deployment and the pods.</p>
+
+<h3 class="q" data-step="example">What does the deployment file contain?</h3>
+<div class="example book" data-title="Kubernetes Deployment for ftgo-restaurant-service"><p>Listing 12.4 is the YAML file for the Restaurant Service deployment. It runs two replicas of a pod, and the pod has one container.</p>
+<p>The container's environment variables hold its configuration. Spring Boot reads them as properties.</p>
+<p class="listing-cap"><b>Listing 12.4</b> Kubernetes Deployment for ftgo-restaurant-service</p>
+<pre><code class="lang-yaml">apiVersion: extensions/v1beta1
+kind: Deployment
+ metadata:
+  name: ftgo-restaurant-service
+ spec:
+  replicas: 2
+   template:
+    metadata:
+      labels:
+        app: ftgo-restaurant-service
+     spec:
+       containers:
+       - name: ftgo-restaurant-service
+         image: msapatterns/ftgo-restaurant-service:latest
+         imagePullPolicy: Always
+         ports:
+         - containerPort: 8080
+           name: httpport
+         env:
+           - name: JAVA_OPTS
+             value: "-Dsun.net.inetaddr.ttl=30"
+           - name: SPRING_DATASOURCE_URL
+             value: jdbc:mysql://ftgo-mysql/eventuate
+           - name: SPRING_DATASOURCE_USERNAME
+             valueFrom:
+               secretKeyRef:
+                 name: ftgo-db-secret
+                 key: username
+           - name: SPRING_DATASOURCE_PASSWORD
+             valueFrom:
+               secretKeyRef:
+                 name: ftgo-db-secret
+                 key: password
+           - name: SPRING_DATASOURCE_DRIVER_CLASS_NAME
+             value: com.mysql.jdbc.Driver
+           - name: EVENTUATELOCAL_KAFKA_BOOTSTRAP_SERVERS
+             value: ftgo-kafka:9092
+           - name: EVENTUATELOCAL_ZOOKEEPER_CONNECTION_STRING
+             value: ftgo-zookeeper:2181
+         livenessProbe:
+           httpGet:
+             path: /actuator/health
+             port: 8080
+           initialDelaySeconds: 60
+           periodSeconds: 20
+         readinessProbe:
+           httpGet:
+             path: /actuator/health
+             port: 8080
+           initialDelaySeconds: 60
+           periodSeconds: 20</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints this listing with uneven indentation, so this page copies the printed columns. Taken literally, the top of the file does not parse. In the print, metadata and spec sit one column in, and template sits one column deeper than replicas.</p><p>The intended nesting: apiVersion, kind, metadata and spec are top-level keys. Replicas and template are both keys under spec. Under template, metadata and spec are both keys, so they should line up.</p></div>
+<h4 class="q">What does each part of Listing 12.4 do?</h4>
+<ul class="points">
+<li><b>apiVersion and kind</b>Say that this object is a Deployment.</li>
+<li><b>metadata.name</b>Names the deployment ftgo-restaurant-service.</li>
+<li><b>replicas: 2</b>Runs two copies of the pod.</li>
+<li><b>labels: app</b>Gives each pod the label app with the value ftgo-restaurant-service. A service uses this label to find its pods.</li>
+<li><b>containers</b>The pod has one container, named ftgo-restaurant-service. It runs the image msapatterns/ftgo-restaurant-service:latest.</li>
+<li><b>imagePullPolicy: Always</b>Tells Kubernetes to pull the image each time it starts the container.</li>
+<li><b>containerPort: 8080</b>The port the container listens on. The port is named httpport.</li>
+<li><b>JAVA_OPTS</b>Passes a Java option, -Dsun.net.inetaddr.ttl=30, to the JVM. The book does not explain this option.</li>
+<li><b>SPRING_DATASOURCE_URL</b>The database URL, which points to the eventuate database on ftgo-mysql.</li>
+<li><b>SPRING_DATASOURCE_USERNAME and _PASSWORD</b>Read their values from the Secret ftgo-db-secret. The password is not typed in the file.</li>
+<li><b>SPRING_DATASOURCE_DRIVER_CLASS_NAME</b>The database driver class, com.mysql.jdbc.Driver.</li>
+<li><b>EVENTUATELOCAL_KAFKA_BOOTSTRAP_SERVERS</b>The address of the <a data-ref="apache-kafka">Kafka</a> servers, ftgo-kafka:9092.</li>
+<li><b>EVENTUATELOCAL_ZOOKEEPER_CONNECTION_STRING</b>The address of ZooKeeper, a coordination service, at ftgo-zookeeper:2181.</li>
+<li><b>livenessProbe and readinessProbe</b>Call /actuator/health on port 8080. The first check waits 60 seconds. After that, the checks repeat every 20 seconds.</li>
+</ul>
+<div class="block note" data-label="Book inconsistency"><p>The text says the health check starts after a 30-second delay. The listing sets initialDelaySeconds to 60. This page keeps the listing's value.</p></div>
+</div>
+
+<h3 class="q" data-step="how">How does Kubernetes check the health of an instance?</h3>
+<p>Kubernetes runs two health checks. Both call a health endpoint, such as /actuator/health. This is the <a data-ref="health-check-api">health check API</a> pattern from chapter 11.</p>
+<ul class="points">
+<li><b>Readiness probe</b>Decides whether Kubernetes sends traffic to the instance. One success (the default) makes it ready. Three failures in a row (the default) make it not ready.</li>
+<li><b>Liveness probe</b>Decides whether Kubernetes should restart the instance. Three failures in a row (the default) make Kubernetes terminate and restart it.</li>
+</ul>
+<p>The delay before the first check gives the service time to start up.</p>
+
+<h3 class="q" data-step="problem">Why do clients need a Kubernetes service?</h3>
+<p>Pods have dynamically assigned IP addresses. So a pod is not very useful to a client that wants to make an HTTP request.</p>
+<p>One option is to install a <a data-ref="service-registry">service registry</a>, such as Netflix OSS Eureka. Chapter 3 explains this kind of <a data-ref="service-discovery">service discovery</a>.</p>
+<p>Kubernetes has this discovery built in, so you can avoid a separate registry.</p>
+
+<h3 class="q" data-step="solution">How does a Kubernetes service solve this?</h3>
+<p>A Kubernetes service has a stable IP address and a DNS name. Clients call the service name. The service then load balances the traffic across the matching pods.</p>
+<figure class="diagram" id="dg-service-stable-name">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="A client calls one service name. The Kubernetes service sends each request to pods whose label matches its selector.">
+  <rect class="b1" x="260" y="20" width="200" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="278" y="34" width="36" height="36"/>
+  <text class="t-b" x="326" y="52">Client</text>
+  <text class="t-sm t-mute" x="326" y="72">calls one name</text>
+  <path class="ln arr" d="M360 100 V 136"/>
+  <rect class="b4" x="200" y="136" width="320" height="82" rx="10"/>
+  <use href="#ic-lb" class="ic i4" x="218" y="150" width="36" height="36"/>
+  <text class="t-b" x="266" y="170">Service</text>
+  <text class="t-mono t-sm" x="266" y="196">ftgo-restaurant-service:8080</text>
+  <path class="ln arr" d="M300 218 V 244 H 170 V 266"/>
+  <path class="ln arr" d="M420 218 V 244 H 550 V 266"/>
+  <text class="mid t-sm t-mute" x="360" y="262">selects pods by label</text>
+  <rect class="b2" x="40" y="268" width="260" height="92" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="58" y="290" width="36" height="36"/>
+  <text class="t-b" x="106" y="306">Pod 1</text>
+  <text class="t-sm" x="106" y="326">app label matches</text>
+  <text class="t-sm t-mute" x="106" y="344">IP can change</text>
+  <rect class="b2" x="420" y="268" width="260" height="92" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="438" y="290" width="36" height="36"/>
+  <text class="t-b" x="486" y="306">Pod 2</text>
+  <text class="t-sm" x="486" y="326">app label matches</text>
+  <text class="t-sm t-mute" x="486" y="344">IP can change</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One name, many pods.</b> Clients call the service name. The service sends each request to a matching pod, even when pod addresses change.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l4"></i>Kubernetes service</span><span><i class="l2"></i>Pod with matching label</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the Kubernetes service look like?</h3>
+<div class="example book" data-title="Kubernetes service for ftgo-restaurant-service"><p>Listing 12.5 defines the service. It routes traffic from http://ftgo-restaurant-service:8080 to the pods of the deployment in Listing 12.4.</p>
+<p class="listing-cap"><b>Listing 12.5</b> The YAML definition of the Kubernetes service for ftgo-restaurant-service</p>
+<pre><code class="lang-yaml">apiVersion: v1
+kind: Service
+metadata:
+  name: ftgo-restaurant-service
+ spec:
+  ports:
+  - port: 8080
+     targetPort: 8080
+  selector:
+    app: ftgo-restaurant-service
+ ---</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints spec one column in, and targetPort one column deeper than port. The intended nesting: spec is a top-level key, and targetPort sits at the same level as port, in the same list item.</p></div>
+<ul class="points">
+<li><b>metadata.name</b>The name of the service. Kubernetes also uses it as the DNS name.</li>
+<li><b>port: 8080</b>The exposed port of the service.</li>
+<li><b>targetPort: 8080</b>The container port that traffic is routed to.</li>
+<li><b>selector</b>Selects the pods that receive traffic. It selects pods with the label app: ftgo-restaurant-service, which the container in Listing 12.4 has.</li>
+<li><b>---</b>The three dashes end this YAML document.</li>
+</ul>
+<p>Create the service with this command:</p>
+<pre><code class="lang-bash">kubectl apply -f ftgo-restaurant-service-service.yml</code></pre>
+<p>After this, clients inside the cluster can call the REST API at http://ftgo-restaurant-service:8080.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this approach?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Kubernetes restarts an instance that fails its liveness checks.</li>
+<li>A service gives clients one stable name. No separate registry is needed.</li>
+<li>Passwords come from a Secret, not from the YAML file.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The quick way to create the Secret is insecure, as the book says.</li>
+<li>Each service needs a deployment file and a service file.</li>
+<li>YAML files must be written exactly right, including indentation.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a Kubernetes service for discovery?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Kubernetes service</td><td>Built into Kubernetes. Gives one stable name and load balances across pods.</td><td>Your services run on Kubernetes.</td></tr>
+<tr><td>Client-side discovery with a registry</td><td>You install a registry, such as Netflix OSS Eureka. Clients look up instances in it.</td><td>Your platform has no built-in discovery.</td></tr>
+</tbody></table>
+
+<h2 id="deploying-the-api-gateway">Deploying the API gateway</h2>
+<div class="tldr"><p>The API gateway must accept requests from outside the cluster. A NodePort or LoadBalancer service makes that possible.</p></div>
+
+<h3 class="q" data-step="what">What service type does the API gateway need?</h3>
+<p>The Restaurant Service is reachable only inside the cluster, and that is fine for it. The <a data-ref="api-gateway">API gateway</a> is different. It routes traffic from the outside world, so it must be reachable from outside the cluster.</p>
+<p>Kubernetes has three service types. Each one reaches the pods in a different way.</p>
+<table><thead><tr><th>Service type</th><th>What it does</th></tr></thead><tbody>
+<tr><td>ClusterIP (default)</td><td>Reachable only from inside the cluster.</td></tr>
+<tr><td>NodePort</td><td>Opens one port on every node. Traffic to that port is load balanced to the pods.</td></tr>
+<tr><td>LoadBalancer</td><td>Creates a cloud load balancer. On AWS, this is an Elastic Load Balancer (ELB).</td></tr>
+</tbody></table>
+<figure class="diagram" id="dg-service-types">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Three service types side by side. ClusterIP stays inside the cluster. NodePort opens a port on every node. LoadBalancer creates a cloud load balancer.">
+  <rect class="b7" x="20" y="20" width="220" height="210" rx="12"/>
+  <use href="#ic-cluster" class="ic i7" x="112" y="36" width="36" height="36"/>
+  <text class="mid t-b" x="130" y="102">ClusterIP</text>
+  <text class="mid t-sm t-mute" x="130" y="122">Default type</text>
+  <text class="mid t-sm" x="130" y="150">Inside the cluster only</text>
+  <text class="mid t-sm" x="130" y="172">Used by in-cluster clients</text>
+  <rect class="b6" x="250" y="20" width="220" height="210" rx="12"/>
+  <use href="#ic-node" class="ic i6" x="342" y="36" width="36" height="36"/>
+  <text class="mid t-b" x="360" y="102">NodePort</text>
+  <text class="mid t-sm t-mute" x="360" y="122">Port 30000 to 32767</text>
+  <text class="mid t-sm" x="360" y="150">Same port on every node</text>
+  <text class="mid t-sm" x="360" y="172">Load balances to the pods</text>
+  <rect class="b4" x="480" y="20" width="220" height="210" rx="12"/>
+  <use href="#ic-lb" class="ic i4" x="572" y="36" width="36" height="36"/>
+  <text class="mid t-b" x="590" y="102">LoadBalancer</text>
+  <text class="mid t-sm t-mute" x="590" y="122">Cloud load balancer</text>
+  <text class="mid t-sm" x="590" y="150">On AWS, an ELB</text>
+  <text class="mid t-sm" x="590" y="172">Less work, less control</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three service types, three levels of reach.</b> A ClusterIP service stays inside the cluster. A NodePort or LoadBalancer service accepts traffic from outside.</figcaption>
+<div class="legend"><span><i class="l7"></i>Inside the cluster</span><span><i class="l6"></i>Node port</span><span><i class="l4"></i>Cloud load balancer</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do you expose the API gateway with a NodePort service?</h3>
+<ol class="steps">
+<li>Set the service type to NodePort.</li>
+<li>Choose a cluster-wide port in the range 30000 to 32767.</li>
+<li>Set the port and targetPort, and select the gateway pods by their label.</li>
+</ol>
+<p>After that, you can configure an AWS ELB to balance internet requests across the nodes. A key benefit is that the ELB stays entirely under your control.</p>
+<p>A LoadBalancer service creates the cloud load balancer for you. Kubernetes gives only a few options for it, such as the SSL (Secure Sockets Layer) certificate. You have much less control over its setup.</p>
+
+<h3 class="q" data-step="example">What does the NodePort service look like?</h3>
+<div class="example book" data-title="NodePort service for the API gateway"><p>Listing 12.6 sends traffic on the cluster-wide port 30000 to the API gateway pods.</p>
+<p class="listing-cap"><b>Listing 12.6</b> The YAML definition of a NodePort service that routes traffic to port 8082 of Consumer Service</p>
+<pre><code class="lang-yaml">apiVersion: v1
+kind: Service
+metadata:
+  name: ftgo-api-gateway
+spec:
+  type: NodePort
+  ports:
+  - nodePort: 30000
+     port: 80
+    targetPort: 8080
+  selector:
+    app: ftgo-api-gateway
+---</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints port one column deeper than targetPort. The intended nesting: port and targetPort are siblings in the same list item, so they should line up.</p></div>
+<ul class="points">
+<li><b>type: NodePort</b>Makes the service reachable through a port on every node.</li>
+<li><b>nodePort: 30000</b>The cluster-wide port on each node.</li>
+<li><b>port: 80</b>The exposed port of the service.</li>
+<li><b>targetPort: 8080</b>The container port that traffic is routed to.</li>
+<li><b>selector</b>Selects the pods labelled app: ftgo-api-gateway.</li>
+</ul>
+<div class="io"><div><b>Input</b>A request to http://ftgo-api-gateway from inside the cluster. Or a request to a node IP address on port 30000 from outside.</div><div><b>Output</b>The request reaches the API gateway pods.</div></div>
+</div>
+<div class="block note" data-label="Book inconsistencies"><p>The caption says port 8082 of Consumer Service. The listing names ftgo-api-gateway and uses targetPort 8080, and the text says port 30000 of Consumer Service.</p><p>The book gives the outside URL as http://&lt;node-ip-address&gt;:3000/. The listing's nodePort is 30000. This page uses the listing's values.</p></div>
+
+<h2 id="zero-downtime-deployments">Zero-downtime deployments</h2>
+<div class="tldr"><p>A zero-downtime deployment updates a running service without an outage. Kubernetes does this with a rolling upgrade, and it can roll back a bad update.</p></div>
+
+<h3 id="c-zero-downtime-deployment" class="q" data-step="what" data-def="A zero-downtime deployment puts a new version of a running service into production without stopping the service for users.">What is a zero-downtime deployment?</h3>
+<p>A <dfn>zero-downtime deployment</dfn> updates a running service with no outage. Users keep using the service during the update.</p>
+<p>For example, the book updates Restaurant Service to version 1.1.0.RELEASE while users keep calling it. The service keeps running during the update.</p>
+
+<h3 class="q" data-step="why">Why is a simple update process useful?</h3>
+<p>You often change a service and must put the change into production. Users should not notice the update.</p>
+<p>Kubernetes makes this a simple three-step process. The book uses Restaurant Service as its example.</p>
+
+<h3 class="q" data-step="how">How do you update a running service?</h3>
+<ol class="steps">
+<li>Build a new container image and push it to a registry, which stores images. Tag the image with a new version, such as ftgo-restaurant-service:1.1.0.RELEASE.</li>
+<li>Edit the deployment's YAML file so that it uses the new image.</li>
+<li>Run <code>kubectl apply -f</code> on the file to update the deployment.</li>
+</ol>
+
+<h3 class="q" data-step="how">How does a rolling upgrade keep the service running?</h3>
+<p>Kubernetes then performs a rolling upgrade of the pods. It creates pods with the new version step by step. It removes old pods only after their replacements are ready.</p>
+<p>Kubernetes uses the readiness probe to decide when a new pod is ready. So there are always pods ready to handle requests.</p>
+<p>Eventually, all of the deployment's pods run the new version, if the new pods start successfully.</p>
+<figure class="diagram" id="dg-rolling-upgrade">
+<svg class="dg" viewBox="0 0 720 262" role="img" aria-label="Four stages of a rolling upgrade. Old version pods start. A new pod starts but is not ready. The new pod is ready and one old pod is removed. All pods run the new version.">
+  <rect class="zone" x="20" y="20" width="150" height="220" rx="12"/>
+  <text class="mid t-b" x="95" y="48">Start</text>
+  <text class="mid t-sm t-mute" x="95" y="68">Old version serves</text>
+  <rect class="b1" x="35" y="90" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i1" x="43" y="97" width="22" height="22"/><text class="t-b" x="72" y="113">v1.0.0</text>
+  <rect class="b1" x="35" y="136" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i1" x="43" y="143" width="22" height="22"/><text class="t-b" x="72" y="159">v1.0.0</text>
+  <path class="ln arr" d="M172 120 H 196"/>
+  <rect class="zone" x="200" y="20" width="150" height="220" rx="12"/>
+  <text class="mid t-b" x="275" y="48">New pod starts</text>
+  <text class="mid t-sm t-mute" x="275" y="68">New pod not ready</text>
+  <rect class="b1" x="215" y="90" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i1" x="223" y="97" width="22" height="22"/><text class="t-b" x="252" y="113">v1.0.0</text>
+  <rect class="b1" x="215" y="136" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i1" x="223" y="143" width="22" height="22"/><text class="t-b" x="252" y="159">v1.0.0</text>
+  <rect class="b3" x="215" y="182" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i3" x="223" y="189" width="22" height="22"/><text class="t-b" x="252" y="205">v1.1.0</text>
+  <path class="ln arr" d="M352 120 H 376"/>
+  <rect class="zone" x="380" y="20" width="150" height="220" rx="12"/>
+  <text class="mid t-b" x="455" y="48">New pod is ready</text>
+  <text class="mid t-sm t-mute" x="455" y="68">One old pod removed</text>
+  <rect class="b1" x="395" y="90" width="120" height="36" rx="8"/><use href="#ic-version" class="ic i1" x="403" y="97" width="22" height="22"/><text class="t-b" x="432" y="113">v1.0.0</text>
+  <rect class="b2" x="395" y="136" width="120" height="36" rx="8"/><use href="#ic-check" class="ic i2" x="403" y="143" width="22" height="22"/><text class="t-b" x="432" y="159">v1.1.0</text>
+  <path class="ln arr" d="M532 120 H 556"/>
+  <rect class="zone" x="560" y="20" width="150" height="220" rx="12"/>
+  <text class="mid t-b" x="635" y="48">Upgrade done</text>
+  <text class="mid t-sm t-mute" x="635" y="68">All pods on 1.1.0</text>
+  <rect class="b2" x="575" y="90" width="120" height="36" rx="8"/><use href="#ic-check" class="ic i2" x="583" y="97" width="22" height="22"/><text class="t-b" x="612" y="113">v1.1.0</text>
+  <rect class="b2" x="575" y="136" width="120" height="36" rx="8"/><use href="#ic-check" class="ic i2" x="583" y="143" width="22" height="22"/><text class="t-b" x="612" y="159">v1.1.0</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A rolling upgrade, step by step.</b> Old pods keep serving until a new pod is ready. This new diagram uses two replicas, as in Listing 12.4.</figcaption>
+<div class="legend"><span><i class="l1"></i>Old version 1.0.0</span><span><i class="l3"></i>New version, not ready</span><span><i class="l2"></i>New version, ready</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens when the new pods do not start?</h3>
+<p>A bug can stop the new pods from starting. Examples are a misspelled image name or a missing environment variable. Then the deployment gets stuck.</p>
+<p>You can fix the YAML file and run kubectl apply again. Or you can roll back to the previous version.</p>
+<p>Each update creates a new rollout. A deployment keeps the history of its rollouts, so you can return to an earlier one.</p>
+
+<h3 class="q" data-step="example">What does a failed update and a rollback look like?</h3>
+<div class="example book" data-title="Rolling back Restaurant Service"><p>Suppose version 1.1.0.RELEASE pods do not start. One example bug from the book is a misspelled container image name. The deployment then stops making progress.</p>
+<p>To roll back, run this command. Kubernetes then replaces the pods running 1.1.0.RELEASE with pods running the older version, 1.0.0.RELEASE.</p>
+<pre><code class="lang-bash">kubectl rollout undo deployment ftgo-restaurant-service</code></pre></div>
+
+<h3 class="q" data-step="problem">What problem remains with a rolling upgrade?</h3>
+<p>The readiness check runs before a pod receives traffic. A bug can appear later, after the pod is live.</p>
+<p>In that case, Kubernetes keeps rolling out the new version, so more and more users are affected. Monitoring may detect the bug and trigger a rollback.</p>
+<p>Even then, some users are still affected. The book says you cannot avoid impacting at least some users.</p>
+
+<h3 class="q" data-step="solution">How can you make a release safer?</h3>
+<p>Separate <a data-ref="separating-deployment-from-release">deployment from release</a>. Deployment means the new version runs in production. Release means the new version gets traffic from end users.</p>
+<p>Section 12.4.5 explains how a service mesh does this. The next topic shows the steps.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of rolling upgrades?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Users see no outage during a normal update.</li>
+<li>Old pods keep serving traffic until new pods are ready.</li>
+<li>A rollback command returns the deployment to the previous version.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A bug that appears after a pod is ready still reaches users.</li>
+<li>Kubernetes keeps rolling out a bad version until someone stops it.</li>
+<li>A rollback still affects some users.</li>
+<li>Deployment and release happen together, so new code reaches users as soon as it is ready.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a plain rolling upgrade?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Rolling upgrade with Kubernetes</td><td>Replaces old pods with new ones. Old pods stay until new pods are ready.</td><td>The update is routine, and it is unlikely to fail after start-up.</td></tr>
+<tr><td>Test in staging, then roll out</td><td>The new version is tested in a staging environment first. Then a rolling upgrade runs in production.</td><td>You can keep a staging setup close to production. The book says this takes time and effort.</td></tr>
+<tr><td>Separate deployment from release</td><td>The new version runs in production with no user traffic. Traffic is then shifted to it in steps.</td><td>You need to test in production and release to a few users first.</td></tr>
+</tbody></table>
+
+<h2 id="using-a-service-mesh-to-separate-deployment-from-release">Using a service mesh to separate deployment from release</h2>
+<div class="tldr"><p>A service mesh controls how traffic moves between services. Istio can route test users to a new version first. Then it sends that version a small share of traffic, and finally all of it.</p></div>
+
+<h3 class="q" data-step="what">What is a service mesh?</h3>
+<p>A <a data-ref="service-mesh">service mesh</a> is networking infrastructure. It handles all communication between a service and other services and external applications.</p>
+<p>It also takes on some work of the <a data-ref="microservice-chassis">microservice chassis</a>. It adds rule-based load balancing and traffic routing.</p>
+<p>For example, a service mesh can send test users to one version and other users to another.</p>
+
+<h3 id="c-separating-deployment-from-release" class="q" data-step="what" data-def="Separating deployment from release means running a new version in production first, and sending it end-user traffic later, in steps.">What is separating deployment from release?</h3>
+<p><dfn>Deployment</dfn> means running a service in the production environment. <dfn>Release</dfn> means making the service available to end users.</p>
+<p>Separating the two lets a new version run in production before users reach it. For example, the new version can run with no user traffic while the team tests it.</p>
+
+<h3 class="q" data-step="why">Why is testing in staging not enough?</h3>
+<p>The traditional way is to test a new version in a staging environment. Then a rolling upgrade replaces the old instances in production. This approach assumes that a version that passes staging tests will work in production.</p>
+<p>Staging is unlikely to be an exact clone of production. Production is usually much larger and handles more traffic. Keeping two environments in sync takes time.</p>
+<p>So some bugs appear only in production. Testing cannot catch every bug.</p>
+
+<h3 class="q" data-step="how">How does a safe release work?</h3>
+<ol class="steps">
+<li>Deploy the new version into production. Do not route any end-user requests to it.</li>
+<li>Test it in production.</li>
+<li>Release it to a small number of end users.</li>
+<li>Release it to a larger number of users, step by step, until it handles all production traffic.</li>
+<li>If there is an issue, revert to the old version. If the new version works, delete the old version.</li>
+</ol>
+<p>Separating deployment from release used to be hard. It needed a lot of work. A service mesh makes this style of deployment much easier.</p>
+<p>Ideally, a fully automated <a data-ref="deployment-pipeline">deployment pipeline</a> runs these steps. It watches the new service closely for errors.</p>
+
+<h3 id="c-istio" class="q" data-step="what" data-def="Istio is a popular, open source service mesh that connects, manages and secures microservices.">What is Istio?</h3>
+<p><dfn>Istio</dfn> is a popular, open source service mesh. It was originally developed by Google, IBM and Lyft. Istio calls itself an open platform to connect, manage and secure microservices.</p>
+<p>Istio has four main feature groups:</p>
+<ul class="points">
+<li><b>Traffic management</b>Service discovery, load balancing, routing rules and <a data-ref="circuit-breaker">circuit breakers</a>.</li>
+<li><b>Security</b>It secures calls between services with Transport Layer Security (TLS).</li>
+<li><b>Telemetry</b>It captures metrics about network traffic, and it adds distributed tracing. Distributed tracing follows one request across several services.</li>
+<li><b>Policy enforcement</b>It enforces quotas and rate limits.</li>
+</ul>
+<p>This section focuses on traffic management. For example, Istio can send 95% of requests to version 1 and 5% to version 2.</p>
+
+<h3 id="c-sidecar" class="q" data-step="what" data-def="A sidecar is a process or container that runs alongside a service instance and implements cross-cutting concerns.">What is the Envoy sidecar?</h3>
+<p>A <dfn>sidecar</dfn> is a process or container that runs next to a service instance. It implements cross-cutting concerns, which are features that many services share.</p>
+<p>The Istio Envoy proxy is a modified version of Envoy, a high-performance proxy. A proxy passes network traffic between a client and a server.</p>
+<p>Envoy supports many protocols, such as TCP, HTTP and HTTPS. A protocol is a set of rules for sending data. It also understands MongoDB, Redis and DynamoDB.</p>
+<p>Envoy also offers circuit breakers, rate limiting and automatic retries. It can secure calls between Envoy proxies with TLS.</p>
+<p>Istio uses Envoy as a sidecar next to each service instance. On Kubernetes, the Envoy proxy is a container inside the service's pod. In environments without pods, Envoy runs in the same container as the service.</p>
+<p>All traffic to and from a service flows through its Envoy proxy. For example, every request to Consumer Service passes through that service's Envoy proxy. The proxy follows the routing rules that the control plane gives it.</p>
+<p>Direct service-to-service calls become: <code>Service → Source Envoy → Destination Envoy → Service</code>.</p>
+<div class="block definition" data-label="Pattern: Sidecar"><p>Implement cross-cutting concerns in a sidecar process or container that runs alongside the service instance. The book cites <code>microservices.io/patterns/deployment/sidecar.html</code>.</p></div>
+
+<h3 class="q" data-step="how">How is Istio's architecture organised?</h3>
+<p>Istio has two parts: a control plane and a data plane. The control plane manages Istio. It configures the data plane to route traffic.</p>
+<ul class="points">
+<li><b>Pilot (control plane)</b>It reads the deployed services from the infrastructure. On Kubernetes, it reads the services and healthy pods. Then it configures the Envoy proxies with the routing rules.</li>
+<li><b>Mixer (control plane)</b>It collects telemetry from the Envoy proxies. It also enforces policies.</li>
+<li><b>Envoy proxies (data plane)</b>They route traffic in and out of services. There is one Envoy proxy per service instance.</li>
+</ul>
+<figure class="book-fig" id="fig-12-11"><div class="fig-frame"><img src="assets/figures/fig-12-11.png" alt="Diagram of Istio. Two pods each hold an Istio Envoy container next to a service container. The API gateway pod is on the left and the Consumer Service pod is on the right. A dashed box marks the Istio data plane. Below, the Istio control plane has a Pilot and a Mixer. Pilot queries the Kubernetes service registry. The Mixer sends data to a logging server and a metrics server." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-11</span><b>Istio has a control plane and a data plane.</b> The Pilot configures the Envoy proxies. The Mixer enforces policies and collects telemetry for the monitoring servers.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top. The API gateway pod is on the left, and the Consumer Service pod is on the right.</li>
+<li>Each pod has an Istio Envoy container next to its service container. Requests pass through the Envoy containers.</li>
+<li>The dashed box marks the data plane. It contains the Envoy proxies.</li>
+<li>Below the data plane, the Istio control plane holds the Pilot on the left and the Mixer on the right.</li>
+<li>Use the key at the top right to read the four line styles: configuration, requests, policy checks and telemetry.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">How do you deploy a service with Istio?</h3>
+<p>You define a Kubernetes service and a deployment for each service. Istio adds a few rules for them:</p>
+<ul class="points">
+<li><b>Port names</b>Name each port as protocol, with an optional suffix after a dash, such as <code>http</code>. The protocol is http, http2, grpc (a remote call protocol), mongo or redis. An unnamed port is treated as TCP, so rule-based routing does not apply.</li>
+<li><b>App label</b>Give pods an app label, such as app: ftgo-consumer-service. Istio uses it for distributed tracing.</li>
+<li><b>Versioned names</b>Name each deployment with its version, such as ftgo-consumer-service-v1. Give its pods a version label, such as version: v1, so Istio can route to one version.</li>
+</ul>
+<p>You create and change Istio rules with istioctl, a command-line tool similar to kubectl. Istio is configured with Kubernetes-style YAML files. On Kubernetes, you can also use kubectl.</p>
+<div class="example book" data-title="Deploying Consumer Service with Istio"><p>Listing 12.7 shows the service and the version 2 deployment of Consumer Service. It is almost identical to the earlier definitions. The differences come from Istio's requirements.</p>
+<p class="listing-cap"><b>Listing 12.7</b> Deploying Consumer Service with Istio</p>
+<pre><code class="lang-yaml">apiVersion: v1
+kind: Service
+metadata:
+  name: ftgo-consumer-service
+spec:
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: ftgo-consumer-service
+---
+apiVersion: extensions/v1beta1
+kind: Deployment
+metadata:
+ name: ftgo-consumer-service-v2
+ spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: ftgo-consumer-service
+        version: v2
+    spec:
+      containers:
+      - image: image: ftgo-consumer-service:v2
+ ...</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints the Deployment's name and spec one column in from metadata, and the closing "..." one column in. Taken literally, spec would nest under metadata. The intended nesting: spec is a top-level key, like metadata.</p><p>The "..." is the book's placeholder for the rest of the file.</p></div>
+<ul class="points">
+<li><b>name: http</b>A named port. The name follows the Istio naming convention.</li>
+<li><b>ftgo-consumer-service-v2</b>A versioned deployment. Its name includes the version.</li>
+<li><b>app and version labels</b>The labels Istio expects. app identifies the service, and version identifies the version.</li>
+<li><b>image: ftgo-consumer-service:v2</b>The image version to run. The book prints the line as "image: image:", which is a typo. This page keeps the printed line.</li>
+</ul>
+</div>
+
+<p>Istio adds the Envoy proxy to the pod in one of two ways. The first way is manual sidecar injection. You run the istioctl kube-inject command and pipe its output into kubectl apply.</p>
+<pre><code class="lang-bash">istioctl kube-inject -f ftgo-consumer-service/src/deployment/kubernetes/ftgo-consumer-service.yml | kubectl apply -f -</code></pre>
+<p>This command reads a Kubernetes YAML file and adds the Envoy proxy. The modified configuration is then piped into kubectl apply.</p>
+<p>The second way is automatic sidecar injection. When it is enabled, kubectl apply is enough. Kubernetes asks Istio to add the Envoy proxy to the pod.</p>
+<p>After injection, the pod holds more than your service's container. Describing the pod shows the extra containers:</p>
+<pre><code class="lang-text">$ kubectl describe po ftgo-consumer-service-7db65b6f97-q9jpr
+Name:           ftgo-consumer-service-7db65b6f97-q9jpr
+Namespace:      default
+  ...
+Init Containers:
+  istio-init:
+     Image:         docker.io/istio/proxy_init:0.8.0
+    ....
+Containers:
+  ftgo-consumer-service:
+     Image:          msapatterns/ftgo-consumer-service:latest
+    ...
+  istio-proxy:
+    Image:         docker.io/istio/proxyv2:0.8.0
+ ...</code></pre>
+<p>The istio-init container initializes the pod. The istio-proxy container is the Envoy container.</p>
+
+<h3 class="q" data-step="how">How do routing rules send traffic only to version 1?</h3>
+<p>Without routing rules, Istio load balances requests across all versions of a service. That defeats the purpose of a safe rollout. So you first route all traffic to the current version, v1.</p>
+<p>Figure 12.12 shows this routing rule for Consumer Service. It uses two Istio objects: a VirtualService and a DestinationRule.</p>
+<figure class="book-fig" id="fig-12-12"><div class="fig-frame"><img src="assets/figures/fig-12-12.png" alt="Diagram of the routing rule for Consumer Service. An API gateway pod sends a GET request for host ftgo-consumer-service to a VirtualService, which passes it on to a DestinationRule. The VirtualService routes all traffic to the v1 subset. The DestinationRule defines subsets v1 and v2 by pod labels. The v1 pod receives all traffic and the v2 pod receives none." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-12</span><b>All traffic goes to v1.</b> A VirtualService routes requests to the v1 subset. A DestinationRule defines the v1 and v2 subsets by pod label, so v2 gets no traffic yet.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The API gateway pod sends GET /consumers/1 with the host ftgo-consumer-service.</li>
+<li>The yellow VirtualService and DestinationRule boxes apply the rule in the middle.</li>
+<li>The top note shows the VirtualService. Its route sends all traffic, with weight 100, to the v1 subset.</li>
+<li>The right note shows the DestinationRule. It defines subset v1 as pods labelled version: v1, and subset v2 as pods labelled version: v2.</li>
+<li>The v1 pod receives all traffic. The v2 pod at the bottom receives none.</li>
+</ol></div></figure>
+
+<p>The VirtualService defines how to route requests for one or more hostnames. This one applies to the hostname ftgo-consumer-service.</p>
+<pre><code class="lang-yaml">apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: ftgo-consumer-service
+spec:
+  hosts:
+  - ftgo-consumer-service
+  http:
+    - route:
+      - destination:
+          host: ftgo-consumer-service
+          subset: v1</code></pre>
+<ul class="points">
+<li><b>hosts</b>The hostname that the rule applies to: ftgo-consumer-service.</li>
+<li><b>route and destination</b>Send all requests to the v1 subset of the Consumer Service pods.</li>
+</ul>
+<p>The book shows later examples that route by HTTP request and split traffic across weighted destinations.</p>
+<p>A DestinationRule defines one or more subsets of pods for a service. A subset is usually one service version. It can also set traffic policies, such as the load-balancing algorithm.</p>
+<pre><code class="lang-yaml">apiVersion: networking.istio.io/v1alpha3
+kind: DestinationRule
+metadata:
+  name: ftgo-consumer-service
+spec:
+  host: ftgo-consumer-service
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2</code></pre>
+<p>This DestinationRule defines two subsets. The v1 subset selects pods with the label version: v1. The v2 subset selects pods with the label version: v2.</p>
+<p>Once these rules exist, Istio routes traffic only to pods labelled version: v1. It is then safe to deploy v2.</p>
+
+<h3 class="q" data-step="how">How do you deploy version 2 and test it?</h3>
+<ol class="steps">
+<li>Deploy version 2 as a second deployment. The routing rule sends it no traffic.</li>
+<li>Route test users to version 2 with a header rule.</li>
+<li>Route a small share of production traffic to version 2.</li>
+<li>Raise that share until version 2 gets all the traffic. Then delete the version 1 deployment after a while.</li>
+</ol>
+<p>Here is an excerpt of the version 2 deployment for Consumer Service. It labels its pods with version: v2.</p>
+<pre><code class="lang-yaml">apiVersion: extensions/v1beta1
+kind: Deployment
+metadata:
+  name: ftgo-consumer-service-v2
+ spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: ftgo-consumer-service
+        version: v2
+ ...</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints spec and the closing ... one column in, and name two columns in. Taken literally, spec would not line up with metadata. The intended nesting: spec is a top-level key, like metadata.</p></div>
+<p>After you create this deployment, both versions run. The routing rule still sends no traffic to v2.</p>
+<p>Suppose requests from test users carry a testuser header. You can add a rule that routes those requests to v2. Everyone else still goes to v1.</p>
+<pre><code class="lang-yaml">apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: ftgo-consumer-service
+spec:
+  hosts:
+  - ftgo-consumer-service
+  http:
+    - match:
+      - headers:
+          testuser:
+            regex: "^.+$"
+      route:
+      - destination:
+          host: ftgo-consumer-service
+          subset: v2
+     - route:
+      - destination:
+          host: ftgo-consumer-service
+          subset: v1</code></pre>
+<div class="block note" data-label="Note on the listing layout"><p>The book prints the second "- route:" one column right of the first list item. The intended nesting is the same for both items.</p></div>
+<ul class="points">
+<li><b>match and headers</b>Match a testuser header that is not blank. The regex, a text pattern, is "^.+$". It matches any value with at least one character.</li>
+<li><b>First route</b>Sends the test users to the v2 subset.</li>
+<li><b>Second route</b>Sends everyone else to the v1 subset.</li>
+</ul>
+<p>Once you are confident that v2 works, you can send it some production traffic.</p>
+
+<h3 class="q" data-step="how">How do you release version 2 to production users in steps?</h3>
+<p>Start with a small amount of traffic. This rule sends 95% of traffic to v1 and 5% to v2.</p>
+<pre><code class="lang-yaml">apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: ftgo-consumer-service
+spec:
+  hosts:
+  - ftgo-consumer-service
+  http:
+    - route:
+      - destination:
+          host: ftgo-consumer-service
+          subset: v1
+        weight: 95
+      - destination:
+          host: ftgo-consumer-service
+          subset: v2
+        weight: 5</code></pre>
+<p>As you gain confidence, raise the share sent to the version 2 pods. When it reaches 100%, Istio stops sending traffic to the v1 pods. You can keep them running for a while before you delete the version 1 deployment.</p>
+<p>The book says Istio makes rolling out a new version much more reliable. It also says it has barely covered Istio's capabilities.</p>
+<figure class="diagram" id="dg-release-stages">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Three release stages for version 2. Stage 1: test users go to v2 and everyone else to v1. Stage 2: v1 gets 95 percent and v2 gets 5 percent. Stage 3: v2 gets 100 percent.">
+  <text class="t-b" x="20" y="52">1. Test users</text>
+  <text class="t-sm t-mute" x="20" y="72">testuser header only</text>
+  <rect class="b2" x="200" y="36" width="150" height="46" rx="8"/>
+  <use href="#ic-user" class="ic i2" x="210" y="43" width="32" height="32"/>
+  <text class="t-b" x="250" y="64">v2: testers</text>
+  <rect class="b1" x="360" y="36" width="340" height="46" rx="8"/>
+  <text class="mid t-b" x="530" y="64">v1: all other users</text>
+  <text class="t-b" x="20" y="124">2. Small share</text>
+  <text class="t-sm t-mute" x="20" y="144">5% to version 2</text>
+  <rect class="b1" x="200" y="110" width="475" height="40" rx="8"/>
+  <text class="mid t-b" x="437" y="135">v1: 95%</text>
+  <rect class="b2" x="675" y="110" width="25" height="40" rx="6"/>
+  <text class="end t-sm" x="700" y="104">v2: 5%</text>
+  <text class="t-b" x="20" y="196">3. All users</text>
+  <text class="t-sm t-mute" x="20" y="216">100% to version 2</text>
+  <rect class="b2" x="200" y="180" width="500" height="40" rx="8"/>
+  <text class="mid t-b" x="450" y="205">v2: 100%</text>
+  <text class="t-sm t-mute" x="200" y="240">v1 removed later</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Release version 2 in stages.</b> First only test users reach it. Then 5% of traffic goes to it. Finally, all traffic goes to it.</figcaption>
+<div class="legend"><span><i class="l1"></i>v1, old version</span><span><i class="l2"></i>v2, new version</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this approach?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Deployment and release are separate, so a new version can run in production before users reach it.</li>
+<li>Traffic can shift in small steps, so fewer users are affected by a bug.</li>
+<li>Test users can use the new version while other users do not see it.</li>
+<li>Compared with older methods, a service mesh makes this style of release much easier.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Pods need an extra Envoy container, and services must follow Istio's naming and label rules.</li>
+<li>Each service needs its own routing rules.</li>
+<li>The book uses Istio version 0.8, which was current when it was written. Newer versions may differ.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a service mesh for releases?</h3>
+<p>The book says several service meshes exist. This section uses Istio only.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Service mesh with Istio</td><td>Routing rules send test users and then a share of users to a new version. Envoy proxies carry the traffic.</td><td>You need to test in production and release in steps.</td></tr>
+<tr><td>Plain Kubernetes rolling upgrade</td><td>Deployment and release happen together. Old pods are replaced by new ones.</td><td>Updates are routine, and you accept that new code reaches all users once it is ready.</td></tr>
+<tr><td>Another service mesh</td><td>The book does not describe other meshes in this section.</td><td>You already use another mesh, or it suits your platform better.</td></tr>
+</tbody></table>
+<p>The next section covers the <a data-ref="serverless-deployment">serverless deployment</a> pattern.</p>
+
+<div class="block note" data-label="Book typos"><p>These slips are in the book text and figures. The meaning is clear, so this page reads them as intended.</p><ul>
+<li>Figure 12.10 labels read "Kubecti CLI" and "Aplication user". They mean kubectl and the application user.</li>
+<li>The text says "a worker than runs one or more pods". It means "a worker that runs".</li>
+<li>The text says "such the SSL certificate". It means "such as".</li>
+<li>The text says "even it were an exact clone". It means "even if".</li>
+<li>The text says "route traffic pods labeled version: v1". It is missing the word "to".</li>
+<li>Some long commands wrap across two lines in print. They are shown on one line here.</li>
+</ul></div>
+
+<div class="takeaways"><ul>
+<li>Kubernetes is a Docker orchestration framework. It runs containers across a pool of machines and keeps the desired number running.</li>
+<li>A pod is the basic unit of deployment. A deployment keeps pods running, and a service gives them one stable name.</li>
+<li>A readiness probe decides when traffic can reach an instance. A liveness probe decides when to restart it.</li>
+<li>A NodePort or LoadBalancer service lets traffic from outside the cluster reach the API gateway.</li>
+<li>A rolling upgrade replaces old pods with new ones. Old pods stay until the new pods are ready. A rollback command returns to the previous version.</li>
+<li>A bug that appears after a pod is ready still reaches users. Separating deployment from release lowers this risk.</li>
+<li>Istio sends traffic through Envoy sidecars. Its routing rules send test users first, then a share of all users, to a new version.</li>
+<li>Start with a rule that sends all traffic to v1. Then move traffic to v2 in small steps.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="kubernetes">Kubernetes</a> · <a data-ref="pod">Pod</a> · <a data-ref="docker">Docker</a> · <a data-ref="service-discovery">Service discovery</a> · <a data-ref="service-registry">Service registry</a> · <a data-ref="health-check-api">Health check API</a> · <a data-ref="zero-downtime-deployment">Zero-downtime deployment</a> · <a data-ref="separating-deployment-from-release">Separating deployment from release</a> · <a data-ref="service-mesh">Service mesh</a> · <a data-ref="sidecar">Sidecar pattern</a> · <a data-ref="istio">Istio</a> · <a data-ref="deployment-pipeline">Deployment pipeline</a></p></div>

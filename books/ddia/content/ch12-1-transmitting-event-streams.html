@@ -1,0 +1,820 @@
+<h1>Transmitting Event Streams</h1>
+<p class="lead">Stream processing starts by moving events from the systems that create them to the systems that use them. This page covers why polling is not enough, load balancing, fan-out, and how redelivery can change message order. It ends with log-based brokers, which store messages safely and still notify readers fast.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a stream, and how is it different from a batch?</li>
+<li>Why is polling a database not enough?</li>
+<li>What can a messaging system do when producers are faster than consumers?</li>
+<li>How do load balancing and fan-out differ?</li>
+<li>Why can redelivery change the order of messages?</li>
+<li>How does a log-based broker store, share and replay messages?</li>
+</ul></div>
+
+<h2 id="from-batch-to-streams">From batch to streams</h2>
+<div class="tldr"><p>A stream is data that arrives over time. Stream processing handles each event as it happens, instead of waiting for a fixed batch to finish.</p></div>
+
+<h3 class="q" data-step="what">What is a stream?</h3>
+<p id="c-stream-processing" data-def="Stream processing means handling events continuously as they arrive. It does not wait for a fixed batch of files to be complete.">In general, a <strong>stream</strong> is data that is made available a little at a time, over time. The idea shows up in many places:</p>
+<ul class="points">
+<li><b>Unix stdin and stdout</b> pass data from one program to the next, one piece at a time.</li>
+<li><b>Lazy lists</b> in some programming languages produce items only when they are needed.</li>
+<li><b>File APIs</b> such as Java’s FileInputStream read a file as a stream.</li>
+<li><b>TCP connections</b> deliver bytes in order, as they arrive.</li>
+<li><b>Audio and video</b> are delivered over the internet while they play.</li>
+</ul>
+
+<div class="example illustrative" data-title="A stream of meter readings">
+<p><strong>Problem.</strong> A smart meter sends a power reading every minute. The utility wants the current power use, not a report the next day.</p>
+<p><strong>Applying the concept.</strong> A stream job adds each reading to a running total as it arrives. A batch job would wait and add up the 1,440 readings of the day at midnight.</p>
+<p><strong>Expected output.</strong> The stream job shows the latest total within a minute. The batch job shows it only the next morning.</p>
+</div>
+
+<p>This chapter focuses on event streams as a way to manage data. A stream has no fixed end. It is the never-ending counterpart of the batch data in the previous chapter.</p>
+
+<h3 class="q" data-step="why">Why are batch jobs not enough?</h3>
+<p>In Chapter 11, each batch job read a known, fixed set of files. The job knew it had finished because it had read everything.</p>
+<p>Many real datasets never end, because users keep producing data every day. Batch systems cope by cutting that data into chunks, such as one day or one hour.</p>
+
+<h3 class="q" data-step="problem">What does waiting for each chunk cost?</h3>
+<p>A daily batch job shows a change in its output a day later. That delay is too slow for many users. Running the job more often makes the delay shorter.</p>
+
+<h3 class="q" data-step="how">How does stream processing work?</h3>
+<p>Take this idea to its limit. Stop cutting the data into slices, and process every event as it happens. This is the idea behind <a data-ref="stream-processing">stream processing</a>.</p>
+<ol class="steps">
+<li><strong>An event arrives.</strong> The event is a small record of one thing that happened.</li>
+<li><strong>The job processes it.</strong> The job updates its result at once. It does not wait for a batch to fill.</li>
+<li><strong>The next event arrives.</strong> The job keeps running, so the result keeps updating.</li>
+</ol>
+
+<figure class="diagram" id="dg-ch12-1-batch-vs-stream">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two rows. Batch: day 1 events are collected, a job runs at the end of the day, and the result comes later. Stream: each event is processed as it arrives, and the result is updated right away.">
+  <text class="t-b" x="20" y="64">Batch</text>
+  <rect class="b0" x="120" y="20" width="150" height="88" rx="10"/>
+  <use href="#ic-files" class="ic i1" x="177" y="28" width="36" height="36"/>
+  <text class="mid" x="195" y="80">Day 1 events</text><text class="mid t-sm t-mute" x="195" y="97">collected</text>
+  <path class="ln arr" d="M272 64 H 318"/>
+  <rect class="b4" x="320" y="20" width="150" height="88" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="377" y="28" width="36" height="36"/>
+  <text class="mid" x="395" y="80">Job runs once</text><text class="mid t-sm t-mute" x="395" y="97">at end of day</text>
+  <path class="ln arr" d="M472 64 H 518"/>
+  <rect class="b2" x="520" y="20" width="150" height="88" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="577" y="28" width="36" height="36"/>
+  <text class="mid" x="595" y="80">Result</text><text class="mid t-sm t-mute" x="595" y="97">arrives later</text>
+  <use href="#ic-clock" class="ic i7" x="120" y="122" width="20" height="20"/>
+  <text class="t-sm t-mute" x="146" y="137">Delay: about one day</text>
+
+  <text class="t-b" x="20" y="218">Stream</text>
+  <rect class="b1" x="120" y="194" width="32" height="40" rx="6"/><text class="mid t-sm" x="136" y="219">e1</text>
+  <rect class="b1" x="160" y="194" width="32" height="40" rx="6"/><text class="mid t-sm" x="176" y="219">e2</text>
+  <rect class="b1" x="200" y="194" width="32" height="40" rx="6"/><text class="mid t-sm" x="216" y="219">e3</text>
+  <rect class="b1" x="240" y="194" width="32" height="40" rx="6"/><text class="mid t-sm" x="256" y="219">e4</text>
+  <path class="ln arr" d="M276 214 H 318"/>
+  <rect class="b4" x="320" y="170" width="150" height="88" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="377" y="178" width="36" height="36"/>
+  <text class="mid" x="395" y="230">Process each</text><text class="mid t-sm t-mute" x="395" y="247">event on arrival</text>
+  <path class="ln arr" d="M472 214 H 518"/>
+  <rect class="b2" x="520" y="170" width="150" height="88" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="577" y="178" width="36" height="36"/>
+  <text class="mid" x="595" y="230">Result</text><text class="mid t-sm t-mute" x="595" y="247">updated right away</text>
+  <text class="t-sm t-mute" x="120" y="282">Each event is handled as soon as it arrives.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Batch waits, stream reacts.</b> The batch job processes a whole day at once. The stream job processes each event as soon as it arrives.</figcaption>
+<div class="legend"><span><i class="l1"></i>Events</span><span><i class="l4"></i>Processing</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 id="c-event" class="q" data-def="An event is a small record of something that happened at one point in time. It is immutable, which means it cannot be changed after it is written. It usually carries a timestamp. Related events are grouped into a topic or stream.">What is an event, and how is it stored?</h3>
+<p>In the batch world, a job’s input is a file. A file is a sequence of bytes. The first step is to <em>parse</em> it, which means to split it into records.</p>
+<p>In stream processing, each record is called an <strong>event</strong>. An event is a small, self-contained object. It holds all the details it needs.</p>
+<p>An event describes something that happened at one point in time. It is <strong>immutable</strong>, which means it cannot be changed after it is written. It usually carries a timestamp from a time-of-day clock, which shows the date and time (see <a data-ref="monotonic-clock">monotonic versus time-of-day clocks</a>).</p>
+<p>Events can describe many things:</p>
+<ul class="points">
+<li><b>User actions</b> such as viewing a page or making a purchase.</li>
+<li><b>Machine readings</b> such as a periodic temperature from a sensor, or a CPU utilization metric (how busy the processor is).</li>
+<li><b>Log lines</b>. In the Unix web server log example of Chapter 11, each line of the log is an event.</li>
+</ul>
+
+<div class="example illustrative" data-title="What one event looks like">
+<p>An online shop sends this event when a customer views a product. It has a type, the user, the product and the time.</p>
+<pre><code class="lang-json">{
+  "type": "product_viewed",
+  "user_id": 4411,
+  "product_id": "SKU-220",
+  "time": "2026-12-19T10:15:03Z"
+}</code></pre>
+<p>Once written, this event is never edited. A correction would be a new event.</p>
+</div>
+
+<p>To store or send an event, you first encode it. Encoding turns the event into text, such as JSON, or into a compact binary form (see <a data-ref="encoding">encoding</a>). You can then append the event to a file, or send it over the network to another node.</p>
+
+<h3 class="q">Who creates events, and who uses them?</h3>
+<p>In batch processing, a file is written once. Many jobs may read it later. In streaming, an event is created once by a <dfn>producer</dfn>, also called a publisher or sender.</p>
+<p>The same event can then be processed by many <dfn>consumers</dfn>, also called subscribers or recipients. In a filesystem, a filename groups related records. In a streaming system, related events are grouped into a <strong>topic</strong>, or stream.</p>
+
+<figure class="diagram arch" id="dg-ch12-1-topic">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Producer 1 and Producer 2 send events into one topic. The topic holds a stream of events e1 to e4. Email, billing and analytics services each read the same topic.">
+  <rect class="b1" x="20" y="40" width="170" height="76" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="89" y="46" width="32" height="32"/>
+  <text class="mid t-b" x="105" y="99">Producer 1</text>
+  <rect class="b1" x="20" y="190" width="170" height="76" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="89" y="196" width="32" height="32"/>
+  <text class="mid t-b" x="105" y="249">Producer 2</text>
+  <path class="ln arr" d="M192 78 H 246"/><text class="mid t-sm" x="219" y="70">send</text>
+  <path class="ln arr" d="M192 228 H 246"/><text class="mid t-sm" x="219" y="220">send</text>
+  <rect class="b6" x="250" y="30" width="220" height="230" rx="10"/>
+  <use href="#ic-stream" class="ic i6" x="340" y="38" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="96">Topic</text>
+  <text class="mid t-sm" x="360" y="114">stream of events</text>
+  <rect class="b0" x="266" y="126" width="40" height="34" rx="6"/><text class="mid t-sm" x="286" y="148">e1</text>
+  <rect class="b0" x="312" y="126" width="40" height="34" rx="6"/><text class="mid t-sm" x="332" y="148">e2</text>
+  <rect class="b0" x="358" y="126" width="40" height="34" rx="6"/><text class="mid t-sm" x="378" y="148">e3</text>
+  <rect class="b0" x="404" y="126" width="40" height="34" rx="6"/><text class="mid t-sm" x="424" y="148">e4</text>
+  <text class="mid t-sm t-mute" x="360" y="190">each event is kept</text>
+  <text class="mid t-sm t-mute" x="360" y="208">until the topic drops it</text>
+  <rect class="b1" x="530" y="30" width="170" height="76" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="599" y="36" width="32" height="32"/>
+  <text class="mid t-b" x="615" y="89">Email service</text>
+  <rect class="b1" x="530" y="110" width="170" height="76" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="599" y="116" width="32" height="32"/>
+  <text class="mid t-b" x="615" y="169">Billing service</text>
+  <rect class="b1" x="530" y="190" width="170" height="76" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="599" y="196" width="32" height="32"/>
+  <text class="mid t-b" x="615" y="249">Analytics service</text>
+  <path class="ln arr" d="M470 68 H 526"/>
+  <path class="ln arr" d="M470 148 H 526"/>
+  <path class="ln arr" d="M470 228 H 526"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>One topic, many readers.</b> Producers send events into a topic. Each consumer reads the events it needs from the same topic.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producers and consumers</span><span><i class="l6"></i>Topic (event stream)</span></div>
+</figure>
+
+<p>For example, a shop’s website can be a producer. It sends “order placed” events to an <em>orders</em> topic. An email service, a billing service and an analytics service can each be consumers of that topic.</p>
+
+<h3 id="polling-versus-notification" class="q">Why not let consumers poll the database?</h3>
+<p>In principle, a shared database can connect producers and consumers. Producers write every event to it. Consumers check it for new events, which is called <strong>polling</strong>.</p>
+<p>Polling is essentially what a batch process does. It runs at the end of each day and reads the day’s new data.</p>
+
+<h3 class="q">Why does polling become expensive?</h3>
+<p>Polling works poorly when the delay must be short. The more often a consumer polls, the fewer of its requests return new events.</p>
+<p>For example, a shipping app that polls every second makes 3,600 requests an hour. Most of them find nothing new.</p>
+<p>Consumers are better off when they are notified as new events arrive. Relational databases have <strong>triggers</strong>. A trigger runs a small piece of code when a change happens, such as a new row being inserted.</p>
+<p>Triggers are limited in what they can do. They have long been an afterthought in database design. So specialized tools were built to send event notifications instead.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of stream processing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Fresh results:</b> the output changes as each event arrives, not once a day.</li>
+<li><b>No waiting for chunks:</b> the job never waits for a fixed slice of data to fill up.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>No known end:</b> a batch job knows when it has read everything. A stream never ends, so it cannot tell when it has seen all the data.</li>
+<li><b>Guarantees must be built:</b> batch frameworks retry failed tasks and discard partial output. Streams need similar guarantees, which takes extra design.</li>
+<li><b>Lost events change results:</b> if you count events, every lost event makes the count wrong.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to stream processing?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Stream processing</td><td>Handles each event as it arrives. Results update continuously.</td><td>An answer is needed within seconds or minutes, not a day later.</td></tr>
+<tr><td>Batch processing</td><td>Reads a fixed set of input once, such as one day of data. Retries failed tasks.</td><td>A late answer is fine, and simple, strong retry rules matter most.</td></tr>
+<tr><td>Polling a database</td><td>Consumers ask again and again for new rows.</td><td>Delays can be long, and the extra requests are acceptable.</td></tr>
+</tbody></table>
+
+<h2 id="messaging-systems">Messaging Systems</h2>
+<div class="tldr"><p>A messaging system pushes each event from producers to consumers. Systems differ in how they handle slow consumers, lost messages and crashes.</p></div>
+
+<h3 class="q" data-step="what">What is a messaging system?</h3>
+<div class="block what">
+<p>A messaging system carries events from producers to consumers. A producer sends a message that holds the event.</p>
+<p>The system pushes the message to every consumer that subscribed to the topic. A consumer subscribes to a topic to receive its messages. This pattern is called <strong>publish/subscribe</strong>.</p>
+</div>
+
+<h3 class="q" data-step="why">Why do we need more than a pipe or TCP?</h3>
+<p>Messaging systems come in many forms. The best choice depends on the workload, which means the kind and amount of work to do. A Unix pipe or a TCP connection is the simplest messaging system.</p>
+<p>A pipe or a TCP connection links exactly one sender to one receiver. A messaging system goes further. Many producers can send to the same topic, and many consumers can read from it.</p>
+<p>Publish/subscribe systems still differ a lot from each other. No single design is right for every purpose. Two questions help tell them apart.</p>
+
+<h3 id="slow-consumers-and-durability" class="q" data-step="problem">What happens when producers are faster than consumers?</h3>
+<p>The system then has three options:</p>
+<div class="compare">
+<div class="c1"><h4>Drop messages</h4><p>Lose the extra messages. This is acceptable for some metrics, where a later value replaces the missing one.</p></div>
+<div class="c2"><h4>Buffer in a queue</h4><p>Hold the extra messages until consumers catch up. A queue keeps them in order. This is the most common choice in brokers.</p></div>
+<div class="c3"><h4>Apply backpressure</h4><p>Block the producer from sending more until the consumer takes data out. This is also called flow control. Unix pipes and TCP use it, with a small buffer of fixed size (see network congestion and queueing in Chapter 9).</p></div>
+</div>
+
+<div class="example illustrative" data-title="A sensor that is faster than its consumer">
+<p><strong>Problem.</strong> A sensor sends 1,000 readings each second. The consumer can handle only 200 each second.</p>
+<p><strong>Applying the concept.</strong> The extra 800 readings each second must go somewhere. Dropping loses them.</p>
+<p>A queue stores them until memory or disk runs out. Backpressure slows the sensor down to 200 readings each second.</p>
+<p><strong>Expected output.</strong> Dropping loses data. A queue grows until memory or disk is full. Backpressure makes the sensor wait, so no data is lost.</p>
+</div>
+
+<figure class="diagram" id="dg-ch12-1-slow-consumer">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Three options for a slow consumer. Row 1: excess messages are dropped. Row 2: messages wait in a queue that grows. Row 3: a small buffer is full, so the producer is blocked.">
+  <text class="t-b" x="20" y="26">Drop messages</text>
+  <rect class="b1" x="20" y="36" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="32" y="50" width="24" height="24"/><text class="t-b" x="64" y="67">Producer</text>
+  <path class="ln arr" d="M172 62 H 246"/>
+  <rect class="b5" x="250" y="36" width="220" height="52" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="262" y="48" width="28" height="28"/><text class="t-b" x="302" y="67">Excess messages lost</text>
+  <path class="ln arr dash" d="M472 62 H 546"/>
+  <rect class="b1" x="550" y="36" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="562" y="50" width="24" height="24"/><text class="t-b" x="594" y="67">Consumer</text>
+
+  <text class="t-b" x="20" y="118">Buffer in a queue</text>
+  <rect class="b1" x="20" y="128" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="32" y="142" width="24" height="24"/><text class="t-b" x="64" y="159">Producer</text>
+  <path class="ln arr" d="M172 154 H 246"/>
+  <rect class="b6" x="250" y="128" width="220" height="52" rx="10"/>
+  <use href="#ic-queue" class="ic i6" x="262" y="140" width="24" height="24"/>
+  <rect class="b0" x="296" y="136" width="26" height="28" rx="4"/><text class="mid t-sm" x="309" y="155">1</text>
+  <rect class="b0" x="330" y="136" width="26" height="28" rx="4"/><text class="mid t-sm" x="343" y="155">2</text>
+  <rect class="b0" x="364" y="136" width="26" height="28" rx="4"/><text class="mid t-sm" x="377" y="155">3</text>
+  <rect class="b0" x="398" y="136" width="26" height="28" rx="4"/><text class="mid t-sm" x="411" y="155">4</text>
+  <rect class="b0" x="432" y="136" width="26" height="28" rx="4"/><text class="mid t-sm" x="445" y="155">5</text>
+  <text class="mid t-sm t-mute" x="360" y="198">queue grows while the consumer is slow</text>
+  <path class="ln arr" d="M472 154 H 546"/>
+  <rect class="b1" x="550" y="128" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="562" y="142" width="24" height="24"/><text class="t-b" x="594" y="159">Consumer</text>
+
+  <text class="t-b" x="20" y="222">Apply backpressure</text>
+  <rect class="b1" x="20" y="232" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="32" y="246" width="24" height="24"/><text class="t-b" x="64" y="263">Producer</text>
+  <path class="ln arr" d="M172 258 H 246"/>
+  <rect class="b3" x="250" y="232" width="220" height="52" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="262" y="244" width="28" height="28"/><text class="t-b" x="302" y="263">Small buffer, full</text>
+  <path class="ln arr" d="M472 258 H 546"/>
+  <rect class="b1" x="550" y="232" width="150" height="52" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="562" y="246" width="24" height="24"/><text class="t-b" x="594" y="263">Consumer</text>
+  <path class="ln3 arr3 dash" d="M625 284 V 298 H 95 V 284"/>
+  <text class="mid t-sm" x="360" y="314">consumer signal blocks the producer</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three answers to a slow consumer.</b> Each row shows one option. Dropping loses data, buffering stores it, and backpressure slows the producer down.</figcaption>
+<div class="legend"><span><i class="l5"></i>Messages lost</span><span><i class="l6"></i>Queue</span><span><i class="l3"></i>Backpressure</span></div>
+</figure>
+
+<h3 class="q">What happens when the queue grows?</h3>
+<p>If messages are buffered, the system must decide what happens as the queue grows. Does it crash when the queue no longer fits in memory? Or does it write messages to disk?</p>
+<p>If it writes to disk, how does disk access affect speed? And what happens when the disk fills up?</p>
+
+<h3 class="q">Can a crash lose messages?</h3>
+<p>If nodes crash or go offline, messages may be lost. <strong>Durable</strong> means data survives a crash. Durability needs writing to disk, copying data to other nodes (replication), or both.</p>
+<p>For example, a broker keeps messages only in memory. If it crashes with 5,000 messages in memory, all 5,000 are lost.</p>
+<p>Both options have a cost. If you can afford to lose some messages, you get more throughput (messages per second) and less latency (delay) on the same hardware.</p>
+
+<h3 class="q">Is losing messages acceptable?</h3>
+<p>It depends on the application. With periodic sensor readings, one missing point rarely matters. A newer value arrives soon anyway.</p>
+<p>But if many messages are dropped, the metrics may be wrong, and nobody may notice. If you count events, every lost message makes the count wrong.</p>
+<p>For example, a counter that misses 1 of 100 clicks shows 99. In that case, reliable delivery matters much more.</p>
+
+<h3 class="q">Can streams be as reliable as batch jobs?</h3>
+<p>Batch frameworks give a strong guarantee. They retry failed tasks automatically. They throw away the partial output of failed tasks.</p>
+<p>So the result looks as if no failure happened. Streaming systems need similar guarantees. Later in this chapter we look at how to provide them.</p>
+
+<h3 id="direct-messaging" class="q">Can producers and consumers talk directly?</h3>
+<p>Some messaging systems skip any middle node. Producers and consumers talk to each other over the network.</p>
+<ul class="points">
+<li><b>UDP multicast</b> sends one packet to many receivers. Finance firms use it for stock market feeds, where low delay matters. UDP is unreliable, so the producer must keep sent packets and resend lost ones on request.</li>
+<li><b>Brokerless libraries</b> such as ZeroMQ and nanomsg do publish/subscribe directly. They use TCP or IP multicast, with no broker in the middle.</li>
+<li><b>Metrics agents</b> such as StatsD send UDP messages to collect metrics from every machine on a network. In StatsD, a counter is correct only if every message arrives. For example, if 10 of 1,000 messages are lost, the count shows 990 (see TCP versus UDP in Chapter 9).</li>
+<li><b>Webhooks</b> push each event to a consumer over HTTP or RPC (a remote procedure call). One service registers a callback URL with another. The second service calls that URL whenever an event happens. For example, a payment provider calls a shop’s URL each time a payment succeeds.</li>
+</ul>
+
+<h3 class="q">What goes wrong with direct messaging?</h3>
+<p>These systems work well in the cases they were built for. But the application code must handle message loss itself. Their fault tolerance, or ability to keep working after failures, is limited.</p>
+<p>Even when a protocol resends lost packets, it assumes producers and consumers are online all the time. A consumer that is offline misses messages sent while it was unreachable. For example, a consumer down for ten minutes misses every message sent in those ten minutes.</p>
+<p>Some protocols let the producer retry failed deliveries. That approach breaks down if the producer crashes. The producer then loses the buffer of messages it was going to retry.</p>
+
+<h3 id="message-brokers" class="q" data-step="how">What is a message broker?</h3>
+<p>A widely used alternative sends messages through a <a data-ref="message-broker">message broker</a>, also called a message queue. A broker is a special kind of database for message streams. It runs as a server, and producers and consumers connect to it as clients.</p>
+<p>Producers write messages to the broker. The broker holds them and delivers them to consumers. So a consumer can be offline for a while and still get its messages later.</p>
+
+<figure class="diagram arch" id="dg-arch-ch12-1-direct-vs-broker">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Architecture: top, a producer sends messages straight to a consumer over the network, with no middle node. Bottom, a producer sends messages to a broker, which holds them and delivers them to two consumers.">
+  <rect class="zone" x="20" y="20" width="680" height="136" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">DIRECT: NO MIDDLE NODE</text>
+  <rect class="b1" x="40" y="62" width="180" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="52" y="78" width="28" height="28"/>
+  <text class="t-b" x="90" y="87">Producer</text><text class="t-sm t-mute" x="90" y="106">sends events</text>
+  <rect class="b1" x="500" y="62" width="180" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="512" y="78" width="28" height="28"/>
+  <text class="t-b" x="550" y="87">Consumer</text><text class="t-sm t-mute" x="550" y="106">must be online</text>
+  <path class="ln6 arr6" d="M222 92 H 498"/><text class="mid t-sm" x="360" y="84">network push</text>
+  <text class="mid t-sm t-mute" x="360" y="118">if offline, messages may be missed</text>
+
+  <rect class="zone" x="20" y="184" width="680" height="210" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="206">VIA A MESSAGE BROKER</text>
+  <rect class="b1" x="40" y="236" width="160" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="52" y="252" width="28" height="28"/>
+  <text class="t-b" x="90" y="261">Producer</text><text class="t-sm t-mute" x="90" y="280">sends events</text>
+  <rect class="b4" x="280" y="236" width="160" height="60" rx="10"/>
+  <use href="#ic-queue" class="ic i4" x="292" y="252" width="28" height="28"/>
+  <text class="t-b" x="330" y="261">Broker</text><text class="t-sm t-mute" x="330" y="280">holds messages</text>
+  <rect class="b1" x="520" y="236" width="160" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="532" y="252" width="28" height="28"/>
+  <text class="t-b" x="570" y="261">Consumer A</text><text class="t-sm t-mute" x="570" y="280">takes messages</text>
+  <rect class="b1" x="520" y="316" width="160" height="60" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="532" y="332" width="28" height="28"/>
+  <text class="t-b" x="570" y="341">Consumer B</text><text class="t-sm t-mute" x="570" y="360">takes messages</text>
+  <path class="ln arr" d="M202 266 H 278"/><text class="mid t-sm" x="240" y="258">send</text>
+  <path class="ln arr" d="M442 266 H 518"/><text class="mid t-sm" x="480" y="258">deliver</text>
+  <path class="ln arr" d="M400 296 V 346 H 516"/><text class="mid t-sm" x="470" y="338">deliver</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Direct links or a broker.</b> Without a broker, a producer sends straight to a consumer that must be online. With a broker, the broker holds each message for consumers, so they can come and go.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producer or consumer</span><span><i class="l4"></i>Broker</span><span><i class="l6"></i>Direct network link</span></div>
+</figure>
+
+<h3 class="q">Where does durability live?</h3>
+<p>Centralizing the data in the broker makes it easier to handle clients that come and go. Clients can connect, disconnect or crash without losing messages. Durability moves to the broker.</p>
+<p>Some brokers keep messages only in memory. Others write them to disk, depending on configuration. Writing to disk lets messages survive a broker crash.</p>
+<p>When consumers are slow, most brokers allow unbounded queueing. Unbounded means the queue has no fixed size limit. They usually do not drop messages or apply backpressure, although configuration can change this.</p>
+
+<h3 class="q">Do consumers have to keep up with producers?</h3>
+<p>No. A producer normally waits only until the broker confirms that it has stored the message. It does not wait for consumers to process it.</p>
+<p>Delivery happens at some later, unknown time. It is often within a fraction of a second. It can be much later if a backlog (a queue of waiting messages) has built up.</p>
+
+<figure class="diagram seq" id="dg-seq-ch12-1-broker" data-seq-why="the order of confirm, delivery and acknowledgment decides when a message is removed or sent again">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: the producer sends message m1 to the broker, and the broker confirms it. Later the broker delivers m1 to the consumer. The consumer acknowledges m1, and the broker removes it. If no acknowledgment arrives in time, the broker sends m1 again.">
+  <rect class="b1" x="40" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="50" y="30" width="24" height="24"/><text class="mid t-b" x="120" y="47">Producer</text>
+  <rect class="b4" x="290" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-queue" class="ic i4" x="300" y="30" width="24" height="24"/><text class="mid t-b" x="368" y="39">Broker</text><text class="mid t-sm" x="368" y="56">message queue</text>
+  <rect class="b1" x="540" y="20" width="140" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="550" y="30" width="24" height="24"/><text class="mid t-b" x="620" y="47">Consumer</text>
+  <path class="life" d="M110 64 V 410"/><path class="life" d="M360 64 V 410"/><path class="life" d="M610 64 V 410"/>
+  <rect class="act" x="354" y="100" width="12" height="20" rx="3"/>
+  <rect class="act" x="604" y="214" width="12" height="78" rx="3"/>
+  <path class="ln1 arr1" d="M112 110 H 358"/><text class="mid t-sm" x="235" y="102">send message m1</text>
+  <path class="ln2 arr2 dash" d="M358 150 H 112"/><text class="mid t-sm" x="235" y="142">confirmed: buffered</text>
+  <path class="ln3 arr3 dash" d="M362 210 H 608"/><text class="mid t-sm" x="485" y="202">deliver m1 (later)</text>
+  <path class="ln2 arr2 dash" d="M608 290 H 362"/><text class="mid t-sm" x="485" y="282">ack m1</text>
+  <rect class="b2" x="270" y="316" width="180" height="32" rx="8"/><text class="mid t-sm" x="360" y="337">m1 removed from queue</text>
+  <rect class="b3" x="170" y="368" width="380" height="34" rx="8"/><text class="mid t-sm" x="360" y="390">no ack in time: the broker sends m1 again</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <circle class="step" cx="34" cy="210" r="11"/><text class="step-t" x="34" y="214">3</text>
+  <circle class="step" cx="34" cy="290" r="11"/><text class="step-t" x="34" y="294">4</text>
+  <circle class="step" cx="34" cy="332" r="11"/><text class="step-t" x="34" y="336">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Send, buffer, deliver, acknowledge.</b> The broker confirms the send, and the consumer gets the message later. The broker deletes a message only after the consumer’s acknowledgment. Without an acknowledgment, the message is sent again.</figcaption>
+<div class="legend"><span><i class="l1"></i>Send</span><span><i class="l2"></i>Confirm or ack</span><span><i class="l3"></i>Waiting or retry</span></div>
+</figure>
+
+<div class="block definition" data-label="Message broker vs database">
+<p>Some brokers can join a <strong>two-phase commit</strong>, a protocol in which every party agrees before a change is final. They do this through XA (a standard for distributed transactions) or JTA (the Java Transaction API). See distributed transactions in Chapter 8.</p>
+<p>So brokers can look like databases. In practice, they still differ in several ways.</p>
+</div>
+
+<h3 class="q">How is a broker different from a database?</h3>
+<table>
+<thead><tr><th>Question</th><th>Message broker</th><th>Database</th></tr></thead>
+<tbody>
+<tr><td>How long is data kept?</td><td>Some brokers delete a message once it is delivered. Not suited to long-term storage.</td><td>Kept until someone explicitly deletes it.</td></tr>
+<tr><td>How big can the backlog get?</td><td>Brokers assume queues stay short. A big backlog spills to disk, which slows each message and lowers throughput.</td><td>Keeps the full data set, however large.</td></tr>
+<tr><td>How do clients select data?</td><td>Subscribe to topics that match a pattern. No arbitrary queries.</td><td>Secondary indexes (fast lookups on other columns) and a rich query language.</td></tr>
+<tr><td>Are messages changed later?</td><td>No. Messages are not changed after they are sent.</td><td>Records can be updated and deleted.</td></tr>
+<tr><td>How are changes noticed?</td><td>The broker notifies clients when new messages arrive.</td><td>A query returns a snapshot. The client must query or poll again to see changes.</td></tr>
+</tbody>
+</table>
+<p>Standards such as JMS (Java Message Service) and AMQP (Advanced Message Queuing Protocol) describe the traditional view of brokers. Many products follow them. Examples include RabbitMQ, ActiveMQ, HornetQ, Qpid, TIBCO Enterprise Message Service, IBM MQ, Azure Service Bus and Google Cloud Pub/Sub.</p>
+<p>You can use a database as a queue. But making it fast takes careful tuning.</p>
+
+<h3 id="multiple-consumers" class="q" data-step="how">How can many consumers share one topic?</h3>
+<p>When several consumers read the same topic, two main patterns are used. Figure 12-1 shows both.</p>
+
+<figure class="book-fig" id="fig-12-1" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-1.png" alt="Two panels. Panel (a), load balancing: messages m1 to m5 from two producers go through the broker, and each message goes to one of two consumers. Consumer 1 gets m2 and m4, and Consumer 2 gets m1 and m3. Panel (b), fan-out: each message goes to both consumers, which each receive m1 to m4." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-1</span><b>Two ways to share a topic.</b> In (a), each message goes to one consumer, so the work is shared. In (b), both consumers receive every message, so each sees the full stream.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read each panel from left to right. Producer 1 and Producer 2 send messages m1 to m5 in time order.</li>
+<li>Panel (a) is load balancing. Each arrow ends at one consumer. Consumer 1 gets m2 and m4, and Consumer 2 gets m1 and m3.</li>
+<li>Panel (b) is fan-out. Each message arrow reaches both consumers, so each row shows m1 to m4.</li>
+<li>The two panels use the same broker and the same messages. Only the delivery rule changes.</li>
+</ol></div></figure>
+
+<div class="compare">
+<div class="c1"><h4>Load balancing</h4>
+<ul>
+<li>Each message goes to one consumer. The broker may assign messages to consumers in any way.</li>
+<li>Useful when each message is expensive to process. You add consumers to do the work in parallel.</li>
+<li>In AMQP, several clients can consume the same queue. JMS calls this a shared subscription.</li>
+</ul></div>
+<div class="c2"><h4>Fan-out</h4>
+<ul>
+<li>Each message goes to all consumers. Several independent consumers can each listen without affecting one another.</li>
+<li>This is the streaming version of several batch jobs reading the same input file.</li>
+<li>JMS provides it through topic subscriptions. AMQP provides it through exchange bindings.</li>
+</ul></div>
+</div>
+
+<div class="example illustrative" data-title="Load balancing and fan-out in a shop">
+<p><strong>Problem.</strong> A shop sends one message each time a customer uploads a photo. Photos must be resized. Email and analytics also need to know about each upload.</p>
+<p><strong>Applying the concept.</strong> Three resize workers share one queue with load balancing, so each photo goes to one worker. The email service and the analytics service each get every message with fan-out.</p>
+<p><strong>Expected output.</strong> The three workers resize photos in parallel, and each photo is resized once. Email and analytics each see every upload.</p>
+</div>
+
+<h3 class="q">Can you combine the two patterns?</h3>
+<p>Yes. Kafka’s consumer groups do this. A consumer group is a set of consumers that act as one reader. Each message in a topic goes to one consumer in the group, which balances the load across the group.</p>
+<p>If two separate consumer groups read the same topic, each message goes to one consumer in each group. That gives fan-out across groups, and load balancing inside each group. For example, a group of three email workers and a group of two analytics workers each handle every order message once.</p>
+
+<h3 id="acknowledgments-and-redelivery" class="q" data-step="how">What happens when a consumer crashes?</h3>
+<p>Consumers can crash at any time. A broker might deliver a message that the consumer never processes. It might also deliver a message that the consumer only partly processes before a crash.</p>
+<p>To make sure no message is lost, brokers use <dfn>acknowledgments</dfn>. A client must tell the broker explicitly that it has finished a message. Only then does the broker remove the message from the queue.</p>
+
+<h3 class="q">When does the broker send a message again?</h3>
+<p>If the connection closes or times out before the acknowledgment arrives, the broker assumes the message was not processed. It then delivers the message again, to another consumer.</p>
+<p>For example, a worker takes the message “resize photo 7” and crashes before it acknowledges. The broker gives “resize photo 7” to another worker.</p>
+<p>One case remains. The message may have been fully processed, but its acknowledgment was lost in the network.</p>
+<p>Handling this case needs an atomic commit protocol, where all steps succeed or none do. Chapter 8 covers it under <a href="ch08-4-distributed-transactions.html#c-exactly-once">exactly-once message processing</a>.</p>
+<p>You can skip that protocol if the operation is <a data-ref="idempotence">idempotent</a>. An idempotent operation gives the same result even when it runs twice. You can also skip it if exactly-once processing is not required.</p>
+
+<h3 class="q">Can redelivery change the order of messages?</h3>
+<p>Yes. Redelivery can change the order of messages. In Figure 12-2, the consumers normally process messages in the order they were sent.</p>
+
+<figure class="book-fig" id="fig-12-2"><div class="fig-frame"><img src="assets/figures/fig-12-2.png" alt="Timeline with two consumers and a broker. Consumer 2 takes m3 and crashes before it acknowledges m3. Consumer 1 processes m4 first, and m3 is redelivered after m4. Consumer 1 therefore handles m2, m4, m3 and m5." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-2</span><b>A crash reorders the stream.</b> Consumer 2 crashes while it holds m3, and m3 is never acknowledged. The broker sends m3 again to consumer 1, after m4. Consumer 1 handles m2, m4, m3, m5.</figcaption>
+<div class="fig-notes"><ol>
+<li>Follow the arrows from the producers into the broker row. The messages m1 to m5 arrive in order.</li>
+<li>Consumer 2 takes m1 and acknowledges it. Consumer 1 takes m2 and acknowledges it.</li>
+<li>Consumer 2 takes m3, then crashes (the burst marked “Crashed”). It never acknowledges m3.</li>
+<li>Consumer 1 takes m4 while the broker still waits for the acknowledgment of m3.</li>
+<li>The broker redelivers m3 to consumer 1, after m4. Consumer 1 then handles m5.</li>
+</ol></div></figure>
+
+<p>Even if the broker tries to keep order, as the JMS and AMQP standards require, load balancing with redelivery reorders some messages. To avoid this, use a separate queue for each consumer. That means not using the load balancing feature.</p>
+<p>Reordering does not matter when messages are independent of each other. It does matter when messages depend on each other. For example, an “update order” message must not run before its “create order” message.</p>
+
+<h3 id="dead-letter-queues" class="q" data-step="problem">What is a poison message?</h3>
+<p>A <strong>poison message</strong> is a message that always makes a consumer fail. Redelivery can waste resources, starve other work, or block a stream for good.</p>
+<p>A common cause is a producer that writes the message badly. For example, it may leave a required key out of a JSON object.</p>
+<p>If the message makes a consumer crash and restart, the consumer never acknowledges it. The broker then resends it, and another consumer fails in the same way. The loop repeats indefinitely.</p>
+
+<div class="example illustrative" data-title="A poison message from a bad producer">
+<p>A consumer needs a <code>user_id</code> to save an order. This message leaves it out:</p>
+<pre><code class="lang-json">{ "order_id": 7731, "total": 39.98 }</code></pre>
+<p>The consumer crashes on this message, so it never acknowledges it. The broker sends it again and again.</p>
+</div>
+
+<h3 class="q" data-step="how">How does a dead letter queue help?</h3>
+<p>If the broker keeps messages in strict order, the stream cannot move forward. Brokers that allow reordering can keep going. But they waste resources on messages that will never be acknowledged.</p>
+<p>A <dfn>dead letter queue</dfn> (DLQ) fixes this. The broker moves the message to a different queue, instead of retrying forever. The other consumers are then unblocked.</p>
+
+<figure class="diagram" id="dg-ch12-1-dlq">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Two rows. Without a dead letter queue, a poison message is retried again and again by the consumer. With a dead letter queue, the message is moved aside after failures, so the consumer keeps working.">
+  <text class="t-b" x="20" y="34">Without a dead letter queue</text>
+  <rect class="b6" x="20" y="50" width="150" height="52" rx="10"/>
+  <use href="#ic-queue" class="ic i6" x="32" y="62" width="28" height="28"/><text class="t-b" x="68" y="81">Queue</text>
+  <path class="ln arr" d="M172 76 H 236"/>
+  <rect class="b5" x="240" y="50" width="160" height="52" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="252" y="62" width="28" height="28"/><text class="t-b" x="290" y="71">Consumer</text><text class="t-sm" x="290" y="90">keeps crashing</text>
+  <path class="ln3 arr3 dash" d="M320 102 V 128 H 95 V 102"/>
+  <text class="mid t-sm" x="208" y="150">same message sent again</text>
+
+  <text class="t-b" x="20" y="200">With a dead letter queue</text>
+  <rect class="b6" x="20" y="216" width="150" height="52" rx="10"/>
+  <use href="#ic-queue" class="ic i6" x="32" y="228" width="28" height="28"/><text class="t-b" x="68" y="247">Queue</text>
+  <path class="ln arr" d="M172 242 H 236"/>
+  <rect class="b2" x="240" y="216" width="160" height="52" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="252" y="228" width="28" height="28"/><text class="t-b" x="290" y="237">Consumer</text><text class="t-sm" x="290" y="256">keeps working</text>
+  <path class="ln5 arr5" d="M402 242 H 496"/><text class="mid t-sm" x="449" y="234">after failures</text>
+  <rect class="b3" x="500" y="216" width="200" height="52" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="512" y="228" width="28" height="28"/><text class="t-b" x="550" y="237">Dead letter queue</text><text class="t-sm" x="550" y="256">parked for an operator</text>
+  <text class="mid t-sm t-mute" x="320" y="296">other messages keep flowing</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Park the bad message.</b> Without a DLQ, the same message fails again and again. With a DLQ, it is moved aside, and the consumer goes on with other messages.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failing</span><span><i class="l2"></i>Healthy</span><span><i class="l3"></i>Parked message</span></div>
+</figure>
+
+<p>Monitoring is usually set up on a DLQ, because any message in it is an error. An operator can drop the message, fix it and send it again, or fix the consumer code to handle it.</p>
+<p>DLQs are common in queueing systems. Log-based systems such as Apache Pulsar, and stream processors such as Kafka Streams, now support them too.</p>
+
+<div class="example illustrative" data-title="A dead letter queue in use">
+<p><strong>Problem.</strong> An order message has no <code>user_id</code>. The consumer fails on it every time.</p>
+<p><strong>Applying the concept.</strong> After repeated failures, the broker moves the message to an <code>orders-dlq</code> queue. An operator sees one message in the DLQ.</p>
+<p><strong>Expected output.</strong> The operator adds the missing key, fixes the producer, and sends the corrected message again. The other orders kept flowing during this time.</p>
+</div>
+
+<div class="block warn">
+<p>Redelivery is safe only when processing is idempotent. Or your system must tolerate a message being processed twice. Design every consumer as if a message can arrive more than once.</p>
+</div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a message broker?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Clients can come and go.</b> Clients can connect, disconnect or crash without losing messages, because the broker holds them.</li>
+<li><b>Offline consumers catch up.</b> A consumer that is offline can still get its messages later.</li>
+<li><b>Producers do not wait for consumers.</b> A producer waits only for the broker to confirm the message.</li>
+<li><b>Both patterns work.</b> Load balancing and fan-out can share the same topic.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>An extra server.</b> The broker is one more component to run. It must write to disk or copy data to other nodes to be durable.</li>
+<li><b>Possible reordering.</b> Redelivery can change the order of messages, even when the broker tries to keep order.</li>
+<li><b>Unbounded queues.</b> When consumers are slow, the queue usually grows, unless the broker is configured otherwise.</li>
+<li><b>Uncertain delivery time.</b> A backlog can delay a message for a long time.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a message broker?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Message broker</td><td>Holds each message until a consumer takes it. Removes it after the acknowledgment.</td><td>Many consumers need the messages, and some may be offline.</td></tr>
+<tr><td>Direct messaging</td><td>The producer sends straight to the consumer. No middle node.</td><td>Low delay matters most, and the application can handle loss. Examples are stock feeds and a single webhook caller.</td></tr>
+<tr><td>Polling a database</td><td>Consumers ask the database for new rows again and again.</td><td>Delays can be long, and the extra requests are acceptable.</td></tr>
+</tbody></table>
+<p>A broker suits systems where many readers need the same messages and none may be lost.</p>
+
+<h2 id="log-based-message-brokers">Log-Based Message Brokers</h2>
+<div class="tldr"><p>A log-based broker stores each topic as a durable log. New messages are added only at the end. Consumers read at their own pace, and they can replay old messages.</p></div>
+
+<h3 class="q" data-step="what">What is a log-based message broker?</h3>
+<p>A log-based message broker stores each topic as an append-only log on disk. Producers add new messages only at the end. Consumers read the log in order, at their own pace.</p>
+<p>Unlike a traditional broker, it keeps messages after they are read. A new consumer can even read old messages again.</p>
+
+<h3 class="q" data-step="why">Why are traditional brokers called transient?</h3>
+<p>Sending a network packet is usually a temporary action. It leaves no lasting record.</p>
+<p>AMQP and JMS-style brokers inherited this mindset. <em>Transient</em> means short-lived. Even when they write to disk, they delete messages soon after delivery.</p>
+<p>Databases and filesystems work the other way. Whatever is written stays until someone deletes it on purpose.</p>
+<p>This difference changes how <em>derived data</em> is created. Derived data is data computed from other data, such as an index or a summary.</p>
+
+<table>
+<thead><tr><th>Question</th><th>AMQP / JMS-style broker</th><th>Database or file</th></tr></thead>
+<tbody>
+<tr><td>Is data kept after it is read?</td><td>No. Acknowledging a message deletes it.</td><td>Yes, until someone deletes it on purpose.</td></tr>
+<tr><td>Can the same processing be repeated?</td><td>Not safely. Receiving a message deletes it.</td><td>Yes. A batch job can run again on read-only input.</td></tr>
+<tr><td>Can a new client read old data?</td><td>No. It sees only messages sent after it registered.</td><td>Yes. Data written long ago is still there, unless it was overwritten or deleted.</td></tr>
+</tbody>
+</table>
+
+<p>Why not combine the two? Keep the durable storage of databases, and add the fast notification of messaging. That idea is behind <a data-ref="log-based-broker">log-based message brokers</a>, which have become very popular in recent years.</p>
+
+<h3 id="c-log-based-broker" class="q" data-step="how" data-def="A log-based message broker stores each topic as a durable log on disk. Producers add messages to the end of the log. Consumers read messages in order and can replay them, and messages are not deleted when they are read.">How can a log work as a message broker?</h3>
+<p>A <a data-ref="log">log</a> is an append-only sequence of records on disk. Append-only means new records are added only at the end. Logs appear throughout this book.</p>
+<p>They appear in storage engines and write-ahead logs (Chapter 4), in replication (Chapter 6), and as a form of consensus (Chapter 10).</p>
+<p>The same structure can implement a message broker. A producer sends a message by appending it to the end of the log. A consumer receives messages by reading the log in order.</p>
+<p>When the consumer reaches the end, it waits for a notice that a new message was added. The Unix tool <code>tail -f</code> works this way. It watches a file and shows new data as it is added.</p>
+
+<div class="example illustrative" data-title="A log of page views">
+<p><strong>Problem.</strong> A news site wants a record of page views. Other systems will read it later, at their own speed.</p>
+<p><strong>Applying the concept.</strong> Each view is appended to the end of the log. Each record gets the next number, which is its offset.</p>
+<pre><code class="lang-text">offset 1: user 4411 viewed /home
+offset 2: user 9072 viewed /sports
+offset 3: user 4411 viewed /weather
+(new views are appended as offset 4, 5, 6 ...)</code></pre>
+<p><strong>Expected output.</strong> A reader that stopped after offset 2 can continue from offset 3 later. Reading a record does not delete it.</p>
+</div>
+
+<h3 class="q" data-step="how">How does a topic grow beyond one disk?</h3>
+<p>A single disk can handle only so much throughput, or messages per second. So the log can be sharded, which means split into parts. Each shard is a separate log on a different machine.</p>
+<p>Each shard can be read and written independently of the others. A topic is a group of shards that all carry messages of the same type.</p>
+<p>Kafka calls each shard a <strong>partition</strong>. Figure 12-3 shows this layout.</p>
+
+<figure class="book-fig" id="fig-12-3" data-viz="arch"><div class="fig-frame"><img src="assets/figures/fig-12-3.png" alt="Two topics drawn as rows of numbered message boxes. Topic A has partition 0 with messages 1 to 10 and partition 1 with messages 1 to 8. Topic B has partition 0 with messages 1 to 4, partition 1 with messages 1 to 7 and partition 2 with messages 1 to 12. Producer clients append at the right ends. A consumer group reads topic B, with one client at offset 4 for B.0 and 5 for B.1, and another at offset 9 for B.2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 12-3</span><b>Partitions are append-only logs.</b> Producers add messages at the end of a partition. Each consumer reads its partitions in order and records an offset for each one.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each row is one partition. Each box is one message, numbered by its offset.</li>
+<li>The dashed empty boxes at the right end show where producer clients append new messages.</li>
+<li>Topic A and topic B are separate topics. Each one is split into partitions.</li>
+<li>The consumer group on the right reads topic B. Each consumer client reads its partitions in order.</li>
+<li>The first client has recorded offset 4 for partition 0 and offset 5 for partition 1. The second client has recorded offset 9 for partition 2.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">What is an offset?</h3>
+<p>Within each partition, the broker gives every message a number that only goes up. This number is the <dfn>offset</dfn>. A partition is append-only, so its messages are always in the same fixed order.</p>
+<p>There is no order guarantee across different partitions. Apache Kafka and Amazon Kinesis Streams are log-based brokers that work this way.</p>
+<p>Google Cloud Pub/Sub has a similar design, but it offers a JMS-style API instead of a log. All of these brokers write every message to disk.</p>
+<p>They reach millions of messages per second by sharding across many machines. They stay fault tolerant by replicating each message, which means keeping copies on other machines.</p>
+
+<h3 class="q" data-step="how">How do you keep related events in order?</h3>
+<p>A sharded log keeps order only within one shard. So every message that must stay in order needs to go to the same shard.</p>
+<p>The producer picks the shard from a key, such as a user ID. This key is called the <strong>partition key</strong>.</p>
+
+<figure class="diagram" id="dg-ch12-1-partition-key">
+<svg class="dg" viewBox="0 0 720 262" role="img" aria-label="A shop producer sends order events. The partition key user_id goes through hash(user_id) mod 8, which picks a partition. Events for user 4411 go to partition 3, and events for user 9072 go to partition 6.">
+  <rect class="b1" x="20" y="100" width="180" height="60" rx="10"/>
+  <use href="#ic-browser" class="ic i1" x="32" y="116" width="28" height="28"/>
+  <text class="t-b" x="68" y="126">Shop producer</text><text class="t-sm t-mute" x="68" y="144">sends orders</text>
+  <path class="ln arr" d="M202 130 H 228"/>
+  <rect class="b4" x="230" y="88" width="190" height="88" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="311" y="96" width="28" height="28"/>
+  <text class="mid t-b" x="325" y="146">hash(user_id) mod 8</text><text class="mid t-sm" x="325" y="164">picks a partition</text>
+  <path class="ln arr" d="M422 120 H 466 V 70 H 516"/>
+  <path class="ln arr" d="M422 150 H 466 V 190 H 516"/>
+  <rect class="b2" x="520" y="40" width="180" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="530" y="54" width="24" height="24"/>
+  <text class="t-b" x="562" y="64">Partition 3</text><text class="t-sm" x="562" y="84">user 4411: 3 events</text>
+  <rect class="b2" x="520" y="160" width="180" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="530" y="174" width="24" height="24"/>
+  <text class="t-b" x="562" y="184">Partition 6</text><text class="t-sm" x="562" y="204">user 9072: 2 events</text>
+  <text class="t-sm t-mute" x="20" y="246">Other partitions not shown.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same key, same partition.</b> The producer hashes the user ID and takes the result mod 8. All events of one user land in one partition, so their order is kept.</figcaption>
+<div class="legend"><span><i class="l1"></i>Producer</span><span><i class="l4"></i>Hash step</span><span><i class="l2"></i>Partition</span></div>
+</figure>
+
+<div class="example illustrative" data-title="ShopNow order events and the partition key">
+<p><strong>Problem.</strong> ShopNow publishes three events for each customer order: <code>order_placed</code>, <code>payment_captured</code> and <code>order_shipped</code>. The fulfillment service must see them in that order. Otherwise it may ship an order that has not been paid.</p>
+<p><strong>Applying the concept.</strong> The producer uses the <code>user_id</code> as the partition key of the <code>orders</code> topic. Every event for one customer goes to the same partition.</p>
+<pre><code class="lang-text">orders topic, 8 partitions
+partition = hash(user_id) mod 8   (example results)
+user 4411  -&gt; partition 3   order_placed, payment_captured, order_shipped
+user 9072  -&gt; partition 6   order_placed, payment_captured
+</code></pre>
+<p><strong>Expected output.</strong> Each customer’s events are read in the order they were written. Customers on different partitions can be processed at the same time.</p>
+<p>This also limits parallelism. At most 8 consumers can share this topic.</p>
+</div>
+
+<h3 id="c-consumer-offset" class="q" data-step="how" data-def="A consumer offset is the position in a partition up to which a consumer has read or processed messages. Because a partition is read in order, the broker only needs to record offsets from time to time, not acknowledge every message.">What is a consumer offset?</h3>
+<p>Reading a partition in order makes it easy to see which messages are done. Every message with a lower offset than the consumer’s current offset is processed. Every message with a higher offset has not been seen yet.</p>
+<p>For example, if a consumer saved offset 4, messages 1 to 4 are done. Message 5 is the next one to read.</p>
+<p>So the broker does not need an acknowledgment for every message. It only records consumer offsets from time to time. Less bookkeeping leaves more room for batching (handling messages in groups), which helps throughput.</p>
+
+<h3 class="q" data-step="how">What happens when a consumer fails?</h3>
+<p>The consumer resumes from the last recorded offset, not from the latest position it reached. Messages it processed after that recording are processed again. So the consumer can see some messages twice.</p>
+
+<figure class="diagram" id="dg-ch12-1-offset">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="A partition with messages 1 to 10. Messages 1 to 4 are processed and the offset 4 is saved. Messages 5 and 6 are processed but not saved, and a crash happened after message 6. Messages 7 to 10 are not read yet. A restarted consumer resumes after offset 4.">
+  <use href="#ic-log" class="ic i7" x="20" y="10" width="22" height="22"/>
+  <text class="t-b" x="50" y="28">Partition log</text>
+  <rect class="b2" x="44" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="72" y="94">1</text>
+  <rect class="b2" x="108" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="136" y="94">2</text>
+  <rect class="b2" x="172" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="200" y="94">3</text>
+  <rect class="b2" x="236" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="264" y="94">4</text>
+  <rect class="b3" x="300" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="328" y="94">5</text>
+  <rect class="b3" x="364" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="392" y="94">6</text>
+  <rect class="b0" x="428" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="456" y="94">7</text>
+  <rect class="b0" x="492" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="520" y="94">8</text>
+  <rect class="b0" x="556" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="584" y="94">9</text>
+  <rect class="b0" x="620" y="60" width="56" height="56" rx="8"/><text class="mid t-b" x="648" y="94">10</text>
+
+  <rect class="b5" x="332" y="16" width="120" height="32" rx="6"/>
+  <use href="#ic-crash" class="ic i5" x="342" y="20" width="24" height="24"/><text class="t-b" x="372" y="37">Crash</text>
+  <path class="ln5 arr5" d="M392 48 V 58"/>
+
+  <path class="ln dash" d="M44 132 H 292"/>
+  <text class="mid t-sm" x="168" y="154">done, offset 4 saved</text>
+  <path class="ln3 dash" d="M300 132 H 420"/>
+  <text class="mid t-sm" x="360" y="154">processed again</text>
+  <path class="ln dash" d="M428 132 H 676"/>
+  <text class="mid t-sm" x="552" y="154">not read yet</text>
+
+  <rect class="b1" x="440" y="196" width="236" height="60" rx="10"/>
+  <use href="#ic-sync" class="ic i1" x="452" y="212" width="24" height="24"/>
+  <text class="mid t-b" x="566" y="222">Restart after offset 4</text>
+  <text class="mid t-sm" x="566" y="242">reads message 5 first</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why some messages repeat.</b> The offset 4 is the last saved position. Messages 5 and 6 were processed but not saved, so the restarted consumer processes them again.</figcaption>
+<div class="legend"><span><i class="l2"></i>Processed, offset saved</span><span><i class="l3"></i>Processed, offset not saved</span><span><i class="l5"></i>Consumer crash</span></div>
+</figure>
+
+<div class="block how">
+<p>An offset works like the log sequence number in single-leader database replication. A follower uses that number to reconnect to its leader and resume without skipping writes. Here, the broker acts like the leader, and the consumer acts like a follower.</p>
+<ol class="steps">
+<li>The consumer reads messages from its shard and processes them.</li>
+<li>It periodically records its current offset with the broker.</li>
+<li>If the consumer node fails, another node in the group is assigned the failed consumer’s shards.</li>
+<li>The new node starts at the last recorded offset, so messages after that offset are processed again.</li>
+</ol>
+</div>
+
+<p>Processing a message twice is called duplicate processing. It is a central problem in stream processing. The rest of this chapter shows ways to deal with it.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a log-based broker?</h3>
+<p>To balance load across a consumer group, the broker gives whole shards to the nodes in the group. It does not hand out single messages. This coarse balancing has two downsides.</p>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Fan-out is easy.</b> Several consumers can read the same log on their own, without affecting one another.</li>
+<li><b>Reading does not delete.</b> A message stays in the log, so new consumers and replays can use it.</li>
+<li><b>High throughput.</b> Sharding across many machines reaches millions of messages per second.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Limited parallelism.</b> A shard goes to one node, so the number of nodes is at most the number of shards. Two consumers can share one shard, with one reading even offsets and the other odd offsets.</li>
+<li><b>Head-of-line blocking.</b> One slow message holds up every message after it in the same shard. For example, if message 5 takes ten minutes, messages 6 to 100 wait behind it (see <a data-ref="head-of-line-blocking">head-of-line blocking</a>).</li>
+</ul></div></div>
+
+<figure class="diagram" id="dg-ch12-1-head-of-line">
+<svg class="dg" viewBox="0 0 720 210" role="img" aria-label="One partition is read in order. Message 1 is done. Message 2 is slow and takes ten minutes. Messages 3, 4 and 5 are ready but wait behind message 2.">
+  <text class="t-b" x="20" y="26">One partition, read in order</text>
+  <rect class="b2" x="20" y="44" width="96" height="60" rx="10"/><text class="mid t-b" x="68" y="70">m1</text><text class="mid t-sm" x="68" y="90">done</text>
+  <rect class="b5" x="130" y="44" width="96" height="60" rx="10"/><text class="mid t-b" x="178" y="70">m2</text><text class="mid t-sm" x="178" y="90">slow: 10 min</text>
+  <rect class="b3" x="240" y="44" width="96" height="60" rx="10"/><text class="mid t-b" x="288" y="70">m3</text><text class="mid t-sm" x="288" y="90">waits</text>
+  <rect class="b3" x="350" y="44" width="96" height="60" rx="10"/><text class="mid t-b" x="398" y="70">m4</text><text class="mid t-sm" x="398" y="90">waits</text>
+  <rect class="b3" x="460" y="44" width="96" height="60" rx="10"/><text class="mid t-b" x="508" y="70">m5</text><text class="mid t-sm" x="508" y="90">waits</text>
+  <path class="ln3 dash" d="M288 112 V 124 H 508 V 112"/>
+  <text class="mid t-sm" x="398" y="146">m3 to m5 wait behind m2</text>
+  <path class="ln arr" d="M20 178 H 600"/>
+  <text class="t-sm t-mute" x="20" y="198">consumer reads left to right</text>
+  <text class="end t-sm t-mute" x="700" y="198">time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One slow message holds up the rest.</b> A partition is read in order. Message 2 is slow, so messages 3 to 5 wait, even though they are ready.</figcaption>
+<div class="legend"><span><i class="l2"></i>Done</span><span><i class="l5"></i>Slow message</span><span><i class="l3"></i>Waiting</span></div>
+</figure>
+
+<p>A thread pool, which is a group of workers that run in parallel, can also process a shard. But it makes offset tracking harder. In general, one thread per shard is better, and you add parallelism by adding shards.</p>
+
+<h3 id="logs-compared-to-traditional-messaging" class="q" data-step="alternatives">How does a log compare with traditional messaging?</h3>
+<p>Traditional brokers and logs suit different jobs. The choice depends on the workload.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Log-based broker</td><td>Keeps each shard as a durable log. Consumers track offsets and can replay.</td><td>Throughput is high, each message is fast to process, and order matters. Or you want replay.</td></tr>
+<tr><td>AMQP / JMS-style broker</td><td>Delivers each message to one consumer. An acknowledgment deletes it.</td><td>Messages are expensive to process, you want to parallelize per message, and order matters less. A task queue for background work fits here.</td></tr>
+</tbody></table>
+<p>The distinction is blurring. Log-based systems such as Kafka now support JMS/AMQP-style consumer groups. In these groups, several consumers receive messages from the same partition.</p>
+
+<h3 class="q">How does the log avoid filling the disk?</h3>
+<p>If you only ever append to a log, the disk eventually fills up. To free space, the log is divided into <dfn>segments</dfn>, which are smaller pieces of the log. From time to time, old segments are deleted or moved to archive storage.</p>
+<p>A more advanced way to free space is log compaction. It keeps only the latest record for each key. It is covered later in this chapter.</p>
+<p>A slow consumer can fall so far behind that its offset points into a deleted segment. It then misses the messages in that segment.</p>
+<p>In effect, the log is a bounded buffer. Bounded means it has a fixed size. It throws away the oldest messages when it is full.</p>
+<p>This is also called a circular buffer or ring buffer. Because this buffer lives on disk, it can be very large.</p>
+
+<div class="example book" data-title="Back-of-the-envelope log capacity">
+<p>At the time the book was written, a typical large hard drive had a capacity of 20 TB. It could write sequentially, one block after another, at 250 MB/s.</p>
+<p>If you write messages as fast as possible, the drive fills in about 22 hours. Only then must you start deleting the oldest messages.</p>
+<p>A disk-based log can therefore always buffer at least 22 hours of messages, even with many machines. More disks add both space and write speed. In practice, deployments rarely use the full write speed of the disk, so the log usually keeps several days or even weeks of messages.</p>
+</div>
+
+<p>Many log-based brokers now store messages in object storage, as databases do (see <a data-ref="object-store">object stores</a>). Object storage is cheap and can hold very large amounts of data.</p>
+<p>Apache Kafka and Redpanda serve older messages from object storage. This is called tiered storage. Recent messages stay on fast local disks, and older ones move to cheaper storage.</p>
+<p>Others, such as WarpStream, Confluent Freight and Bufstream, store all their data in the object store. Messages there are stored as Iceberg tables. Iceberg is a table format that lets batch and data warehouse jobs read the data directly, without copying it.</p>
+
+<figure class="diagram" id="dg-ch12-1-retention">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A partition log split into segments. The two oldest segments are deleted. The fast consumer is at the head of the log, and the slow consumer's offset points into a deleted segment.">
+  <use href="#ic-disk" class="ic i7" x="20" y="8" width="24" height="24"/>
+  <text class="t-b" x="52" y="26">Partition log on disk (oldest on the left)</text>
+  <rect class="b5" x="40" y="60" width="120" height="50" rx="8"/>
+  <text class="mid t-sm" x="100" y="82">offsets 0–99</text><text class="mid t-sm" x="100" y="99">deleted</text>
+  <rect class="b5" x="168" y="60" width="120" height="50" rx="8"/>
+  <text class="mid t-sm" x="228" y="82">offsets 100–199</text><text class="mid t-sm" x="228" y="99">deleted</text>
+  <rect class="b2" x="296" y="60" width="120" height="50" rx="8"/>
+  <text class="mid t-sm" x="356" y="82">offsets 200–299</text><text class="mid t-sm" x="356" y="99">retained</text>
+  <rect class="b2" x="424" y="60" width="120" height="50" rx="8"/>
+  <text class="mid t-sm" x="484" y="82">offsets 300–399</text><text class="mid t-sm" x="484" y="99">retained</text>
+  <rect class="b2" x="552" y="60" width="120" height="50" rx="8"/>
+  <text class="mid t-sm" x="612" y="82">offsets 400–499</text><text class="mid t-sm" x="612" y="99">retained</text>
+
+  <path class="ln1 arr1" d="M612 178 V 114"/>
+  <rect class="b1" x="520" y="180" width="184" height="50" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="530" y="188" width="24" height="24"/>
+  <text class="t-b" x="564" y="202">Fast consumer</text><text class="t-sm" x="564" y="220">offset 470, keeps up</text>
+
+  <path class="ln5 arr5" d="M228 178 V 114"/>
+  <rect class="b5" x="40" y="180" width="200" height="50" rx="10"/>
+  <use href="#ic-server" class="ic i5" x="50" y="188" width="24" height="24"/>
+  <text class="t-b" x="84" y="202">Slow consumer</text><text class="t-sm" x="84" y="220">offset 150, now deleted</text>
+  <text class="t-sm" x="240" y="150">messages 150–199 lost</text>
+
+  <path class="ln arr" d="M40 256 H 680"/>
+  <text class="t-sm t-mute" x="40" y="274">oldest</text>
+  <text class="end t-sm t-mute" x="680" y="274">newest</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A log as a bounded buffer.</b> Time flows left to right. Producers keep adding messages at the newest end. When disk space runs out, the oldest segments are deleted. The fast consumer keeps up. The slow consumer’s offset points into a deleted segment, so it loses messages 150 to 199. No other consumer is affected.</figcaption>
+<div class="legend"><span><i class="l2"></i>Retained segment</span><span><i class="l5"></i>Deleted segment</span></div>
+</figure>
+
+<h3 class="q">What if a consumer cannot keep up?</h3>
+<p>Earlier we listed three choices: drop messages, buffer them, or apply backpressure. The log-based approach is a form of buffering. It uses a large buffer, but its size is limited by the free disk space.</p>
+<p>If a consumer falls so far behind that its messages are older than those kept on disk, it cannot read them. The broker has effectively dropped the messages that go beyond the buffer size.</p>
+
+<h3 class="q">How do operators catch a slow consumer early?</h3>
+<p>You can monitor how far a consumer is behind the head of the log. The head is the newest message. Raise an alert when a consumer falls far behind.</p>
+<p>The buffer is large, so a human operator usually has time to fix the slow consumer. This happens before it misses anything.</p>
+<p>Only the slow consumer is affected. It does not disrupt the service for other consumers. This is a big operational advantage.</p>
+<p>You can also read a production log for development, testing or debugging. This carries little risk. When a consumer stops, it uses no resources, and only its offset remains.</p>
+<p>Traditional brokers need more care. Queues of shut-down consumers must be deleted. Otherwise they keep collecting messages and take memory from active consumers.</p>
+
+<h3 class="q">Can you replay old messages?</h3>
+<p>With AMQP and JMS-style brokers, processing a message is destructive. The acknowledgment deletes the message from the broker.</p>
+<p>In a log-based broker, consuming works more like reading a file. It is a read-only action that does not change the log. Its only side effect, besides its own output, is that its offset moves forward.</p>
+<p>The offset is under the consumer’s control, so you can change it when needed. For example, you can start a copy of a consumer from yesterday’s offset. Write its output to a new place, and it reprocesses the last day of messages.</p>
+<p>You can repeat this as many times as you like, changing the processing code each time. This makes log-based messaging similar to the batch processes of the previous chapter. Derived data stays separate from the input, because a repeatable transformation creates it.</p>
+<p>It allows more experiments and easier recovery from errors and bugs. It is also a good tool for connecting data flows inside an organization.</p>
+
+<figure class="diagram html-dg" id="dg-ch12-1-replay">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-code"/></svg>Bug fixed<small>consumer code updated</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-server"/></svg>New consumer group<small>starts at an older offset</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-table"/></svg>Rebuild table<small>writes a new derived table</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-check"/></svg>Switch reads<small>old table removed</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replay to repair derived data.</b> The event log stays unchanged. Only the derived table is rebuilt, and the live consumer keeps running.</figcaption>
+</figure>
+
+<div class="example illustrative" data-title="Replaying a pricing bug">
+<p><strong>Problem.</strong> A ShopNow pricing consumer had a bug for six hours. It wrote wrong prices to a derived <code>catalog_prices</code> table. The events themselves were correct.</p>
+<p><strong>Applying the concept.</strong> The team fixes the code. It starts a second consumer group, <code>pricing-rebuild</code>, from the offset that was current six hours earlier.</p>
+<p>The rebuild writes to a new table. When it catches up with the head of the log, the team switches reads to the new table and removes the old one.</p>
+<p><strong>Expected output.</strong> Prices are corrected, and the original event log is unchanged. The live consumer was never stopped, and its own offset was not touched.</p>
+</div>
+
+<div class="block when">
+<p><strong>When to use which style.</strong> Use a traditional broker for task queues and request-style work. Each message there is handled once and then forgotten.</p>
+<p>Use a log-based broker for event streams that several systems need. Use it also when the stream must be replayed or feeds derived data systems.</p>
+<p>Apache Kafka, Amazon Kinesis and Google Cloud Pub/Sub are common log-based examples. RabbitMQ, ActiveMQ and Azure Service Bus are common traditional brokers.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li>A stream is data that becomes available bit by bit over time. Stream processing handles it continuously, without fixed batch boundaries.</li>
+<li>Polling a database for new events gets expensive as delays shrink. Messaging systems push events to consumers instead.</li>
+<li>When producers are faster than consumers, a system must drop messages, buffer them, or apply backpressure. Buffers must be bounded, or spilled to disk.</li>
+<li>Direct messaging (UDP multicast, brokerless libraries, webhooks) is fast. But the application must handle loss and offline consumers.</li>
+<li>Brokers decouple producers and consumers. Load balancing shares work across a group. Fan-out delivers every message to every group.</li>
+<li>Acknowledgments and redelivery mean each message arrives at least once, so it may arrive twice. Redelivery can also reorder messages. Dead letter queues stop a poison message from blocking a stream.</li>
+<li>A log-based broker stores each partition as an append-only log with offsets. Consumers read in order, record their offsets, and can replay history.</li>
+<li>Parallelism in a log-based broker is limited by the number of partitions. A slow message blocks the messages behind it in the same partition.</li>
+<li>A slow consumer that falls behind the retention window loses messages. Only that consumer is affected.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="stream-processing">Stream processing</a> · <a data-ref="event">Events and topics</a> · <a data-ref="log-based-broker">Log-based message brokers</a> · <a data-ref="consumer-offset">Consumer offsets</a> · <a data-ref="message-broker">Message broker</a> · <a data-ref="fan-out">Fan-out</a> · <a data-ref="idempotence">Idempotence</a> · <a data-ref="log">Log</a> · <a data-ref="sharding">Sharding</a> · <a data-ref="change-data-capture">Change data capture</a></p></div>

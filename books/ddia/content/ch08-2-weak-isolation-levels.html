@@ -1,0 +1,943 @@
+<h1>Weak Isolation Levels</h1>
+<p class="lead">Serializable isolation is expensive, so most databases offer weaker levels. These levels stop some race conditions and allow others. This part explains read committed, snapshot isolation and MVCC (multiversion concurrency control, which keeps several versions of each row), then the problems that remain.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why are concurrency bugs so hard to find?</li>
+<li>What does read committed prevent, and what does it allow?</li>
+<li>How does snapshot isolation stop read skew?</li>
+<li>How do MVCC row versions make snapshots work?</li>
+<li>How do you prevent lost updates, write skew and phantoms?</li>
+</ul></div>
+
+<h2 id="why-weak-isolation">Why weaker isolation levels exist</h2>
+<div class="tldr"><p>Concurrency bugs are hard to test and hard to reason about. Weak isolation levels reduce the cost, but each one leaves some bugs open.</p></div>
+
+<h3 class="q" data-step="what">What are weaker isolation levels?</h3>
+<p>Isolation means each transaction should behave as if it runs alone. A weaker level allows more overlap between transactions. That makes it cheaper, but some race conditions, which are bugs caused by timing, can happen.</p>
+
+<p>The diagram shows the trade-off, where a gain in one thing costs something in another. Many transactions share one database, and the isolation level sets how much overlap is allowed.</p>
+
+<figure class="diagram arch" id="dg-arch-isolation-trade-off">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Architecture: many transactions use one database. The isolation level, which you choose, sets how much they may overlap. A stronger level gives fewer race bugs but is slower. A weaker level is faster but allows more race bugs.">
+  <rect class="zone" x="20" y="20" width="240" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">MANY TRANSACTIONS</text>
+  <rect class="zone" x="280" y="20" width="240" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="296" y="42">ONE DATABASE</text>
+  <rect class="zone" x="550" y="20" width="150" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="566" y="42">YOUR CHOICE</text>
+  <use href="#ic-user" class="ic i1" x="36" y="68" width="44" height="44"/>
+  <rect class="b1" x="92" y="60" width="160" height="60" rx="10"/><text class="mid t-b" x="172" y="86">Transaction 1</text><text class="mid t-sm t-mute" x="172" y="104">reads and writes</text>
+  <use href="#ic-user" class="ic i1" x="36" y="158" width="44" height="44"/>
+  <rect class="b1" x="92" y="150" width="160" height="60" rx="10"/><text class="mid t-b" x="172" y="176">Transaction 2</text><text class="mid t-sm t-mute" x="172" y="194">reads and writes</text>
+  <use href="#ic-user" class="ic i1" x="36" y="248" width="44" height="44"/>
+  <rect class="b1" x="92" y="240" width="160" height="60" rx="10"/><text class="mid t-b" x="172" y="266">Transaction 3</text><text class="mid t-sm t-mute" x="172" y="284">reads and writes</text>
+  <rect class="b0" x="296" y="60" width="208" height="60" rx="10"/>
+  <use href="#ic-gear" class="ic i7" x="308" y="75" width="30" height="30"/>
+  <text class="mid t-b" x="424" y="86">Isolation level</text><text class="mid t-sm t-mute" x="424" y="104">sets allowed overlap</text>
+  <rect class="b4" x="296" y="150" width="208" height="60" rx="10"/>
+  <use href="#ic-lock" class="ic i4" x="308" y="165" width="30" height="30"/>
+  <text class="mid t-b" x="424" y="176">Concurrency control</text><text class="mid t-sm t-mute" x="424" y="194">locks or row versions</text>
+  <rect class="b2" x="296" y="240" width="208" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="308" y="255" width="30" height="30"/>
+  <text class="mid t-b" x="424" y="266">Shared rows</text><text class="mid t-sm t-mute" x="424" y="284">the same data for all</text>
+  <path class="ln arr" d="M254 90 L 294 168"/>
+  <path class="ln arr" d="M254 180 H 294"/>
+  <path class="ln arr" d="M254 270 L 294 192"/>
+  <path class="ln arr" d="M400 120 V 150"/>
+  <path class="ln4 arr4" d="M400 210 V 240"/>
+  <path class="ln arr" d="M548 90 H 508"/>
+  <rect class="b0" x="566" y="64" width="118" height="110" rx="10"/>
+  <use href="#ic-shield" class="ic i7" x="610" y="72" width="30" height="30"/>
+  <text class="mid t-b" x="625" y="124">Stronger</text><text class="mid t-sm t-mute" x="625" y="142">fewer race bugs</text><text class="mid t-sm t-mute" x="625" y="160">but slower</text>
+  <rect class="b3" x="566" y="200" width="118" height="110" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="610" y="208" width="30" height="30"/>
+  <text class="mid t-b" x="625" y="260">Weaker</text><text class="mid t-sm t-mute" x="625" y="278">faster</text><text class="mid t-sm t-mute" x="625" y="296">more race bugs</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Many transactions, one database.</b> The isolation level sets how much overlap the concurrency control allows. Stronger levels cause fewer race bugs but cost more. Weaker levels are cheaper but allow more bugs.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Concurrency control</span><span><i class="l2"></i>Stored data</span><span><i class="l3"></i>Weaker level, more bugs</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why not always use serializable isolation?</h3>
+<p>Databases have long tried to hide these problems with transaction isolation. In theory, isolation lets you pretend that no concurrency is happening.</p>
+<p>In practice, serializable isolation has a performance cost. Many databases do not want to pay it, so they commonly use weaker levels. Those levels protect against some issues but not all.</p>
+<p>Weaker levels are much harder to understand, and they can cause subtle bugs. Still, they are widely used in practice.</p>
+
+<h3 class="q" data-step="problem">Why are concurrency bugs so hard to find?</h3>
+<p>Concurrency bugs are hard to find by testing. They appear only when timing is unlucky, and they are difficult to reproduce.</p>
+<p>They are also hard to reason about. In a large application, you may not know which other code paths touch the same data. With many users, any piece of data may change at any moment.</p>
+
+<h3 class="q" data-step="how">When do race conditions happen?</h3>
+<p>Two transactions that touch different data, or that only read, can run side by side safely. Neither one depends on the other.</p>
+<p>Trouble starts when one transaction reads data that another is changing. It also starts when two transactions write the same data.</p>
+<p>The sequence below shows one unlucky order of steps. Such timing is rare, which is why tests often miss it.</p>
+
+<figure class="diagram seq" id="dg-seq-timing-race" data-seq-why="Order is the point: the race fails only when B reads before A writes.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: request A reads the counter and gets 42. Request B reads the counter before A writes, so it also gets 42. A writes 43 and B writes 43. The final counter is 43, expected 44.">
+  <use href="#ic-user" class="ic i1" x="118" y="14" width="44" height="44"/><text class="mid t-b" x="140" y="76">Request A</text>
+  <use href="#ic-database" class="ic i2" x="338" y="14" width="44" height="44"/><text class="mid t-b" x="360" y="76">Database</text>
+  <use href="#ic-user" class="ic i1" x="558" y="14" width="44" height="44"/><text class="mid t-b" x="580" y="76">Request B</text>
+  <path class="life" d="M140 84 V 330"/><path class="life" d="M360 84 V 330"/><path class="life" d="M580 84 V 330"/>
+  <path class="ln1 arr1" d="M142 110 H 358"/><text class="mid t-sm" x="250" y="102">read counter</text>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <path class="ln dash arr" d="M358 150 H 142"/><text class="mid t-sm" x="250" y="142">42</text>
+  <circle class="step" cx="34" cy="150" r="11"/><text class="step-t" x="34" y="154">2</text>
+  <path class="ln1 arr1" d="M578 190 H 362"/><text class="mid t-sm" x="470" y="182">read counter</text>
+  <circle class="step" cx="34" cy="190" r="11"/><text class="step-t" x="34" y="194">3</text>
+  <path class="ln dash arr" d="M362 230 H 578"/><text class="mid t-sm" x="470" y="222">42</text>
+  <circle class="step" cx="34" cy="230" r="11"/><text class="step-t" x="34" y="234">4</text>
+  <path class="ln1 arr1" d="M142 270 H 358"/><text class="mid t-sm" x="250" y="262">write 43</text>
+  <circle class="step" cx="34" cy="270" r="11"/><text class="step-t" x="34" y="274">5</text>
+  <path class="ln1 arr1" d="M578 310 H 362"/><text class="mid t-sm" x="470" y="302">write 43</text>
+  <circle class="step" cx="34" cy="310" r="11"/><text class="step-t" x="34" y="314">6</text>
+  <rect class="b5" x="180" y="344" width="360" height="34" rx="10"/><text class="mid t-b" x="360" y="366">Final counter: 43, expected 44</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Only this order fails.</b> Time flows down. Request B reads before request A writes, so both start from 42. If A had finished first, B would read 43 and the final value would be 44.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Database</span><span><i class="l5"></i>Wrong result</span></div>
+</figure>
+
+<h4 class="q" data-step="example">Example: the counter race in numbers</h4>
+<div class="example illustrative" data-title="Two increments, one lost">
+<p>Two requests each add 1 to a counter that holds 42. Both read 42 before either one writes.</p>
+<p>Both then write 43. Two increments should give 44, but the counter ends at 43. One increment is lost.</p>
+</div>
+
+<h3 class="q">Is using an ACID database enough?</h3>
+<p>Concurrency bugs from weak isolation are not theoretical. They have caused large money losses, including bankrupting a Bitcoin exchange. They have led to investigation by financial auditors, and they have corrupted customer data.</p>
+<p>A popular response is "Use an ACID database if you're handling financial data!" That misses the point.</p>
+<p>Many popular relational databases are usually considered ACID, but they still use weak isolation. They would not necessarily have prevented these bugs.</p>
+<div class="block note" data-label="Aside"><p>Much of the banking system still relies on text files exchanged via secure FTP. In that context, an audit trail and human-level fraud prevention matter more than the ACID properties.</p></div>
+
+<h3 class="q">Can attackers exploit these bugs?</h3>
+<p>Concurrency issues may be rare in normal operation. But an attacker might send a burst of highly concurrent requests to your API (the interface other programs use to call your service). The goal is to exploit a concurrency bug.</p>
+<p>To build reliable and secure applications, you must prevent such bugs systematically.</p>
+<p>This part looks at several weak isolation levels used in practice, which are not serializable. For each one, it shows which race conditions can and cannot occur. Section 8.3 covers serializability in detail.</p>
+<p>The discussion here is informal and uses examples. Precise definitions are in academic research papers.</p>
+
+<figure class="diagram" id="dg-isolation-levels">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Grid showing which race conditions each isolation level allows. Read uncommitted allows most of them. Read committed stops dirty reads and writes. Snapshot isolation also stops read skew. Only serializable stops them all.">
+  <rect class="b0" x="196" y="20" width="112" height="54" rx="10"/><text class="mid t-b" x="252" y="42">Read</text><text class="mid t-b" x="252" y="60">uncommitted</text>
+  <rect class="b0" x="316" y="20" width="112" height="54" rx="10"/><text class="mid t-b" x="372" y="42">Read</text><text class="mid t-b" x="372" y="60">committed</text>
+  <rect class="b0" x="436" y="20" width="112" height="54" rx="10"/><text class="mid t-b" x="492" y="42">Snapshot</text><text class="mid t-b" x="492" y="60">isolation</text>
+  <rect class="b0" x="556" y="20" width="112" height="54" rx="10"/><text class="mid t-b" x="612" y="52">Serializable</text>
+  <text class="t-b" x="20" y="113">Dirty read</text>
+  <rect class="b5" x="196" y="90" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="113">can happen</text>
+  <rect class="b2" x="316" y="90" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="113">prevented</text>
+  <rect class="b2" x="436" y="90" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="113">prevented</text>
+  <rect class="b2" x="556" y="90" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="113">prevented</text>
+  <text class="t-b" x="20" y="155">Dirty write</text>
+  <rect class="b2" x="196" y="132" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="155">prevented</text>
+  <rect class="b2" x="316" y="132" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="155">prevented</text>
+  <rect class="b2" x="436" y="132" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="155">prevented</text>
+  <rect class="b2" x="556" y="132" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="155">prevented</text>
+  <text class="t-b" x="20" y="197">Read skew</text>
+  <rect class="b5" x="196" y="174" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="197">can happen</text>
+  <rect class="b5" x="316" y="174" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="197">can happen</text>
+  <rect class="b2" x="436" y="174" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="197">prevented</text>
+  <rect class="b2" x="556" y="174" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="197">prevented</text>
+  <text class="t-b" x="20" y="239">Lost update</text>
+  <rect class="b5" x="196" y="216" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="239">can happen</text>
+  <rect class="b5" x="316" y="216" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="239">can happen</text>
+  <rect class="b3" x="436" y="216" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="239">depends</text>
+  <rect class="b2" x="556" y="216" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="239">prevented</text>
+  <text class="t-b" x="20" y="281">Write skew</text>
+  <rect class="b5" x="196" y="258" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="281">can happen</text>
+  <rect class="b5" x="316" y="258" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="281">can happen</text>
+  <rect class="b5" x="436" y="258" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="281">can happen</text>
+  <rect class="b2" x="556" y="258" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="281">prevented</text>
+  <text class="t-b" x="20" y="323">Phantom</text>
+  <rect class="b5" x="196" y="300" width="112" height="36" rx="8"/><text class="mid t-sm" x="252" y="323">can happen</text>
+  <rect class="b5" x="316" y="300" width="112" height="36" rx="8"/><text class="mid t-sm" x="372" y="323">can happen</text>
+  <rect class="b5" x="436" y="300" width="112" height="36" rx="8"/><text class="mid t-sm" x="492" y="323">can happen</text>
+  <rect class="b2" x="556" y="300" width="112" height="36" rx="8"/><text class="mid t-sm" x="612" y="323">prevented</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Which race conditions each level allows.</b> Each row is one race condition. Lost updates under snapshot isolation depend on whether the database detects them.</figcaption>
+<div class="legend"><span><i class="l2"></i>Prevented</span><span><i class="l5"></i>Can happen</span><span><i class="l3"></i>Depends on the database</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of weak isolation levels?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Cheaper than serializable isolation, which has a performance cost.</li>
+<li>Read committed alone already stops dirty reads and dirty writes.</li>
+<li>Widely used, and the default in several major databases.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Some race conditions still happen, and each level allows a different set.</li>
+<li>Bugs are hard to find by testing and hard to reason about.</li>
+<li>The levels are hard to understand, and database names for them differ.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to weak isolation levels?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Weak isolation levels</td><td>Cheaper, but some race bugs remain</td><td>Speed matters, and you know which bugs your app allows</td></tr>
+<tr><td>Serializable isolation</td><td>Same result as some one-at-a-time order</td><td>Correctness matters more than the cost</td></tr>
+<tr><td>Explicit locking</td><td>You lock the rows that a transaction depends on</td><td>Serializable isolation is unavailable, and only a few rows matter</td></tr>
+</tbody></table>
+<p>Choose a weaker level when speed matters and you know which race conditions your application can tolerate. Choose serializable isolation when a wrong result would cost more.</p>
+
+<h2 id="read-committed">Read Committed</h2>
+<div class="tldr"><p>Read committed is the most basic isolation level. Other transactions cannot see your uncommitted data, and you cannot overwrite theirs.</p></div>
+
+<h3 class="q" data-step="what">What does read committed guarantee?</h3>
+<p id="c-read-committed" data-def="Read committed is the most basic isolation level: a transaction sees only committed data when it reads and overwrites only committed data when it writes, which prevents dirty reads and dirty writes.">The most basic level of transaction isolation is <a data-ref="read-committed">read committed</a>. It makes two guarantees.</p>
+<ul class="points">
+<li><b>No dirty reads</b>When you read, you see only data that has been committed.</li>
+<li><b>No dirty writes</b>When you write, you overwrite only data that has been committed.</li>
+</ul>
+
+<h3 id="c-dirty-read" class="q" data-step="problem" data-def="A dirty read is reading another transaction’s uncommitted write, and a dirty write is overwriting another transaction’s uncommitted write. Read committed and stronger levels prevent both.">What is a dirty read?</h3>
+<p>Imagine a transaction has written some data but has not committed or aborted yet. That data is uncommitted, so it may still be undone. If another transaction can see it, that is a <dfn>dirty read</dfn>.</p>
+<p>Read-committed transactions must prevent dirty reads. Writes become visible to others only when the transaction commits. Then all of its writes become visible at once.</p>
+
+<figure class="book-fig" id="fig-8-4" data-viz="seq" data-seq-why="Order is the point: User 2’s reads change only when User 1 commits."><div class="fig-frame"><img src="assets/figures/fig-8-4.png" alt="Book figure: three lanes over time, User 1, the database and User 2. User 1 sets x to 3 and y to 3, each one OK, then commits. User 2 reads x three times and gets 2, then 2, then 3 after the commit." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-4</span><b>No dirty reads.</b> User 2 keeps reading the old value 2 while User 1 has not committed. Both of User 1’s writes appear together, at the commit.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the three lanes from top to bottom: User 1, the database and User 2. Time runs left to right.</li>
+<li>User 1 sets x = 3, then y = 3. The database answers OK to each write.</li>
+<li>User 2’s first two reads of x both return 2.</li>
+<li>The commit mark on User 1’s lane comes before User 2’s last read.</li>
+<li>That last read returns 3. Both writes became visible together at the commit.</li>
+</ol></div></figure>
+
+<h4 class="q" data-step="why">Why are dirty reads harmful?</h4>
+<p>Preventing dirty reads is useful for two reasons.</p>
+<ul>
+<li>If a transaction updates several rows, another transaction may see some updates but not others. In Figure 8-2, the user sees the new unread email but not the updated counter. A partly updated database confuses users and can lead to wrong decisions.</li>
+<li>If a transaction aborts, its writes are rolled back (as in Figure 8-3). If dirty reads were allowed, others could read data that is never committed. Any transaction that read that data would also have to abort. This is called a <dfn>cascading abort</dfn>, a chain reaction where one abort forces more aborts.</li>
+</ul>
+
+<figure class="diagram html-dg" id="dg-cascading-abort">
+<div class="flow">
+<div class="node n1">T1 writes x = 5<small>not committed yet</small></div>
+<div class="arrow">→</div>
+<div class="node n2">T2 reads x = 5<small>a dirty read</small></div>
+<div class="arrow">→</div>
+<div class="node n5">T1 aborts<small>x goes back to 2</small></div>
+<div class="arrow">→</div>
+<div class="node n6">T2 must abort<small>it used data that never existed</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A cascading abort.</b> T1 and T2 are two transactions. T1 aborts, so its value is undone. T2 read a value that was never committed, so T2 must abort too. The numbers are illustrative.</figcaption>
+</figure>
+
+<h4 class="q" data-step="example">Example: a dirty price on a shop page</h4>
+<div class="example illustrative" data-title="A price that was never saved">
+<p>On ShopNow, a staff member changes product 881 to 19.99. The change is not committed yet.</p>
+<p>A shopper reads 19.99 and sees that price. Then the staff member aborts, and the price goes back to 24.99. The shopper saw a price that never existed.</p>
+</div>
+
+<h4 class="q">What is a dirty write?</h4>
+<p>What if two transactions update the same row at the same time? We normally assume the later write overwrites the earlier one.</p>
+<p>But if the earlier write belongs to an uncommitted transaction, the later write overwrites an uncommitted value. That is a <dfn>dirty write</dfn>. Read-committed transactions must prevent it, usually by delaying the second write until the first transaction commits or aborts.</p>
+
+<h4 class="q">Why does preventing dirty writes matter?</h4>
+<p>It avoids problems when a transaction updates several rows. Figure 8-5 shows a used-car website. Aaliyah and Bryce try to buy the same car at the same time.</p>
+<p>A purchase needs two writes. The listing must name the buyer, and the sales invoice must go to the buyer.</p>
+<p>Without protection, the listing names Bryce, because his update is the last write to the listing. The invoice goes to Aaliyah, because her update is the last write to the invoice. Read committed prevents this kind of mix-up.</p>
+
+<figure class="book-fig" id="fig-8-5" data-viz="seq" data-seq-why="Order is the point: the last write to each table decides the final result."><div class="fig-frame"><img src="assets/figures/fig-8-5.png" alt="Book figure: Aaliyah and Bryce each update the listings table and the invoices table for car 1234. Aaliyah writes the listing first, Bryce writes it next, Bryce writes the invoice, then Aaliyah writes the invoice last. The listing ends with buyer Bryce and the invoice with recipient Aaliyah." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-5</span><b>Mixed-up writes.</b> Each buyer’s two updates are interleaved. The listing ends with Bryce and the invoice with Aaliyah.</figcaption>
+<div class="fig-notes"><ol>
+<li>Aaliyah’s lane is at the top, with her two updates. Bryce’s lane is at the bottom, with his.</li>
+<li>Both lanes update the same car, id 1234. Each update is marked OK.</li>
+<li>The listings lane shows the buyer. Bryce’s write comes last, so the buyer reads Bryce.</li>
+<li>The invoices lane shows the recipient. Aaliyah’s write comes last, so the recipient reads Aaliyah.</li>
+<li>The two tables now name different people for the same car.</li>
+</ol></div></figure>
+
+<p>Read committed does not prevent every race. Consider the counter race in Figure 8-1. The second write happens after the first transaction commits, so it is not a dirty write.</p>
+<p>The result is still wrong, but for a different reason. The read-modify-write cycle (read a value, change it, write it back) is not protected. <a href="#preventing-lost-updates">Preventing lost updates</a> explains how to make such increments safe.</p>
+
+<h3 class="q" data-step="how">How do databases implement read committed?</h3>
+<p>The diagram shows how the database keeps two values for a row that is being written.</p>
+
+<figure class="diagram arch" id="dg-arch-read-committed">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Architecture: a writer takes a row lock and writes a new value that is not committed yet. The row keeps the committed value beside it. A reader gets the committed value until the writer commits, and then the new value becomes the committed one.">
+  <rect class="b1" x="40" y="60" width="180" height="60" rx="10"/><text class="mid t-b" x="130" y="86">Writer transaction</text><text class="mid t-sm t-mute" x="130" y="106">wants to set x = 3</text>
+  <rect class="b4" x="270" y="60" width="180" height="60" rx="10"/><text class="mid t-b" x="360" y="86">Row lock</text><text class="mid t-sm t-mute" x="360" y="106">until commit or abort</text>
+  <rect class="zone" x="500" y="40" width="200" height="220" rx="12"/>
+  <text class="t-sm t-mute t-b" x="516" y="62">ROW x</text>
+  <rect class="b3" x="516" y="84" width="168" height="60" rx="10"/><text class="mid t-b" x="600" y="110">New value: 3</text><text class="mid t-sm t-mute" x="600" y="130">not committed yet</text>
+  <rect class="b2" x="516" y="176" width="168" height="60" rx="10"/><text class="mid t-b" x="600" y="202">Committed: 2</text><text class="mid t-sm t-mute" x="600" y="222">what readers see</text>
+  <rect class="b1" x="40" y="190" width="180" height="60" rx="10"/><text class="mid t-b" x="130" y="216">Reader transaction</text><text class="mid t-sm t-mute" x="130" y="236">reads x</text>
+  <path class="ln1 arr1" d="M222 90 H 268"/>
+  <path class="ln4 arr4" d="M452 100 H 514"/>
+  <path class="ln2 dash arr2" d="M222 220 H 514"/><text class="mid t-sm" x="370" y="212">reads committed value</text>
+  <path class="ln arr" d="M600 144 V 174"/><text class="t-sm" x="610" y="164">on commit</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two values for one row.</b> The writer holds a row lock and writes a new value. Readers keep getting the committed value until the writer commits.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l4"></i>Row lock</span><span><i class="l3"></i>Uncommitted value</span><span><i class="l2"></i>Committed value</span></div>
+</figure>
+<h4 class="q">How are dirty writes prevented?</h4>
+<p>Read committed is very popular. It is the default setting in Oracle Database, PostgreSQL, SQL Server and many other databases.</p>
+<p>The most common method is row-level locks (a lock on one row). A transaction that wants to change a row first locks it. It holds the lock until it commits or aborts.</p>
+<p>Only one transaction can hold the lock for a row. Other writers must wait. Databases do this automatically at read committed and stronger levels.</p>
+<h4 class="q">Why not use locks for reads too?</h4>
+<p>One option is a read lock, which stops other transactions from changing a row while it is read. Such a reader could never see a dirty value. But read locks do not work well in practice.</p>
+<p>One long-running write can make many read-only transactions wait. That slows read-only work. It also makes the system harder to run smoothly, because a slowdown in one part of an application spreads to unrelated parts through lock waits.</p>
+<h4 class="q" data-step="solution">How are dirty reads prevented without read locks?</h4>
+<p>Most databases do it differently, as Figure 8-4 shows. For each row being written, the database keeps two values: the old committed value and the new value. Readers get the old committed value while the writer runs.</p>
+<p>They switch to the new value only after it commits. The <a data-ref="mvcc">MVCC</a> section below describes this in more detail.</p>
+<p>Some databases still use read locks to prevent dirty reads. Examples are IBM Db2, and Microsoft SQL Server with <code>read_committed_snapshot = off</code>.</p>
+<h4 class="q">What is read uncommitted?</h4>
+<p>Some databases support an even weaker level, called <dfn>read uncommitted</dfn>. It prevents dirty writes but not dirty reads. It returns the latest written value right away, even if the writer has not committed.</p>
+<p>This can be faster, because the database does not keep two versions of a row. It can also reduce the chance of lost updates, but it cannot prevent them.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of read committed?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Prevents dirty reads and dirty writes, which covers the common failure modes of many applications.</li>
+<li>Readers do not wait for writers when the database keeps old-value versions, so read-only traffic stays responsive.</li>
+<li>Widely supported as the default, so its behaviour is familiar to most developers.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Read skew is still possible: a transaction can see different parts of the database at different points in time.</li>
+<li>Lost updates and write skew are still possible, so counters and invariants need extra protection.</li>
+<li>Read-only analytics and backups can produce results that do not match any single point in time.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to read committed?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Read uncommitted</td><td>Prevents dirty writes, but not dirty reads</td><td>You accept seeing unfinished values, in exchange for speed</td></tr>
+<tr class="this"><td>Read committed</td><td>Prevents dirty reads and dirty writes</td><td>You need only committed data, as in most everyday work</td></tr>
+<tr><td>Snapshot isolation</td><td>Each transaction reads one frozen snapshot</td><td>Reports, backups and reads of several rows must agree</td></tr>
+<tr><td>Serializable isolation</td><td>Same result as a one-at-a-time order</td><td>A wrong result would cost more than the speed</td></tr>
+</tbody></table>
+<p>Read committed is a sound everyday default. Choose a stronger level when a transaction reads several rows that must agree.</p>
+
+<h2 id="snapshot-isolation-and-repeatable-read">Snapshot Isolation and Repeatable Read</h2>
+<div class="tldr"><p>Snapshot isolation gives each transaction one frozen, consistent view of the database. It is the common fix for read skew.</p></div>
+
+<h3 class="q" data-step="why">Why isn't read committed enough?</h3>
+<p>Read committed looks as if it does everything a transaction needs. It allows aborts, which atomicity needs.</p>
+<p>It prevents reads of uncommitted (unfinished) results. It also stops concurrent writes from mixing.</p>
+<p>Those guarantees are much stronger than a system without transactions gives. But many concurrency bugs remain at this level.</p>
+
+<h3 class="q" data-step="problem">What is read skew?</h3>
+<p>Aaliyah has $1,000 of savings, split across two accounts with $500 each. A transaction transfers $100 from one account to the other.</p>
+<p>If she looks at her balances during that transfer, she may see an inconsistent picture. She may see the account that receives the payment before it arrives (still $500). She may see the other account after the transfer leaves it (now $400).</p>
+<p>To Aaliyah, it seems that $100 has vanished. She sees only $900 in total.</p>
+
+<figure class="book-fig" id="fig-8-6" data-viz="seq" data-seq-why="Order is the point: the two reads fall before and after the transfer commits."><div class="fig-frame"><img src="assets/figures/fig-8-6.png" alt="Book figure: Aaliyah reads account 1 and gets 500 before the transfer. The transfer adds 100 to account 1 and takes 100 from account 2. Aaliyah then reads account 2 and gets 400, so her total is 900." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-6</span><b>Read skew.</b> Aaliyah reads account 1 before the transfer and account 2 after it. Each balance was committed when she read it, but together they total 900.</figcaption>
+<div class="fig-notes"><ol>
+<li>Aaliyah’s lane is at the top. Her first read, of account 1, returns 500.</li>
+<li>The transfer lane at the bottom adds 100 to account 1, which becomes 600.</li>
+<li>The same transfer takes 100 from account 2, which becomes 400, and then commits.</li>
+<li>Aaliyah’s second read, of account 2, returns 400.</li>
+<li>Her two reads add up to 900. No single state of the database holds 500 and 400 at once.</li>
+</ol></div></figure>
+
+<h4 class="q">Why is this called read skew?</h4>
+<p>This anomaly (a wrong result caused by timing) is called <dfn>read skew</dfn>. It is a kind of nonrepeatable read, where reading the same data twice gives two different answers. If Aaliyah read account 1 again at the end, she would see $600 instead of $500.</p>
+<div class="block note" data-label="Terminology"><p>The word skew has more than one meaning. Earlier, skew meant an unbalanced workload with hot spots (parts of the data that get most of the traffic). Here, it means a timing anomaly.</p></div>
+<p>Under read committed, read skew is accepted. Each balance was committed when she read it.</p>
+<p>In Aaliyah's case the problem is temporary. Reloading the page a few seconds later shows consistent balances.</p>
+
+<h4 class="q">When is temporary inconsistency not acceptable?</h4>
+<ul class="points">
+<li><b>Backups</b>A backup copies the whole database, which may take hours. Writes continue during that time. Some parts of the backup hold older data and other parts hold newer data. Restoring from it makes inconsistencies, such as disappearing money, permanent.</li>
+<li><b>Analytical queries and integrity checks</b>Analytics scan large parts of the database (see <a data-ref="olap">OLAP</a>). So do periodic checks for data corruption. If they see parts of the data at different points in time, their results are nonsense.</li>
+</ul>
+
+<h3 id="c-snapshot-isolation" class="q" data-step="what" data-def="Snapshot isolation gives each transaction a consistent snapshot of the database as of its start, so every read in the transaction sees the same committed state even while other transactions keep writing.">What is snapshot isolation?</h3>
+<p><dfn>Snapshot isolation</dfn> is the most common solution to read skew. Each transaction reads from a consistent snapshot. The snapshot holds all data that was committed when the transaction started.</p>
+<p>Later changes by other transactions stay invisible to it. It sees only the old data from that point in time.</p>
+<div class="example illustrative" data-title="Aaliyah's transfer with snapshot isolation">
+<p>Aaliyah starts a transaction at 10:00 and reads account 1 (500). At 10:01, the transfer commits. Account 1 becomes 600, and account 2 becomes 400.</p>
+<p>Her transaction still reads from its 10:00 snapshot. It reads account 2 as 500, so her total is 1,000. The read skew is gone.</p>
+</div>
+<p>Snapshot isolation is a great help for long-running read-only queries, such as backups and analytics. A query is hard to understand if its data changes while it runs. A frozen snapshot is much easier to reason about.</p>
+
+<h4 class="q">Which databases support snapshot isolation?</h4>
+<p>Snapshot isolation is popular. Variants are supported by PostgreSQL, MySQL with the InnoDB storage engine, Oracle, SQL Server and others. The detailed behaviour varies from system to system.</p>
+<p>Some databases, such as Oracle, TiDB and Aurora DSQL, use it as their highest isolation level. Cloud data warehouses such as BigQuery often use it too. It gives a point-in-time view for analytical queries.</p>
+
+<h3 id="c-mvcc" class="q" data-step="how" data-def="Multiversion concurrency control (MVCC) keeps several committed versions of each row side by side, tagged with the IDs of the transactions that created and deleted them, so that readers can pick the version visible to their snapshot without blocking writers.">How does MVCC keep several versions?</h3>
+<p>Snapshot isolation usually uses write locks to prevent dirty writes. So a transaction that writes a row can block another writer of that row. Reads take no locks.</p>
+<p>A key principle: <strong>readers never block writers, and writers never block readers</strong>. Long read queries can run on a consistent snapshot while writes continue normally.</p>
+<h4 class="q">How is MVCC implemented?</h4>
+<p>Read committed keeps two versions of a row: the committed value and the new, uncommitted value. Snapshot isolation needs more. Different in-progress transactions may need to see the database at different times.</p>
+<p>So the database keeps several committed versions of a row. This technique is called <dfn>multiversion concurrency control (MVCC)</dfn>.</p>
+
+<p>The diagram shows the parts that let several versions of one row live side by side.</p>
+
+<figure class="diagram arch" id="dg-arch-mvcc-versions">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: transaction 12 reads through the visibility rules and sees version 1 of account 2, balance 500. Version 1 was deleted by transaction 13. Version 2, balance 400, was inserted by transaction 13. Garbage collection removes old versions later.">
+  <rect class="b1" x="40" y="60" width="170" height="56" rx="10"/><text class="mid t-b" x="125" y="84">Transaction 12</text><text class="mid t-sm t-mute" x="125" y="102">reads a snapshot</text>
+  <rect class="b1" x="40" y="170" width="170" height="56" rx="10"/><text class="mid t-b" x="125" y="194">Transaction 13</text><text class="mid t-sm t-mute" x="125" y="212">updates account 2</text>
+  <rect class="b0" x="40" y="280" width="170" height="56" rx="10"/><text class="mid t-b" x="125" y="304">Garbage collection</text><text class="mid t-sm t-mute" x="125" y="322">frees old versions</text>
+  <rect class="b0" x="270" y="60" width="200" height="56" rx="10"/><text class="mid t-b" x="370" y="84">Visibility rules</text><text class="mid t-sm t-mute" x="370" y="102">pick a version by txn ID</text>
+  <rect class="zone" x="250" y="150" width="450" height="150" rx="12"/>
+  <text class="t-sm t-mute t-b end" x="684" y="172">ROW VERSIONS IN ONE HEAP</text>
+  <rect class="b2" x="266" y="190" width="190" height="96" rx="10"/><text class="mid t-b" x="361" y="214">Version 1</text><text class="mid t-mono" x="361" y="238">balance = 500</text><text class="mid t-mono" x="361" y="258">deleted_by = 13</text>
+  <rect class="b7" x="494" y="190" width="190" height="96" rx="10"/><text class="mid t-b" x="589" y="214">Version 2</text><text class="mid t-mono" x="589" y="238">balance = 400</text><text class="mid t-mono" x="589" y="258">inserted_by = 13</text>
+  <path class="ln arr" d="M210 88 H 268"/>
+  <path class="ln1 arr1" d="M210 198 H 248"/>
+  <path class="ln2 arr2" d="M370 116 V 190"/><text class="t-sm" x="378" y="138">visible to txn 12</text>
+  <path class="ln arr" d="M456 238 H 492"/>
+  <path class="ln dash arr" d="M210 292 H 248"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Versions in one heap.</b> Transaction 13 marks the 500 version as deleted and inserts a 400 version. Transaction 12 uses the visibility rules to keep seeing 500. Garbage collection removes old versions later.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Visible to txn 12</span><span><i class="l7"></i>Newer version</span></div>
+</figure>
+
+<h4 class="q">How does PostgreSQL give each transaction an ID?</h4>
+<p>Figure 8-7 shows MVCC-based snapshot isolation in PostgreSQL. Other implementations are similar.</p>
+<p>When a transaction starts, it gets a unique, always-increasing transaction ID (<code>txid</code>). Everything it writes is tagged with that ID.</p>
+<p>In PostgreSQL, transaction IDs are 32-bit integers (numbers stored in 32 bits). They overflow after about 4 billion transactions. A vacuum process (a background cleanup job) makes sure the overflow does not affect the data.</p>
+
+<figure class="book-fig" id="fig-8-7"><div class="fig-frame"><img src="assets/figures/fig-8-7.png" alt="Book figure: transaction 12 reads 500 for account 1 and for account 2. Transaction 13 adds 100 to account 1 and takes 100 from account 2. Each account box keeps the old version, marked deleted by 13, beside a new version inserted by 13, with balances 600 and 400." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-7</span><b>MVCC row versions.</b> An update is a delete plus an insert. Transaction 12 started first, so it still sees 500 and cannot see transaction 13’s new versions.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top line is transaction 12. It reads account 1 and then account 2.</li>
+<li>Each account box lists row versions, with inserted_by and deleted_by fields.</li>
+<li>Transaction 13 marks the old 500 versions as deleted by 13.</li>
+<li>It inserts the new versions, with balances 600 and 400, inserted by 13.</li>
+<li>Transaction 12 ignores those new versions, so it keeps reading 500.</li>
+</ol></div></figure>
+
+<h4 class="q">How do inserted and deleted rows work?</h4>
+<p>Each row has an <code>inserted_by</code> field, holding the ID of the transaction that created it. It also has a <code>deleted_by</code> field, which is initially empty.</p>
+<p>A delete does not remove the row. It sets <code>deleted_by</code> to the ID of the deleting transaction. An update is internally a delete plus an insert.</p>
+<p>A garbage collection (GC) process later removes old rows. It does this only when no transaction can still access them.</p>
+<p>All versions of a row sit in the same database heap (the storage area for row data), whether or not their writers committed. The versions form a linked list (each one points to the next), so a query can walk through all of them.</p>
+<p>Updates are never done in place, by overwriting the old row. Each change inserts a new version instead. This lets the database give a consistent snapshot at only a small overhead.</p>
+
+<h4 class="q">Which row versions can a transaction see?</h4>
+<p>When a transaction reads, transaction IDs decide which row versions it can see. Careful visibility rules let the database present a consistent snapshot. In PostgreSQL-style MVCC, the rules work roughly like this:</p>
+<ol class="steps">
+<li>At the start of each transaction, the database lists all other transactions still in progress. Their writes are ignored, even if they commit later.</li>
+<li>Writes made by transactions with a later transaction ID are ignored, whether or not they have committed.</li>
+<li>Writes made by aborted transactions are ignored, whenever the abort happened. An abort therefore does not need to remove its rows at once. Garbage collection removes them later.</li>
+<li>All other writes are visible to the application’s queries.</li>
+</ol>
+<p>These rules apply to both insertions and deletions. Put another way, a row version is visible only if both of these are true:</p>
+<ul>
+<li>When the reader’s transaction started, the transaction that inserted the row had already committed.</li>
+<li>The row is not marked for deletion. Or, if it is, the deleting transaction had not committed when the reader’s transaction started.</li>
+</ul>
+
+<div class="example illustrative" data-title="Which version does transaction 12 see?">
+<p>Transaction 12 starts first. Transaction 13 then marks the 500 version of account 2 as deleted and inserts a 400 version. Transaction 13 has a later ID, so transaction 12 cannot see its 400 version.</p>
+<p>Transaction 12 keeps reading 500, even after 13 commits. A new transaction that starts after 13 commits would read 400.</p>
+</div>
+
+<figure class="diagram" id="dg-si-visibility">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Decision tree for whether a row version is visible to a reading transaction under snapshot isolation">
+  <rect class="b1" x="170" y="14" width="300" height="40" rx="10"/><text class="mid t-b" x="320" y="39">Reader T looks at a row version V</text>
+  <path class="ln arr" d="M320 54 V 90"/>
+  <rect class="b0" x="110" y="90" width="420" height="50" rx="10"/><text class="mid" x="320" y="111">Was V inserted by an aborted, in-progress,</text><text class="mid" x="320" y="129">or later transaction?</text>
+  <circle class="step" cx="92" cy="115" r="10"/><text class="step-t" x="92" y="119">1</text>
+  <path class="ln arr" d="M530 115 H 578"/><text class="mid t-sm t-mute" x="554" y="108">Yes</text>
+  <rect class="b5" x="580" y="95" width="120" height="40" rx="10"/><text class="mid t-b" x="640" y="120">Not visible</text>
+  <path class="ln arr" d="M320 140 V 188"/><text class="t-sm t-mute" x="330" y="170">No</text>
+  <rect class="b0" x="110" y="188" width="420" height="50" rx="10"/><text class="mid" x="320" y="209">Was V marked deleted by a transaction that</text><text class="mid" x="320" y="227">had already committed when T started?</text>
+  <circle class="step" cx="92" cy="213" r="10"/><text class="step-t" x="92" y="217">2</text>
+  <path class="ln arr" d="M530 213 H 578"/><text class="mid t-sm t-mute" x="554" y="206">Yes</text>
+  <rect class="b5" x="580" y="193" width="120" height="40" rx="10"/><text class="mid t-b" x="640" y="218">Not visible</text>
+  <path class="ln arr" d="M320 238 V 288"/><text class="t-sm t-mute" x="330" y="268">No</text>
+  <rect class="b2" x="200" y="288" width="240" height="40" rx="10"/><text class="mid t-b" x="320" y="313">V is visible to T</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Snapshot visibility decision tree.</b> The reader asks two questions about a version. If the insert is outside its snapshot, the version is hidden. If the delete is inside its snapshot, the version is hidden too.</figcaption>
+<div class="legend"><span><i class="l1"></i>Question</span><span><i class="l2"></i>Visible</span><span><i class="l5"></i>Hidden</span></div>
+</figure>
+
+<p>Figure 8-7 shows these rules at work. When transaction 12 reads account 2, it sees $500. The deletion of that row was made by transaction 13.</p>
+<p>By the second rule above, transaction 12 cannot see a deletion made by a later transaction, so the row stays visible. The $400 version is not visible, because transaction 13 inserted it.</p>
+
+<div class="example illustrative" data-title="Inventory row for a ShopNow product during a concurrent order">
+<p>A ShopNow product has several versions of its stock row. Transaction 21 reduces stock from 10 to 9 for an order and is still in progress when transaction 22 starts. Transaction 30 starts after transaction 21 has committed.</p>
+<table>
+<thead><tr><th>Version</th><th>inserted_by</th><th>deleted_by</th><th>stock</th><th>Seen by txn 22 (21 in progress)</th><th>Seen by txn 30 (21 committed)</th></tr></thead>
+<tbody>
+<tr><td>v1</td><td>5</td><td>21</td><td>10</td><td>Visible, because 21 has not committed</td><td>Hidden, because 21 committed before 30 started</td></tr>
+<tr><td>v2</td><td>21</td><td>null</td><td>9</td><td>Hidden, because 21 has not committed</td><td>Visible</td></tr>
+</tbody>
+</table>
+<div class="io"><div><b>Input</b>Two readers ask for the stock of product SKU-881 while order transaction 21 is running.</div><div><b>Expected output</b>Transaction 22 reports stock 10. Transaction 30 reports stock 9. Neither sees a value that mixes the two states.</div></div>
+</div>
+
+<p>A long-running transaction may keep using its snapshot for a long time. It can keep reading values that other transactions have overwritten or deleted long ago.</p>
+
+<h4 class="q">How do indexes work with MVCC?</h4>
+<p>The most common approach is that each index entry points to one version of the matching row, usually the oldest or the newest. Each row version can refer to the next-oldest or next-newest version.</p>
+<p>A query that uses the index must go through the rows one by one. It looks for a visible version whose value matches. When garbage collection removes old versions, the matching index entries can be removed too.</p>
+<p>Implementation details affect MVCC performance. PostgreSQL avoids index updates when different versions of a row fit on the same page (a fixed-size block of storage). Some databases store only the differences between versions, to save space.</p>
+<p>CouchDB, Datomic and LMDB take another approach. They use B-trees (see <a data-ref="b-tree">B-tree</a>) in an immutable (never changed after writing), copy-on-write form.</p>
+<p>Copy-on-write means a change goes to a new copy, not to the original. They never overwrite pages. They copy each modified page, and then copy and update the parent pages up to the root (the top page of the tree).</p>
+<p>Pages not affected by a write are shared with the new tree. Each write transaction, or batch, creates a new root. Each root is a consistent snapshot taken at that moment.</p>
+<p>Later writes cannot change an existing tree, so no transaction-ID filtering is needed. This approach still needs background compaction (merging and cleaning up stored data) and garbage collection.</p>
+
+<figure class="diagram html-dg" id="dg-cow-btree">
+<div class="flow">
+<div class="node n1">Change one leaf page<small>write a new copy, not the original</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Copy the parent page<small>it now points to the new copy</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Copy up to the root<small>each parent on the path is copied</small></div>
+<div class="arrow">→</div>
+<div class="node n4">New root = new snapshot<small>the old root stays unchanged</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Copy-on-write update.</b> A write copies the pages on the path from one leaf to the root. The old tree is not changed, so readers of the old root keep a consistent snapshot.</figcaption>
+</figure>
+
+<h4 class="q">Why are the isolation level names so confusing?</h4>
+<p>MVCC is a common technique, and it is often used to implement snapshot isolation. But different databases use different names for the same thing. They also use the same name for different things.</p>
+<ul class="points">
+<li><b>Same thing, different names</b>Snapshot isolation is called "repeatable read" in PostgreSQL and "serializable" in Oracle.</li>
+<li><b>Same name, different meaning</b>In PostgreSQL, "repeatable read" means snapshot isolation. In MySQL, it means an MVCC implementation with weaker consistency than snapshot isolation.</li>
+<li><b>Another meaning</b>IBM Db2 uses "repeatable read" to mean serializability.</li>
+</ul>
+<p>The reason is history. The SQL standard is based on System R’s 1975 definition of isolation levels. Snapshot isolation had not been invented then.</p>
+<p>The standard defines a repeatable read level that looks similar to snapshot isolation.</p>
+<p>PostgreSQL calls its snapshot level "repeatable read". It meets the standard’s requirements, so it can claim compliance.</p>
+<p>The SQL standard’s definition is flawed. It is ambiguous, imprecise, and it does not fit every implementation equally well. Several databases implement repeatable read, but their guarantees differ widely.</p>
+<p>Most implementations do not meet the formal definition used in research papers. As a result, nobody really knows what "repeatable read" means across systems. Check each database’s documentation before relying on a name.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of snapshot isolation?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Readers never block writers, and writers never block readers. Long reports and backups do not stall the write path.</li>
+<li>Each transaction sees one consistent point in time, which makes queries much easier to reason about.</li>
+<li>Efficient to implement with MVCC, and widely available in mainstream databases.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Write skew and phantoms are still possible, because snapshot isolation does not check whether a decision rests on stale data.</li>
+<li>Lost updates may slip through, depending on the implementation (see the next section).</li>
+<li>Old versions must be garbage collected. Long-lived snapshots can grow storage and index overhead.</li>
+<li>Isolation level names differ between databases, so the same label can mean different guarantees.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to snapshot isolation?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Read committed</td><td>Each read sees the latest committed value, so read skew is possible</td><td>Short reads that each need only committed data</td></tr>
+<tr class="this"><td>Snapshot isolation</td><td>Each transaction reads one frozen snapshot, usually built with MVCC</td><td>Long reads and backups must see one consistent state</td></tr>
+<tr><td>Serializable isolation</td><td>Stronger: also prevents write skew and phantoms</td><td>A decision reads rows that concurrent writes can change</td></tr>
+</tbody></table>
+
+<div class="block when">
+<p><strong>When to use it.</strong> Snapshot isolation fits most read-heavy OLTP workloads. OLTP means online transaction processing, with many short reads and writes.</p>
+<p>It also fits reporting queries that run beside transactions, and backups that must see one consistent state.</p>
+<p>It is not enough when a transaction reads some rows, makes a decision, and then writes based on it. The decision may rest on data that another transaction changed. The next sections show how to handle those cases.</p>
+</div>
+
+<h2 id="preventing-lost-updates">Preventing Lost Updates</h2>
+<div class="tldr"><p>A lost update happens when two read-modify-write cycles overlap and one write erases the other. Atomic operations, locks, automatic detection and compare-and-set can all prevent it.</p></div>
+
+<p>So far we looked at what read-only transactions see while others write. We have mostly ignored two transactions writing at the same time.</p>
+<p>We discussed dirty writes, which is one kind of write-write conflict (two writes to the same data). Several other conflicts can occur between concurrent writers.</p>
+<p>The best known is the <a data-ref="lost-update">lost update</a> problem. Figure 8-1 showed it with two concurrent counter increments.</p>
+
+<h3 id="c-lost-update" class="q" data-step="what" data-def="A lost update happens when two transactions read the same value, modify it and write it back, so one write silently overwrites the other without including its change.">What is the lost update problem?</h3>
+<p>A lost update can occur when an application reads a value, changes it in application code, and writes it back. This is the read-modify-write cycle. If two transactions do this at the same time, one change can be lost.</p>
+<p>The second write does not include the first change. People say the later write overwrites the earlier one.</p>
+<h4 class="q" data-step="why">Why do lost updates matter?</h4>
+<p>The pattern appears in many places, and each one can silently lose data:</p>
+<ul class="points">
+<li><b>Counters and balances</b>Read the current value, compute the new value, and write it back.</li>
+<li><b>Parts of a JSON document</b>Add an element to a list inside a document. This means parsing it, changing it, and writing the whole thing back.</li>
+<li><b>Wiki pages</b>Two users edit one page. Each save sends the whole page and overwrites whatever is stored.</li>
+</ul>
+<p>Several solutions exist. The subsections below explain each one. The table at the end compares them.</p>
+
+<figure class="diagram arch" id="dg-arch-lost-update-fixes">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Architecture: the application reads, changes and writes a value. Four database mechanisms can make that cycle safe: an atomic operation, an explicit lock, a compare-and-set check, or automatic lost-update detection with a retry.">
+  <rect class="zone" x="20" y="20" width="200" height="310" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="42">APPLICATION</text>
+  <use href="#ic-user" class="ic i1" x="98" y="66" width="44" height="44"/>
+  <rect class="b1" x="40" y="130" width="160" height="80" rx="10"/><text class="mid t-b" x="120" y="162">Read, change,</text><text class="mid t-b" x="120" y="184">write back</text>
+  <rect class="zone" x="260" y="20" width="440" height="310" rx="12"/>
+  <text class="t-sm t-mute t-b" x="276" y="42">DATABASE MECHANISMS (PICK ONE)</text>
+  <rect class="b4" x="290" y="60" width="390" height="56" rx="10"/><use href="#ic-gear" class="ic i4" x="302" y="73" width="30" height="30"/><text class="mid t-b" x="485" y="84">Atomic operation</text><text class="mid t-sm t-mute" x="485" y="102">the database makes the change in one step</text>
+  <rect class="b4" x="290" y="130" width="390" height="56" rx="10"/><use href="#ic-lock" class="ic i4" x="302" y="143" width="30" height="30"/><text class="mid t-b" x="485" y="154">Explicit lock</text><text class="mid t-sm t-mute" x="485" y="172">SELECT ... FOR UPDATE before the change</text>
+  <rect class="b4" x="290" y="200" width="390" height="56" rx="10"/><use href="#ic-check" class="ic i4" x="302" y="213" width="30" height="30"/><text class="mid t-b" x="485" y="224">Compare-and-set</text><text class="mid t-sm t-mute" x="485" y="242">write only if the stored value is unchanged</text>
+  <rect class="b4" x="290" y="270" width="390" height="56" rx="10"/><use href="#ic-sync" class="ic i4" x="302" y="283" width="30" height="30"/><text class="mid t-b" x="485" y="294">Automatic detection</text><text class="mid t-sm t-mute" x="485" y="312">database aborts the late write; app retries</text>
+  <path class="ln4 arr4" d="M202 170 L 288 88"/>
+  <path class="ln4 arr4" d="M202 170 L 288 158"/>
+  <path class="ln4 arr4" d="M202 170 L 288 228"/>
+  <path class="ln4 arr4" d="M202 170 L 288 298"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the fix sits.</b> The application still reads, changes and writes. One of these four database mechanisms must make that cycle safe. Replicated systems merge the versions instead.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application</span><span><i class="l4"></i>Database mechanism</span></div>
+</figure>
+
+<figure class="diagram html-dg" id="dg-lost-update-choice">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-search"/></svg>One operation fits?<small>for example, an increment</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-database"/></svg>Use an atomic write<small>the database makes the change</small></div>
+</div>
+<div class="flow">
+<div class="node n3"><svg class="ni"><use href="#ic-server"/></svg>No, one up-to-date copy<small>single-leader or one node</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-lock"/></svg>Lock rows or use compare-and-set<small>or let the database detect it</small></div>
+</div>
+<div class="flow">
+<div class="node n5"><svg class="ni"><use href="#ic-cluster"/></svg>No, copies accept writes at once<small>multi-leader or leaderless</small></div>
+<div class="arrow">→</div>
+<div class="node n6"><svg class="ni"><use href="#ic-sync"/></svg>Merge the versions<small>CRDTs (merge-friendly data types), or app code</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing a fix for lost updates.</b> Start at the top. The first question that matches your case decides the approach. Each path is described in the sections below.</figcaption>
+</figure>
+
+<h3 id="atomic-write-operations" class="q" data-step="how">How do atomic write operations prevent lost updates?</h3>
+<p>Many databases provide atomic update operations. They remove the need for read-modify-write cycles in application code.</p>
+<p>They are usually the best solution when your change fits them. For example, this statement is concurrency-safe in most relational databases:</p>
+<pre><code class="lang-sql">UPDATE counters SET value = value + 1 WHERE key = 'foo';</code></pre>
+<p>Document databases such as MongoDB provide atomic operations on part of a JSON document. Redis provides atomic operations on data structures such as priority queues.</p>
+<p>Not every write fits. Updating a wiki page involves arbitrary text edits.</p>
+<p>Those need merge techniques. Examples are <a data-ref="crdt">CRDTs</a> (conflict-free replicated data types) and <a data-ref="operational-transformation">operational transformation</a> (a way to merge edits by adjusting each one against the others). Where the operations fit, though, they are usually the best choice.</p>
+<p>Atomic operations are usually implemented by locking the object when it is read. No other transaction can read it until the update is applied. Another option is to run all atomic operations on a single thread.</p>
+<div class="block warn">
+<p>ORM frameworks make it easy to write unsafe read-modify-write cycles by accident, instead of using the database’s atomic operations. This is a common source of subtle bugs that testing often misses.</p>
+</div>
+
+<h3 id="explicit-locking" class="q" data-step="solution">When do you need explicit locking?</h3>
+<p>If the database’s atomic operations do not give you what you need, lock the objects yourself. Lock them before the read-modify-write cycle. Any other transaction that tries to update or lock the same object must then wait.</p>
+<p>Consider a multiplayer game where several players can move the same figure. An atomic operation may not be enough.</p>
+<p>The app must also check that each move follows the game’s rules, and that logic is hard to write as one database query. A lock stops two players from moving the same piece at once, as Example 8-1 shows.</p>
+
+<div class="example book" data-title="Example 8-1: explicitly locking rows to prevent lost updates">
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+SELECT * FROM figures
+  WHERE name = 'robot' AND game_id = 222
+  FOR UPDATE;
+-- Check whether move is valid, then update the position
+-- of the piece that was returned by the previous SELECT.
+UPDATE figures SET position = 'c4' WHERE id = 1234;
+COMMIT;</code></pre>
+<p>The <code>FOR UPDATE</code> clause tells the database to lock all rows returned by the query.</p>
+</div>
+
+<p>This works, but you must think carefully about the logic. It is easy to forget a needed lock somewhere in the code. That creates a race condition.</p>
+<h4 class="q">What is a deadlock?</h4>
+<p>Locking several objects carries the risk of <dfn>deadlock</dfn>. Two or more transactions wait for each other to release their locks.</p>
+<p>Many databases detect deadlocks and abort one transaction, so the others can make progress. The application can handle this by retrying the aborted transaction.</p>
+
+<h3 id="automatically-detecting-lost-updates" class="q">Can the database detect lost updates itself?</h3>
+<p>Atomic operations and locks force read-modify-write cycles to run one after another. An alternative is to let them run in parallel.</p>
+<p>If the transaction manager (the part of the database that tracks transactions) detects a lost update, it aborts the transaction that caused it. The application then retries its read-modify-write cycle.</p>
+<p>This works efficiently with snapshot isolation. PostgreSQL’s repeatable read, Oracle’s serializable level and SQL Server’s snapshot isolation detect lost updates and abort the transaction.</p>
+<p>MySQL’s repeatable read (in its InnoDB storage engine) does not detect lost updates. Some authors argue that a database must prevent lost updates to provide snapshot isolation. Under that definition, MySQL does not provide it.</p>
+<p>A big advantage is that the application does not need special code. With locks or atomic operations, you might forget one and create a bug.</p>
+<p>Detection still happens automatically, so this is less error-prone. You still have to retry aborted transactions in the application.</p>
+
+<h3 id="c-compare-and-set" class="q" data-def="A compare-and-set (CAS) write applies only if the stored value still equals the value the client last read. Otherwise it has no effect and the client must re-read and retry.">What is a conditional write (compare-and-set)?</h3>
+<p>Some databases without full transactions offer a <dfn>compare-and-set</dfn> operation, also called a conditional write. It allows an update only if the value has not changed since you last read it.</p>
+<p>If the value changed, the update has no effect. You must then re-read and retry the read-modify-write cycle. It is the database version of the atomic CAS instruction that many processors (CPUs) support.</p>
+<p>For example, to stop two users from overwriting the same wiki page, you might try this update. It applies only if the content is still the same as when the user started editing.</p>
+<pre><code class="lang-sql">-- This may or may not be safe, depending on the database implementation
+UPDATE wiki_pages SET content = 'new content'
+  WHERE id = 1234 AND content = 'old content';</code></pre>
+<p>If the content changed, the update does nothing. Check whether it took effect, for example with the number of affected rows. Retry if it did not.</p>
+<p>Another option is a version-number column. Increment it on every update, and apply an update only if the version has not changed. This is sometimes called optimistic locking.</p>
+
+<h4 class="q" data-step="example">Example: two staff members save one product</h4>
+<div class="example illustrative" data-title="Optimistic locking on a ShopNow product">
+<p>Two staff members open the same product for editing. The first save succeeds and bumps the version from 7 to 8. The second save still carries version 7, so it matches nothing.</p>
+<pre><code class="lang-sql">UPDATE products
+  SET price = 24.99, version = version + 1
+  WHERE id = 881 AND version = 7;
+-- Rows affected = 0 means someone saved first:
+-- reload the product, show the changes, and retry.</code></pre>
+<div class="io"><div><b>Input</b>Second save, still holding version 7, after the first save committed version 8.</div><div><b>Expected output</b>Zero rows updated. The application shows a conflict message instead of silently overwriting the first edit.</div></div>
+</div>
+
+<p>Be aware of a subtle interaction with MVCC. Another transaction may have changed the content. Under the usual visibility rules, the new content may not be visible in your snapshot.</p>
+<p>Many MVCC implementations make an exception for <code>UPDATE</code> and <code>DELETE</code>. Values written by other transactions are visible when the <code>WHERE</code> clause (the condition that picks rows) is checked. This is true even though they are not otherwise visible in the snapshot.</p>
+
+<h3 id="conflict-resolution-and-replication" class="q">What about lost updates in replicated databases?</h3>
+<p>In replicated databases (see <a data-ref="replication">replication</a>), lost updates take another dimension. Copies of the data sit on several nodes, and they can change at the same time on different nodes. Extra steps are needed.</p>
+<p>Locks and conditional writes assume there is a single up-to-date copy of the data. Databases with <a data-ref="multi-leader">multi-leader</a> or <a data-ref="leaderless">leaderless</a> replication usually accept several writes at once.</p>
+<p>These systems copy each write to other nodes asynchronously, without waiting for them. So they cannot guarantee a single up-to-date copy, and lock-based and conditional-write techniques do not apply.</p>
+<p>A common approach is different. Concurrent writes create several conflicting versions of a value, called <em>siblings</em>, as described in <a data-ref="write-conflict">write conflicts</a>. Application code or special data structures merge them afterwards.</p>
+<p>Merging can prevent lost updates if the operations are <em>commutative</em>. Commutative means the operations can run in a different order on different replicas and still give the same result.</p>
+<p>Incrementing a counter and adding an element to a set are commutative. That is the idea behind <a data-ref="crdt">CRDTs</a>.</p>
+<p>Some operations, such as conditional writes, cannot be made commutative. Also, the <a data-ref="last-write-wins">last write wins</a> method (the write with the newest timestamp replaces the others) is the default in many replicated databases. It is prone to lost updates.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these fixes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Atomic operations are the simplest fix when the change fits one operation.</li>
+<li>Automatic detection needs no special code in the application.</li>
+<li>Locks give control over rules that the database cannot express in one operation.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Locks are easy to forget, and deadlocks become possible.</li>
+<li>Automatic detection means aborted transactions must be retried.</li>
+<li>Compare-and-set must be checked and retried, or the update is lost.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to each lost-update fix?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Atomic write operations</td><td>The database makes the change in one step. Not every update fits.</td><td>The change is one operation, such as an increment</td></tr>
+<tr><td>Explicit locking (<code>FOR UPDATE</code>)</td><td>You lock the rows first, and other writers wait. Deadlocks become possible.</td><td>The logic is too complex for one operation, such as game rules</td></tr>
+<tr><td>Automatic lost-update detection</td><td>The database aborts the late write, and the application retries.</td><td>The database supports it, as snapshot-based systems often do</td></tr>
+<tr><td>Compare-and-set (conditional write)</td><td>The write applies only if the value is unchanged since it was read.</td><td>You update one value and can check whether the write took effect</td></tr>
+<tr><td>Conflict resolution in replicated systems</td><td>Concurrent versions are merged afterwards. Last write wins loses updates.</td><td>Multi-leader or leaderless systems have no single up-to-date copy</td></tr>
+</tbody></table>
+<p>Atomic operations are usually the first choice when they fit. Use locks for complex logic, and compare-and-set for a single value.</p>
+
+<h2 id="write-skew-and-phantoms">Write Skew and Phantoms</h2>
+<div class="tldr"><p>Write skew happens when two transactions read the same data, decide something, and write different objects. Snapshot isolation does not catch it, so you need a stronger tool.</p></div>
+
+<p>In the previous sections we looked at dirty writes and lost updates. Both are race conditions where transactions write the same objects. Databases must prevent them, automatically or with locks or atomic writes.</p>
+<p>That is not the end of the list. This section covers subtler conflicts.</p>
+
+<h3 id="c-write-skew" class="q" data-step="what" data-def="Write skew is a race condition in which two transactions read overlapping data, each makes a decision based on what it saw, and each writes a different object, so together they break an invariant that neither broke alone.">What is write skew?</h3>
+<p>This anomaly is called <dfn>write skew</dfn>. It is neither a dirty write nor a lost update. Two transactions read overlapping data, then each writes a different object.</p>
+<p>You can think of write skew as a wider version of the lost-update problem. Write skew happens when two transactions read the same objects and then update some of them. If different transactions update the same object, you get a dirty write or a lost update instead.</p>
+
+<h3 class="q" data-step="example">What is the on-call doctor example?</h3>
+<p>Imagine an app for doctors to manage on-call shifts at a hospital. The hospital wants several doctors on call at any time. It must always have at least one.</p>
+<p>A doctor can give up a shift, for example when sick. This is allowed only if at least one colleague stays on call for that shift.</p>
+<p>Now imagine that Aaliyah and Bryce are the two on-call doctors for one shift. Both feel unwell. Both click the button to go off call at about the same moment.</p>
+
+<figure class="book-fig" id="fig-8-8"><div class="fig-frame"><img src="assets/figures/fig-8-8.png" alt="Book figure: two columns of code, one for Aaliyah and one for Bryce. Each counts two doctors on call, then sets its own name to on_call false. A table in the middle starts with Aaliyah and Bryce on call. The final table has all three doctors off call." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 8-8</span><b>Write skew in code.</b> Both transactions count two doctors on call, so both go off call. The final table has nobody on call.</figcaption>
+<div class="fig-notes"><ol>
+<li>The table in the middle is the starting state. Aaliyah and Bryce are on call, and Caleb is not.</li>
+<li>On the left, Aaliyah’s code counts the on-call doctors and gets 2, so the if-check passes.</li>
+<li>On the right, Bryce’s code does the same count and also gets 2.</li>
+<li>Each transaction sets only its own doctor to False. Neither one changes the other’s row.</li>
+<li>The final table at the bottom shows nobody on call.</li>
+</ol></div></figure>
+
+<p>In each transaction, the application first checks that two or more doctors are on call. If so, it assumes it is safe for one doctor to leave.</p>
+<p>Under snapshot isolation, both checks return 2. Both transactions go ahead.</p>
+<p>Aaliyah updates her own record, and Bryce updates his. Both commit, and nobody is on call. The requirement has been broken.</p>
+
+<p>The conflict is less obvious, but it is a real race condition. If the transactions had run one after another, the second doctor would have been stopped from going off call. The bug was possible only because the transactions ran at the same time.</p>
+
+<p>The diagram shows the rows involved. Neither transaction writes a row that the other one wrote.</p>
+
+<figure class="diagram arch" id="dg-arch-write-skew">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Architecture: two transactions each read all the on-call rows. Each writes only its own doctor's row. The rule that one doctor stays on call breaks when both rows end up off call.">
+  <rect class="b1" x="40" y="60" width="190" height="56" rx="10"/><text class="mid t-b" x="135" y="84">Aaliyah’s transaction</text><text class="mid t-sm t-mute" x="135" y="102">sets her own row off</text>
+  <rect class="b3" x="40" y="140" width="190" height="50" rx="10"/><text class="mid t-b" x="135" y="161">The rule</text><text class="mid t-sm t-mute" x="135" y="179">at least one on call</text>
+  <rect class="b1" x="40" y="220" width="190" height="56" rx="10"/><text class="mid t-b" x="135" y="244">Bryce’s transaction</text><text class="mid t-sm t-mute" x="135" y="262">sets his own row off</text>
+  <rect class="zone" x="260" y="20" width="440" height="300" rx="12"/>
+  <text class="t-sm t-mute t-b" x="276" y="42">DOCTORS TABLE, SHIFT 1234</text>
+  <rect class="b2" x="290" y="60" width="390" height="50" rx="10"/><use href="#ic-user" class="ic i2" x="302" y="68" width="34" height="34"/><text class="t-b" x="362" y="82">Aaliyah</text><text class="t-mono" x="362" y="100">on_call = true</text>
+  <rect class="b2" x="290" y="130" width="390" height="50" rx="10"/><use href="#ic-user" class="ic i2" x="302" y="138" width="34" height="34"/><text class="t-b" x="362" y="152">Bryce</text><text class="t-mono" x="362" y="170">on_call = true</text>
+  <rect class="b0" x="290" y="200" width="390" height="50" rx="10"/><use href="#ic-user" class="ic i7" x="302" y="208" width="34" height="34"/><text class="t-b" x="362" y="222">Caleb</text><text class="t-mono" x="362" y="240">on_call = false</text>
+  <rect class="b5" x="290" y="262" width="390" height="40" rx="10"/><text class="mid t-b" x="485" y="287">Both rows off call: nobody on call</text>
+  <path class="ln1 arr1" d="M230 88 H 288"/>
+  <path class="ln1 arr1" d="M230 246 L 288 160"/>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Two rows, one rule.</b> Each transaction reads every on-call row, then writes only its own row. No row is written twice, so no lost update happens, yet the rule breaks.</figcaption>
+<div class="legend"><span><i class="l1"></i>Transaction</span><span><i class="l2"></i>Stored row</span><span><i class="l3"></i>Rule</span><span><i class="l5"></i>Broken</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does snapshot isolation not catch it?</h3>
+<p>Snapshot isolation checks for conflicts on the same row. Write skew writes two different rows, so no conflict is seen.</p>
+
+<h4 class="q" data-step="solution">Which fixes work for write skew?</h4>
+<p>We saw several ways to prevent lost updates. For write skew, the options are more limited.</p>
+<ul>
+<li><strong>Atomic single-object operations do not help</strong>, because several objects are involved.</li>
+<li><strong>Automatic lost-update detection does not help either.</strong> Write skew is not detected automatically in PostgreSQL’s repeatable read, MySQL/InnoDB’s repeatable read, Oracle’s serializable level or SQL Server’s snapshot isolation. Preventing it automatically requires true serializable isolation.</li>
+<li><strong>Database constraints</strong> can enforce uniqueness, foreign keys or limits on one value. "At least one doctor on call" involves several rows, and most databases have no built-in constraint for that. Triggers or <a data-ref="materialized-view">materialized views</a> may help.</li>
+<li><strong>Explicit locking</strong> is the second-best option when serializable isolation is unavailable. Lock the rows that the transaction depends on.</li>
+</ul>
+
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+SELECT * FROM doctors
+  WHERE on_call = true
+  AND shift_id = 1234 FOR UPDATE;
+
+UPDATE doctors
+  SET on_call = false
+  WHERE name = 'Aaliyah'
+  AND shift_id = 1234;
+COMMIT;</code></pre>
+<p>As before, <code>FOR UPDATE</code> locks all rows returned by the query. This works when the set of rows is known and stable. It is still fragile, because the application must lock the right rows in every code path.</p>
+
+<h3 id="more-examples-of-write-skew" class="q">Where else does write skew appear?</h3>
+<p>Write skew may seem rare at first. Once you know the pattern, you will see it elsewhere.</p>
+<ul class="points">
+<li><b>Meeting room booking</b>Check for overlapping bookings for the room, and if there are none, create the meeting (Example 8-2). Snapshot isolation does not stop another user from inserting a conflicting meeting at the same time. Only serializable isolation guarantees no conflicts.</li>
+<li><b>Multiplayer game</b>The lock in Example 8-1 stops two players moving the same figure. It does not stop two different figures moving to the same square. It also does not stop other moves that break the rules. A uniqueness constraint may fit some rules. Otherwise you are open to write skew.</li>
+<li><b>Claiming a username</b>Two users may register the same name at the same time. Each checks that the name is free, then creates the account. Under snapshot isolation this is unsafe. A uniqueness constraint is a simple fix, because the second transaction is aborted.</li>
+<li><b>Preventing double spending</b>A service that lets users spend money or points must stop overspending. One approach inserts a tentative spending item, sums the account, and checks that the total is positive. Two spending items can be inserted at once, pushing the balance negative, while neither transaction notices the other.</li>
+</ul>
+
+<div class="example book" data-title="Example 8-2: a meeting room booking that is not safe under snapshot isolation">
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+-- Check for any existing bookings that overlap with the period of noon-1pm
+SELECT COUNT(*) FROM bookings
+  WHERE room_id = 123 AND
+    end_time &gt; '2025-01-01 12:00' AND start_time &lt; '2025-01-01 13:00';
+-- If the previous query returned zero:
+INSERT INTO bookings
+  (room_id, start_time, end_time, user_id)
+  VALUES (123, '2025-01-01 12:00', '2025-01-01 13:00', 666);
+COMMIT;</code></pre>
+</div>
+
+<div class="example illustrative" data-title="Gift-card double spending on ShopNow">
+<p>A ShopNow gift card has a balance of 100, computed as the sum of its ledger entries. Two checkouts each try to spend 60 at the same time.</p>
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+SELECT SUM(amount) FROM gift_card_ledger WHERE card_id = 77;
+-- Application: if the sum is at least 60, continue.
+INSERT INTO gift_card_ledger (card_id, amount) VALUES (77, -60);
+COMMIT;</code></pre>
+<div class="io"><div><b>Input</b>Two concurrent checkouts, each reading a sum of 100 under snapshot isolation.</div><div><b>Expected output</b>One checkout succeeds and the balance is 40. The other is rejected. Under snapshot isolation, both can succeed and the balance becomes -20, so the application must check the result with a serializable guarantee or an explicit lock.</div></div>
+</div>
+
+<h3 id="c-phantom" class="q" data-step="how" data-def="A phantom is the effect where a write in one transaction changes the result of a search query that another transaction has already run, because the write adds or removes rows that match the query’s condition.">How do phantoms cause write skew?</h3>
+<p>All of the examples above follow a similar pattern:</p>
+<ol class="steps">
+<li>A <code>SELECT</code> query checks whether a requirement holds, by searching rows that match a condition. Examples: at least two doctors on call, no booking for the room, the square is empty, the username is free, the account has enough money.</li>
+<li>Depending on the result, the application decides how to continue. It goes ahead, or it reports an error and aborts.</li>
+<li>If it goes ahead, it writes (<code>INSERT</code>, <code>UPDATE</code> or <code>DELETE</code>) and commits.</li>
+</ol>
+<p>The write changes the premise of the decision in step 2. Repeat the query after the write, and you get a different result.</p>
+<p>There is one fewer doctor on call, and the room is booked. The square is taken, and the username is used. The account has less money.</p>
+<p>The steps can also run in a different order. You could write first, then query, and then decide whether to commit or abort.</p>
+
+<figure class="diagram html-dg" id="dg-write-skew-pattern">
+<div class="flow">
+<div class="node n1">Read<small>count doctors on call</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Decide<small>2 or more, so go off call</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Write<small>set own row off call</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Commit<small>premise is now false</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The read-decide-write pattern behind write skew.</b> The decision rests on a premise read in step 1. Another transaction can make that premise false before step 4, and snapshot isolation does not notice.</figcaption>
+</figure>
+
+<p>In the doctor example, the row changed in step 3 was one of the rows read in step 1. So you could avoid write skew by locking the rows in step 1 with <code>SELECT FOR UPDATE</code>.</p>
+<p>The other examples differ. They check for the <em>absence</em> of rows that match a condition.</p>
+<p>Then the write adds a row that matches the same condition. If the step 1 query returns no rows, <code>SELECT FOR UPDATE</code> has nothing to lock.</p>
+<p>This effect, where a write in one transaction changes the result of a search in another, is called a <dfn>phantom</dfn>. Snapshot isolation avoids phantoms in read-only queries.</p>
+<p>In read-write transactions like these, phantoms cause tricky write skew. SQL generated by ORMs is also prone to write skew.</p>
+
+<h3 id="materializing-conflicts" class="q">What is materializing conflicts?</h3>
+<p>If the problem with phantoms is that there is no object to attach a lock to, you can create one. This is the idea of <dfn>materializing conflicts</dfn>. You add a lock object to the database on purpose.</p>
+<p>In the meeting room example, you could create a table of rooms and time slots. Each row is one room for one period, such as 15 minutes. You create every combination ahead of time, for example for the next six months.</p>
+<p>A booking transaction locks the rows for the room and time it wants, with <code>SELECT FOR UPDATE</code>. After it gets the locks, it checks for overlapping bookings and inserts the new booking as before.</p>
+<p>The slot table holds no booking data. It only holds locks.</p>
+
+<figure class="diagram" id="dg-materialized-conflicts">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Grid of room and time-slot lock rows. Transaction T1 holds locks on room 123 from 12:00 to 12:45, so transaction T2, which wants 12:30 in room 123, waits">
+  <text class="t-b" x="20" y="36">Room</text>
+  <text class="mid t-b" x="255" y="36">12:00</text>
+  <text class="mid t-b" x="375" y="36">12:15</text>
+  <text class="mid t-b" x="495" y="36">12:30</text>
+  <text class="mid t-b" x="615" y="36">12:45</text>
+  <text class="t-b" x="20" y="77">456</text>
+  <rect class="b0" x="200" y="50" width="110" height="44" rx="8"/><text class="mid t-mute" x="255" y="77">free</text>
+  <rect class="b0" x="320" y="50" width="110" height="44" rx="8"/><text class="mid t-mute" x="375" y="77">free</text>
+  <rect class="b0" x="440" y="50" width="110" height="44" rx="8"/><text class="mid t-mute" x="495" y="77">free</text>
+  <rect class="b0" x="560" y="50" width="110" height="44" rx="8"/><text class="mid t-mute" x="615" y="77">free</text>
+  <text class="t-b" x="20" y="131">123</text>
+  <rect class="b3" x="200" y="104" width="110" height="44" rx="8"/><text class="mid t-b" x="255" y="131">T1 lock</text>
+  <rect class="b3" x="320" y="104" width="110" height="44" rx="8"/><text class="mid t-b" x="375" y="131">T1 lock</text>
+  <rect class="b3" x="440" y="104" width="110" height="44" rx="8"/><text class="mid t-b" x="495" y="131">T1 lock</text>
+  <rect class="b3" x="560" y="104" width="110" height="44" rx="8"/><text class="mid t-b" x="615" y="131">T1 lock</text>
+  <path class="ln5 arr5 dash" d="M495 184 V 152"/>
+  <rect class="b5" x="150" y="184" width="540" height="76" rx="10"/>
+  <text class="mid t-b" x="420" y="208">T2 wants room 123 at 12:30</text>
+  <text class="mid" x="420" y="230">runs SELECT FOR UPDATE and blocks</text>
+  <text class="mid" x="420" y="250">until T1 commits</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Materialized conflicts for room bookings.</b> Each cell is a lock-only row for one room and one 15-minute slot. T1 has locked the four slots for room 123, so T2 blocks on the same rows, even though no booking row exists yet.</figcaption>
+<div class="legend"><span><i class="l3"></i>Locked by T1</span><span><i class="l5"></i>Waiting: T2</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Booking a room with materialized slot rows">
+<pre><code class="lang-sql">BEGIN TRANSACTION;
+SELECT * FROM room_slots
+  WHERE room_id = 123
+    AND slot_start &gt;= '2026-01-01 12:00'
+    AND slot_start &lt; '2026-01-01 13:00'
+  FOR UPDATE;
+-- Check for overlapping bookings, then insert the new booking.
+INSERT INTO bookings (room_id, start_time, end_time, user_id)
+  VALUES (123, '2026-01-01 12:00', '2026-01-01 13:00', 666);
+COMMIT;</code></pre>
+<div class="io"><div><b>Input</b>Two users request room 123 for noon to 1 p.m. at the same time.</div><div><b>Expected output</b>The second transaction waits for the slot locks. When it runs, it finds the first booking and does not insert a second one.</div></div>
+</div>
+
+<p>This approach turns a phantom into a lock conflict on rows that exist in the database. But it is hard and error-prone to work out.</p>
+<p>It also lets a concurrency mechanism leak into the application’s data model. For those reasons, materializing conflicts should be a last resort. Serializable isolation is better in most cases.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these fixes for write skew?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Explicit locking works when serializable isolation is unavailable.</li>
+<li>Locking works well when the set of rows is known and stable.</li>
+<li>Materialized conflicts turn a phantom into a lock conflict on rows that exist.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The application must lock the right rows on every code path, which is fragile.</li>
+<li>Materialized conflicts are hard and error-prone to design.</li>
+<li>Materialized conflicts leak a concurrency mechanism into the data model.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these fixes?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Serializable isolation</td><td>Prevents write skew and phantoms automatically</td><td>Correctness matters most. This is the reliable fix.</td></tr>
+<tr><td>Explicit locking</td><td>Locks the rows that the decision depends on</td><td>Serializable isolation is unavailable and the rows are known</td></tr>
+<tr><td>Materialized conflicts</td><td>Adds lock-only rows, such as room time slots</td><td>No existing row can be locked, so this is a last resort</td></tr>
+<tr><td>Constraints or triggers</td><td>The database enforces a rule, such as uniqueness</td><td>The rule fits a constraint, such as a unique username</td></tr>
+</tbody></table>
+
+<h2 id="why-serializability-matters">Why serializability is the reliable fix</h2>
+<div class="tldr"><p>Several race conditions escape read committed and snapshot isolation. Serializable isolation is the strongest level, and it removes them all.</p></div>
+
+<h3 class="q" data-step="why">Why are weak isolation levels hard to live with?</h3>
+<p>This chapter showed several examples of race conditions. Read committed and snapshot isolation stop some of them, but not write skew or phantoms. The situation is hard for developers:</p>
+<ul class="points">
+<li><b>Hard to understand</b>Isolation levels are hard to understand, and they are implemented differently in each database. The meaning of "repeatable read" varies a lot.</li>
+<li><b>Hard to check</b>It is difficult to tell from application code whether a level is safe, especially in a large application.</li>
+<li><b>Hard to test</b>There are no good tools to detect race conditions. Static analysis (checking code without running it) may help, but research tools have not reached practical use. Problems depend on timing, so tests rarely trigger them.</li>
+</ul>
+<figure class="diagram arch" id="dg-arch-serializable-hub">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Architecture: three problems with weak isolation levels, hard to understand, hard to check and hard to test, all lead to one fix, serializable isolation.">
+  <rect class="b0" x="40" y="50" width="260" height="62" rx="10"/><use href="#ic-chat" class="ic i7" x="52" y="66" width="28" height="28"/><text class="mid t-b" x="192" y="76">Hard to understand</text><text class="mid t-sm t-mute" x="192" y="96">levels differ by database</text>
+  <rect class="b0" x="40" y="130" width="260" height="62" rx="10"/><use href="#ic-search" class="ic i7" x="52" y="146" width="28" height="28"/><text class="mid t-b" x="192" y="156">Hard to check</text><text class="mid t-sm t-mute" x="192" y="176">hard to see if code is safe</text>
+  <rect class="b0" x="40" y="210" width="260" height="62" rx="10"/><use href="#ic-clock" class="ic i7" x="52" y="226" width="28" height="28"/><text class="mid t-b" x="192" y="236">Hard to test</text><text class="mid t-sm t-mute" x="192" y="256">timing bugs rarely show up</text>
+  <path class="ln4 arr4" d="M302 81 L 458 140"/>
+  <path class="ln4 arr4" d="M302 161 H 458"/>
+  <path class="ln4 arr4" d="M302 241 L 458 180"/>
+  <rect class="b4" x="460" y="110" width="220" height="100" rx="10"/><use href="#ic-shield" class="ic i4" x="556" y="116" width="28" height="28"/><text class="mid t-b" x="570" y="164">Serializable isolation</text><text class="mid t-sm t-mute" x="570" y="182">same result as</text><text class="mid t-sm t-mute" x="570" y="200">one-at-a-time order</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Three problems, one answer.</b> Weak levels are hard to understand, check and test. The research answer is serializable isolation, which has a performance cost.</figcaption>
+<div class="legend"><span><i class="l4"></i>Serializable isolation, the fix</span></div>
+</figure>
+
+<p>This is not a new problem. It has existed since the 1970s, when weak isolation levels were first introduced. The answer from researchers has always been the same: use serializable isolation.</p>
+
+<h3 class="q" data-step="what">What does serializable isolation guarantee?</h3>
+<p>Serializable isolation is the strongest isolation level. Transactions may run in parallel, but the end result is the same as if they had run one at a time, serially (one after another). The database guarantees that outcome.</p>
+<p><a href="ch08-3-serializability.html">Section 8.3</a> explains how databases provide serializable isolation.</p>
+
+<h3 class="q" data-step="how">How does serializable isolation keep the result safe?</h3>
+<p>Transactions may overlap in time. The database must still produce a result that some one-at-a-time order would also produce.</p>
+
+<figure class="diagram html-dg" id="dg-serializable-flow">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-users"/></svg>Transactions overlap<small>they run at the same time</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-shield"/></svg>Database keeps the result safe<small>Section 8.3 explains how</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-check"/></svg>Same as a serial order<small>one valid one-at-a-time order</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Overlap is allowed, but the result must be safe.</b> The outcome must match some one-at-a-time order. Weaker levels make no such promise.</figcaption>
+</figure>
+
+<h4 class="q" data-step="example">Example: two checkouts on one gift card</h4>
+<div class="example illustrative" data-title="Serializable outcome">
+<p>Two checkouts each try to spend 60 from a gift card with a balance of 100, as in the example above.</p>
+<p>Under serializable isolation, the result must match one order. In that order, the first checkout succeeds and leaves 40. The second checkout sees 40 and is rejected.</p>
+</div>
+
+<div class="takeaways"><ul>
+<li><a data-ref="read-committed">Read committed</a> prevents dirty reads and dirty writes, but not read skew, lost updates or write skew.</li>
+<li><a data-ref="snapshot-isolation">Snapshot isolation</a> gives each transaction a consistent snapshot. It is built on <a data-ref="mvcc">MVCC</a>, where readers never block writers.</li>
+<li>Visibility rules use transaction IDs to hide uncommitted, aborted and later writes. An abort needs no immediate cleanup.</li>
+<li>Lost updates are prevented by atomic operations, explicit locks, automatic detection, compare-and-set, or merge-based conflict resolution in replicated systems.</li>
+<li><a data-ref="write-skew">Write skew</a> happens when a decision rests on a premise that a concurrent transaction changes. Snapshot isolation does not prevent it.</li>
+<li><a data-ref="phantom">Phantoms</a> break write skew when a transaction checks for the absence of rows. Locking existing rows does not help, so use index-range locks, materialized conflicts or serializability.</li>
+<li>Serializable isolation is the reliable fix. <a href="ch08-3-serializability.html">Section 8.3</a> covers how databases implement it.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="read-committed">Read committed</a> · <a data-ref="dirty-read">Dirty reads and writes</a> · <a data-ref="snapshot-isolation">Snapshot isolation</a> · <a data-ref="mvcc">MVCC</a> · <a data-ref="lost-update">Lost updates</a> · <a data-ref="compare-and-set">Compare-and-set</a> · <a data-ref="write-skew">Write skew</a> · <a data-ref="phantom">Phantoms</a> · <a data-ref="serializability">Serializability</a> · <a data-ref="predicate-lock">Predicate locks</a> · <a data-ref="linearizability">Linearizability</a></p></div>

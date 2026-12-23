@@ -1,0 +1,528 @@
+<h1>Designing how the service and the monolith collaborate</h1>
+<p class="lead">A new service rarely works alone. During a migration, it often shares data and actions with the old monolith, which is one large application. This section explains how to design that link, keep data consistent, and handle logins.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is the integration glue, and how is it designed?</li>
+<li>How do a service and the monolith read data and publish events?</li>
+<li>What is an anti-corruption layer, and why does it matter?</li>
+<li>How do sagas keep data consistent when one transaction is split?</li>
+<li>How does a login work when both the monolith and the services need the user?</li>
+</ul></div>
+
+<h2 id="designing-the-integration-glue">Designing the integration glue</h2>
+<div class="tldr"><p>Integration glue is the adapter code that lets a service and the monolith collaborate. It uses a communication method, such as <a data-ref="rest">REST</a> calls (a common web style for requests and replies) or messages, to send data between them.</p></div>
+
+<h3 class="q" data-step="what" id="c-integration-glue" data-def="Integration glue is the adapter code in a service and in the monolith that lets them collaborate over an interprocess communication mechanism, such as REST or messaging.">What is the integration glue?</h3>
+<p><dfn>Integration glue</dfn> is the code that lets a service and the monolith work together.</p>
+<p>It has code on both sides. Each side uses an <dfn>interprocess communication (IPC)</dfn> mechanism, which is how two separate programs send data to each other.</p>
+<p>The exact glue depends on the IPC mechanism. For example:</p>
+<ul class="points">
+<li><b>REST calls</b>If the service calls the monolith with REST, the glue has a REST client in the service. The monolith has web controllers, which receive the web requests.</li>
+<li><b>Events</b>If the monolith subscribes to events from the service, the glue has an event-publishing adapter in the service. The monolith has event handlers, which are code that reacts to events.</li>
+</ul>
+<figure class="book-fig" id="fig-13-8"><div class="fig-frame"><img src="assets/figures/fig-13-8.png" alt="Two hexagon shapes side by side. The monolith is on the left and the service is on the right. Each side has green adapter boxes. A dotted oval labelled Integration glue covers all the adapters. Arrows show calls going both ways." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-8</span><b>Integration glue between a monolith and a service.</b> The two sides often need each other’s data. The glue has adapters that implement APIs. Some APIs use messages. Others use remote procedure invocation (RPI), a request and reply call over the network.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the two large yellow hexagons. The pink one is the monolith, and the blue one is the service.</li>
+<li>The green boxes are adapters. An API adapter sits at the top of each side.</li>
+<li>Inbound and outbound adapters sit on the edges. They connect each side to the glue.</li>
+<li>The dotted oval labelled <b>Integration glue</b> covers the adapters on both sides.</li>
+<li>The arrows show calls in both directions, between the outbound and inbound adapters.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why does a service need the monolith, and the other way round?</h3>
+<p>A service is rarely standalone. It often needs data or actions that the monolith owns. The monolith can also need data or actions from a service.</p>
+<p>A <a data-ref="domain-event">domain event</a> is a message that announces a business change. Services and the monolith use domain events to share changes.</p>
+<div class="example book" data-title="Delayed Delivery Service and the monolith"><div class="example-head"><span class="src-badge book">From the book</span>Delayed Delivery Service</div><div class="example-body"><p>Delayed Delivery Service needs the monolith’s orders and customer contact info. It gets the contact info with REST. It tracks the state of Orders by subscribing to domain events from the monolith.</p><p>The book notes that a service can use several IPC mechanisms at once. Here it uses both REST and domain events.</p><p>Later, the monolith must invoke Delivery Service. It schedules, reschedules and cancels deliveries through that service.</p></div></div>
+
+<h3 class="q" data-step="how">How do you design the glue’s API?</h3>
+<p>The first step is to decide what application programming interface (API) the glue offers to the domain logic. Domain logic is the business rules code. The right style depends on whether you read data or update it.</p>
+<p>When the service only reads data, define a <a data-ref="repository">repository</a> interface. A repository loads data for the business logic.</p>
+<p>Delayed Delivery Service needs customer contact info from the monolith. Its business logic should not know how the data arrives, so an interface hides that detail.</p>
+<p class="listing-cap"><b>Code from the book</b> (no listing number): the query interface</p>
+<pre><code class="lang-java">interface CustomerContactInfoRepository {
+  CustomerContactInfo findCustomerContactInfo(long customerId)
+}</code></pre>
+<ul>
+<li><b>Line 1</b> declares an interface named CustomerContactInfoRepository. An interface lists methods without writing their code.</li>
+<li><b>Line 2</b> declares one method, findCustomerContactInfo. It takes a long customerId and returns a CustomerContactInfo.</li>
+<li><b>Line 3</b> closes the interface.</li>
+</ul>
+<div class="block note" data-label="Note on the book’s code"><p>The book prints line 2 without a semicolon at the end. Java normally needs one there. The snippet is shown as the book prints it.</p></div>
+<p>The business logic calls findCustomerContactInfo() and does not know how the glue gets the data.</p>
+<p>The update case is different. The monolith must invoke Delivery Service to schedule, reschedule and cancel deliveries.</p>
+<p>It runs a service operation, so a repository does not fit. The book defines a service interface instead:</p>
+<p class="listing-cap"><b>Code from the book</b> (no listing number): the delivery service interface</p>
+<pre><code class="lang-java">interface DeliveryService {
+  void scheduleDelivery(...);
+  void rescheduleDelivery(...);
+  void cancelDelivery(...);
+}</code></pre>
+<ul>
+<li><b>Line 1</b> declares the DeliveryService interface.</li>
+<li><b>Lines 2 to 4</b> declare three methods: scheduleDelivery, rescheduleDelivery and cancelDelivery.</li>
+<li><b>Line 5</b> closes the interface. The book writes (...) because it does not list the parameters.</li>
+</ul>
+<p>The monolith’s business logic calls this API and does not know how the glue implements it.</p>
+
+<h3 class="q" data-step="how">How can one side read data that the other side owns?</h3>
+<p>There are two main options. The first is a query API. The second is a replica, which is a local copy of the data.</p>
+<p>With a query API, the adapter calls the owner’s API. The call usually uses request and reply, such as REST or <a data-ref="grpc">gRPC</a>. The caller waits for the reply, which is called synchronous IPC.</p>
+<p>For example, Delayed Delivery Service might call a REST API that the FTGO monolith implements. Figure 13-9 shows this.</p>
+<figure class="book-fig" id="fig-13-9"><div class="fig-frame"><img src="assets/figures/fig-13-9.png" alt="Delayed Delivery Service on the left holds a CustomerContactInfoRepository, which connects to a REST client. An arrow labelled GET/customers/{customerId} goes to the REST API of the FTGO monolith on the right. The monolith has its own database." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-9</span><b>A REST call for customer data.</b> The repository’s adapter is a REST client. It calls the monolith’s REST API to get the customer information.</figcaption>
+<div class="fig-notes"><ol>
+<li>On the left, the blue hexagon is Delayed Delivery Service. It contains the CustomerContactInfoRepository.</li>
+<li>The blue circle is the interface. An arrow leads from it to the green REST client box.</li>
+<li>The arrow labelled GET/customers/{customerId} goes from the REST client to the monolith’s REST API.</li>
+<li>On the right, the FTGO monolith has its REST API and its own monolith database.</li>
+</ol></div></figure>
+<pre><code class="lang-text">GET/customers/{customerId}</code></pre>
+<p>The main benefit is simplicity. The main drawback is that it can be inefficient. A consumer may make many requests, and a provider may return a lot of data.</p>
+<p>Because the caller waits for the reply, the approach can reduce availability. Availability means the system is up and able to answer requests. So a query API may not always be practical.</p>
+
+<h3 class="q" data-step="how">How can a service keep its own copy of the data?</h3>
+<p>The second option is a replica. The data consumer keeps a copy of the data up to date.</p>
+<p>The replica is a <a data-ref="cqrs-view">CQRS view</a>. CQRS stands for command query responsibility segregation, a pattern that separates reads from writes.</p>
+<p>The consumer updates the replica by subscribing to domain events. Figure 13-10 shows this flow.</p>
+<figure class="book-fig" id="fig-13-10"><div class="fig-frame"><img src="assets/figures/fig-13-10.png" alt="Delayed Delivery Service has a service database, a database adapter and an event subscriber. The FTGO monolith has an event publisher and a monolith database. A Customer domain event travels on a Customer event channel from the publisher to the subscriber, which calls update()." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-10</span><b>A replica fed by events.</b> The glue copies data from the monolith to the service. The monolith publishes domain events. An event handler in the service updates the service’s own database.</figcaption>
+<div class="fig-notes"><ol>
+<li>On the right, the FTGO monolith’s event publisher sends a Customer domain event.</li>
+<li>The event travels on the orange Customer event channel, which carries it between the two sides.</li>
+<li>On the left, the event subscriber receives the event and calls update() on the database adapter.</li>
+<li>The service database stores the copy. The query() arrow shows the repository reading from that copy.</li>
+</ol></div></figure>
+<p>A replica avoids repeated queries to the data provider. You can also design it for efficient queries. Its main drawback is that it is complex to keep up to date.</p>
+
+<h3 class="q" data-step="how">How do the two sides update each other safely?</h3>
+<p>Updates need care. The requestor is the side that asks for the change.</p>
+<p>It must update its own database. Both updates must happen, so the other side must update its database too.</p>
+<p>The answer is <a data-ref="transactional-messaging">transactional messaging</a>, implemented by a framework such as <a data-ref="eventuate-tram">Eventuate Tram</a>. In simple cases, the requestor sends a notification message or publishes an event. In complex cases, it uses a <a data-ref="saga">saga</a> to keep the data consistent.</p>
+
+<h3 class="q" data-step="what" id="c-anti-corruption-layer" data-def="An anti-corruption layer (ACL) is a layer of translation code that stops the domain model of one system from polluting the domain model of another.">What is an anti-corruption layer?</h3>
+<p>An <dfn>anti-corruption layer (ACL)</dfn> is a layer of code. It translates between two different domain models.</p>
+<p>A domain model is the set of classes and rules that describe business ideas, such as orders and customers.</p>
+<div class="block definition" data-label="Pattern: Anti-corruption layer"><p>A software layer that translates between two different domain models in order to prevent concepts from one model polluting another.</p><p><code>microservices.io/patterns/refactoring/anti-corruption-layer.html</code></p></div>
+
+<h3 class="q" data-step="why">Why do we need an anti-corruption layer?</h3>
+<p>A new service can use modern design, such as <a data-ref="domain-driven-design">domain-driven design (DDD)</a>. The monolith’s domain is often poorly defined and out of date. So the two models use different class names, field names and values.</p>
+<p>An <a data-ref="entity">entity</a> is an object with its own identity, such as one Delivery or one Order.</p>
+<p>For example, Delayed Delivery Service has a Delivery entity with narrow responsibilities. The FTGO monolith has an Order entity with too many responsibilities.</p>
+<p>The goal of an ACL is to stop the monolith’s model from spreading into the service’s model.</p>
+<div class="example book" data-title="Translating the customer info reply"><div class="example-head"><span class="src-badge book">From the book</span>CustomerContactInfoRepository translates the reply</div><div class="example-body"><p>The class behind the repository calls the monolith’s REST API. It translates the reply into a CustomerContactInfo.</p><p>In this example the translation is simple. In other scenarios it can be complex, for example when status codes must be mapped.</p><p>The call uses this path, as figure 13-11 shows:</p><pre><code class="lang-text">GET/user/{userId}</code></pre></div></div>
+
+<h3 class="q" data-step="how">How does the translation layer work inside the adapter?</h3>
+<p>The class that implements the repository translates between two languages. One is the <a data-ref="ubiquitous-language">ubiquitous language</a> of the service, which means the business terms the service uses consistently. The other is the language of the monolith.</p>
+<figure class="book-fig" id="fig-13-11"><div class="fig-frame"><img src="assets/figures/fig-13-11.png" alt="Delayed Delivery Service on the left calls its repository through an API circle. The anti-corruption layer is a stack of three boxes: Translation layer, Monolith layer and REST client. It calls the monolith's REST API on the right. Callouts name the ubiquitous language of each side." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-11</span><b>A translating adapter.</b> The service’s adapter calls the monolith. It translates between the service’s domain model and the monolith’s domain model.</figcaption>
+<div class="fig-notes"><ol>
+<li>On the left, the Delayed Delivery Service uses its repository through an API circle.</li>
+<li>The stacked boxes in the middle form the anti-corruption layer. From top to bottom: Translation layer, Monolith layer and REST client.</li>
+<li>The callout at the top names the service’s language. The callout at the bottom names the monolith’s language.</li>
+<li>The arrow labelled GET/user/{userId} goes from the REST client to the monolith’s REST API.</li>
+<li>The FTGO monolith on the right keeps its own model. The layer keeps that model out of the service.</li>
+</ol></div></figure>
+<div class="block note" data-label="Note on the book’s figures"><p>Figure 13-9 uses GET/customers/{customerId}. Figure 13-11 uses GET/user/{userId} for a similar customer lookup. The book does not explain the different paths.</p></div>
+
+<h3 class="q" data-step="how">How does an event handler translate events?</h3>
+<p>A subscriber to domain events also needs an ACL. The event belongs to the publisher’s model. So the event handler must translate it into the subscriber’s model.</p>
+<p>The handler may map class names, attribute names and attribute values. Figure 13-12 shows the layers.</p>
+<figure class="book-fig" id="fig-13-12"><div class="fig-frame"><img src="assets/figures/fig-13-12.png" alt="The FTGO monolith on the left has an event publisher that sends an Order event on an event channel. On the right, the Delayed Delivery Service has an event handler with three layers: Event handler, Translation layer and Messaging client. Callouts name the two languages and the anti-corruption layer." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-12</span><b>An event handler with a translation layer.</b> The monolith publishes Order events. The handler translates each event into the service’s own model.</figcaption>
+<div class="fig-notes"><ol>
+<li>On the left, the FTGO monolith’s event publisher sends an Order event.</li>
+<li>The event travels on the event channel, the orange cylinder that carries messages.</li>
+<li>On the right, the event handler has three layers. From top to bottom: Event handler, Translation layer and Messaging client.</li>
+<li>The three callouts name the monolith’s language, the anti-corruption layer and the service’s language.</li>
+</ol></div></figure>
+<div class="block note" data-label="Note on the book’s figures"><p>The text says “Delivery Service” for the subscriber. Figure 13-12 says “Delayed Delivery Service”. This page uses the figure’s name.</p></div>
+<p>The monolith also uses an ACL. When it calls a service, a class translates its parameters into a message that the service understands.</p>
+<p>For example, the monolith schedules a delivery through the DeliveryService interface. The implementation class turns that call into a message for Delivery Service.</p>
+
+<h3 class="q" data-step="how">How does the monolith publish and subscribe to events?</h3>
+<p>It is easy for a new service to publish and consume events. A service can even publish events using <a data-ref="event-sourcing">event sourcing</a>.</p>
+<p>It is harder to change the monolith to publish them. There are two main approaches.</p>
+<figure class="diagram" id="dg-publish-options">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two options to publish events from the monolith. Option 1 changes the code. Option 2 uses the database. Each option has advantages and drawbacks.">
+  <rect class="zone" x="20" y="20" width="330" height="270" rx="12"/>
+  <use href="#ic-code" class="ic i1" x="40" y="36" width="40" height="40"/>
+  <text class="t-b" x="92" y="52">Option 1: change the code</text>
+  <text class="t-sm t-mute" x="92" y="70">add a publish call</text>
+  <path class="ln" d="M40 92 H 330"/>
+  <use href="#ic-check" class="ic i2" x="40" y="108" width="26" height="26"/>
+  <text x="78" y="126">High-level business events</text>
+  <use href="#ic-cross" class="ic i5" x="40" y="150" width="26" height="26"/>
+  <text x="78" y="168">Many code places to change</text>
+  <use href="#ic-cross" class="ic i5" x="40" y="192" width="26" height="26"/>
+  <text x="78" y="210">Easy to miss a change point</text>
+  <use href="#ic-cross" class="ic i5" x="40" y="234" width="26" height="26"/>
+  <text x="78" y="252">Stored procedures cannot easily</text>
+  <text x="78" y="270">publish domain events</text>
+  <rect class="zone" x="370" y="20" width="330" height="270" rx="12"/>
+  <use href="#ic-database" class="ic i4" x="390" y="36" width="40" height="40"/>
+  <text class="t-b" x="442" y="52">Option 2: use the database</text>
+  <text class="t-sm t-mute" x="442" y="70">transaction log tailing or polling</text>
+  <path class="ln" d="M390 92 H 680"/>
+  <use href="#ic-check" class="ic i2" x="390" y="108" width="26" height="26"/>
+  <text x="428" y="126">Monolith code does not change</text>
+  <use href="#ic-cross" class="ic i5" x="390" y="150" width="26" height="26"/>
+  <text x="428" y="168">Hard to find the business reason</text>
+  <use href="#ic-cross" class="ic i5" x="390" y="192" width="26" height="26"/>
+  <text x="428" y="210">Events show table changes,</text>
+  <text x="428" y="228">not business entities</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two ways to publish events from the monolith.</b> Option 1 adds publish calls to the code. Option 2 reads the database. Each option has trade-offs.</figcaption>
+<div class="legend"><span><i class="l2"></i>Advantage</span><span><i class="l5"></i>Drawback</span></div>
+</figure>
+<p><b>Option 1: change the code.</b> Find every place that changes an entity. Insert a call to an event publishing API there.</p>
+<p>This can be time consuming and easy to get wrong.</p>
+<p><b>Option 2: publish at the database level.</b> Use <a data-ref="transaction-log-tailing">transaction log tailing</a> or <a data-ref="polling-publisher">polling</a>.</p>
+<p>The monolith does not need to change. The drawback is that events show table changes, not business reasons.</p>
+<div class="block note" data-label="Note on the book text"><p>The book writes “transaction logic tailing”. It means transaction log tailing, which reads the database’s transaction log.</p><p>The book also says the service “will typically publish events representing changes to tables”. In this option, the events come from the monolith’s database, so the sentence most likely means the publisher for that database.</p></div>
+<p>Subscribing is usually easier for the monolith. A framework such as Eventuate Tram can often write the event handlers.</p>
+<p>Some monolith languages have no message broker client. A message broker is a server that moves messages between programs.</p>
+<p>In that case, write a small helper application. It subscribes to the events and updates the monolith’s database directly.</p>
+<div class="block note" data-label="Note on the book text"><p>The book says “domain events published as services”. It means domain events published by services.</p></div>
+
+<h3 class="q" data-step="example">Example: how a table change becomes an event</h3>
+<div class="example illustrative" data-title="A changed Order row"><div class="example-head">Illustrative example, not from the book</div><div class="example-body"><p>The monolith saves a changed Order row. With option 1, the code also calls the publish API right after the save. With option 2, log tailing reads the database change and publishes a table event.</p><p>Option 1 can name the business action. Option 2 usually reports that a table changed, not why.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these integration choices?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li><b>Query API:</b> it is simple to build and to understand.</li>
+<li><b>Replica:</b> it avoids repeated queries to the data provider.</li>
+<li><b>Replica:</b> it can be designed for efficient queries.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li><b>Query API:</b> it can be inefficient, because a consumer may make many requests.</li>
+<li><b>Query API:</b> it reduces availability, because the caller waits for the reply.</li>
+<li><b>Replica:</b> it is complex to keep up to date.</li>
+<li><b>Replica:</b> the monolith may need changes to publish domain events.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<p>The design uses an interface and adapters. It also needs a choice of data style. These are the options from this topic.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Integration glue behind an interface</td><td>Business logic calls an interface. Adapters hide the IPC mechanism.</td><td>A service and the monolith must collaborate.</td></tr>
+<tr><td>Query API (REST or gRPC call)</td><td>The adapter calls the owner’s API for each query.</td><td>Queries are few, and simplicity matters most.</td></tr>
+<tr><td>Replica (CQRS view)</td><td>The consumer keeps a copy, updated from domain events.</td><td>Queries are frequent, and fast reads matter.</td></tr>
+<tr><td>Helper application</td><td>A small app subscribes to events and updates the monolith’s database.</td><td>The monolith’s language has no message broker client.</td></tr>
+</tbody></table>
+
+<h2 id="maintaining-data-consistency-across-a-service-and-a-monolith">Maintaining data consistency across a service and a monolith</h2>
+<div class="tldr"><p>When you extract a service, one transaction can become several. A saga keeps the data consistent. The order of extraction decides how hard the saga is.</p></div>
+
+<h3 class="q" data-step="what">What is a saga?</h3>
+<p>A saga is a sequence of local transactions. Each local transaction updates data inside one service. The steps are coordinated through asynchronous messaging, which means messages sent without waiting for an immediate reply.</p>
+<p>These key saga terms appear in this section:</p>
+<ul class="points">
+<li><b>Saga</b>A sequence of local transactions coordinated through asynchronous messaging.</li>
+<li><b><a data-ref="compensating-transaction">Compensating transaction</a></b>A transaction that undoes the updates made by a local transaction.</li>
+<li><b><a data-ref="countermeasures">Countermeasure</a></b>A design technique used to handle the lack of isolation between sagas.</li>
+<li><b><a data-ref="semantic-lock">Semantic lock</a></b>A countermeasure that sets a flag in a record that is being updated by a saga.</li>
+<li><b><a data-ref="compensatable-transaction">Compensatable transaction</a></b>A transaction that needs a compensating transaction, because a later step can fail.</li>
+<li><b><a data-ref="pivot-transaction">Pivot transaction</a></b>The saga’s go or no-go point. If it succeeds, the saga runs to completion.</li>
+<li><b><a data-ref="retriable-transaction">Retriable transaction</a></b>A transaction that follows the pivot transaction and is guaranteed to succeed.</li>
+</ul>
+
+<h3 class="q" data-step="why">Why is data consistency hard after a split?</h3>
+<p>When you extract a service, you split what were <a data-ref="acid">ACID</a> transactions. ACID stands for atomicity, consistency, isolation and durability. An ACID transaction either fully succeeds or fully fails.</p>
+<p>You must still keep the data consistent after the split. A saga can do this. But the monolith may not be a willing partner.</p>
+<p>For example, after Kitchen Service is extracted, createOrder() and cancelOrder() must use sagas. The sagas keep the Ticket consistent with the Order.</p>
+<p>Sagas use compensating transactions to undo changes. The monolith may need many changes to support them.</p>
+<p>It may also need countermeasures for the lack of isolation between sagas. These changes can be a huge obstacle to extracting a service.</p>
+
+<h3 class="q" data-step="how">How does the monolith’s createOrder() command work today?</h3>
+<p>The monolith runs createOrder() as one ACID transaction with four steps:</p>
+<ol class="steps">
+<li>Validate the order details.</li>
+<li>Verify that the consumer can place an order.</li>
+<li>Authorize the consumer’s credit card.</li>
+<li>Create an Order.</li>
+</ol>
+<p>Extracting Kitchen Service splits the Order entity. It also creates a Ticket entity in Kitchen Service.</p>
+<p>It changes many commands, including createOrder(). This transaction must become a saga of four local transactions, similar to CreateOrderSaga in chapter 4.</p>
+<p>Two of the four run in the monolith. The other two run in Kitchen Service.</p>
+<ol class="steps">
+<li>In the monolith: create an Order in an APPROVAL_PENDING state. Verify that the consumer can place an order.</li>
+<li>In Kitchen Service: validate the order details. Create a Ticket in the CREATE_PENDING state.</li>
+<li>In the monolith: authorize the consumer’s credit card. Change the state of the Order to APPROVED.</li>
+<li>In Kitchen Service: change the state of the Ticket to AWAITING_ACCEPTANCE.</li>
+</ol>
+<p>The first step is the problem. The Order must be compensatable, because Kitchen Service can fail in step 2. The monolith would then need to undo step 1.</p>
+<p>So the Order needs an APPROVAL_PENDING state. This state acts as a semantic lock. It shows that an Order is still being created.</p>
+<div class="block note" data-label="Note on the book text"><p>The book writes “the Order entity needs to have an APPROVAL_PENDING, a semantic lock countermeasure”. The word “state” is missing. This page reads it as an APPROVAL_PENDING state.</p></div>
+<p>Adding this state can touch many places in the monolith. Changing all of them takes time. It is also risky, because the monolith is often hard to test.</p>
+
+<h3 class="q" data-step="solution">How can a saga avoid compensating transactions in the monolith?</h3>
+<p>Sagas are highly domain-specific. A monolith step needs compensation only if a later step can fail. If each monolith step is a pivot or retriable transaction, no compensation is needed.</p>
+<p>Extracting Order Service first avoids this problem. The monolith’s step becomes the pivot. The complex undo logic sits in Order Service, which is much easier to test than the monolith.</p>
+
+<h3 class="q" data-step="example">Example: the saga after Order Service is extracted first</h3>
+<div class="example book" data-title="Create Order saga with Order Service first"><div class="example-head"><span class="src-badge book">From the book</span>Order Service is extracted first</div><div class="example-body">
+<p>Extracting Order Service moves createOrder() from the monolith into Order Service. The saga then has three steps.</p>
+<ol class="steps">
+<li>Order Service: create an Order in an APPROVAL_PENDING state.</li>
+<li>Monolith: verify that the consumer can place an order, validate the order details and create a Ticket, and authorize the consumer’s credit card.</li>
+<li>Order Service: change the state of the Order to APPROVED.</li>
+</ol>
+<p>The monolith’s transaction is the pivot transaction, the point of no return. If it completes, the saga runs until completion. Only the first and second steps can fail.</p>
+<p>The third step cannot fail. So the monolith’s transaction never needs to be rolled back.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does the order of extraction change the saga?</h3>
+<p>The extraction order matters. Extract services so that each monolith step is a pivot or a retriable transaction. Then the monolith never needs compensation.</p>
+<p>If you extract Order Service, then Consumer Service, extracting Kitchen Service becomes straightforward. The figure shows the saga at each stage. Read each row from left to right, in time order.</p>
+<figure class="diagram" id="dg-saga-extraction-order">
+<svg class="dg" viewBox="0 0 720 636" role="img" aria-label="The createOrder saga at five stages of extraction. Each row shows the steps in time order. Blue steps run in a new service, slate steps run in the monolith, and orange marks the pivot step.">
+  <text class="t-b" x="20" y="30">Alternative: Kitchen Service first (4 steps)</text>
+  <rect class="b7" x="20" y="60" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="70" y="82">Monolith</text><text class="mid t-sm" x="70" y="100">create Order</text>
+  <circle class="step" cx="32" cy="52" r="10"/><text class="step-t" x="32" y="56">1</text>
+  <path class="ln arr" d="M122 92 H 136"/>
+  <rect class="b1" x="138" y="60" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="188" y="82">Kitchen</text><text class="mid t-sm" x="188" y="100">make Ticket</text>
+  <circle class="step" cx="150" cy="52" r="10"/><text class="step-t" x="150" y="56">2</text>
+  <path class="ln arr" d="M240 92 H 254"/>
+  <rect class="b7" x="256" y="60" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="306" y="82">Monolith</text><text class="mid t-sm" x="306" y="100">authorize</text><text class="mid t-sm" x="306" y="115">card</text>
+  <circle class="step" cx="268" cy="52" r="10"/><text class="step-t" x="268" y="56">3</text>
+  <path class="ln arr" d="M358 92 H 372"/>
+  <rect class="b1" x="374" y="60" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="424" y="82">Kitchen</text><text class="mid t-sm" x="424" y="100">finish</text><text class="mid t-sm" x="424" y="115">Ticket</text>
+  <circle class="step" cx="386" cy="52" r="10"/><text class="step-t" x="386" y="56">4</text>
+
+  <text class="t-b" x="20" y="154">Step 1: Order Service first (3 steps)</text>
+  <rect class="b1" x="20" y="184" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="70" y="206">Order</text><text class="mid t-sm" x="70" y="224">create Order</text>
+  <circle class="step" cx="32" cy="176" r="10"/><text class="step-t" x="32" y="180">1</text>
+  <path class="ln arr" d="M122 216 H 136"/>
+  <rect class="b3" x="138" y="184" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="188" y="206">Monolith</text><text class="mid t-sm" x="188" y="224">Ticket +</text><text class="mid t-sm" x="188" y="239">card</text>
+  <circle class="step" cx="150" cy="176" r="10"/><text class="step-t" x="150" y="180">2</text>
+  <rect class="b3" x="168" y="162" width="70" height="16" rx="8"/><text class="mid t-sm t-b" x="203" y="174">pivot</text>
+  <path class="ln arr" d="M240 216 H 254"/>
+  <rect class="b1" x="256" y="184" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="306" y="206">Order</text><text class="mid t-sm" x="306" y="224">set APPROVED</text>
+  <circle class="step" cx="268" cy="176" r="10"/><text class="step-t" x="268" y="180">3</text>
+
+  <text class="t-b" x="20" y="278">Step 2: then Consumer Service (4 steps)</text>
+  <rect class="b1" x="20" y="308" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="70" y="330">Order</text><text class="mid t-sm" x="70" y="348">create Order</text>
+  <circle class="step" cx="32" cy="300" r="10"/><text class="step-t" x="32" y="304">1</text>
+  <path class="ln arr" d="M122 340 H 136"/>
+  <rect class="b1" x="138" y="308" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="188" y="330">Consumer</text><text class="mid t-sm" x="188" y="348">check</text><text class="mid t-sm" x="188" y="363">consumer</text>
+  <circle class="step" cx="150" cy="300" r="10"/><text class="step-t" x="150" y="304">2</text>
+  <path class="ln arr" d="M240 340 H 254"/>
+  <rect class="b3" x="256" y="308" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="306" y="330">Monolith</text><text class="mid t-sm" x="306" y="348">Ticket +</text><text class="mid t-sm" x="306" y="363">card</text>
+  <circle class="step" cx="268" cy="300" r="10"/><text class="step-t" x="268" y="304">3</text>
+  <rect class="b3" x="286" y="286" width="70" height="16" rx="8"/><text class="mid t-sm t-b" x="321" y="298">pivot</text>
+  <path class="ln arr" d="M358 340 H 372"/>
+  <rect class="b1" x="374" y="308" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="424" y="330">Order</text><text class="mid t-sm" x="424" y="348">set APPROVED</text>
+  <circle class="step" cx="386" cy="300" r="10"/><text class="step-t" x="386" y="304">4</text>
+
+  <text class="t-b" x="20" y="402">Step 3: then Kitchen Service (6 steps)</text>
+  <rect class="b1" x="20" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="70" y="454">Order</text><text class="mid t-sm" x="70" y="472">create Order</text>
+  <circle class="step" cx="32" cy="424" r="10"/><text class="step-t" x="32" y="428">1</text>
+  <path class="ln arr" d="M122 464 H 136"/>
+  <rect class="b1" x="138" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="188" y="454">Consumer</text><text class="mid t-sm" x="188" y="472">check</text><text class="mid t-sm" x="188" y="487">consumer</text>
+  <circle class="step" cx="150" cy="424" r="10"/><text class="step-t" x="150" y="428">2</text>
+  <path class="ln arr" d="M240 464 H 254"/>
+  <rect class="b1" x="256" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="306" y="454">Kitchen</text><text class="mid t-sm" x="306" y="472">make Ticket</text>
+  <circle class="step" cx="268" cy="424" r="10"/><text class="step-t" x="268" y="428">3</text>
+  <path class="ln arr" d="M358 464 H 372"/>
+  <rect class="b3" x="374" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="424" y="454">Monolith</text><text class="mid t-sm" x="424" y="472">authorize</text><text class="mid t-sm" x="424" y="487">card</text>
+  <circle class="step" cx="386" cy="424" r="10"/><text class="step-t" x="386" y="428">4</text>
+  <rect class="b3" x="404" y="410" width="70" height="16" rx="8"/><text class="mid t-sm t-b" x="439" y="422">pivot</text>
+  <path class="ln arr" d="M476 464 H 490"/>
+  <rect class="b1" x="492" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="542" y="454">Kitchen</text><text class="mid t-sm" x="542" y="472">set APPROVED</text>
+  <circle class="step" cx="504" cy="424" r="10"/><text class="step-t" x="504" y="428">5</text>
+  <path class="ln arr" d="M594 464 H 608"/>
+  <rect class="b1" x="610" y="432" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="660" y="454">Order</text><text class="mid t-sm" x="660" y="472">set APPROVED</text>
+  <circle class="step" cx="622" cy="424" r="10"/><text class="step-t" x="622" y="428">6</text>
+
+  <text class="t-b" x="20" y="526">Step 4: then Accounting Service (6 steps)</text>
+  <rect class="b1" x="20" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="70" y="578">Order</text><text class="mid t-sm" x="70" y="596">create Order</text>
+  <circle class="step" cx="32" cy="548" r="10"/><text class="step-t" x="32" y="552">1</text>
+  <path class="ln arr" d="M122 588 H 136"/>
+  <rect class="b1" x="138" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="188" y="578">Consumer</text><text class="mid t-sm" x="188" y="596">check</text><text class="mid t-sm" x="188" y="611">consumer</text>
+  <circle class="step" cx="150" cy="548" r="10"/><text class="step-t" x="150" y="552">2</text>
+  <path class="ln arr" d="M240 588 H 254"/>
+  <rect class="b1" x="256" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="306" y="578">Kitchen</text><text class="mid t-sm" x="306" y="596">make Ticket</text>
+  <circle class="step" cx="268" cy="548" r="10"/><text class="step-t" x="268" y="552">3</text>
+  <path class="ln arr" d="M358 588 H 372"/>
+  <rect class="b1" x="374" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="424" y="578">Accounting</text><text class="mid t-sm" x="424" y="596">authorize</text><text class="mid t-sm" x="424" y="611">card</text>
+  <circle class="step" cx="386" cy="548" r="10"/><text class="step-t" x="386" y="552">4</text>
+  <path class="ln arr" d="M476 588 H 490"/>
+  <rect class="b1" x="492" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="542" y="578">Kitchen</text><text class="mid t-sm" x="542" y="596">set APPROVED</text>
+  <circle class="step" cx="504" cy="548" r="10"/><text class="step-t" x="504" y="552">5</text>
+  <path class="ln arr" d="M594 588 H 608"/>
+  <rect class="b1" x="610" y="556" width="100" height="64" rx="10"/>
+  <text class="mid t-b" x="660" y="578">Order</text><text class="mid t-sm" x="660" y="596">set APPROVED</text>
+  <circle class="step" cx="622" cy="548" r="10"/><text class="step-t" x="622" y="552">6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The createOrder() saga at each stage of extraction.</b> Each row is one stage. The orange pivot is the point of no return. Later stages move steps out of the monolith.</figcaption>
+<div class="legend"><span><i class="l1"></i>New service</span><span><i class="l7"></i>Monolith</span><span><i class="l3"></i>Pivot</span></div>
+</figure>
+<p>The first row shows the Kitchen-first alternative. Its monolith step must be compensatable. The other rows follow the book’s steps after each extraction, shown in full below.</p>
+
+<details class="deep"><summary>Deep dive: the full saga steps for each extraction stage</summary><div>
+<p><b>After Order Service and Consumer Service are extracted (4 steps):</b></p>
+<ol class="steps">
+<li>Order Service: create an Order in an APPROVAL_PENDING state.</li>
+<li>Consumer Service: verify that the consumer can place an order.</li>
+<li>Monolith: validate the order details and create a Ticket. Authorize the consumer’s credit card.</li>
+<li>Order Service: change the state of the Order to APPROVED.</li>
+</ol>
+<p>The monolith’s transaction is still the pivot. Order Service implements the compensatable transaction.</p>
+<p><b>After Kitchen Service is extracted (6 steps):</b></p>
+<ol class="steps">
+<li>Order Service: create an Order in an APPROVAL_PENDING state.</li>
+<li>Consumer Service: verify that the consumer can place an order.</li>
+<li>Kitchen Service: validate the order details and create a PENDING Ticket.</li>
+<li>Monolith: authorize the consumer’s credit card.</li>
+<li>Kitchen Service: change the state of the Ticket to APPROVED.</li>
+<li>Order Service: change the state of the Order to APPROVED.</li>
+</ol>
+<p>The monolith’s transaction is still the pivot. Order Service and Kitchen Service implement the compensatable transactions.</p>
+<p><b>After Accounting Service is extracted (6 steps):</b></p>
+<ol class="steps">
+<li>Order Service: create an Order in an APPROVAL_PENDING state.</li>
+<li>Consumer Service: verify that the consumer can place an order.</li>
+<li>Kitchen Service: validate the order details and create a PENDING Ticket.</li>
+<li>Accounting Service: authorize the consumer’s credit card.</li>
+<li>Kitchen Service: change the state of the Ticket to APPROVED.</li>
+<li>Order Service: change the state of the Order to APPROVED.</li>
+</ol>
+<p>The book does not name a pivot for this saga. The monolith no longer takes part in it.</p>
+</div></details>
+<div class="block note" data-label="Note on the book text"><p>The Kitchen-first saga ends the Ticket in AWAITING_ACCEPTANCE. The later sagas use PENDING and APPROVED for the Ticket. The book does not explain the difference.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this extraction order?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The monolith needs fewer changes, because its steps are pivot or retriable transactions.</li>
+<li>Undo logic sits in a new service, which is easier to test than the monolith.</li>
+<li>You can avoid widespread changes to the monolith for compensatable transactions.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>You must plan the extraction order before you start.</li>
+<li>Each saga is domain-specific, so each one needs its own design.</li>
+<li>Extracting Kitchen Service first still needs compensation in the monolith.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this extraction order?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Extract Order Service first, then Consumer Service, and so on</td><td>The monolith step is a pivot. Order Service holds the compensatable steps.</td><td>You can plan the order, and you want few monolith changes.</td></tr>
+<tr><td>Extract Kitchen Service first</td><td>The monolith must support compensation. It needs an APPROVAL_PENDING state and widespread changes.</td><td>The monolith is easy to change and test, and the team accepts that work.</td></tr>
+</tbody></table>
+
+<h2 id="handling-authentication-and-authorization">Handling authentication and authorization</h2>
+<div class="tldr"><p>Services need to know who the user is. The monolith keeps this in memory. A small change to its login handler adds a token that services can read.</p></div>
+
+<h3 class="q" data-step="what">What are authentication, authorization and tokens?</h3>
+<p><a data-ref="authentication">Authentication</a> proves who the user is. <a data-ref="authorization">Authorization</a> decides what that user may do. Both must keep working during the migration.</p>
+<p>Microservices pass the user identity around in tokens, such as <a data-ref="jwt">JSON Web Tokens (JWT)</a>. A token is a small piece of data that carries the user identity.</p>
+
+<h3 class="q" data-step="why">Why does the monolith’s security not fit the services?</h3>
+<p>A traditional monolith works differently. It keeps session state in memory. A session stores data about one logged-in user.</p>
+<p>It passes the user identity around in a thread local. A thread local is data kept for one thread, which is one path of work in a program.</p>
+<p>During migration, the system must support both styles at the same time. The book solves this with one small change to the login handler.</p>
+
+<h3 class="q" data-step="solution">How does a USERINFO cookie solve the problem?</h3>
+<p>The login handler sets one more cookie, named USERINFO. A cookie is a small piece of data that the browser stores and sends with each request. The USERINFO cookie holds a JWT with user information, such as the user ID and roles.</p>
+<p>The API gateway reads the cookie. It puts the user information into the Authorization header of each service call. So each service can read the user information.</p>
+<p>The Authorization header is a standard field in an HTTP request. HTTP is the protocol that web requests use.</p>
+
+<h3 class="q" data-step="how">How does a login flow through the system?</h3>
+<p>Figure 13-13 shows the flow. The numbered steps happen in time order.</p>
+<figure class="book-fig" id="fig-13-13" data-viz="seq" data-seq-why="The login must come first, because it creates the cookies that every later request sends. The order of the steps over time is the point."><div class="fig-frame"><img src="assets/figures/fig-13-13.png" alt="Five numbered steps. A browser single-page app sends a login through an API gateway to the Login handler in the FTGO monolith. The monolith returns a JSESSIONID cookie and a USERINFO cookie. The browser then sends GET/orders with both cookies. The gateway sends GET/orders with an Authorization header to the Order History Service." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 13-13</span><b>The login handler sets the USERINFO cookie.</b> The cookie is a JWT with user information. The API gateway moves it into an Authorization header when it calls a service.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the browser-based single-page app (SPA) on the left. Step 1 sends a login with a user ID and password.</li>
+<li>Step 2 sends POST/login through the API gateway to the Login handler in the FTGO monolith.</li>
+<li>Step 3 returns a session cookie. The reply sets JSESSIONID and USERINFO=TOKEN.</li>
+<li>Step 4 sends GET/orders with both cookies. Step 5 sends GET/orders with Authorization: TOKEN to the Order History Service.</li>
+<li>The box in the monolith shows user data, such as userId and roles. It sits in the in-memory session.</li>
+</ol></div></figure>
+<ol class="steps">
+<li>The client makes a login request with the user’s credentials.</li>
+<li>The API gateway routes the login request to the FTGO monolith.</li>
+<li>The monolith returns the JSESSIONID session cookie and the USERINFO cookie. The USERINFO cookie holds user information, such as ID and roles.</li>
+<li>The client makes a request that includes the USERINFO cookie, to invoke an operation.</li>
+<li>The API gateway checks the USERINFO cookie. It puts the cookie in the Authorization header of its request to the service. The service checks the token and reads the user information.</li>
+</ol>
+
+<h3 class="q" data-step="how">How does the login handler set the cookie?</h3>
+<p>The login handler processes the user’s credentials. It checks the user and stores information about the user in the session. A security framework, such as <a data-ref="spring-security">Spring Security</a> or Passport for NodeJS, often does this work.</p>
+<p>With the default in-memory session, the response sets a session cookie, such as JSESSIONID. To support migration, the handler must also set the USERINFO cookie. That cookie holds the JWT that describes the user.</p>
+
+<h3 class="q" data-step="how">How does the API gateway map the cookie to the header?</h3>
+<p>The <a data-ref="api-gateway">API gateway</a> is the single entry point for requests. It handles request routing, which means sending each request to the right place.</p>
+<p>It also does <a data-ref="api-composition">API composition</a>. This combines the answers of several services into one reply.</p>
+<p>The gateway handles each request by calling the monolith and the services. When it calls a service, it checks the USERINFO cookie. It then passes the cookie to the service in the Authorization header.</p>
+<p>This puts the user identity in one standard place. The method works whatever type of client sends the request.</p>
+<p>Later, the team will likely extract login and user management into services. For now, one small change lets services read user information. The team can focus on services with the most business value.</p>
+<div class="block note" data-label="Note on the book text"><p>The book says “enables you focus on developing services”. The word “to” is missing. This page reads it as “enables you to focus”.</p></div>
+
+<h3 class="q" data-step="example">Example: a browser logs in and reads orders</h3>
+<div class="example book" data-title="Login, then GET/orders"><div class="example-head"><span class="src-badge book">From the book</span>Order History Service</div><div class="example-body"><p>The browser logs in, and the monolith returns two cookies. The browser then asks for orders with both cookies. The API gateway passes the user identity to Order History Service in an Authorization header.</p><p>The book shows these messages in figure 13-13. They are repeated here as text:</p><pre><code class="lang-text">POST/login
+HTTP/1.1 200 OK
+Set-cookie: JSESSIONID=...
+Set-cookie: USERINFO=TOKEN
+...
+GET/orders
+Cookie: JSESSIONID=...
+Cookie: USERINFO=TOKEN
+...
+GET/orders
+Authorization: TOKEN
+...</code></pre><p>The monolith’s login handler also initializes the user data in the session. The figure labels it like this:</p><pre><code class="lang-text">userId: xxx
+roles:[a, b, c]
+...</code></pre></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the USERINFO cookie approach?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The monolith needs only one small change, in the login handler.</li>
+<li>Services get user information in a standard way, whatever the client type.</li>
+<li>The team can delay extracting user management and focus on more valuable services.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The monolith must support two security mechanisms at the same time.</li>
+<li>The API gateway has extra work: it checks the cookie on each service call.</li>
+<li>Login and user management stay in the monolith for now.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the USERINFO cookie?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>USERINFO JWT cookie, mapped to the Authorization header</td><td>The login handler adds a JWT. The API gateway passes it to each service.</td><td>The monolith keeps login, and you want a small change now.</td></tr>
+<tr><td>Extract login and user management into services</td><td>Services own identity. The book expects this to happen eventually.</td><td>You are ready to build that service. The book says it can be delayed.</td></tr>
+<tr><td>Keep only the in-memory session</td><td>Only the monolith can read the user identity.</td><td>No service needs the user identity.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Integration glue is the adapter code that lets a service and the monolith collaborate over IPC.</li>
+<li>Put an interface in front of the glue, so business logic does not know how data is fetched.</li>
+<li>A query API is simple, but it can be slow. A replica avoids repeated queries, but it is complex to keep current.</li>
+<li>An anti-corruption layer translates between the two domain models, so the monolith’s model does not spread.</li>
+<li>To publish events from the monolith, change its code, or read its database with log tailing or polling.</li>
+<li>A saga keeps data consistent after a split. Its monolith step must be a pivot or retriable transaction to avoid compensation.</li>
+<li>Extracting Order Service first keeps the monolith’s step a pivot, and this avoids many monolith changes.</li>
+<li>A USERINFO cookie holding a JWT lets services read user identity, with one small change to the login handler.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="integration-glue">Integration glue</a> · <a data-ref="anti-corruption-layer">Anti-corruption layer</a> · <a data-ref="interprocess-communication">Interprocess communication</a> · <a data-ref="transactional-messaging">Transactional messaging</a> · <a data-ref="saga">Saga</a> · <a data-ref="pivot-transaction">Pivot transaction</a> · <a data-ref="jwt">JSON Web Token (JWT)</a> · <a data-ref="api-gateway">API gateway</a></p></div>
+<p>Next section: <a href="ch13-4-implementing-a-new-feature.html">Implementing a new feature as a service</a>.</p>
