@@ -18,3 +18,5 @@ Offline, illustrated, simple-English study library built from technical-book PDF
 Add a book with the Wibey command: `/add-book-in-library <pdf-path> <slug> <hue>`.
 Common commands (run from this folder): `python3 scripts/build.py`, `python3 scripts/vizcheck.py --all`,
 `python3 scripts/plaincheck.py --all`, `python3 scripts/qa.py`.
+
+Requirements: Python 3 (build and checks) and Node.js 22 (only `scripts/colorize.mjs`, no npm packages). `nvm use` reads `.nvmrc`.

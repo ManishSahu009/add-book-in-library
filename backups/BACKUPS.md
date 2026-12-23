@@ -37,3 +37,4 @@ One line per backup: timestamp | file | what | why. Older backups were removed o
 2026-12-23 07:10:34 | backups/files/cover.jpg.20261223-071033.bak | books/software-architecture-hard-parts/cover.jpg | hand-fix: cover was an embedded bird crop; replaced with the rendered PDF cover page
 2026-12-23 07:11:55 | backups/software-architecture-hard-parts-pre-cover-rebuild-20261223-071053.tgz | library, learning-library.zip | before rebuild with corrected cover
 2026-12-23 07:13:07 | backups/software-architecture-hard-parts-final3-20261223-071053.tgz | books/software-architecture-hard-parts | snapshot after cover fix
+2026-12-24 01:19:49 | backups/files/README.md.*.bak | README.md | hand-edit: Node 22 requirement line; new files .nvmrc, .node-version, package.json
