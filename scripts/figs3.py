@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Generic figure extractor (run inside books/<slug>/, needs book.pdf, pages/, manifest.json).
+"""Generic figure extractor (run inside books/<slug>/, needs pages/, manifest.json and env BOOK_PDF = path of the original PDF; nothing is copied into the project).
 Writes figures/fig-C-N.(png|jpg) + figs.json, cover.jpg. Prints per-chapter image/caption counts."""
 import sys, pypdf, zlib, struct, re, os, json, subprocess
+import os, sys
+BOOK_PDF = os.environ.get("BOOK_PDF")
+if not BOOK_PDF or not os.path.isfile(BOOK_PDF):
+    sys.exit("Set BOOK_PDF to the path of the original PDF, e.g. BOOK_PDF=\"/path/to/Book.pdf\" python3 %s" % sys.argv[0])
 from collections import Counter, defaultdict
-r = pypdf.PdfReader("book.pdf")
+r = pypdf.PdfReader(BOOK_PDF)
 man = json.load(open("manifest.json"))
 MINW = int(os.environ.get("MINW", "200"))
 

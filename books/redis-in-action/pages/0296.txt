@@ -1,0 +1,69 @@
+270 CHAPTER 11 Scripting Redis with Lua
+that same shard between when the Lua script is executed and when the blocking pop
+operation is executed, then we could get bad data (the other popping client getting
+our dummy item), or we could end up blocking on the wrong shard.
+WHY NOT USE A MULTI/EXEC TRANSACTION? We’ve talked a lot about MULTI/
+EXEC transactions as a way of preventing race conditions through the other
+chapters. So why don’t we use WATCH/MULTI/EXEC to prepare information,
+and then use a BLPOP/BRPOP operation as the last command before EXEC?
+This is because if a BLPOP/BRPOP operation occurs on an empty LIST as part of
+a MULTI/EXEC transaction, it’d block forever because no other commands can
+be run in that time. To prevent such an error, BLPOP/BRPOP operations within
+a MULTI/EXEC block will execute as their nonblocking LPOP/RPOP versions
+(except allowing the client to pass multiple lists to attempt to pop from).
+To address the issue with blocking on the wrong shard, we’ll only ever block for one
+second at a time (even if we’re supposed to block forever). And to address the issue
+with our blocking pop operations getting data that wasn’t actually on the end shard,
+we’ll operate under the assumption that if data came in between two non-transac-
+tional pipelined calls, it’s close enough to being correct. Our functions for handling
+blocking pops can be seen in the next listing.
+DUMMY = str(uuid.uuid4())
+def sharded_bpop_helper(conn, key, timeout, pop, bpop, endp, push):
+pipe = conn.pipeline(False)
+timeout = max(timeout, 0) or 2**64
+end = time.time() + timeout
+while time.time() < end:
+result = pop(conn, key)
+if result not in (None, DUMMY):
+return result
+shard = conn.get(key + endp) or '0'
+sharded_bpop_helper_lua(pipe, [key + ':', key + endp],
+[shard, push, DUMMY], force_eval=True)
+getattr(pipe, bpop)(key + ':' + shard, 1)
+result = (pipe.execute()[-1] or [None])[-1]
+if result not in (None, DUMMY):
+return result
+Listing 11.16 Our code to perform a blocking pop from a sharded LIST
+Our defined dummy value, which we can
+change to be something that we shouldn’t
+expect to see in our sharded LISTs. We’ll define a helper function that will actually perform the pop operations for
+both types of blocking pop operations.
+Prepare the pipeline and 
+timeout information.
+Try to perform a nonblocking 
+pop, returning the value if it isn’t 
+missing or the dummy value.
+Get the shard that
+we think we need
+to pop from.
+Run the Lua helper,
+which will handle
+pushing a dummy value
+if we’re popping from
+the wrong shard.
+We use force_eval
+here to ensure an
+EVAL call instead of an
+EVALSHA, because we
+can’t afford to
+perform a potentially
+failing EVALSHA
+inside a pipeline.
+Try to block on 
+popping the item 
+from the LIST, using 
+the proper BLPOP 
+or BRPOP command 
+passed in.If we got an item,
+then we’re done;
+otherwise, retry.

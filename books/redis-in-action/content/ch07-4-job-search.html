@@ -1,0 +1,327 @@
+<h1>Job search</h1>
+<p class="lead">This section shows how to find the jobs that a candidate qualifies for. It first checks one job at a time. Then it uses a skill index, so one search can find every matching job.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why is checking one job at a time not enough?</li>
+<li>What is a skill index, and how is it built?</li>
+<li>How does a required skills count help find full matches?</li>
+<li>How do ZUNIONSTORE and ZINTERSTORE give a job match score?</li>
+<li>What do Listings 7.17, 7.18 and 7.19 do?</li>
+</ul></div>
+
+<p>Many people look through classifieds, job websites or recruiting agencies to find work. One of the first things checked, after location, is the required experience or skills.</p>
+<p>This section uses SETs and <a data-ref="sorted-set-zadd">ZSETs</a> to find jobs. Each item in a SET or ZSET is called a member.</p>
+<p>It also shows another way to think about a problem. That way fits the Redis data model.</p>
+<p>A SET stores unique members with no order. A ZSET, or sorted set, gives each member a score. Redis keeps ZSET members in score order.</p>
+<p>Fake Garage Startup is branching out. It wants its individual and group chat customers to use its system to find work.</p>
+<p>At first, users can search only for positions they qualify for. That is the feature this section builds.</p>
+
+<h2 id="approaching-the-problem-one-job-at-a-time">Approaching the problem one job at a time</h2>
+<div class="tldr"><p>The simplest approach stores each job's skills in its own SET. It then checks one job at a time with SDIFF. This works, but it does not scale to many jobs.</p></div>
+
+<h3 class="q" data-step="what">What is the one-job approach?</h3>
+<p>Each job gets its own SET. The members of that SET are the skills the job requires.</p>
+<p>To check a candidate, Redis subtracts the candidate's skills from the job's skills. The <a data-ref="set-combine-commands">SDIFF</a> command (set difference) returns the members of the first SET that are missing from the second.</p>
+<p>If SDIFF returns nothing, the candidate has every skill the job needs.</p>
+
+<h3 class="q" data-step="how">How does the check work, step by step?</h3>
+<ol class="steps">
+<li>Store each job's required skills in its own SET. The key is the SET's name in Redis. It is <code>job:</code> plus the job ID.</li>
+<li>Store the candidate's skills in a temporary SET. This key expires after 5 seconds.</li>
+<li>Run SDIFF with the job SET and the candidate SET.</li>
+<li>If the result is empty, the candidate qualifies for the job.</li>
+</ol>
+
+<figure class="diagram" id="dg-one-job-sdiff">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Two SDIFF checks. Job 2 needs python, sql and redis, and the candidate lacks sql, so the result is not qualified. Job 1 needs python and redis, and the candidate has both, so the result is empty and the candidate qualifies.">
+  <rect class="b1" x="20" y="24" width="214" height="124" rx="10"/>
+  <text class="mid t-b" x="127" y="50">Job SET</text>
+  <text class="mid t-mono t-sm t-mute" x="127" y="68">job:2</text>
+  <rect class="b0" x="37" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="65" y="112">python</text>
+  <rect class="b3" x="99" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="127" y="112">sql</text>
+  <rect class="b0" x="161" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="189" y="112">redis</text>
+  <rect class="b4" x="260" y="72" width="36" height="28" rx="14"/><text class="mid t-b" x="278" y="91">−</text>
+  <text class="mid t-sm t-mute" x="278" y="64">SDIFF</text>
+  <rect class="b6" x="320" y="24" width="214" height="124" rx="10"/>
+  <text class="mid t-b" x="427" y="50">Candidate SET</text>
+  <use href="#ic-clock" class="ic i7" x="326" y="56" width="16" height="16"/>
+  <text class="mid t-sm t-mute" x="433" y="68">temp key, expires in 5 s</text>
+  <rect class="b0" x="368" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="396" y="112">python</text>
+  <rect class="b0" x="430" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="458" y="112">redis</text>
+  <rect class="b4" x="558" y="72" width="36" height="28" rx="14"/><text class="mid t-b" x="576" y="91">=</text>
+  <text class="mid t-sm t-mute" x="576" y="64">result</text>
+  <rect class="b0" x="618" y="24" width="82" height="124" rx="10"/>
+  <text class="mid t-b" x="659" y="50">Result</text>
+  <rect class="b3" x="631" y="92" width="56" height="30" rx="8"/><text class="mid t-sm" x="659" y="112">sql</text>
+  <rect class="b5" x="20" y="160" width="680" height="32" rx="8"/>
+  <use href="#ic-cross" class="ic i5" x="34" y="164" width="24" height="24"/>
+  <text class="t-b" x="68" y="181">Not qualified: sql is missing</text>
+  <rect class="b1" x="20" y="216" width="214" height="124" rx="10"/>
+  <text class="mid t-b" x="127" y="242">Job SET</text>
+  <text class="mid t-mono t-sm t-mute" x="127" y="260">job:1</text>
+  <rect class="b0" x="68" y="284" width="56" height="30" rx="8"/><text class="mid t-sm" x="96" y="304">python</text>
+  <rect class="b0" x="130" y="284" width="56" height="30" rx="8"/><text class="mid t-sm" x="158" y="304">redis</text>
+  <rect class="b4" x="260" y="264" width="36" height="28" rx="14"/><text class="mid t-b" x="278" y="283">−</text>
+  <text class="mid t-sm t-mute" x="278" y="256">SDIFF</text>
+  <rect class="b6" x="320" y="216" width="214" height="124" rx="10"/>
+  <text class="mid t-b" x="427" y="242">Candidate SET</text>
+  <use href="#ic-clock" class="ic i7" x="326" y="248" width="16" height="16"/>
+  <text class="mid t-sm t-mute" x="433" y="260">temp key, expires in 5 s</text>
+  <rect class="b0" x="368" y="284" width="56" height="30" rx="8"/><text class="mid t-sm" x="396" y="304">python</text>
+  <rect class="b0" x="430" y="284" width="56" height="30" rx="8"/><text class="mid t-sm" x="458" y="304">redis</text>
+  <rect class="b4" x="558" y="264" width="36" height="28" rx="14"/><text class="mid t-b" x="576" y="283">=</text>
+  <text class="mid t-sm t-mute" x="576" y="256">result</text>
+  <rect class="b0" x="618" y="216" width="82" height="124" rx="10"/>
+  <text class="mid t-b" x="659" y="242">Result</text>
+  <text class="mid t-sm t-mute" x="659" y="304">empty</text>
+  <rect class="b2" x="20" y="352" width="680" height="32" rx="8"/>
+  <use href="#ic-check" class="ic i2" x="34" y="356" width="24" height="24"/>
+  <text class="t-b" x="68" y="373">Qualified: no skill is missing</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One SDIFF check per job (illustrative data).</b> Job 2 needs sql, which the candidate lacks. Job 1 needs only skills the candidate has.</figcaption>
+<div class="legend"><span><i class="l1"></i>Job SET</span><span><i class="l6"></i>Candidate SET (temp key)</span><span><i class="l3"></i>Missing skill</span><span><i class="l4"></i>Operator</span><span><i class="l5"></i>Not qualified</span><span><i class="l2"></i>Qualified</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 7.17</b> A potential solution for finding jobs when a candidate meets all requirements</p>
+<pre><code class="lang-python">def add_job(conn, job_id, required_skills):
+    conn.sadd('job:' + job_id, *required_skills)
+
+def is_qualified(conn, job_id, candidate_skills):
+    temp = str(uuid.uuid4())
+    pipeline = conn.pipeline(True)
+    pipeline.sadd(temp, *candidate_skills)
+    pipeline.expire(temp, 5)
+    pipeline.sdiff('job:' + job_id, temp)
+    return not pipeline.execute()[-1]
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def add_job(conn, job_id, required_skills):</code> defines a function. It takes the Redis connection (<code>conn</code>), a job ID and a list of required skills.</li>
+<li><code>conn.sadd('job:' + job_id, *required_skills)</code> adds every required skill to the job's SET. The star before <code>required_skills</code> passes each list item as its own value. Side note: “Add all required job skills to the job’s SET.”</li>
+<li><code>def is_qualified(conn, job_id, candidate_skills):</code> defines the check. It takes a job ID and the candidate's skills.</li>
+<li><code>temp = str(uuid.uuid4())</code> makes a random name for the temporary SET. A UUID (universally unique identifier) is a random ID string that almost never repeats.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a <a data-ref="pipelines">pipeline</a>. A pipeline sends several commands together, not one at a time.</li>
+<li><code>pipeline.sadd(temp, *candidate_skills)</code> adds the candidate's skills to the temporary SET. Side note: “Add the candidate’s skills to a temporary SET with an expiration time.” The side note's bracket also covers the next line.</li>
+<li><code>pipeline.expire(temp, 5)</code> sets the temporary SET to expire after 5 seconds. <a data-ref="expire-command">EXPIRE</a> deletes a key after a set time.</li>
+<li><code>pipeline.sdiff('job:' + job_id, temp)</code> returns the skills the job needs that the candidate lacks. Side note: “Calculate the SET of skills that the job requires that the candidate doesn’t have.”</li>
+<li><code>return not pipeline.execute()[-1]</code> runs the pipeline. It takes the last result, the SDIFF list. The <code>not</code> turns an empty list into True. Side note: “Return True if there are no skills that the candidate doesn’t have.”</li>
+</ol>
+<p>The book gives no sample input or output for Listing 7.17. The example below shows one check with real-looking values.</p>
+
+<h3 class="q" data-step="why">Why does this approach not scale?</h3>
+<p>Checking one job takes one pipeline of three commands. In short, the check asks whether the job needs any skill the candidate lacks.</p>
+<p>But to find every job for one candidate, the code must check each job. Each job needs its own SDIFF call. The book says this won't scale, but other solutions will.</p>
+
+<h3 class="q" data-step="example">Example: which job does a candidate qualify for?</h3>
+<div class="example illustrative" data-title="One candidate, two jobs"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One candidate, two jobs</div><div class="example-body">
+<p>Job 2 needs python, sql and redis. The candidate has python and redis. SDIFF returns sql, so the candidate does not qualify for job 2.</p>
+<p>Job 1 needs python and redis. The candidate has both. SDIFF returns nothing, so the candidate qualifies for job 1.</p>
+</div></div>
+
+<h2 id="approaching-the-problem-like-search">Approaching the problem like search</h2>
+<div class="tldr"><p>Flip the problem around. Store the jobs for each skill, then score every job at once with ZSET commands.</p></div>
+
+<h3 class="q" data-step="what" id="c-skill-index" data-def="A skill index is one SET per skill. Each SET holds the IDs of all jobs that require that skill.">What is a skill index?</h3>
+<p>A skill index has one SET for each skill. Each SET holds the IDs of the jobs that need that skill.</p>
+<p>The key names start with <code>idx:skill:</code>. The prefix <code>idx:</code> marks a key that belongs to an index.</p>
+<p>For example, jobs 1 and 2 both need python, in the illustrative data. So the SET <code>idx:skill:python</code> holds the members 1 and 2.</p>
+
+<figure class="diagram" id="dg-skill-index">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Skill index: four SETs list job IDs for python, redis, sql and java. The ZSET idx:jobs:req lists job 3 with score 1, job 1 with score 2 and job 2 with score 3.">
+  <use href="#ic-search" class="ic i1" x="20" y="10" width="24" height="24"/>
+  <text class="t-b" x="52" y="28">Skill index: one SET per skill</text>
+  <text class="t-b" x="460" y="28">Required skills ZSET</text>
+  <rect class="b1" x="20" y="48" width="400" height="56" rx="10"/>
+  <text class="t-mono t-b" x="36" y="81">idx:skill:python</text>
+  <rect class="b0" x="220" y="62" width="60" height="28" rx="14"/><text class="mid t-sm" x="250" y="81">job 1</text>
+  <rect class="b0" x="288" y="62" width="60" height="28" rx="14"/><text class="mid t-sm" x="318" y="81">job 2</text>
+  <rect class="b1" x="20" y="128" width="400" height="56" rx="10"/>
+  <text class="t-mono t-b" x="36" y="161">idx:skill:redis</text>
+  <rect class="b0" x="220" y="142" width="60" height="28" rx="14"/><text class="mid t-sm" x="250" y="161">job 1</text>
+  <rect class="b0" x="288" y="142" width="60" height="28" rx="14"/><text class="mid t-sm" x="318" y="161">job 2</text>
+  <rect class="b1" x="20" y="208" width="400" height="56" rx="10"/>
+  <text class="t-mono t-b" x="36" y="241">idx:skill:sql</text>
+  <rect class="b0" x="220" y="222" width="60" height="28" rx="14"/><text class="mid t-sm" x="250" y="241">job 2</text>
+  <rect class="b1" x="20" y="288" width="400" height="56" rx="10"/>
+  <text class="t-mono t-b" x="36" y="321">idx:skill:java</text>
+  <rect class="b0" x="220" y="302" width="60" height="28" rx="14"/><text class="mid t-sm" x="250" y="321">job 3</text>
+  <rect class="b2" x="460" y="48" width="240" height="296" rx="10"/>
+  <text class="t-mono t-b" x="480" y="78">idx:jobs:req</text>
+  <rect class="b0" x="480" y="92" width="200" height="40" rx="8"/><text class="t-sm" x="496" y="117">job 3</text><text class="t-sm end" x="664" y="117">score 1</text>
+  <rect class="b0" x="480" y="144" width="200" height="40" rx="8"/><text class="t-sm" x="496" y="169">job 1</text><text class="t-sm end" x="664" y="169">score 2</text>
+  <rect class="b0" x="480" y="196" width="200" height="40" rx="8"/><text class="t-sm" x="496" y="221">job 2</text><text class="t-sm end" x="664" y="221">score 3</text>
+  <text class="t-sm t-mute" x="480" y="268">score = skills required</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The index for three illustrative jobs.</b> Job 1 needs python and redis. Job 2 needs python, sql and redis. Job 3 needs java.</figcaption>
+<div class="legend"><span><i class="l1"></i>Skill SET: job IDs that need the skill</span><span><i class="l2"></i>Required skills ZSET: score = skill count</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why flip the problem around?</h3>
+<p>The one-job check asks, for each job, which skills are missing. The search approach asks, for each skill, which jobs need it.</p>
+<p>Section 7.3.3 used SETs and ZSETs as holders for additive bonuses. The same idea works for groups of required parameters, if we are careful.</p>
+<p>This is the same idea as the other search problems in this chapter. It reuses SET and ZSET commands, so it fits the Redis data model.</p>
+
+<h3 class="q" data-step="how" id="c-required-skills-count" data-def="The required skills count is a ZSET named idx:jobs:req. Each job's score is the number of skills the job requires.">How is the required skills count stored?</h3>
+<p>The index also has a ZSET named <code>idx:jobs:req</code>. Its members are job IDs. Each score is the number of different skills that the job requires.</p>
+<p>For example, in the illustrative data, job 2 needs python, sql and redis. Its score in <code>idx:jobs:req</code> is 3.</p>
+<p>The function <code>index_job()</code> fills both the skill SETs and this ZSET. Listing 7.18 shows the code.</p>
+
+<p class="listing-cap"><b>Listing 7.18</b> A function for indexing jobs based on the required skills</p>
+<pre><code class="lang-python">def index_job(conn, job_id, skills):
+    pipeline = conn.pipeline(True)
+    for skill in skills:
+        pipeline.sadd('idx:skill:' + skill, job_id)
+    pipeline.zadd('idx:jobs:req', job_id, len(set(skills)))
+    pipeline.execute()
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def index_job(conn, job_id, skills):</code> defines the function. The <code>skills</code> argument is a list of separate skill names. The book calls these "pretokenized" skills, which means the text is already split into items. See <a data-ref="tokenization">tokenization</a>.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline, so all the writes go out together.</li>
+<li><code>for skill in skills:</code> loops over each skill of the job.</li>
+<li><code>pipeline.sadd('idx:skill:' + skill, job_id)</code> adds the job ID to that skill's SET. Side note: “Add the job ID to all appropriate skill SETs.”</li>
+<li><code>pipeline.zadd('idx:jobs:req', job_id, len(set(skills)))</code> adds the job to the required skills ZSET. The score is the number of unique skills. The book passes the key, the member and then the score. Side note: “Add the total required skill count to the required skills ZSET.”</li>
+<li><code>pipeline.execute()</code> sends all the queued commands to Redis.</li>
+</ol>
+<p>The book gives no sample output for Listing 7.18. Its data appears in the diagram above.</p>
+<p>This works like the text indexing in section 7.1, which builds an <a data-ref="inverted-index">inverted index</a>. The difference is that the skills arrive already split into items. The job is also added to a ZSET that counts its skills.</p>
+
+<div class="block note" data-label="Not from the book"><p>In redis-py 3.0 and later, zadd() takes a dictionary of member and score pairs. The same line then looks like this:</p>
+<pre><code class="lang-python">pipeline.zadd('idx:jobs:req', {job_id: len(set(skills))})</code></pre></div>
+
+<h3 class="q" data-step="how" id="c-job-match-score" data-def="The job match score is the final ZSET score for each job. It equals the required skills count minus the matched skills count. A score of 0 means a full match.">How does a search compute the job match score?</h3>
+<p>The search has three steps. Each step uses one Redis command.</p>
+<ol class="steps">
+<li>Count the matches. <a data-ref="zunionstore-command">ZUNIONSTORE</a> adds the skill SETs together. Each skill that the candidate has adds 1 to every job that needs it. The result is <code>job_scores</code>.</li>
+<li>Subtract the matches from the required count. <a data-ref="zinterstore-command">ZINTERSTORE</a> combines <code>job_scores</code> with weight -1 and <code>idx:jobs:req</code> with weight 1. The result is <code>final_result</code>.</li>
+<li>Read the jobs with score 0. ZRANGEBYSCORE with a minimum of 0 and a maximum of 0 returns only the jobs whose score is exactly 0.</li>
+</ol>
+<p>Each member of a skill SET counts as score 1. So each matched skill adds exactly 1 to a job's score. By default, Redis adds the weighted scores together (SUM).</p>
+<p>A job with no matching skill is not in <code>job_scores</code>. So ZINTERSTORE leaves it out of the final result.</p>
+
+<figure class="diagram" id="dg-job-match-score">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Three steps. ZUNIONSTORE gives job 1 score 2 and job 2 score 2. ZINTERSTORE gives job 1 score 0 and job 2 score 1. ZRANGEBYSCORE with 0 and 0 keeps only job 1.">
+  <rect class="b1" x="20" y="30" width="230" height="110" rx="10"/>
+  <text class="mid t-b" x="135" y="60">1. ZUNIONSTORE</text>
+  <text class="mid t-sm t-mute" x="135" y="82">one point per matched skill</text>
+  <text class="mid t-sm t-mute" x="135" y="102">output: job_scores</text>
+  <path class="ln arr" d="M250 85 H 290"/>
+  <rect class="b0" x="290" y="30" width="410" height="110" rx="10"/>
+  <text class="t-mono t-sm" x="306" y="54">job_scores (ZSET)</text>
+  <rect class="b1" x="306" y="66" width="180" height="30" rx="8"/><text class="mid t-sm" x="396" y="86">job 1 : score 2</text>
+  <rect class="b1" x="500" y="66" width="180" height="30" rx="8"/><text class="mid t-sm" x="590" y="86">job 2 : score 2</text>
+  <text class="t-sm t-mute" x="306" y="122">job 3: no matched skill</text>
+  <path class="ln arr" d="M135 140 V 190"/>
+  <rect class="b4" x="20" y="190" width="230" height="110" rx="10"/>
+  <text class="mid t-b" x="135" y="220">2. ZINTERSTORE</text>
+  <text class="mid t-sm t-mute" x="135" y="242">weight -1 on job_scores</text>
+  <text class="mid t-sm t-mute" x="135" y="262">weight 1 on idx:jobs:req</text>
+  <path class="ln arr" d="M250 245 H 290"/>
+  <rect class="b0" x="290" y="190" width="410" height="110" rx="10"/>
+  <text class="t-mono t-sm" x="306" y="214">final_result (ZSET)</text>
+  <rect class="b2" x="306" y="226" width="180" height="30" rx="8"/><text class="mid t-sm t-mono" x="396" y="246">job 1: -2 + 2 = 0</text>
+  <rect class="b3" x="500" y="226" width="180" height="30" rx="8"/><text class="mid t-sm t-mono" x="590" y="246">job 2: -2 + 3 = 1</text>
+  <text class="t-sm t-mute" x="306" y="282">score = required minus matched</text>
+  <path class="ln arr" d="M135 300 V 340"/>
+  <rect class="b2" x="20" y="340" width="230" height="80" rx="10"/>
+  <text class="mid t-b" x="135" y="370">3. ZRANGEBYSCORE</text>
+  <text class="mid t-sm t-mute" x="135" y="392">min 0, max 0</text>
+  <path class="ln arr" d="M250 380 H 290"/>
+  <rect class="b2" x="290" y="340" width="410" height="80" rx="10"/>
+  <rect class="b2" x="306" y="354" width="110" height="30" rx="8"/><text class="mid t-sm" x="361" y="374">job 1</text>
+  <use href="#ic-check" class="ic i2" x="430" y="356" width="24" height="24"/>
+  <text class="t-sm" x="462" y="374">every skill matched</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three score steps.</b> The numbers match the example further down. Job 3 drops out in step 1 because it has no matched skill.</figcaption>
+<div class="legend"><span><i class="l1"></i>Union step</span><span><i class="l4"></i>Intersect step</span><span><i class="l3"></i>Score above 0: not a full match</span><span><i class="l2"></i>Score 0: full match</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 7.19</b> Find all jobs that a candidate is qualified for</p>
+<pre><code class="lang-python">def find_jobs(conn, candidate_skills):
+    skills = {}
+    for skill in set(candidate_skills):
+        skills['skill:' + skill] = 1
+    job_scores = zunion(conn, skills)
+    final_result = zintersect(
+        conn, {job_scores:-1, 'jobs:req':1})
+    return conn.zrangebyscore('idx:' + final_result, 0, 0)
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def find_jobs(conn, candidate_skills):</code> defines the search. It takes the connection and the candidate's skills.</li>
+<li><code>skills = {}</code> creates an empty dictionary, a Python structure of key and value pairs. Side note: “Set up the dictionary for scoring the jobs.” The side note's bracket also covers the next two lines.</li>
+<li><code>for skill in set(candidate_skills):</code> loops over the candidate's skills. The <code>set()</code> call removes repeated skills.</li>
+<li><code>skills['skill:' + skill] = 1</code> adds one key for each skill, with weight 1. These keys have no <code>idx:</code> prefix yet. The helper adds it later.</li>
+<li><code>job_scores = zunion(conn, skills)</code> runs ZUNIONSTORE over the skill SETs. It returns the bare ID of the new ZSET. Side note: “Calculate the scores for each of the jobs.”</li>
+<li><code>final_result = zintersect(conn, {job_scores:-1, 'jobs:req':1})</code> runs ZINTERSTORE. The <code>job_scores</code> key gets weight -1, and <code>jobs:req</code> gets weight 1. Side note: “Calculate how many more skills the job requires than the candidate has.”</li>
+<li><code>return conn.zrangebyscore('idx:' + final_result, 0, 0)</code> reads the jobs with score 0. It adds the <code>idx:</code> prefix, because the helper returns only the bare ID. Side note: “Return the jobs that the candidate has the skills for.”</li>
+</ol>
+<p>The book gives no sample input or output for Listing 7.19. The example below shows one search with real-looking values.</p>
+<p>The helpers <code>zunion()</code> and <code>zintersect()</code> come from Listing 7.7 in <a href="ch07-2-sorted-indexes.html#sorting-search-results-with-zsets">section 7.2</a>. They add the <code>idx:</code> prefix to every key. They also give the temporary ZSET a time to live (TTL) of 30 seconds by default.</p>
+
+<div class="block note" data-label="Not from the book"><ul>
+<li>In Python 3, the loop in the Listing 7.7 helper changes the dictionary while it loops over its keys. Changing a dictionary during a loop over it can raise a RuntimeError.</li>
+<li>A safer loop is <code>for key in list(scores.keys()):</code>, which loops over a copy of the keys.</li>
+<li>A candidate with no skills sends ZUNIONSTORE with zero input keys. Redis rejects that, so find_jobs() raises an error.</li>
+<li>A job with no skills never appears in a skill SET. So find_jobs() never returns it.</li>
+<li>redis-py returns the job IDs as bytes by default, such as b'1'.</li>
+</ul></div>
+
+<h3 class="q" data-step="example">What does one search look like with numbers?</h3>
+<div class="example book" data-title="Fake Garage Startup"><div class="example-head"><span class="src-badge book">From the book</span>Fake Garage Startup</div><div class="example-body">
+<p>Fake Garage Startup offers job search to its chat customers. Users can search only for positions they qualify for.</p>
+<p>The listings in this section run that search for one candidate.</p>
+</div></div>
+
+<div class="example illustrative" data-title="Three jobs and one candidate"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Three jobs and one candidate</div><div class="example-body">
+<p>Job 1 needs python and redis. Job 2 needs python, sql and redis. Job 3 needs java.</p>
+<p>The candidate has python and redis. The search gives these values for each job.</p>
+<table><thead><tr><th>Value</th><th>Job 1</th><th>Job 2</th><th>Job 3</th></tr></thead><tbody>
+<tr><td>Required skills count (idx:jobs:req)</td><td>2</td><td>3</td><td>1</td></tr>
+<tr><td>Matched skills (job_scores)</td><td>2</td><td>2</td><td>not in result</td></tr>
+<tr><td>Final score: required minus matched</td><td>-2 + 2 = 0</td><td>-2 + 3 = 1</td><td>not in result</td></tr>
+<tr><td>Full match (score 0)?</td><td>Yes</td><td>No</td><td>No</td></tr>
+</tbody></table>
+<p>Only job 1 has a score of 0. So find_jobs() returns job 1.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the search approach?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One search finds every job that matches the candidate.</li>
+<li>It reuses the SET and ZSET commands from earlier in the book.</li>
+<li>The index is built once, and many searches can reuse it.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>With many jobs or many searches, the search may be too slow.</li>
+<li>The book suggests sharding, which it covers in chapter 9. Sharding breaks large calculations into smaller pieces, which can then give partial results bit by bit.</li>
+<li>The book also suggests a second speed-up. Find the jobs in one location first, as in <a href="ch07-3-ad-targeting.html#targeting-ads">section 7.3.3</a>. It uses the same kind of optimization, <a data-ref="intersect-then-union">intersect before union</a>, and it could greatly improve search speed.</li>
+<li>The code in this section only adds jobs to the index. It shows no code to remove a job or change its skills.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the skill index?</h3>
+<p>The skill index suits many jobs and many searches. The book's first approach suits fewer checks.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>One SET per job, checked with SDIFF</td><td>Each job is checked one at a time. No index by skill is kept.</td><td>You check only a few jobs, or one job at a time.</td></tr>
+<tr class="this"><td>Skill index with a required skills ZSET</td><td>One search scores all jobs at once with ZUNIONSTORE and ZINTERSTORE.</td><td>There are many jobs, and many searches must be fast.</td></tr>
+<tr><td>Location SET first, then the skill search</td><td>Find the jobs in one location first. Search only those jobs.</td><td>Searches are still slow, and each search has a location.</td></tr>
+</tbody></table>
+<p>Use the skill index when the one-job check is too slow for your number of jobs.</p>
+
+<div class="block note" data-label="Exercise from the book"><p>Exercise: levels of experience. Skill levels vary from beginner to intermediate, to expert, and beyond.</p>
+<p>Can you use extra SETs to offer this? For example, someone with an intermediate level in a skill could find jobs that need a beginner or intermediate candidate.</p></div>
+<div class="block note" data-label="Exercise from the book"><p>Exercise: years of experience. Levels of expertise can be useful. Another way to measure experience is the number of years a person has used a skill.</p>
+<p>Can you build a version that handles any number of years?</p></div>
+<div class="block note" data-label="Note on the book's text"><p>The first exercise says “someone who has as intermediate level”. The word “as” looks like a typo for “an”.</p></div>
+
+<div class="takeaways"><ul>
+<li>The one-job check stores each job's skills in a SET. Then SDIFF finds the missing skills.</li>
+<li>An empty SDIFF result means the candidate has every required skill.</li>
+<li>A skill index has one SET per skill. Each SET holds the IDs of the jobs that need that skill.</li>
+<li>The idx:jobs:req ZSET stores how many skills each job requires.</li>
+<li>ZUNIONSTORE counts the matched skills for each job.</li>
+<li>ZINTERSTORE with weights -1 and 1 gives required minus matched. A score of 0 is a full match.</li>
+<li>ZRANGEBYSCORE with 0 and 0 returns the jobs with score 0.</li>
+<li>The helpers from section 7.2 add the idx: prefix and a 30-second TTL.</li>
+<li>On Python 3, the helper loop in Listing 7.7 can fail. See the note above.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="skill-index">Skill index</a> · <a data-ref="required-skills-count">Required skills count</a> · <a data-ref="job-match-score">Job match score</a> · <a data-ref="zunionstore-command">ZUNIONSTORE</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="zset-aggregate-weights">AGGREGATE and WEIGHTS</a> · <a data-ref="set-combine-commands">SDIFF</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="sorted-index-search">Sorted index search</a> · <a data-ref="intersect-then-union">Intersect before union</a></p></div>

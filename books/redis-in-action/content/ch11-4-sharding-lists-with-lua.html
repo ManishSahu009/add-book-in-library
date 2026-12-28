@@ -1,0 +1,402 @@
+<h1>Sharding LISTs with Lua</h1>
+<p class="lead">A sharded LIST splits one long LIST into several smaller LISTs, called shards. This section builds a sharded LIST that Lua scripts can push to, pop from and block on. The goal is to reduce memory use for long LISTs.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How two numbers track the first and last shard of a sharded LIST.</li>
+<li>How pushes fill one shard, then move on to the next shard.</li>
+<li>How pops find the right end and clean up empty shards.</li>
+<li>How blocking pops wait for an item on a sharded LIST.</li>
+</ul></div>
+
+<h2 id="structuring-a-sharded-list">Structuring a sharded LIST</h2>
+<div class="tldr"><p>A sharded LIST is stored as several shards plus two numbers. The numbers show which shard holds the first item and which holds the last.</p></div>
+
+<h3 class="q" data-step="what" id="c-sharded-list" data-def="A sharded LIST is one long LIST split into several smaller LISTs called shards, tracked by two numbers for the first and last shard.">What is a sharded LIST?</h3>
+<p>A LIST is an ordered row of items in Redis. A sharded LIST is one long LIST split into several smaller LISTs.</p>
+<p>Each smaller LIST is called a shard. To store a sharded LIST, the code needs the IDs (identifiers) of the first and last shards.</p>
+<p>It also needs the shards themselves. For example, the book's shards are slist:4, slist:5 and slist:6.</p>
+
+<figure class="book-fig" id="fig-11-1"><div class="fig-frame"><img src="assets/figures/fig-11-1.png" alt="Two rounded boxes. The left box is slist:first, a string with the value 4. The right box is slist:last, a string with the value 6." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 11-1</span>First and last shard IDs for sharded LISTs. Both are plain Redis strings. The first shard is 4 and the last shard is 6.</figcaption>
+<div class="fig-notes"><ol>
+<li>Look at the two rounded boxes. Each box is one Redis key.</li>
+<li>The left box is slist:first. Its type is string, and its value is 4.</li>
+<li>The number 4 is the ID of the first shard.</li>
+<li>The right box is slist:last. Its value is 6, the ID of the last shard.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why shard a LIST?</h3>
+<p>Back in sections 9.2 and 9.3, the book sharded <a data-ref="sharded-hash">HASHes</a>, SETs and <a data-ref="sharded-strings">STRINGs</a> to reduce memory. In section 10.3, it sharded ZSETs so that <a data-ref="sharded-search">search indexes</a> could grow past one machine's memory.</p>
+<p>As promised in section 9.2, this section builds a sharded LIST. The goal is to reduce memory use for long LISTs.</p>
+
+<h3 class="q" data-step="how">How are the first and last shards tracked?</h3>
+<p>The book stores the two numbers as normal Redis strings. A string holds one plain value. The keys are named <code>&lt;listname&gt;:first</code> and <code>&lt;listname&gt;:last</code>.</p>
+<ol class="steps">
+<li>The key <code>&lt;listname&gt;:first</code> holds the ID of the first shard.</li>
+<li>The key <code>&lt;listname&gt;:last</code> holds the ID of the last shard.</li>
+<li>Each shard is named <code>&lt;listname&gt;:&lt;shardid&gt;</code>. Shard IDs are given out in order.</li>
+<li>If items are popped from the left, then pushed on the right, the last shard ID increases.</li>
+<li>If items are popped from the right, then pushed on the left, the first shard ID decreases.</li>
+<li>When the sharded LIST is empty, the first and last IDs are the same number.</li>
+</ol>
+<p>The structure is simple. The only idea is to split one LIST into pieces and track the first and last shard IDs. The operations are where things get interesting.</p>
+
+<h3 class="q" data-step="example">What does a sharded LIST look like?</h3>
+<div class="example book"><div class="example-head">Book example: three shards</div><div class="example-body">
+<p>Figure 11.2 shows three shards: slist:4, slist:5 and slist:6.</p>
+<p>The first shard may not be full. The middle shard is full. The last shard may not be full.</p>
+</div></div>
+
+<figure class="book-fig" id="fig-11-2"><div class="fig-frame"><img src="assets/figures/fig-11-2.png" alt="Three rounded boxes, labelled slist:4, slist:5 and slist:6, each of type list. Each box shows three item values and dots. Notes beside the boxes say which shards are full." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 11-2</span>LIST shards with data. The sharded LIST is made of three shards, slist:4 to slist:6. The end shards may not be full, but the middle shard is full.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each rounded box is one LIST shard. The name at the top is its key, such as slist:4.</li>
+<li>Read the boxes from top to bottom. They are slist:4, slist:5 and slist:6, in shard order.</li>
+<li>The values in each box are items. The dots mean more items follow.</li>
+<li>The note beside slist:4 says the end LISTs may not be full. Every LIST between the ends is full.</li>
+<li>The note beside slist:5 says it is full. The note beside slist:6 says the total length can be found quickly.</li>
+</ol></div></figure>
+
+<h2 id="pushing-items-onto-the-sharded-list">Pushing items onto the sharded LIST</h2>
+<div class="tldr"><p>A push adds items to either end. Python sends the items in batches of 64. Lua fills the end shard up to a limit, then moves to the next shard.</p></div>
+
+<h3 class="q" data-step="what" id="c-sharded-list-push-pop" data-def="Pushing and popping sharded LIST items means adding or removing items at either end, using the first and last shard IDs.">What does pushing onto a sharded LIST involve?</h3>
+<p>Pushing adds new items to the left or right end of the sharded LIST. Popping removes items from an end.</p>
+<p>Illustrative example: suppose an rpush adds items to the right end. An lpop takes one item from the left end.</p>
+<p>Pushing is one of the simplest operations. It must still avoid overflowing a shard, as the rest of this section explains.</p>
+
+<h3 class="q" data-step="why">Why does the push work in batches?</h3>
+<p>Blocking pops are the reason. A client may wait on a blocking pop from the LIST. The code cannot see whether that happens.</p>
+<p>The code may know the total capacity, but it cannot know if clients are waiting. So a large push may need several passes.</p>
+<div class="block note" data-label="Footnote from the book"><p>Earlier Redis versions sent a pushed item to a waiting client at once. LLEN then reported the length after those items were sent.</p>
+<p>In Redis 2.6, blocking pops run after the current command ends. Here, that means after the current Lua call ends.</p></div>
+
+<h3 class="q" data-step="how">How does a push work, step by step?</h3>
+<ol class="steps">
+<li>Python splits the items into groups. It sends at most 64 items at a time.</li>
+<li>The Lua script finds the first shard for lpush, or the last shard for rpush.</li>
+<li>The script works out how many items fit in that shard. It keeps one entry free for a later blocking pop.</li>
+<li>The script pushes that many items onto the shard.</li>
+<li>If the shard is full, the script moves to the next shard ID and tries again.</li>
+<li>The script returns the number of items it pushed. Python removes those items and sends the rest.</li>
+</ol>
+<p>Python sends at most 64 items at a time. The book chose 64, and you may change it. The limit depends on your <a data-ref="ziplist-encoding">ziplist</a> setting, which is a compact way Redis stores small LISTs.</p>
+<p>Only the end shards may be partly full. Every shard between them is full, so the loop is short. Because no other command runs during a script, the loop takes at most two passes.</p>
+<p>The first pass finds that the shard is full. The second pass pushes items onto the new, empty shard.</p>
+
+<figure class="diagram" id="dg-sharded-push">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Three panels show a right push. Panel one: shard slist:6 holds 3 items. Panel two: one item is pushed, so 4 items sit in the shard and one slot stays free. Panel three: the shard is full, and the remaining items go to slist:7.">
+  <rect class="zone" x="20" y="20" width="200" height="220" rx="12"/>
+  <text class="t-b" x="32" y="46">1. Shard has 3 items</text>
+  <use href="#ic-queue" class="ic i1" x="32" y="60" width="22" height="22"/><text x="62" y="76">slist:6</text>
+  <rect class="b2" x="32" y="96" width="32" height="26" rx="4"/><rect class="b2" x="68" y="96" width="32" height="26" rx="4"/><rect class="b2" x="104" y="96" width="32" height="26" rx="4"/><rect class="b0" x="140" y="96" width="32" height="26" rx="4"/><rect class="b0" x="176" y="96" width="32" height="26" rx="4"/>
+  <text class="t-sm t-mute" x="32" y="160">illustrative limit: 5 items</text>
+  <path class="ln arr" d="M224 130 H 252"/>
+  <rect class="zone" x="260" y="20" width="200" height="220" rx="12"/>
+  <text class="t-b" x="272" y="46">2. Push 1 item</text>
+  <use href="#ic-queue" class="ic i1" x="272" y="60" width="22" height="22"/><text x="302" y="76">slist:6</text>
+  <rect class="b2" x="272" y="96" width="32" height="26" rx="4"/><rect class="b2" x="308" y="96" width="32" height="26" rx="4"/><rect class="b2" x="344" y="96" width="32" height="26" rx="4"/><rect class="b2" x="380" y="96" width="32" height="26" rx="4"/><rect class="b3" x="416" y="96" width="32" height="26" rx="4"/>
+  <text class="t-sm" x="272" y="150">one slot stays free</text><text class="t-sm" x="272" y="168">for a blocking pop</text>
+  <path class="ln arr" d="M464 130 H 492"/>
+  <rect class="zone" x="500" y="20" width="200" height="220" rx="12"/>
+  <text class="t-b" x="512" y="46">3. Move to next shard</text>
+  <use href="#ic-queue" class="ic i1" x="512" y="60" width="22" height="22"/><text x="542" y="76">slist:6</text>
+  <rect class="b2" x="512" y="96" width="32" height="26" rx="4"/><rect class="b2" x="548" y="96" width="32" height="26" rx="4"/><rect class="b2" x="584" y="96" width="32" height="26" rx="4"/><rect class="b2" x="620" y="96" width="32" height="26" rx="4"/><rect class="b3" x="656" y="96" width="32" height="26" rx="4"/>
+  <use href="#ic-queue" class="ic i2" x="512" y="150" width="22" height="22"/><text x="542" y="166">slist:7</text>
+  <rect class="b2" x="512" y="186" width="32" height="26" rx="4"/><rect class="b2" x="548" y="186" width="32" height="26" rx="4"/><rect class="b2" x="584" y="186" width="32" height="26" rx="4"/><rect class="b0" x="620" y="186" width="32" height="26" rx="4"/><rect class="b0" x="656" y="186" width="32" height="26" rx="4"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A right push with a full shard.</b> The numbers are illustrative. The script pushes only as many items as fit, and it keeps one slot free. The rest go to the next shard, slist:7.</figcaption>
+<div class="legend"><span><i class="l2"></i>Item</span><span><i class="l3"></i>Slot kept free</span><span><i class="l7"></i>Empty slot</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the push code look like?</h3>
+<p>Listing 11.14 holds the Python helpers and the Lua push script.</p>
+<p class="listing-cap"><b>Listing 11.14</b> Functions for pushing items onto a sharded LIST</p>
+<pre><code class="lang-python">def sharded_push_helper(conn, key, *items, **kwargs):
+    items = list(items)
+    total = 0
+    while items:
+        pushed = sharded_push_lua(conn,
+            [key+':', key+':first', key+':last'],
+            [kwargs['cmd']] + items[:64])
+        total += pushed
+        del items[:pushed]
+    return total
+
+def sharded_lpush(conn, key, *items):
+    return sharded_push_helper(conn, key, *items, cmd='lpush')
+
+def sharded_rpush(conn, key, *items):
+    return sharded_push_helper(conn, key, *items, cmd='rpush')
+
+sharded_push_lua = script_load('''
+local max = tonumber(redis.call(
+    'config', 'get', 'list-max-ziplist-entries')[2])
+if #ARGV &lt; 2 or max &lt; 2 then return 0 end
+local skey = ARGV[1] == 'lpush' and KEYS[2] or KEYS[3]
+local shard = redis.call('get', skey) or '0'
+while 1 do
+    local current = tonumber(redis.call('llen', KEYS[1]..shard))
+    local topush = math.min(#ARGV - 1, max - current - 1)
+    if topush &gt; 0 then
+        redis.call(ARGV[1], KEYS[1]..shard, unpack(ARGV, 2, topush+1))
+        return topush
+    end
+    shard = redis.call(ARGV[1] == 'lpush' and 'decr' or 'incr', skey)
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def sharded_push_helper(conn, key, *items, **kwargs):</code> starts the Python helper. It takes any number of items and a keyword argument named cmd.</li>
+<li><code>items = list(items)</code> turns the items into a list. The side note says: convert our sequence of items into a list.</li>
+<li><code>total = 0</code> counts the items pushed so far.</li>
+<li><code>while items:</code> repeats while items are left. The side note says: while we still have items to push.</li>
+<li><code>pushed = sharded_push_lua(conn, [...], [...])</code> calls the Lua script. The keys are the list prefix, the first key and the last key. The first argument is the command (lpush or rpush). The side note says: push items onto the sharded list by calling the Lua script.</li>
+<li><code>items[:64]</code> takes at most 64 items. The side note says: this sends up to 64 items at a time. You may change this number, depending on your maximum ziplist size.</li>
+<li><code>total += pushed</code> adds the count from the script. The side note says: count the number of items that we pushed.</li>
+<li><code>del items[:pushed]</code> removes the items that were pushed. The side note says: remove the items that we have already pushed.</li>
+<li><code>return total</code> returns the total number of items pushed.</li>
+<li><code>sharded_lpush</code> and <code>sharded_rpush</code> call the helper with <code>cmd='lpush'</code> or <code>cmd='rpush'</code>. The side note says: make a call to the helper with a special argument that tells it to use lpush or rpush.</li>
+<li><code>local max = tonumber(...)</code> reads the maximum size of a list shard from the server configuration. The side note says: determine the maximum size of a list shard.</li>
+<li><code>if #ARGV &lt; 2 or max &lt; 2 then return 0 end</code> is a check. It returns 0 when there is nothing to push or the limit is too small. The side note says: if there is nothing to push, or the limit is too small, return 0.</li>
+<li><code>local skey = ...</code> picks the end key. For lpush, it is the first key. For rpush, it is the last key. The side note says: find out whether we are pushing onto the left or right end, and get the correct end shard.</li>
+<li><code>local shard = redis.call('get', skey) or '0'</code> reads the ID of that end shard.</li>
+<li><code>while 1 do</code> loops until the items are pushed. <code>local current = ...</code> reads the length of the shard. The side note says: get the current length of that shard.</li>
+<li><code>local topush = math.min(#ARGV - 1, max - current - 1)</code> finds how many items fit. It saves one entry for a later blocking pop. The side note says: calculate how many of our current items we can push without going over the limit.</li>
+<li><code>if topush &gt; 0 then</code> pushes the items. <code>redis.call(ARGV[1], ...)</code> runs lpush or rpush on the shard. <code>return topush</code> returns the count. The side note says: if we can push some items, then push as many items as we can.</li>
+<li><code>shard = redis.call(...)</code> moves to the next shard ID. It uses decr for lpush and incr for rpush. The side note says: otherwise, generate a new shard, and try again.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run.</p>
+<div class="block note" data-label="Not from the book"><p>Redis 7.0 and later call this setting list-max-listpack-size. Check which names your server accepts before you rely on the name in Listing 11.14.</p></div>
+<div class="block warn" data-label="Limitation from the book"><p>The Lua script does not list the shard keys in KEYS. The shards are not known in advance. So this sharded LIST can only live on one Redis server, not on many servers.</p></div>
+
+<h2 id="popping-items-from-the-sharded-list">Popping items from the sharded LIST</h2>
+<div class="tldr"><p>A pop takes one item from the left or right end. The Lua script pops from the end shard, and it moves the end shard ID when a shard runs out of items.</p></div>
+
+<h3 class="q" data-step="what">What does a pop from a sharded LIST do?</h3>
+<p>A pop removes one item from the left or right end of the sharded LIST. These pops do not block. If the LIST is empty, they return nothing at once.</p>
+<p>The end shard can run out of items. When that happens, the script moves the end to the next shard.</p>
+<p>Illustrative example: suppose slist:4 holds one item, and the first shard ID is 4. An lpop takes that item. Shard slist:4 is now empty, so the first shard ID moves to 5.</p>
+
+<h3 class="q" data-step="why">Why not use WATCH, MULTI and EXEC?</h3>
+<p>Redis already has everything needed to pop with WATCH, MULTI and EXEC. But when contention is high, these transactions may be slow.</p>
+<p>A LIST that grows long enough to need sharding can have high contention. A Lua script avoids that problem, because it runs all its steps without interruption.</p>
+
+<h3 class="q" data-step="how">How does the Lua pop work?</h3>
+<p>For a nonblocking pop, the script needs only the end shard. It pops one item if one is there. If the shard is then empty, it moves the end shard ID.</p>
+<ol class="steps">
+<li>Python picks the end. The lpop call uses the first key. The rpop call uses the last key.</li>
+<li>The script reads the ID of that end shard.</li>
+<li>The script pops one item from that shard.</li>
+<li>If nothing was popped, or the shard is now empty, the script reads the ID of the other end.</li>
+<li>If both ends have the same shard ID, the sharded LIST is empty. The script stops.</li>
+<li>Otherwise, the script moves the end shard ID one step inward. If nothing was popped yet, it pops from the new shard.</li>
+</ol>
+
+<figure class="diagram" id="dg-sharded-pop">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two panels show an lpop. Before: first shard ID is 4 and shard slist:4 has one item. After: slist:4 is empty and the first shard ID is 5. Numbers are illustrative.">
+  <rect class="zone" x="20" y="20" width="320" height="250" rx="12"/>
+  <text class="t-b" x="34" y="46">Before: lpop (illustrative)</text>
+  <use href="#ic-queue" class="ic i1" x="300" y="28" width="26" height="26"/>
+  <text class="t-b" x="34" y="98">slist:4</text>
+  <rect class="b2" x="120" y="74" width="44" height="36" rx="6"/><rect class="b0" x="170" y="74" width="44" height="36" rx="6"/><rect class="b0" x="220" y="74" width="44" height="36" rx="6"/><rect class="b0" x="270" y="74" width="44" height="36" rx="6"/>
+  <text class="t-b" x="34" y="148">slist:5</text>
+  <rect class="b2" x="120" y="124" width="44" height="36" rx="6"/><rect class="b2" x="170" y="124" width="44" height="36" rx="6"/><rect class="b2" x="220" y="124" width="44" height="36" rx="6"/><rect class="b2" x="270" y="124" width="44" height="36" rx="6"/>
+  <text class="t-b" x="34" y="198">slist:6</text>
+  <rect class="b2" x="120" y="174" width="44" height="36" rx="6"/><rect class="b2" x="170" y="174" width="44" height="36" rx="6"/><rect class="b0" x="220" y="174" width="44" height="36" rx="6"/><rect class="b0" x="270" y="174" width="44" height="36" rx="6"/>
+  <text class="t-b" x="34" y="240">first = 4</text><text class="t-b" x="34" y="262">last = 6</text>
+  <path class="ln thick arr" d="M342 150 H 378"/><text class="mid t-sm" x="360" y="140">lpop</text>
+  <rect class="zone" x="380" y="20" width="320" height="250" rx="12"/>
+  <text class="t-b" x="394" y="46">After: lpop (illustrative)</text>
+  <use href="#ic-queue" class="ic i1" x="660" y="28" width="26" height="26"/>
+  <text class="t-b" x="394" y="98">slist:4</text>
+  <rect class="b0" x="480" y="74" width="44" height="36" rx="6"/><rect class="b0" x="530" y="74" width="44" height="36" rx="6"/><rect class="b0" x="580" y="74" width="44" height="36" rx="6"/><rect class="b0" x="630" y="74" width="44" height="36" rx="6"/>
+  <text class="t-b" x="394" y="148">slist:5</text>
+  <rect class="b2" x="480" y="124" width="44" height="36" rx="6"/><rect class="b2" x="530" y="124" width="44" height="36" rx="6"/><rect class="b2" x="580" y="124" width="44" height="36" rx="6"/><rect class="b2" x="630" y="124" width="44" height="36" rx="6"/>
+  <text class="t-b" x="394" y="198">slist:6</text>
+  <rect class="b2" x="480" y="174" width="44" height="36" rx="6"/><rect class="b2" x="530" y="174" width="44" height="36" rx="6"/><rect class="b0" x="580" y="174" width="44" height="36" rx="6"/><rect class="b0" x="630" y="174" width="44" height="36" rx="6"/>
+  <text class="t-b t-acc" x="394" y="240">first = 5</text><text class="t-b" x="394" y="262">last = 6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>An lpop empties the first shard.</b> The item is taken from slist:4, which is now empty. The first shard ID moves from 4 to 5. The sizes are illustrative.</figcaption>
+<div class="legend"><span><i class="l2"></i>Item</span><span><i class="l7"></i>Empty slot</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the pop code look like?</h3>
+<p>Listing 11.15 shows the pop functions and their Lua script.</p>
+<p class="listing-cap"><b>Listing 11.15</b> The Lua script for pushing items onto a sharded LIST</p>
+<pre><code class="lang-python">def sharded_lpop(conn, key):
+    return sharded_list_pop_lua(
+        conn, [key+':', key+':first', key+':last'], ['lpop'])
+
+def sharded_rpop(conn, key):
+    return sharded_list_pop_lua(
+        conn, [key+':', key+':first', key+':last'], ['rpop'])
+
+sharded_list_pop_lua = script_load('''
+local skey = ARGV[1] == 'lpop' and KEYS[2] or KEYS[3]
+local okey = ARGV[1] ~= 'lpop' and KEYS[2] or KEYS[3]
+local shard = redis.call('get', skey) or '0'
+local ret = redis.call(ARGV[1], KEYS[1]..shard)
+if not ret or redis.call('llen', KEYS[1]..shard) == '0' then
+    local oshard = redis.call('get', okey) or '0'
+    if shard == oshard then
+        return ret
+    end
+    local cmd = ARGV[1] == 'lpop' and 'incr' or 'decr'
+    shard = redis.call(cmd, skey)
+    if not ret then
+        ret = redis.call(ARGV[1], KEYS[1]..shard)
+    end
+end
+return ret
+''')</code></pre>
+<div class="block warn" data-label="Note on the book"><p>The caption says "pushing", but this listing pops items. The code is the pop script, so the caption looks like a copy error.</p></div>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def sharded_lpop(conn, key):</code> starts the left pop. It calls the Lua script with <code>'lpop'</code>. The side note says: get the key for the end we'll be popping from.</li>
+<li><code>def sharded_rpop(conn, key):</code> starts the right pop. It is the same, with <code>'rpop'</code>.</li>
+<li><code>KEYS[1]</code> is the list prefix, <code>KEYS[2]</code> is the first key and <code>KEYS[3]</code> is the last key. The script reads them as the keys it uses.</li>
+<li><code>local skey = ...</code> picks the key for the end we pop from. The side note says: get the key for the end we'll be popping from.</li>
+<li><code>local okey = ...</code> picks the key for the other end. The side note says: get the key for the end we won't be popping from.</li>
+<li><code>local shard = redis.call('get', skey) or '0'</code> reads the shard ID we pop from. The side note says: get the shard ID that we'll be popping from.</li>
+<li><code>local ret = redis.call(ARGV[1], KEYS[1]..shard)</code> pops one item from that shard. The side note says: pop from the shard.</li>
+<li><code>if not ret or redis.call('llen', KEYS[1]..shard) == '0' then</code> runs when nothing was popped, or the shard is now empty. The side note says: we should clean up our shard endpoint.</li>
+<li><code>local oshard = ...</code> reads the shard ID for the other end. The side note says: get the shard ID for the end we didn't pop from.</li>
+<li><code>if shard == oshard then return ret end</code> stops when both ends are the same shard. The sharded LIST is then empty. The side note says: if both ends are the same, the list is now empty and we're done.</li>
+<li><code>local cmd = ...</code> chooses incr for lpop and decr for rpop. The side note says: determine whether to increment or decrement the shard ID.</li>
+<li><code>shard = redis.call(cmd, skey)</code> moves the end shard ID one step inward. The side note says: adjust our shard endpoint.</li>
+<li><code>if not ret then ret = ... end</code> pops again from the new shard, when the first pop got nothing. The side note says: if we didn't get a value before, try again on the new shard.</li>
+<li><code>return ret</code> returns the popped item, or nothing if the LIST is empty.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run. By the code, the pop returns the item, or nothing when the sharded LIST is empty.</p>
+<p>When a pop reads an empty shard, the script cannot tell why. The shard may be empty, or the whole sharded LIST may be empty.</p>
+<p>So the script checks whether the two ends still have room between them. If only this one shard is empty, it pops from the proper shard instead.</p>
+<div class="block note" data-label="Not from the book"><p>In Lua, a number never equals a string. The <code>llen</code> call returns a number, so the test <code>== '0'</code> is always false. Check this on your server before you rely on the cleanup step.</p></div>
+<div class="block tip" data-label="Exercise from the book"><p>Can you write a function, with or without Lua, that returns the size of a sharded LIST? Knowing the length helps when the LIST is a very long task queue.</p></div>
+
+<h2 id="performing-blocking-pops-from-the-sharded-list">Performing blocking pops from the sharded LIST</h2>
+<div class="tldr"><p>A blocking pop waits for an item. The code tries nonblocking pops first, then blocks on one shard for up to one second at a time.</p></div>
+
+<h3 class="q" data-step="what" id="c-sharded-blocking-pop" data-def="A blocking pop on a sharded LIST waits for an item at one end, then runs BLPOP or BRPOP on the right shard.">What is a blocking pop on a sharded LIST?</h3>
+<p>A blocking pop waits until an item arrives, or until a timeout ends. BLPOP and BRPOP are Redis blocking pops. They take an item from the left or right end of one LIST.</p>
+<p>A sharded LIST needs more work, because the end can move to another shard. Illustrative example: suppose a worker waits for a task with a timeout of 0. In the book's code, 0 means wait forever.</p>
+<p>The book has used blocking pops for messaging and task queues. Other uses are also possible.</p>
+<div class="block note" data-label="Note on the book"><p>The book says it has already written a function for the total length of a sharded LIST. That function was an exercise on PDF page 294. The book gives no code for it.</p></div>
+
+<h3 class="q" data-step="why">Why is a blocking pop harder here?</h3>
+<p>Use the nonblocking pops whenever you do not need to wait. The book says the current commands can still return incorrect data in rare cases.</p>
+<p>The book takes steps to prevent these cases. Every system still has limits.</p>
+<div class="block note" data-label="Sidebar from the book: why not MULTI/EXEC?"><p>MULTI/EXEC transactions can prevent races, so why not use them here? The idea would be WATCH, MULTI and EXEC, with a BLPOP or BRPOP as the last command before EXEC.</p><p>A BLPOP or BRPOP on an empty LIST inside MULTI/EXEC would block forever. No other command can run during that time.</p><p>So inside MULTI/EXEC, these commands run as LPOP or RPOP. They can still take several LIST names.</p></div>
+
+<h3 class="q" data-step="how">How does the blocking pop work?</h3>
+<p>A pipeline sends several commands together in one batch. The method uses that to check and block in one go. A dummy value is a placeholder item that the code never expects to find in a LIST.</p>
+<ol class="steps">
+<li>Try a nonblocking pop. If it returns an item, stop and return it.</li>
+<li>Otherwise, read the ID of the end shard, the first or the last.</li>
+<li>Send a pipelined Lua check. If the end has moved, it pushes a dummy value onto the shard the code plans to block on.</li>
+<li>Send BLPOP or BRPOP on that shard, with a timeout of 1 second.</li>
+<li>If the reply is the dummy value or nothing, repeat from step 1 until the time limit ends.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-blocking-pop" data-seq-why="The order of the Lua check and the blocking pop is the race. The steps show where a dummy value can appear.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: the client code tries a nonblocking pop and gets nil. It reads the end shard ID from Redis, then sends a pipelined Lua check and BLPOP. Redis replies with an item, the dummy value, or nil after one second.">
+  <rect class="b1" x="90" y="14" width="170" height="48" rx="10"/><use href="#ic-code" class="ic i1" x="102" y="23" width="30" height="30"/><text class="t-b" x="142" y="43">Client code</text>
+  <rect class="b2" x="460" y="14" width="170" height="48" rx="10"/><use href="#ic-server" class="ic i2" x="472" y="23" width="30" height="30"/><text class="t-b" x="512" y="43">Redis server</text>
+  <path class="life" d="M175 62 V 350"/><path class="life" d="M545 62 V 350"/>
+  <path class="ln1 arr1" d="M175 104 H 541"/><text class="mid t-sm" x="360" y="98">nonblocking pop</text>
+  <path class="ln2 dash arr2" d="M541 128 H 179"/><text class="mid t-sm" x="360" y="122">nil: no item</text>
+  <path class="ln1 arr1" d="M175 170 H 541"/><text class="mid t-sm" x="360" y="164">GET the end shard ID</text>
+  <path class="ln2 dash arr2" d="M541 194 H 179"/><text class="mid t-sm" x="360" y="188">shard ID, such as 4</text>
+  <path class="ln1 arr1" d="M175 240 H 541"/><text class="mid t-sm" x="360" y="234">pipelined: Lua check</text>
+  <path class="ln1 arr1" d="M175 276 H 541"/><text class="mid t-sm" x="360" y="270">pipelined: BLPOP slist:4 1</text>
+  <path class="ln2 dash arr2" d="M541 326 H 179"/><text class="mid t-sm" x="360" y="320">item, DUMMY, or nil after 1 s</text>
+  <circle class="step" cx="34" cy="104" r="11"/><text class="step-t" x="34" y="108">1</text>
+  <circle class="step" cx="34" cy="170" r="11"/><text class="step-t" x="34" y="174">2</text>
+  <circle class="step" cx="34" cy="240" r="11"/><text class="step-t" x="34" y="244">3</text>
+  <circle class="step" cx="34" cy="276" r="11"/><text class="step-t" x="34" y="280">4</text>
+  <circle class="step" cx="34" cy="326" r="11"/><text class="step-t" x="34" y="330">5</text>
+  <text class="mid t-sm t-mute" x="360" y="370">DUMMY or nil: loop again</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Blocking pop on a sharded LIST.</b> The code reads the end shard ID first. The Lua check and BLPOP are sent together, so another client can still change the end between them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span></div>
+</figure>
+
+<p>A race can still happen. If another client pops or pushes on that shard between the Lua call and the blocking pop, the code may get bad data.</p>
+<p>The other client could receive the dummy value. Or the code could block on the wrong shard.</p>
+<p>The code limits the risk in two ways. It blocks for only one second at a time, even when the timeout is longer. This limits how long a wait on the wrong shard can last.</p>
+<p>It also assumes that data that arrives between two pipelined calls is close enough to correct.</p>
+
+<h3 class="q" data-step="example">What does the blocking pop code look like?</h3>
+<p>Listing 11.16 holds the helper and the two public functions. The side notes explain each part.</p>
+<p class="listing-cap"><b>Listing 11.16</b> Our code to perform a blocking pop from a sharded LIST</p>
+<pre><code class="lang-python">DUMMY = str(uuid.uuid4())
+
+def sharded_bpop_helper(conn, key, timeout, pop, bpop, endp, push):
+    pipe = conn.pipeline(False)
+    timeout = max(timeout, 0) or 2**64
+    end = time.time() + timeout
+
+    while time.time() &lt; end:
+        result = pop(conn, key)
+        if result not in (None, DUMMY):
+            return result
+
+        shard = conn.get(key + endp) or '0'
+        sharded_bpop_helper_lua(pipe, [key + ':', key + endp],
+            [shard, push, DUMMY], force_eval=True)
+        getattr(pipe, bpop)(key + ':' + shard, 1)
+
+        result = (pipe.execute()[-1] or [None])[-1]
+        if result not in (None, DUMMY):
+            return result
+
+def sharded_blpop(conn, key, timeout=0):
+    return sharded_bpop_helper(
+        conn, key, timeout, sharded_lpop, 'blpop', ':first', 'lpush')
+
+def sharded_brpop(conn, key, timeout=0):
+    return sharded_bpop_helper(
+        conn, key, timeout, sharded_rpop, 'brpop', ':last', 'rpush')
+
+sharded_bpop_helper_lua = script_load('''
+local shard = redis.call('get', KEYS[2]) or '0'
+if shard ~= ARGV[1] then
+    redis.call(ARGV[2], KEYS[1]..ARGV[1], ARGV[3])
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>DUMMY = str(uuid.uuid4())</code> makes a random value that should never appear in a sharded LIST. The side note says: our defined dummy value. The book says we can change it.</li>
+<li><code>def sharded_bpop_helper(conn, key, timeout, pop, bpop, endp, push):</code> starts the helper. It takes the nonblocking pop function, the blocking command name, the end suffix and the push command name.</li>
+<li><code>pipe = conn.pipeline(False)</code> creates a pipeline that is not a transaction. The side note says: prepare the pipeline and timeout information.</li>
+<li><code>timeout = max(timeout, 0) or 2**64</code> turns a timeout of 0 into a very long wait, which means forever.</li>
+<li><code>end = time.time() + timeout</code> sets the stop time.</li>
+<li><code>while time.time() &lt; end:</code> repeats until the stop time.</li>
+<li><code>result = pop(conn, key)</code> tries a nonblocking pop. The side note says: return the value if it is not missing or the dummy value.</li>
+<li><code>if result not in (None, DUMMY): return result</code> returns a real item.</li>
+<li><code>shard = conn.get(key + endp) or '0'</code> reads the end shard ID that the code expects. The side note says: get the shard that we think we need to pop from.</li>
+<li><code>sharded_bpop_helper_lua(pipe, ...)</code> adds the Lua check to the pipeline. The side note says: run the Lua helper, which handles pushing a dummy value when we pop from the wrong shard.</li>
+<li><code>force_eval=True</code> makes the call send EVAL, which sends the full script text. EVALSHA sends only a short ID for a script already loaded. The side note says: we can't afford a possibly failing EVALSHA inside a pipeline.</li>
+<li><code>getattr(pipe, bpop)(key + ':' + shard, 1)</code> adds BLPOP or BRPOP on that shard, with a 1-second timeout. The side note says: try to block on popping the item, using the BLPOP or BRPOP command passed in.</li>
+<li><code>result = (pipe.execute()[-1] or [None])[-1]</code> runs the pipeline and keeps the result of the blocking pop. If nothing came back, the result is None.</li>
+<li><code>if result not in (None, DUMMY): return result</code> returns a real item. Otherwise the loop runs again. The side note says: if we got an item, we're done; otherwise, retry.</li>
+<li><code>sharded_blpop</code> and <code>sharded_brpop</code> pass the right arguments. They use lpop with first, or rpop with last. The side note says: these functions prepare the call to the blocking pop operations.</li>
+<li><code>local shard = redis.call('get', KEYS[2]) or '0'</code> reads the real end shard ID. The side note says: get the actual shard for the end we want to pop from.</li>
+<li><code>if shard ~= ARGV[1] then</code> checks whether the end has moved. The side note says: if we were going to pop from the wrong shard, push an extra value.</li>
+<li><code>redis.call(ARGV[2], KEYS[1]..ARGV[1], ARGV[3])</code> pushes the dummy value onto the shard the code plans to block on. The blocking pop then gets the dummy value at once, and the loop runs again.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run. By the code, the function returns the item it pops. It returns None when the timeout ends.</p>
+<p>There are three basic pieces that work together. The first piece is a helper that loops until it fetches an item. Inside the loop, the second piece blocks on the shard.</p>
+<p>The third piece is the public application programming interface (API). It passes the right arguments to the helper.</p>
+<p>Each command on a sharded LIST could use WATCH, MULTI and EXEC. But each operation changes several structures, and some are calculated in the transaction.</p>
+<p>A lock over the whole structure can help somewhat. The book says Lua improves performance significantly.</p>
+
+<div class="takeaways"><ul>
+<li>A sharded LIST splits one long LIST into shards. Two numbers track the first and last shard.</li>
+<li>A push fills the end shard up to a limit, keeps one slot free for a blocking pop, then moves to a new shard.</li>
+<li>A pop takes an item from an end. When a shard empties, the script moves the end shard ID.</li>
+<li>A blocking pop tries nonblocking pops first. Then it blocks on one shard for up to one second at a time.</li>
+<li>A race can still happen between the Lua check and the blocking pop. A dummy value helps the code recover.</li>
+<li>A sharded LIST can only live on one Redis server, because the script does not list every shard in KEYS.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="sharded-list">Sharded LIST</a> · <a data-ref="sharded-list-push-pop">Pushing and popping sharded LIST items</a> · <a data-ref="sharded-blocking-pop">Blocking pops on a sharded LIST</a> · <a data-ref="lua-scripting">Lua scripting in Redis</a> · <a data-ref="lua-script-eval">EVAL, EVALSHA and SCRIPT LOAD</a> · <a data-ref="blocking-list-pop">BLPOP and BRPOP</a> · <a data-ref="list-push-pop">LIST push and pop commands</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="ziplist-encoding">Ziplist encoding</a></p></div>

@@ -1,0 +1,358 @@
+<h1>Sorted indexes</h1>
+<p class="lead">A sorted index stores one score for each item in a sorted set (ZSET). Redis then orders the items by those scores. This section shows how to combine several scores, and how to sort text by its first six characters.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How can a ZSET combine a search result with update times and votes?</li>
+<li>How do ZINTERSTORE weights change the sort order?</li>
+<li>Why must a ZSET score be a number, and what is the limit?</li>
+<li>How can text be turned into a number that sorts by prefix?</li>
+<li>What do the exercises ask you to build?</li>
+</ul></div>
+
+<h2 id="sorting-search-results-with-zsets">Sorting search results with ZSETs</h2>
+<div class="tldr"><p>A ZSET can combine several scores into one composite score. ZINTERSTORE adds weighted scores from each input. This gives a sort order that one SORT call cannot give.</p></div>
+
+<h3 class="q" data-step="what" id="c-sorted-index-search" data-def="A sorted index search uses ZSET scores to order search results, so Redis returns the results in score order.">What is a sorted index?</h3>
+<p>A sorted index is a ZSET. Each member is an article ID, and each member has a score. Redis keeps the members in score order.</p>
+<p>For example, if each score is an update time, the ZSET order is the update-time order.</p>
+<p>If we pull the update times of all articles into a ZSET, we can order the articles by update time. The search result SET is then intersected with that ZSET by using ZINTERSTORE, with an aggregate of MAX.</p>
+<p>MAX works here because each SET member has a score of 1. The update times are much larger than 1, so MAX returns the time.</p>
+<p>The aggregate says how scores are combined when a member is in more than one input. SETs can also join a ZSET command. Redis treats each SET member as having a score of 1.</p>
+
+<h3 class="q" data-step="why">Why is SORT not enough for a composite score?</h3>
+<p>The SORT command can only sort by one value at a time. Some sorts need a mix, such as recency and votes.</p>
+<p>Chapter 1 handled this with an article score formula. It set a fixed score increase for each vote, in advance. That choice is hard to make early on.</p>
+<p>If the right increase is unknown, a fixed number forces a recalculation later. So this design keeps separate ZSETs, one for update times and one for votes.</p>
+
+<h3 class="q" data-step="how" id="c-composite-score" data-def="A composite score is one number that combines several scores. Each input score is multiplied by its own weight before the scores are added.">How does ZINTERSTORE build a composite score?</h3>
+<p>Each input is a ZSET or SET. Each one gets a weight. ZINTERSTORE keeps only the members that appear in every input.</p>
+<ol class="steps">
+<li>Keep a ZSET of update times. Its members are article IDs.</li>
+<li>Keep a ZSET of vote counts. Its members are the same article IDs.</li>
+<li>Run the search. It gives a SET of matching article IDs.</li>
+<li>Run ZINTERSTORE on the three inputs, with a weight for each one.</li>
+<li>Each article gets the weighted sum of its scores.</li>
+<li>Read one page of the result with ZREVRANGE, or ZRANGE for ascending order.</li>
+</ol>
+
+<figure class="diagram" id="dg-zset-composite">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Three inputs feed ZINTERSTORE: a search result SET with weight 0, an update-time ZSET with weight update, and a vote-count ZSET with weight vote. The result ZSET has a weighted sum score. ZREVRANGE then reads one page.">
+  <rect class="b1" x="40" y="20" width="190" height="100" rx="10"/>
+  <text class="mid t-b" x="135" y="58">Search result SET</text>
+  <text class="mid t-sm t-mute" x="135" y="78">weight 0</text>
+  <text class="mid t-sm t-mute" x="135" y="96">filters only</text>
+  <rect class="b2" x="265" y="20" width="190" height="100" rx="10"/>
+  <text class="mid t-b" x="360" y="58">Update-time ZSET</text>
+  <text class="mid t-sm t-mute" x="360" y="78">weight = update</text>
+  <text class="mid t-sm t-mute" x="360" y="96">key idx:sort:update</text>
+  <rect class="b2" x="490" y="20" width="190" height="100" rx="10"/>
+  <text class="mid t-b" x="585" y="58">Vote-count ZSET</text>
+  <text class="mid t-sm t-mute" x="585" y="78">weight = vote</text>
+  <text class="mid t-sm t-mute" x="585" y="96">key idx:sort:votes</text>
+  <path class="ln arr" d="M135 120 V 160 H 260 V 200"/>
+  <path class="ln arr" d="M360 120 V 200"/>
+  <path class="ln arr" d="M585 120 V 160 H 460 V 200"/>
+  <rect class="b4" x="200" y="200" width="320" height="64" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="216" y="212" width="32" height="32"/>
+  <text class="t-b" x="262" y="230">ZINTERSTORE</text>
+  <text class="t-sm t-mute" x="262" y="250">SUM of weight times score</text>
+  <path class="ln arr" d="M360 264 V 300"/>
+  <rect class="b2" x="200" y="300" width="320" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="324">Result ZSET</text>
+  <text class="mid t-mono t-sm" x="360" y="344">score = update * time + vote * votes</text>
+  <path class="ln arr" d="M360 356 V 386"/>
+  <rect class="b6" x="160" y="386" width="400" height="40" rx="10"/>
+  <text class="mid t-b" x="360" y="411">ZREVRANGE returns one page</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Weighted ZINTERSTORE.</b> The search SET has weight 0, so it only filters. Each member of a SET counts as score 1, so 1 times 0 adds nothing.</figcaption>
+<div class="legend"><span><i class="l1"></i>Search input</span><span><i class="l2"></i>Stored data</span><span><i class="l4"></i>Combine step</span><span><i class="l6"></i>Page read</span></div>
+</figure>
+
+<p>The weights set the balance. For example, with update 1 and vote 0, the order uses update time only. With vote above 0, votes add to the score.</p>
+<div class="block note" data-label="Not from the book"><ul>
+<li>The earlier example uses MAX with no weights. Listing 7.6 uses weights and passes no aggregate, so Redis uses the default, SUM.</li>
+<li>With update 1 and vote 0, MAX and SUM give the same order. With votes above 0, they can give different orders.</li>
+<li>Figure 7.4 shows an updated value of 1327562777, a Unix timestamp in seconds. If the update scores use the same unit, update 1 and vote 1 make one vote count as one second.</li>
+</ul></div>
+
+<h3 class="q" data-step="example">What do the search functions look like?</h3>
+<p>Listing 7.6 uses the weights to search and sort. It returns one page and the result ID, as Listing 7.5 did.</p>
+
+<p class="listing-cap"><b>Listing 7.6</b> An updated function to search and sort based on votes and updated times</p>
+<pre><code class="lang-python">def search_and_zsort(conn, query, id=None, ttl=300, update=1, vote=0,
+                    start=0, num=20, desc=True):
+    if id and not conn.expire(id, ttl):
+        id = None
+
+    if not id:
+        id = parse_and_search(conn, query, ttl=ttl)
+
+        scored_search = {
+            id: 0,
+            'sort:update': update,
+            'sort:votes': vote
+        }
+        id = zintersect(conn, scored_search, ttl)
+
+    pipeline = conn.pipeline(True)
+    pipeline.zcard('idx:' + id)
+    if desc:
+        pipeline.zrevrange('idx:' + id, start, start + num - 1)
+    else:
+        pipeline.zrange('idx:' + id, start, start + num - 1)
+    results = pipeline.execute()
+
+    return results[0], results[1], id
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def search_and_zsort(...)</code> takes an optional earlier result ID, the two weights and the page settings. The defaults are update=1, vote=0 and desc=True. Side note: “Like before, we’ll optionally take a previous result ID for pagination if the result is still available.”</li>
+<li><code>if id and not conn.expire(id, ttl): id = None</code> tries to extend an earlier result. Side note: “We’ll refresh the search result’s TTL if possible.” This line has the same issue as Listing 7.5. It checks the bare ID, not the idx: key.</li>
+<li><code>if not id: id = parse_and_search(conn, query, ttl=ttl)</code> runs a new search when there is no usable result. Side note: “If our search result expired, or if this is the first time we’ve searched, perform the standard SET search.”</li>
+<li><code>scored_search = {...}</code> lists the inputs and their weights. The search result has weight 0. Side note: “We use the ‘id’ key for the intersection, but we don’t want it to count toward weights.”</li>
+<li><code>'sort:update': update</code> and <code>'sort:votes': vote</code> set the weights of the two ZSETs. Side note: “Set up the scoring adjustments for balancing update time and votes. Remember: votes can be adjusted to 1, 10, 100, or higher, depending on the sorting result desired.”</li>
+<li><code>id = zintersect(conn, scored_search, ttl)</code> runs the weighted intersection. Side note: “Intersect using our helper function that we define in listing 7.7.” The call sits inside the if block, so it runs only for a new search.</li>
+<li><code>pipeline.zcard('idx:' + id)</code> counts the members of the result ZSET. Side note: “Fetch the size of the result ZSET.”</li>
+<li><code>if desc: ... zrevrange(...)</code> reads from the highest score down. The else branch reads from the lowest score up. Side note: “Handle fetching a ‘page’ of results.” The end index start + num - 1 gives num items.</li>
+<li><code>results = pipeline.execute()</code> runs both commands.</li>
+<li><code>return results[0], results[1], id</code> returns the count, the page and the ID for later pages. Side note: “Return the results and the ID for pagination.”</li>
+</ol>
+<div class="io"><div><b>Input</b>A query, with the default update=1 and vote=0, start 0 and num 20.</div><div><b>Expected output</b>The total count, up to 20 article IDs sorted by update time, and the result ID.</div></div>
+
+<p>The search_and_zsort() function works much like the earlier search_and_sort(). The difference is the sort. It runs ZINTERSTORE instead of SORT, to balance the search result SET, the update time ZSET and the vote ZSET.</p>
+
+<p>Listing 7.6 calls zintersect(). That helper is defined in Listing 7.7. The helper adds the idx: prefix to every key and runs the ZINTERSTORE call.</p>
+<p class="listing-cap"><b>Listing 7.7</b> Some helper functions for performing ZSET intersections and unions</p>
+<pre><code class="lang-python">def _zset_common(conn, method, scores, ttl=30, **kw):
+    id = str(uuid.uuid4())
+    execute = kw.pop('_execute', True)
+    pipeline = conn.pipeline(True) if execute else conn
+    for key in scores.keys():
+        scores['idx:' + key] = scores.pop(key)
+    getattr(pipeline, method)('idx:' + id, scores, **kw)
+    pipeline.expire('idx:' + id, ttl)
+    if execute:
+        pipeline.execute()
+    return id
+
+def zintersect(conn, items, ttl=30, **kw):
+    return _zset_common(conn, 'zinterstore', dict(items), ttl, **kw)
+
+def zunion(conn, items, ttl=30, **kw):
+    return _zset_common(conn, 'zunionstore', dict(items), ttl, **kw)
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def _zset_common(conn, method, scores, ttl=30, **kw):</code> is the shared helper for ZINTERSTORE and ZUNIONSTORE. The scores argument is a dictionary of input keys and weights.</li>
+<li><code>id = str(uuid.uuid4())</code> makes a new temporary ID. Side note: “Create a new temporary identifier.”</li>
+<li><code>execute = kw.pop('_execute', True)</code> reads the flag that decides whether to run the commands now. Side note: “Allow the passing of an argument to determine whether we should defer pipeline execution.”</li>
+<li><code>pipeline = conn.pipeline(True) if execute else conn</code> starts a transactional pipeline. Side note: “Set up a transactional pipeline so that we have consistent results for each individual call.”</li>
+<li><code>for key in scores.keys():</code> and <code>scores['idx:' + key] = scores.pop(key)</code> rename every input key with the idx: prefix. Side note: “Add the ‘idx:’ prefix to our inputs.”</li>
+<li><code>getattr(pipeline, method)('idx:' + id, scores, **kw)</code> picks ZINTERSTORE or ZUNIONSTORE by name. Side note: “Set up the call for one of the operations.”</li>
+<li><code>pipeline.expire('idx:' + id, ttl)</code> sets the TTL on the new ZSET. Side note: “Instruct Redis to expire the ZSET in the future.”</li>
+<li><code>if execute: pipeline.execute()</code> runs the commands. Side note: “Actually execute the operation, unless explicitly instructed not to by the caller.”</li>
+<li><code>return id</code> returns the bare ID. Side note: “Return the ID for the caller to process the results.”</li>
+<li><code>zintersect()</code> and <code>zunion()</code> call the helper with ZINTERSTORE or ZUNIONSTORE. Side notes: “Helper function to perform ZSET intersections” and “…unions.”</li>
+</ol>
+<p>These helper functions are similar to the SET-based helpers. The main difference is that the scores come in a dictionary, so every input key needs the idx: prefix. The same pattern works with one ZSET or with 100, not just two.</p>
+
+<div class="block note" data-label="Not from the book"><ul>
+<li>In Python 3, this loop changes the dictionary while it loops over its keys.</li>
+<li>In a Python 3.15 test, most dictionary sizes raised RuntimeError. The three keys in Listing 7.6 worked by chance.</li>
+<li>To be safe, write <code>for key in list(scores.keys()):</code>. This ran without error for the sizes tested.</li>
+</ul></div>
+
+<div class="block note" data-label="Exercise from the book"><p>In this section, we used ZSETs to combine a time and a vote count for an article. Chapter 1 did something similar, without search. That version handled groups of articles.</p>
+<p>Can you update article_vote(), post_articles(), get_articles() and get_group_articles() to use this method? Then you can change the score per vote whenever you want.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of composite ZSET scores?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Weights balance several values, such as recency and votes, in one sort order.</li>
+<li>The weights can change later, without changing the stored data.</li>
+<li>The result is a ZSET, so one page can be read with ZREVRANGE.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The right weights depend on the sort you want. The book suggests trying 1, 10, 100, or higher for votes.</li>
+<li>Each new search builds a ZSET with ZINTERSTORE. The result lasts only for its TTL, so later pages must be read in time.</li>
+<li>The search SET is used only as a filter, so its weight is always 0 here.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a weighted ZSET sort?</h3>
+<p>A weighted ZSET suits a mix of values. Simpler sorts can be enough for one value.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Weighted ZSET sort</td><td>Each value has a ZSET. ZINTERSTORE adds the weighted scores.</td><td>You need a mix of values, and the right balance may change.</td></tr>
+<tr><td>SORT on one HASH field</td><td>Redis reads one field from each document HASH.</td><td>One field, such as the update time, is enough.</td></tr>
+<tr><td>A combined score stored in the HASH</td><td>Compute the score when data changes, and store it in one field.</td><td>The formula is known in advance, and changes are rare.</td></tr>
+</tbody></table>
+<p>Chapter 1 used a fixed score formula. This section keeps the weights flexible, so they can change later.</p>
+
+<h2 id="non-numeric-sorting-with-zsets">Non-numeric sorting with ZSETs</h2>
+<div class="tldr"><p>ZSET scores must be numbers. A string prefix score turns the first six characters of a text into a number. This lets a ZSET sort text by its prefix.</p></div>
+
+<h3 class="q" data-step="what" id="c-string-prefix-score" data-def="A string prefix score is a number made from the first six characters of a string, so a ZSET can sort by that prefix.">What is a string prefix score?</h3>
+<p>A string prefix score turns the first six characters of a text into one number. The number can then be used as a ZSET score.</p>
+<p>For example, robber, robbers and robbery all start with the same six letters. The score is built from those six letters, and one extra flag.</p>
+<p>This score defines one sort order. It is not meant to be added to other scores.</p>
+
+<h3 class="q" data-step="why">Why must ZSET scores be numbers?</h3>
+<p>Typical string comparisons check two strings one character at a time, until they differ. A ZSET score must be a number, so text must first be converted.</p>
+<p>Redis stores each score as an IEEE 754 double-precision floating-point number. IEEE (Institute of Electrical and Electronics Engineers) 754 is a standard number format. A double has 64 bits.</p>
+<p>Due to subtleties in how doubles represent numbers, we cannot use all 64 bits. We use 48 bits for simplicity. That limits us to prefixes of six bytes.</p>
+<p>Keeping the integer small also avoids trouble when a non-Python library converts large integers to doubles.</p>
+
+<h3 class="q" data-step="how">How is a string turned into a number?</h3>
+<p>The code follows five steps. Each step builds on the one before.</p>
+<ol class="steps">
+<li>Trim the string to its first six characters.</li>
+<li>Convert each character to its ASCII value. ASCII (American Standard Code for Information Interchange) gives each character a number, such as 114 for r.</li>
+<li>For a string shorter than six characters, add -1 placeholders until there are six values.</li>
+<li>Combine the six values into one integer. Each step multiplies the running score by 257, then adds the value plus 1.</li>
+<li>Double the integer. If the string is longer than six characters, add 1.</li>
+</ol>
+
+<figure class="diagram html-dg" id="dg-string-score-steps"><div class="flow">
+<div class="node n1">String<small>for example, robbers</small></div>
+<div class="arrow">→</div>
+<div class="node n2">First six characters<small>robber</small></div>
+<div class="arrow">→</div>
+<div class="node n3">ASCII values<small>r 114, o 111, b 98, b 98, e 101, r 114</small></div>
+<div class="arrow">→</div>
+<div class="node n4">One integer<small>multiply by 257, add value plus 1</small></div>
+<div class="arrow">→</div>
+<div class="node n5">Final score<small>times 2, plus 1 if longer than six</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>From string to score.</b> The flow follows Listing 7.8. The ASCII values are the codes for the six letters of robber.</figcaption>
+</figure>
+
+<div class="block note" data-label="Why +1 and -1"><ul>
+<li>The placeholder -1 becomes 0 after the +1 step. So short strings get a 0 filler.</li>
+<li>A real null character becomes 1. So hello and a string that ends in a null character can be told apart.</li>
+<li>The extra length bit tells strings of six characters or fewer from longer ones.</li>
+</ul></div>
+
+<p class="listing-cap"><b>Listing 7.8</b> A function to turn a string into a numeric score</p>
+<pre><code class="lang-python">def string_to_score(string, ignore_case=False):
+    if ignore_case:
+        string = string.lower()
+
+    pieces = map(ord, string[:6])
+    while len(pieces) &lt; 6:
+        pieces.append(-1)
+
+    score = 0
+    for piece in pieces:
+        score = score * 257 + piece + 1
+
+    return score * 2 + (len(string) &gt; 6)
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def string_to_score(string, ignore_case=False):</code> takes the text, and an option for case-insensitive indexes. Side note: “We can handle optional case-insensitive indexes easily, so we will.”</li>
+<li><code>if ignore_case: string = string.lower()</code> lowercases the text when needed.</li>
+<li><code>pieces = map(ord, string[:6])</code> takes the first six characters and converts each one to its code number. Side note: “Convert the first six characters of the string into their numeric values,” and the book gives examples. Null is 0, tab is 9, and capital A is 65.</li>
+<li><code>while len(pieces) &lt; 6: pieces.append(-1)</code> adds placeholders for short strings. Side note: “For strings that aren’t at least six characters long, we’ll add placeholder values to represent that the strings are short.”</li>
+<li><code>score = 0</code> starts the running score.</li>
+<li><code>for piece in pieces: score = score * 257 + piece + 1</code> adds each value to the score. The +1 keeps a null different from a placeholder. Side note: “For each value in the converted string values, we add it to the score,” which keeps a null different from a placeholder.</li>
+<li><code>return score * 2 + (len(string) &gt; 6)</code> doubles the score. It adds 1 for a string longer than six characters. Side note: “Because we have an extra bit, we can also signify whether the string is exactly six characters or more.” The book adds that this separates robber from robbers, but not robbers from robbery.</li>
+</ol>
+
+<div class="block note" data-label="Not from the book"><ul>
+<li>In Python 3, map() returns an iterator. It has no len() and no append(). So the code above raises TypeError.</li>
+<li>In Python 3, use <code>pieces = list(map(ord, string[:6]))</code>.</li>
+<li>With that change, the expected output is shown below.</li>
+</ul></div>
+<div class="io"><div><b>Input</b>robber, robbers and robbery, each passed to string_to_score().</div><div><b>Expected output</b>robber gives 258846192872708. robbers and robbery both give 258846192872709. These values come from a Python 3 test, not from the book.</div></div>
+
+<p>The book footnote explains the filler and the bit count. The numbers below are copied from it.</p>
+<div class="block note" data-label="Footnote 2 in the book"><ul>
+<li>If we did not need to tell hello\0 from hello, we would not need the filler. Then the multiplier could be 256, with no +1 adjustment.</li>
+<li>With the filler, the code uses .0337 additional bits to tell short strings from strings with nulls.</li>
+<li>With the extra length bit, the code uses 49.0337 bits in total.</li>
+</ul></div>
+
+<figure class="diagram" id="dg-robber-chips">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three words, each split into six letter chips and one length flag. robber has flag 0. robbers and robbery both have flag 1, and they share the same six letters, so they get the same score.">
+  <text class="mid t-sm t-mute" x="335" y="34">first six characters</text>
+  <text class="mid t-sm t-mute" x="515" y="34">longer than six?</text>
+  <text class="mid t-sm t-mute" x="640" y="34">score</text>
+  <rect class="b0" x="40" y="50" width="130" height="46" rx="8"/>
+  <text class="mid t-b" x="105" y="70">robber</text><text class="mid t-sm t-mute" x="105" y="86">6 letters</text>
+  <rect class="b1" x="200" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="220" y="79">r</text>
+  <rect class="b1" x="246" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="266" y="79">o</text>
+  <rect class="b1" x="292" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="312" y="79">b</text>
+  <rect class="b1" x="338" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="358" y="79">b</text>
+  <rect class="b1" x="384" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="404" y="79">e</text>
+  <rect class="b1" x="430" y="50" width="40" height="46" rx="6"/><text class="mid t-b" x="450" y="79">r</text>
+  <rect class="b3" x="490" y="50" width="50" height="46" rx="6"/><text class="mid t-b" x="515" y="79">0</text>
+  <rect class="b0" x="580" y="50" width="120" height="46" rx="8"/><text class="mid t-sm" x="640" y="78">own score</text>
+  <rect class="b0" x="40" y="116" width="130" height="46" rx="8"/>
+  <text class="mid t-b" x="105" y="136">robbers</text><text class="mid t-sm t-mute" x="105" y="152">7 letters</text>
+  <rect class="b1" x="200" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="220" y="145">r</text>
+  <rect class="b1" x="246" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="266" y="145">o</text>
+  <rect class="b1" x="292" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="312" y="145">b</text>
+  <rect class="b1" x="338" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="358" y="145">b</text>
+  <rect class="b1" x="384" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="404" y="145">e</text>
+  <rect class="b1" x="430" y="116" width="40" height="46" rx="6"/><text class="mid t-b" x="450" y="145">r</text>
+  <rect class="b3" x="490" y="116" width="50" height="46" rx="6"/><text class="mid t-b" x="515" y="145">1</text>
+  <rect class="b0" x="40" y="182" width="130" height="46" rx="8"/>
+  <text class="mid t-b" x="105" y="202">robbery</text><text class="mid t-sm t-mute" x="105" y="218">7 letters</text>
+  <rect class="b1" x="200" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="220" y="211">r</text>
+  <rect class="b1" x="246" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="266" y="211">o</text>
+  <rect class="b1" x="292" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="312" y="211">b</text>
+  <rect class="b1" x="338" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="358" y="211">b</text>
+  <rect class="b1" x="384" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="404" y="211">e</text>
+  <rect class="b1" x="430" y="182" width="40" height="46" rx="6"/><text class="mid t-b" x="450" y="211">r</text>
+  <rect class="b3" x="490" y="182" width="50" height="46" rx="6"/><text class="mid t-b" x="515" y="211">1</text>
+  <rect class="b2" x="580" y="116" width="120" height="112" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="626" y="128" width="28" height="28"/>
+  <text class="mid t-b" x="640" y="180">same score</text><text class="mid t-sm t-mute" x="640" y="198">same six letters</text>
+  <text class="mid t-sm t-mute" x="640" y="214">and flag 1</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Same letters, different flags.</b> robber has six letters, so its flag is 0. robbers and robbery have seven letters, so their flag is 1. The score cannot tell robbers from robbery.</figcaption>
+<div class="legend"><span><i class="l1"></i>First six characters</span><span><i class="l3"></i>Length flag</span><span><i class="l2"></i>Same score</span></div>
+</figure>
+
+<div class="example illustrative" data-title="robber, robbers and robbery"><div class="example-head"><span class="src-badge ill">Illustrative example</span>robber, robbers and robbery</div><div class="example-body">
+<p>For example, robber has six letters, so its flag is 0. robbers and robbery each have seven letters, so their flag is 1.</p>
+<p>The first six letters of robbers and robbery are the same. So the two words get the same score. The code cannot sort them apart.</p>
+</div></div>
+
+<p>A score from a string is often not useful for combining with other scores. It typically defines only one sort order.</p>
+
+<div class="block note" data-label="Exercise from the book"><p>Back in section 6.1.2, we used ZSETs with scores of 0 to match prefixes of user names. We then needed WATCH and MULTI/EXEC, or the lock from section 6.2, to fetch the right range.</p>
+<p>If each name used string_to_score() as its score, the code could skip WATCH, MULTI/EXEC and locks. This works for prefixes of at most six characters, with ZRANGEBYSCORE.</p>
+<p>Try rewriting find_prefix_range() and autocomplete_on_prefix() to use ZRANGEBYSCORE.</p></div>
+<div class="block note" data-label="Exercise from the book"><p>The previous exercise converted strings to scores, which limited prefixes to six characters.</p>
+<p>If the input uses fewer valid characters, each one does not need 8 or more bits. Try a method that allows more than a six-character prefix, if you only autocomplete lowercase alphabetic characters.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of string prefix scores?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A ZSET can sort text by its first six characters, with no extra data structure.</li>
+<li>The score uses 48 bits, so it fits in a double-precision number.</li>
+<li>Prefix lookups can use ZRANGEBYSCORE, as the exercise shows.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Only six characters count. robbers and robbery get the same score.</li>
+<li>The score has no meaning beyond its sort order. It does not add well to other scores.</li>
+<li>Binary strings are limited to six-character prefixes, as the book notes.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a string prefix score?</h3>
+<p>Text sorting has other options. Each one fits a different need.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>String prefix score</td><td>The first six characters become one number, used as the ZSET score.</td><td>A single text sort must run inside a ZSET, and six characters are enough.</td></tr>
+<tr><td>SORT with ALPHA on a HASH field</td><td>Redis compares the whole text values, as in Listing 7.5.</td><td>One text field is the sort key, and SORT can read it.</td></tr>
+<tr><td>Prefix ZSET with score 0</td><td>All members have score 0. Redis then orders members by name. The code uses WATCH or a lock to read a safe range.</td><td>Prefix matches are needed for longer names, and locks or WATCH are acceptable.</td></tr>
+</tbody></table>
+<p>For equal scores, a ZSET orders members by their names. See <a data-ref="zset-equal-score-order">ZSET order when scores are equal</a>.</p>
+
+<div class="takeaways"><ul>
+<li>A ZSET can combine several scores with ZINTERSTORE. Each input has a weight.</li>
+<li>A weight of 0 makes an input act as a filter only. A SET member counts as score 1.</li>
+<li>The default combining rule is SUM. The weights choose the balance between update times and votes.</li>
+<li>ZSET scores must be numbers. Redis stores them as 64-bit doubles.</li>
+<li>A string prefix score uses the first six characters, which gives one sort order.</li>
+<li>The length flag separates a six-character word from a longer word, but not two longer words.</li>
+<li>The exercises ask you to rewrite the autocomplete code with these scores.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="sorted-index-search">Sorted index search</a> · <a data-ref="composite-score">Composite score</a> · <a data-ref="string-prefix-score">String prefix score</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="zunionstore-command">ZUNIONSTORE</a> · <a data-ref="zset-aggregate-weights">AGGREGATE and WEIGHTS</a> · <a data-ref="sorted-set-zadd">Sorted set commands</a> · <a data-ref="article-score-formula">Article score formula</a> · <a data-ref="zset-prefix-autocomplete">Prefix autocomplete with ZSETs</a> · <a data-ref="zset-equal-score-order">ZSET order when scores are equal</a> · <a data-ref="sort-search-results">Sorting search results</a> · <a data-ref="search-set-operations">Searching with SET operations</a></p></div>

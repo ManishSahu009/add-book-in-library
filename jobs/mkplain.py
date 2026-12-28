@@ -1,4 +1,5 @@
 import json, sys, os, subprocess
+from briefmode import mode_block
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(R)
 jobs = json.load(open("jobs/jobs.json"))
@@ -12,6 +13,10 @@ def counts(b, f):
     return c
 
 def brief(j):
+    total, text = _brief(j)
+    return total, text + mode_block(json.load(open(f"books/{j['book']}/book.json")))
+
+def _brief(j):
     b = j["book"]; bk = json.load(open(f"books/{b}/book.json")); m = json.load(open(f"books/{b}/manifest.json"))
     lines = []; total = 0
     for c in m:

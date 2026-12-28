@@ -5,6 +5,7 @@
 Brief = book facts (files, pages, h2 ids, priorities, owned concepts, figures, listings) + the reader's rules
 (docs/NEW_BOOK_PROMPT.md rules 1-6) + pointers to the specs and to finished example pages."""
 import json, os, re, sys, glob
+from briefmode import mode_block
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(R)
 JOBS = "jobs/jobs.json"
@@ -58,6 +59,11 @@ HINTS = {
  ),
 }
 
+HINTS["redis-in-action"] = (
+ "This book's diagrams are small vector pictures of Redis data (STRING / LIST / SET / HASH / ZSET boxes, trees, Venn diagrams, a few charts and two screenshots). Use the book's own image for every book figure (never redraw, crop or rearrange it). A few have a colour-filled copy in books/@SLUG@/figures-color/ that the build uses automatically; you still reference assets/figures/fig-C-N.png. Add new icon diagrams only where the book explains something in words or code with no picture (for example how a lock, a queue, a timeline or replication behaves); draw the Redis data itself (rows, keys, boxes) rather than generic boxes.",
+ "Code: this is a CODE-HEAVY book. Almost every section has Python listings (redis-py client, the book's own helper functions and API style, e.g. conn.zadd(key, member, score) in the old argument order), plus redis-cli style sessions (lines starting with '>>>' or the Python console), Lua scripts (chapter 11) and a few shell commands (appendix A). Put every code listing, console session, snippet, configuration line and command in `<pre><code class=\"lang-python\">` (or lang-lua, lang-bash, lang-text), reproduced exactly with its indentation and the caption 'Listing N.M ...'. After EACH listing add a line-by-line plain-English explanation and the expected input and output where the book gives them. Keep the book's identifiers, key names (e.g. 'article:92617', 'score:', 'inv:273') and numbers exactly. If a short 'modern note' about a newer redis-py or Redis version is genuinely useful, label it 'Not from the book' and keep it factual; never replace the book's code.\nIMPORTANT: the extracted page text LOSES THE INDENTATION of code and the margin annotations (the book puts small bold side notes next to code lines). Before you write any code listing, look at its page as an image to get the real layout and line breaks: `python3 scripts/pageimg.py @SLUG@ <page> [<page>...]` writes /tmp/pageimg/@SLUG@-NNNN.png (0-based PDF page, same numbers as pages/NNNN.txt); open it with the Read tool. Copy the code exactly as printed (indentation, line breaks, the book's own typos too, with a short note on the page where the book has an obvious error). Include the side notes in your explanation. The book also has tables of commands (chapter 3, e.g. 'Table 3.1 ...'): reproduce each as a real HTML table with every row and command. The page-number printed on a page is not the PDF page number; always use the 0-based PDF numbers given here."
+)
+
 PARTNOTE = {
  ("software-architecture-hard-parts", 2): "Part I intro: PDF pages 40-41 ('Part I: Pulling Things Apart', with its epigraph and the Part I overview) sit between Chapter 1 and Chapter 2 in the PDF. Cover that text in the 'big picture' of THIS overview page (it introduces the part that Chapters 2-7 belong to). Also note that chapter-01.html must not repeat it.",
  ("software-architecture-hard-parts", 8): "Part II intro: PDF page 234 ('Part II: Putting Things Back Together', with its epigraph) and the Chapter 8 opening pages 236-237 (DRY/WET, 'reuse is abuse', 'share nothing') belong in the 'big picture' of THIS overview page. The section pages already use some of the 236-237 ideas; keep your text short and point to them.",
@@ -96,11 +102,30 @@ def section_block(d, s, c):
     if figs:
         out.append(f"Book figures to include (each exactly once, on this page; first mentioned on the listed page): " + "; ".join(f'fig-{f["fig"]} ({f["file"]}, p{f["page"]}: {f["caption"][:70]})' for f in figs))
     else: out.append("Book figures: none assigned to this section (check the pages anyway).")
-    lst = []
+    def owned(p, m_line):
+        """True if the caption at line m_line of page p belongs to section s (not to a neighbour sharing the page)."""
+        lines = d["pages"].get(p, "").split("\n"); ss = c["sections"]; i = ss.index(s)
+        def hline(sec, k):
+            for n, l in enumerate(lines):
+                if re.match(rf"^{c['n']}\.{k}\s+\S", l) and sec["title"][:8].lower() in l.lower(): return n
+            return None
+        if p == s["start"] and i > 0 and ss[i - 1]["end"] == p:
+            h = hline(s, i + 1)
+            if h is not None and m_line < h: return False
+        if p == s["end"] and i + 1 < len(ss) and ss[i + 1]["start"] == p:
+            h = hline(ss[i + 1], i + 2)
+            if h is not None and m_line >= h: return False
+        return True
+    lst = []; tb = []
     for p in range(s["start"], s["end"] + 1):
-        for m in re.finditer(r"^(Listing|Example) (\d+[-.]\d+)\.", d["pages"].get(p, ""), re.M):
-            k = m.group(1) + " " + m.group(2)
-            if k not in lst: lst.append(k)
+        for n, l in enumerate(d["pages"].get(p, "").split("\n")):
+            m = re.match(r"^(Listing|Example) (\d+[-.]\d+)\b", l)
+            if m and owned(p, n):
+                k = m.group(1) + " " + m.group(2)
+                if k not in lst: lst.append(k)
+            m = re.match(r"^Table (\d+[-.]\d+)\b", l)
+            if m and owned(p, n) and "Table " + m.group(1) not in tb: tb.append("Table " + m.group(1))
+    if tb: out.append("Tables with a caption in your pages (reproduce each as a real HTML table with every row): " + ", ".join(tb) + ".")
     out.append("Code listings with a caption in your pages (include EVERY one in full, with its number): " + (", ".join(lst) if lst else "none captioned") + ". Also include every uncaptioned snippet, command, configuration, SQL and pseudo-code block in the text.")
     return "\n".join(out)
 
@@ -146,10 +171,12 @@ CHECKS (all must print OK for every one of your files; fix and repeat):
   python3 scripts/plaincheck.py {B}/content/<file>.html
   python3 scripts/vizcheck.py {B}/content/<file>.html        (section pages only: NOFIG / REDRAW / SEQWHY / NOICON / BADICON / STEPS)
 Render every new SVG with `python3 scripts/render_dg.py {B}/content/<file>.html` and LOOK at the PNGs in dgpng/ (delete dgpng/ files you created when done). HTML flows are not rendered by that tool; check their markup.
+SHARED PAGES: the extracted text order can differ from the printed order. A listing or figure that the text shows just after the next section's heading may really be printed ABOVE that heading (end of the previous section). Look at the page image. A listing printed above your section's heading belongs to the previous section: do not reproduce it, only link to that page. A listing printed under your heading is yours even if the list above omits it. Never leave a listing of the book out, and never put one on two pages.
+LISTING MARKUP: caption line exactly `<p class="listing-cap"><b>Listing N.M</b> Caption text</p>` placed directly before the `<pre><code class="lang-...">` block (use `Example` instead of `Listing` only if the book does); tables use the book caption in a `<caption>` or a `<p class="listing-cap"><b>Table N.M</b> ...</p>` line.
 Do not run the full build. Only write your own files; do not touch other pages, priority.json, concepts.txt, figures, scripts or docs. Other agents write other pages at the same time and share the dgpng/ folder: delete only the dgpng PNGs you created, by exact file name (never a wildcard like ch05-*). If you must add an h2 that is not listed above, report its id so it can be rated. Write big pages in chunks (Write the first part, then append with Edit) and validate at the end.
 Before you finish: (1) re-read your source pages and tick every paragraph off against your page; (2) count the code listings in your pages and confirm each is on your page; (3) confirm each book figure assigned to you appears exactly once.
 REPORT (short): per file — topics written, book figures used, new diagrams / sequence diagrams kept, code listings included (count vs the book), concepts defined, checks result, and anything unclear or inconsistent in the book."""
-    return head + "\n" + "\n".join(body) + tail
+    return head + mode_block(book) + "\n" + "\n".join(body) + tail
 
 if __name__ == "__main__":
     a = sys.argv[1:]; slug = a[0]

@@ -1,0 +1,503 @@
+<h1>Task queues</h1>
+<p class="lead">A task queue holds slow work for later. A worker process takes each task from the queue and runs it. This page covers two Redis queue designs: a first-in, first-out (FIFO) queue and a delayed task queue.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a task queue, and why do we need one?</li>
+<li>How does a first-in, first-out queue work with a Redis LIST?</li>
+<li>How can one worker run many kinds of tasks?</li>
+<li>How do priority queues run important work first?</li>
+<li>How does a delayed task queue use a sorted set (ZSET)?</li>
+<li>What do Listings 6.18 to 6.23 show, line by line?</li>
+</ul></div>
+
+<h2 id="what-is-a-task-queue">Task queues defer slow work</h2>
+<div class="tldr"><p>A task queue saves a task now and runs it later. A worker process reads the queue, so the client does not wait for slow work.</p></div>
+
+<h3 class="q" data-step="what" id="c-task-queue" data-def="A task queue holds work items so that a worker process can run them later.">What is a task queue?</h3>
+<p>A <dfn>task queue</dfn> is a line of work items. A worker process takes each item from the line and runs it later. The client does not wait for the work to finish.</p>
+<p>For example, a web page can add an email to the queue after a sale. The email is sent later, while the page is already done.</p>
+
+<h3 class="q" data-step="why">Why do we need a task queue?</h3>
+<p>When a web client sends a request, some work takes more time than we want. Sending email can be slow, and it can fail.</p>
+<p>A task queue moves that work out of the normal code path. The request does not wait for the slow work to finish.</p>
+
+<h3 class="q" data-step="how">How does a task queue work?</h3>
+<ol class="steps"><li>The web server puts information about the task into the queue.</li><li>The task waits in the queue, in line.</li><li>A worker process takes the task out and runs it.</li></ol>
+<p>This page builds the queue with Redis <a data-ref="list-push-pop">LIST</a> and <a data-ref="sorted-set-zadd">ZSET</a> types. The figure below shows the three steps as a picture.</p>
+
+<figure class="diagram" id="dg-task-queue-flow">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="A web client sends a request, a web server adds a task to a task queue, and a worker process takes the task later.">
+  <rect class="b1" x="20" y="60" width="140" height="100" rx="10"/>
+  <use href="#ic-browser" class="ic i1" x="72" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="90" y="124">Web client</text><text class="mid t-sm t-mute" x="90" y="142">sends a request</text>
+  <rect class="b1" x="200" y="60" width="140" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="252" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="270" y="124">Web server</text><text class="mid t-sm t-mute" x="270" y="142">adds a task</text>
+  <rect class="b2" x="380" y="60" width="140" height="100" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="432" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="450" y="124">Task queue</text><text class="mid t-sm t-mute" x="450" y="142">tasks wait here</text>
+  <rect class="b4" x="560" y="60" width="140" height="100" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="612" y="66" width="36" height="36"/>
+  <text class="mid t-b" x="630" y="124">Worker process</text><text class="mid t-sm t-mute" x="630" y="142">takes tasks later</text>
+  <path class="ln arr" d="M161 110 H 199"/>
+  <path class="ln arr" d="M341 110 H 379"/>
+  <path class="ln arr" d="M521 110 H 559"/>
+  <circle class="step" cx="180" cy="88" r="11"/><text class="step-t" x="180" y="92">1</text>
+  <circle class="step" cx="360" cy="88" r="11"/><text class="step-t" x="360" y="92">2</text>
+  <circle class="step" cx="540" cy="88" r="11"/><text class="step-t" x="540" y="92">3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A task waits between the request and the work.</b> The web server adds a task, and the worker runs it later. This simple picture is not from the book.</figcaption>
+<div class="legend"><span><i class="l1"></i>Web app</span><span><i class="l2"></i>Queue storage</span><span><i class="l4"></i>Worker process</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a task queue look like in practice?</h3>
+<div class="example book" data-title="A cron job is an ad hoc task queue"><p>A cron job runs a program at set times. The book describes a cron job that scans a database table for accounts.</p><p>It checks for accounts that were modified or checked before or after a date and time. It then acts on each result. The book says this is already a task queue, even if nobody calls it one.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a task queue?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Slow or failing work does not hold up the client's request.</li>
+<li>Several worker processes can run in parallel on one queue.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The result is not ready right away.</li>
+<li>Worker processes must keep running to handle the tasks.</li>
+<li>Failures show up later, so the worker must log them.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a task queue?</h3>
+<p>The book names dedicated queue products. It also names ad hoc methods, such as the cron job above.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Redis task queue (this page)</td><td>Redis LISTs and ZSETs hold the tasks, and workers read them.</td><td>Redis is already in use, and you need a simple queue.</td></tr>
+<tr><td>Dedicated queue software</td><td>Products such as ActiveMQ, RabbitMQ, Gearman and Amazon SQS (Simple Queue Service) are built for queues.</td><td>You need a product made for queues, with its own features.</td></tr>
+<tr><td>Ad hoc method</td><td>A scheduled job, such as a cron job, scans a table for work.</td><td>No queue is expected, and a simple scheduled scan is enough.</td></tr>
+</tbody></table>
+
+<h2 id="first-in-first-out-queues">First-in, first-out queues</h2>
+<div class="tldr"><p>A first-in, first-out queue runs items in the order they arrive. A Redis LIST makes this queue easy to build and fast to use.</p></div>
+
+<h3 class="q" data-step="what" id="c-fifo-task-queue" data-def="A first-in, first-out (FIFO) task queue runs tasks in the order they were added.">What is a first-in, first-out queue?</h3>
+<p>A first-in, first-out (FIFO) queue sends out items in the order they came in. The first item added is the first item removed.</p>
+<p>For example, a line at a checkout counter works this way. The first person in line is served first.</p>
+<div class="example book" data-title="Sale emails from Fake Game Company"><p>Fake Game Company lets users opt in to emails about marketplace sales. The emails cover sales that have completed or timed out.</p><p>Sending email can be slow or fail. So the company keeps the sending out of the normal code flow and uses a task queue.</p></div>
+
+<h3 class="q" data-step="why">Why use a first-in, first-out queue here?</h3>
+<p>The email queue only needs to send emails in first-come, first-served order. It must also log both successes and failures.</p>
+<p>A FIFO queue gives the most reasonable behavior for a first version. It is also easy to build, and it is fast.</p>
+<p>Other queue types exist. The book names last-in, first-out (LIFO) queues and priority queues.</p>
+
+<h3 class="q" data-step="how">How does the email queue work?</h3>
+<p>The queue is a Redis LIST. Each item is a <a data-ref="json-encoded-rows">JSON</a> (JavaScript Object Notation) string, a plain-text form of structured data.</p>
+<ol class="steps">
+<li><b>Add:</b> the code converts the sale data to JSON. It calls RPUSH, which adds the item to the right end of the LIST.</li>
+<li><b>Wait:</b> the worker calls <a data-ref="blocking-list-pop">BLPOP</a>. BLPOP is a blocking left pop. It takes the item at the left end, and waits up to 30 seconds if the list is empty.</li>
+<li><b>Send:</b> the worker reads the JSON, sends the email, and logs the result.</li>
+</ol>
+<p>The book pushes on the right and pops from the left. This matches the way readers of left-to-right languages read.</p>
+<p>The book uses JSON because it is easy for people to read. Most languages also have fast libraries that convert it.</p>
+<p>This version handles only item-sold emails. Adding timeout emails would be easy.</p>
+
+<figure class="book-fig" id="fig-6-9"><div class="fig-frame"><img src="assets/figures/fig-6-9.png" alt="A box labelled queue:email, with the word list at its top right. Inside is one JSON record with seller, item, price, buyer and time, followed by three dots." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-9</span><b>An email queue as a LIST.</b> Each item is one JSON record of a sale. The dots mean that more items can follow.</figcaption>
+<div class="fig-notes"><ol>
+<li>The label at the top left, queue:email, is the key name.</li>
+<li>The label at the top right, list, is the Redis type.</li>
+<li>The record inside is one JSON item. It holds the seller, item, price, buyer and time.</li>
+<li>The three dots show that more items can follow below.</li>
+</ol></div>
+</figure>
+
+<figure class="diagram" id="dg-fifo-ends">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="A LIST of three email items. RPUSH adds an item on the right end. BLPOP takes the oldest item from the left end.">
+  <use href="#ic-queue" class="ic i2" x="20" y="18" width="32" height="32"/>
+  <text class="t-b" x="62" y="36">queue:email</text><text class="t-sm t-mute" x="62" y="54">a LIST</text>
+  <text class="mid t-b" x="605" y="40">RPUSH adds here</text>
+  <rect class="zone" x="110" y="80" width="590" height="80" rx="12"/>
+  <path class="ln1 arr1" d="M605 50 V 94"/>
+  <rect class="b1" x="130" y="96" width="150" height="48" rx="8"/><text class="mid t-b" x="205" y="118">email 1</text><text class="mid t-sm t-mute" x="205" y="136">oldest</text>
+  <rect class="b1" x="330" y="96" width="150" height="48" rx="8"/><text class="mid t-b" x="405" y="118">email 2</text><text class="mid t-sm t-mute" x="405" y="136">middle</text>
+  <rect class="b1" x="530" y="96" width="150" height="48" rx="8"/><text class="mid t-b" x="605" y="118">email 3</text><text class="mid t-sm t-mute" x="605" y="136">newest</text>
+  <path class="ln2 arr2" d="M128 120 H 44"/>
+  <text class="mid t-b" x="86" y="110">BLPOP</text><text class="mid t-sm t-mute" x="86" y="140">takes here</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where items enter and leave.</b> RPUSH adds on the right. BLPOP takes from the left, so the oldest item leaves first. The item names are illustrative.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">What do the email functions look like in code?</h3>
+<p>The book shows two functions. The first adds a sold-item email to the queue. The second reads the queue and sends the emails.</p>
+
+<p class="listing-cap"><b>Listing 6.18</b> The send_sold_email_via_queue() function</p>
+<pre><code class="lang-python">def send_sold_email_via_queue(conn, seller, item, price, buyer):
+    data = {
+        'seller_id': seller,
+        'item_id': item,
+        'price': price,
+        'buyer_id': buyer,
+        'time': time.time()
+    }
+    conn.rpush('queue:email', json.dumps(data))</code></pre>
+<p>Input: a seller, an item, a price and a buyer. Output: the book shows no return value. The function only adds one item to the queue.</p>
+<ul>
+<li><code>def send_sold_email_via_queue(conn, seller, item, price, buyer):</code> starts the function. The five inputs are the Redis connection and the sale details.</li>
+<li><code>data = {</code> starts a Python dictionary, which holds the sale details. The side note says this line prepares the item.</li>
+<li><code>'seller_id': seller,</code> stores the seller's ID in the dictionary.</li>
+<li><code>'item_id': item,</code> stores the item's ID.</li>
+<li><code>'price': price,</code> stores the sale price.</li>
+<li><code>'buyer_id': buyer,</code> stores the buyer's ID.</li>
+<li><code>'time': time.time()</code> stores the current time. The value is a Unix timestamp, the number of seconds since 1 January 1970.</li>
+<li><code>}</code> ends the dictionary.</li>
+<li><code>conn.rpush('queue:email', json.dumps(data))</code> converts the dictionary to JSON. It then pushes the text onto the right end of the list queue:email.</li>
+</ul>
+
+<p class="listing-cap"><b>Listing 6.19</b> The process_sold_email_queue() function</p>
+<pre><code class="lang-python">def process_sold_email_queue(conn):
+    while not QUIT:
+        packed = conn.blpop(['queue:email'], 30)
+        if not packed:
+            continue
+
+        to_send = json.loads(packed[1])
+        try:
+            fetch_data_and_send_sold_email(to_send)
+        except EmailSendError as err:
+            log_error("Failed to send sold email", err, to_send)
+        else:
+            log_success("Sent sold email", to_send)</code></pre>
+<p>Input: the Redis connection. Output: the book shows no return value.</p>
+<p>The loop runs until the global flag QUIT is set. The book does not show where QUIT is set.</p>
+<ul>
+<li><code>def process_sold_email_queue(conn):</code> starts the worker function. It takes the Redis connection.</li>
+<li><code>while not QUIT:</code> repeats the work until QUIT becomes true.</li>
+<li><code>packed = conn.blpop(['queue:email'], 30)</code> waits up to 30 seconds for an item. It returns a pair of values, or nothing if the wait times out.</li>
+<li><code>if not packed:</code> checks for an empty result. The side note says there is no message to send.</li>
+<li><code>continue</code> skips to the next loop round, which tries again.</li>
+<li><code>to_send = json.loads(packed[1])</code> turns the JSON text back into a dictionary.</li>
+<li><code>try:</code> starts a block that watches for errors.</li>
+<li><code>fetch_data_and_send_sold_email(to_send)</code> sends the email. The book's helper function is not shown here.</li>
+<li><code>except EmailSendError as err:</code> runs if sending raises an EmailSendError.</li>
+<li><code>log_error("Failed to send sold email", err, to_send)</code> records the failure with the item.</li>
+<li><code>else:</code> runs only when no error happened.</li>
+<li><code>log_success("Sent sold email", to_send)</code> records the success.</li>
+</ul>
+
+<h3 class="q" id="c-worker-watch-queue" data-def="A generic worker is a process that reads a queue and calls the function named in each item.">How can one worker run many kinds of tasks?</h3>
+<p>One queue can hold many kinds of tasks. For example, one queue can hold email tasks and report tasks. The worker must know which function to run for each item.</p>
+<p>The book's answer is a generic worker. Each item holds a function name and its arguments.</p>
+<p>The worker looks up the function in a dictionary of callbacks. A callback is a function that the worker calls by name.</p>
+<pre><code class="lang-text">['FUNCTION_NAME', [ARG1, ARG2, ...]]</code></pre>
+<div class="example illustrative" data-title="One item, one function call"><p>For example, an item can name the function send_sold_email and list its arguments. The worker then calls send_sold_email with those arguments.</p></div>
+
+<p class="listing-cap"><b>Listing 6.20</b> The worker_watch_queue() function</p>
+<pre><code class="lang-python">def worker_watch_queue(conn, queue, callbacks):
+    while not QUIT:
+        packed = conn.blpop([queue], 30)
+        if not packed:
+            continue
+
+        name, args = json.loads(packed[1])
+        if name not in callbacks:
+            log_error("Unknown callback %s"%name)
+            continue
+        callbacks[name](*args)</code></pre>
+<p>Input: the Redis connection, a queue name and a dictionary of callbacks. Output: the book shows no return value.</p>
+<ul>
+<li><code>def worker_watch_queue(conn, queue, callbacks):</code> starts the worker. It takes the connection, the queue name and the callbacks.</li>
+<li><code>while not QUIT:</code> repeats the work until QUIT becomes true.</li>
+<li><code>packed = conn.blpop([queue], 30)</code> waits up to 30 seconds for an item on the queue.</li>
+<li><code>if not packed:</code> checks for an empty result. The side note says there is nothing to work on.</li>
+<li><code>continue</code> skips to the next loop round, which tries again.</li>
+<li><code>name, args = json.loads(packed[1])</code> unpacks the item into a function name and a list of arguments.</li>
+<li><code>if name not in callbacks:</code> checks that the worker knows this function name.</li>
+<li><code>log_error("Unknown callback %s"%name)</code> records the unknown name as an error.</li>
+<li><code>continue</code> skips the item and tries again.</li>
+<li><code>callbacks[name](*args)</code> finds the function by its name and calls it. The star unpacks the list into separate arguments.</li>
+</ul>
+<p>With this generic worker, the email sender can be written as a callback. It is then passed in with the other callbacks.</p>
+
+<h3 class="q" data-step="how">How do task priorities work?</h3>
+<p id="c-priority-queues" data-def="Priority queues are several lists checked in order, so higher-priority items run first."><dfn>Priority queues</dfn> are several lists checked in order. Some work must run before other work.</p>
+<div class="example book" data-title="Priority example from the book"><p>The book gives two cases. Emails about completed sales can go out before emails about expired sales. Password reset emails can go out before emails for an upcoming special event.</p></div>
+<p>The book uses three levels: high, medium and low. High-priority items run first, then medium, then low.</p>
+<p>BLPOP can read from several lists. It checks them in the order given. It pops the first item from the first list that has items.</p>
+
+<figure class="diagram" id="dg-priority-lists">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three LIST queues named high, medium and low, checked in that order by one BLPOP call. The worker takes an item from the first queue that has one.">
+  <circle class="step" cx="150" cy="98" r="11"/><text class="step-t" x="150" y="102">1</text>
+  <rect class="b2" x="180" y="70" width="360" height="56" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="194" y="80" width="36" height="36"/>
+  <text class="t-b" x="244" y="96">high</text><text class="t-sm t-mute" x="244" y="114">checked first</text>
+  <circle class="step" cx="150" cy="178" r="11"/><text class="step-t" x="150" y="182">2</text>
+  <rect class="b2" x="180" y="150" width="360" height="56" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="194" y="160" width="36" height="36"/>
+  <text class="t-b" x="244" y="176">medium</text><text class="t-sm t-mute" x="244" y="194">checked second</text>
+  <circle class="step" cx="150" cy="258" r="11"/><text class="step-t" x="150" y="262">3</text>
+  <rect class="b2" x="180" y="230" width="360" height="56" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="194" y="240" width="36" height="36"/>
+  <text class="t-b" x="244" y="256">low</text><text class="t-sm t-mute" x="244" y="274">checked last</text>
+  <path class="ln" d="M541 98 H 565"/>
+  <path class="ln" d="M541 178 H 565"/>
+  <path class="ln" d="M541 258 H 565"/>
+  <path class="ln" d="M565 98 V 258"/>
+  <path class="ln arr" d="M565 178 H 589"/>
+  <rect class="b4" x="590" y="130" width="120" height="96" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="632" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="650" y="196">Worker</text><text class="mid t-sm t-mute" x="650" y="214">one BLPOP call</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three lists, checked in order.</b> The worker takes from the first list that has an item. Higher lists always win. This picture is not from the book.</figcaption>
+<div class="legend"><span><i class="l2"></i>Queue (LIST)</span><span><i class="l4"></i>Worker process</span></div>
+</figure>
+
+<p>Listing 6.21 changes the worker from Listing 6.20 to read several queues. The book says that two lines change.</p>
+
+<p class="listing-cap"><b>Listing 6.21</b> The worker_watch_queues() function</p>
+<pre><code class="lang-python">def worker_watch_queues(conn, queues, callbacks):
+    while not QUIT:
+        packed = conn.blpop(queues, 30)
+        if not packed:
+            continue
+
+        name, args = json.loads(packed[1])
+        if name not in callbacks:
+            log_error("Unknown callback %s"%name)
+            continue
+        callbacks[name](*args)</code></pre>
+<p>Input: the Redis connection, a list of queue names and a dictionary of callbacks. Output: the book shows no return value.</p>
+<ul>
+<li><code>def worker_watch_queues(conn, queues, callbacks):</code> takes a list of queue names instead of one name. This is the first changed line.</li>
+<li><code>while not QUIT:</code> repeats until QUIT becomes true, as in Listing 6.20.</li>
+<li><code>packed = conn.blpop(queues, 30)</code> passes the whole list of queues to BLPOP. This is the second changed line. BLPOP takes from the first queue that has an item.</li>
+<li><code>if not packed:</code> checks for an empty result.</li>
+<li><code>continue</code> tries again when nothing came back.</li>
+<li><code>name, args = json.loads(packed[1])</code> unpacks the function name and its arguments.</li>
+<li><code>if name not in callbacks:</code> checks that the worker knows the name.</li>
+<li><code>log_error("Unknown callback %s"%name)</code> records an unknown name as an error.</li>
+<li><code>continue</code> skips the item and tries again.</li>
+<li><code>callbacks[name](*args)</code> calls the matching function with its arguments.</li>
+</ul>
+<p>Multiple queues can also separate kinds of mail, such as announcements and notifications. If one queue grows fast, the book suggests reordering the queue list now and then, to be fairer.</p>
+<p>If you use Ruby, the open source package Resque, from GitHub programmers, offers a similar Redis list queue. The book says Resque offers many more features than the 11-line function in this section.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a first-in, first-out queue?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It is simple to build. The book says it can be implemented easily.</li>
+<li>It is fast to use.</li>
+<li>Each item goes to only one worker, so no email is sent twice.</li>
+<li>Many workers can run in parallel on the same list.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It has no priorities. Urgent items wait behind older items.</li>
+<li>The queue does not retry a failed send. The worker only logs the error.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a first-in, first-out queue?</h3>
+<p>A FIFO queue fits when items should run in arrival order. The other designs suit other needs.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>First-in, first-out queue (this section)</td><td>The first item added is the first item removed.</td><td>Items should run in arrival order.</td></tr>
+<tr><td>Last-in, first-out (LIFO) queue</td><td>The newest item is removed first.</td><td>The newest item should run first. The book names this type but does not build it.</td></tr>
+<tr><td>Priority queues</td><td>Several lists are checked in order, high first.</td><td>Some work must run before other work.</td></tr>
+<tr><td>Delayed task queue</td><td>Each item waits until a set future time.</td><td>Work must run at a set time later. See the next section.</td></tr>
+<tr><td>Resque (Ruby package)</td><td>A Ruby package that uses Redis lists, with more features.</td><td>Your application is written in Ruby.</td></tr>
+</tbody></table>
+
+<h2 id="delayed-tasks">Delayed tasks</h2>
+<div class="tldr"><p>A delayed task queue holds each task until its run time. A poller then moves due tasks into a normal list queue.</p></div>
+
+<h3 class="q" data-step="what" id="c-delayed-task-queue" data-def="A delayed task queue holds tasks in a sorted set until their run time, then moves them to a list queue.">What is a delayed task queue?</h3>
+<p>A <dfn>delayed task queue</dfn> runs a task at a set future time. It stores the task with its run time as the sort score.</p>
+<p>For example, a player lists an item for sale in one day. The game can delay the sale by 86,400 seconds, which is one day.</p>
+
+<h3 class="q" data-step="why">Why do we need a delayed task queue?</h3>
+<p>Fake Game Company wants delayed selling. A player can list an item to go on sale later, not now.</p>
+<p>The FIFO queue runs items as soon as possible. It cannot hold an item until a set time. The team must change the queue to add this feature.</p>
+<p>The book considers three ways to add a delay:</p>
+<ul class="points">
+<li><b>Re-enqueue in the worker</b>The worker checks the time, waits, and puts the item back. This wastes worker time.</li>
+<li><b>Local waiting list</b>The worker keeps future items in its own memory. If the worker crashes, those items are lost.</li>
+<li><b>Delayed ZSET</b>Future items go into a sorted set, with the run time as the score. A poller moves each item when it is due.</li>
+</ul>
+<p>The book chooses the third way. It is simple, and a <a data-ref="distributed-lock">lock</a> makes the move safe.</p>
+
+<h3 class="q" data-step="how">How does a delayed task queue work?</h3>
+<p>The design has two parts. The add function stores each task. A poller then moves due tasks into a list queue.</p>
+<p>A <dfn>poller</dfn> is a loop that checks for work again and again. Redis has no blocking pop for sorted sets, so the poller must keep checking.</p>
+<ol class="steps">
+<li><b>Add:</b> the code gives the task a unique ID. A delayed task goes into the ZSET named delayed:, with its run time as the score.</li>
+<li><b>Check:</b> the poller reads the first item in the ZSET, together with its score.</li>
+<li><b>Wait:</b> if the item is not due yet, the poller sleeps 0.01 seconds and checks again.</li>
+<li><b>Move:</b> if the item is due, the poller takes a lock on the item's ID. It removes the item from the ZSET. If the removal works, it pushes the item to the list queue. Then it releases the lock.</li>
+</ol>
+<p>The lock is a <a data-ref="fine-grained-locking">fine-grained lock</a>. It is named after one item's ID, so it covers only that item.</p>
+
+<figure class="book-fig" id="fig-6-10"><div class="fig-frame"><img src="assets/figures/fig-6-10.png" alt="A box labelled delayed:, with zset at its top right. Two rows show a JSON task on the left and a number on the right. The two numbers are 1331850212.365 and 1332282209.459." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-10</span><b>A delayed queue as a ZSET.</b> Each member is a JSON task. Each score is the Unix time when the task should run.</figcaption>
+<div class="fig-notes"><ol>
+<li>The key name delayed: is at the top left. The type zset is at the top right.</li>
+<li>The left column holds JSON tasks. Each task has an ID, a queue name, a function name and its arguments.</li>
+<li>The right column holds the scores. Each score is a Unix time.</li>
+<li>The first row has the smaller score, so its task is due first.</li>
+</ol></div>
+</figure>
+
+<figure class="diagram seq" id="dg-seq-delayed-poll" data-seq-why="The steps must run in order, and the lock must surround the move. The order is the point of this design.">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: the poller reads the first item from the delayed sorted set. If it is not due, it sleeps and checks again. If it is due, it takes a lock, removes the item from the sorted set, pushes it to the list queue, and releases the lock.">
+  <rect class="b4" x="30" y="18" width="140" height="50" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="40" y="29" width="28" height="28"/>
+  <text class="t-b" x="78" y="38">Poller</text><text class="t-sm t-mute" x="78" y="56">poll_queue()</text>
+  <rect class="b2" x="195" y="18" width="140" height="50" rx="10"/>
+  <use href="#ic-clock" class="ic i2" x="205" y="29" width="28" height="28"/>
+  <text class="t-b" x="243" y="38">delayed:</text><text class="t-sm t-mute" x="243" y="56">ZSET by time</text>
+  <rect class="b4" x="360" y="18" width="140" height="50" rx="10"/>
+  <use href="#ic-lock" class="ic i4" x="370" y="29" width="28" height="28"/>
+  <text class="t-b" x="408" y="38">Lock</text><text class="t-sm t-mute" x="408" y="56">one per item</text>
+  <rect class="b2" x="520" y="18" width="170" height="50" rx="10"/>
+  <use href="#ic-queue" class="ic i2" x="530" y="29" width="28" height="28"/>
+  <text class="t-b" x="568" y="38">queue:medium</text><text class="t-sm t-mute" x="568" y="56">LIST</text>
+  <path class="life" d="M100 68 V 420"/><path class="life" d="M265 68 V 420"/><path class="life" d="M430 68 V 420"/><path class="life" d="M605 68 V 420"/>
+  <rect class="act" x="94" y="90" width="12" height="300" rx="3"/>
+  <circle class="step" cx="50" cy="110" r="11"/><text class="step-t" x="50" y="114">1</text>
+  <path class="ln1 arr1" d="M106 110 H 259"/><text class="t-sm" x="112" y="104">ZRANGE: first item</text>
+  <circle class="step" cx="50" cy="150" r="11"/><text class="step-t" x="50" y="154">2</text>
+  <path class="ln2 dash arr2" d="M259 150 H 106"/><text class="t-sm" x="112" y="144">item and its score</text>
+  <circle class="step" cx="50" cy="200" r="11"/><text class="step-t" x="50" y="204">3</text>
+  <path class="ln3 arr3" d="M106 186 H 130 V 214 H 106"/><text class="t-sm" x="140" y="196">not due yet?</text><text class="t-sm" x="140" y="212">sleep 0.01 s</text>
+  <circle class="step" cx="50" cy="268" r="11"/><text class="step-t" x="50" y="272">4</text>
+  <path class="ln1 arr1" d="M106 268 H 424"/><text class="t-sm" x="112" y="262">acquire lock</text>
+  <circle class="step" cx="50" cy="310" r="11"/><text class="step-t" x="50" y="314">5</text>
+  <path class="ln1 arr1" d="M106 310 H 259"/><text class="t-sm" x="112" y="304">ZREM: remove item</text>
+  <circle class="step" cx="50" cy="350" r="11"/><text class="step-t" x="50" y="354">6</text>
+  <path class="ln1 arr1" d="M106 350 H 599"/><text class="t-sm" x="112" y="344">RPUSH: add to list</text>
+  <circle class="step" cx="50" cy="390" r="11"/><text class="step-t" x="50" y="394">7</text>
+  <path class="ln1 arr1" d="M106 390 H 424"/><text class="t-sm" x="112" y="384">release lock</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One poll, step by step.</b> The poller pushes the item only when its ZREM removes it. The lock keeps the move safe. If the item is not due, or no lock is free, the poller tries again.</figcaption>
+<div class="legend"><span><i class="l4"></i>Poller and lock</span><span><i class="l2"></i>Redis data</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What do the delayed queue functions look like in code?</h3>
+<p>The book shows two functions. The first adds a task, with or without a delay. The second moves due tasks into the list queues.</p>
+
+<p class="listing-cap"><b>Listing 6.22</b> The execute_later() function</p>
+<pre><code class="lang-python">def execute_later(conn, queue, name, args, delay=0):
+    identifier = str(uuid.uuid4())
+    item = json.dumps([identifier, queue, name, args])
+    if delay &gt; 0:
+        conn.zadd('delayed:', item, time.time() + delay)
+    else:
+        conn.rpush('queue:' + queue, item)
+    return identifier</code></pre>
+<p>Input: a queue name, a function name, a list of arguments and an optional delay in seconds, which defaults to 0. Output: the identifier, a UUID text string. Figure 6-10 shows IDs that start with 886148f7 and 6c66e812.</p>
+<ul>
+<li><code>def execute_later(conn, queue, name, args, delay=0):</code> starts the function. With no delay given, the task runs at once.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a random UUID (universally unique identifier), which is a 128-bit ID. It then turns the ID into text. The ID tells calls apart, and it allows reporting features later.</li>
+<li><code>item = json.dumps([identifier, queue, name, args])</code> packs the four parts into one JSON text.</li>
+<li><code>if delay &gt; 0:</code> checks whether the task must wait.</li>
+<li><code>conn.zadd('delayed:', item, time.time() + delay)</code> adds the item to the sorted set delayed:. The score is the current time plus the delay.</li>
+<li><code>else:</code> runs when there is no delay.</li>
+<li><code>conn.rpush('queue:' + queue, item)</code> adds the item to the right end of the list queue, so it can run now.</li>
+<li><code>return identifier</code> gives the ID back to the caller.</li>
+</ul>
+<div class="block note" data-label="Not from the book"><p>Newer redis-py versions, 3.0 and later, take a dictionary of member and score in ZADD. The same call is written conn.zadd('delayed:', {item: time.time() + delay}).</p></div>
+
+<p class="listing-cap"><b>Listing 6.23</b> The poll_queue() function</p>
+<pre><code class="lang-python">def poll_queue(conn):
+    while not QUIT:
+        item = conn.zrange('delayed:', 0, 0, withscores=True)
+        if not item or item[0][1] &gt; time.time():
+            time.sleep(.01)
+            continue
+
+        item = item[0][0]
+        identifier, queue, function, args = json.loads(item)
+
+        locked = acquire_lock(conn, identifier)
+        if not locked:
+            continue
+
+        if conn.zrem('delayed:', item):
+            conn.rpush('queue:' + queue, item)
+
+        release_lock(conn, identifier, locked)</code></pre>
+<p>Input: the Redis connection only. Output: the book shows no return value.</p>
+<p>The loop runs until QUIT is set.</p>
+<ul>
+<li><code>def poll_queue(conn):</code> starts the poller. It takes only the Redis connection.</li>
+<li><code>while not QUIT:</code> repeats until QUIT becomes true.</li>
+<li><code>item = conn.zrange('delayed:', 0, 0, withscores=True)</code> gets the first item in the sorted set, with its score. The side note says this gets the first item in the queue.</li>
+<li><code>if not item or item[0][1] &gt; time.time():</code> is true when the set is empty, or when the score is in the future.</li>
+<li><code>time.sleep(.01)</code> waits 0.01 seconds, which is 10 milliseconds.</li>
+<li><code>continue</code> starts the next loop round.</li>
+<li><code>item = item[0][0]</code> takes the JSON text out of the pair of member and score.</li>
+<li><code>identifier, queue, function, args = json.loads(item)</code> turns the JSON back into its four parts, so the poller knows where the item goes.</li>
+<li><code>locked = acquire_lock(conn, identifier)</code> gets a lock named after the item's ID.</li>
+<li><code>if not locked:</code> checks whether another poller already holds the lock.</li>
+<li><code>continue</code> skips the item and tries again, because the lock was not free.</li>
+<li><code>if conn.zrem('delayed:', item):</code> removes the item from the sorted set. The result is true only when this poller removed it.</li>
+<li><code>conn.rpush('queue:' + queue, item)</code> moves the item to the proper list queue.</li>
+<li><code>release_lock(conn, identifier, locked)</code> releases the lock, so other pollers can use it.</li>
+</ul>
+<p>Because a sorted set has no blocking pop, the loop retries. This can add load on the network and the processors. The book reduces that cost by running only one or two pollers.</p>
+<p>The book suggests two ways to cut the cost further. The poller can sleep longer after a quiet period. Or it can sleep until the next item's time, capped at 100 milliseconds, so tasks due soon still run on time.</p>
+
+<h3 class="q">Can delayed tasks respect priorities?</h3>
+<p>Delayed tasks follow the same priorities as the list queues they move into. Each task returns to its original queue.</p>
+<p>To run due tasks sooner, the book adds a delayed queue for each priority level. The worker checks the queues in this order:</p>
+<pre><code class="lang-python">["high-delayed", "high", "medium-delayed", "medium", "low-delayed", "low"]</code></pre>
+<p>Each delayed queue comes just before its normal queue. The worker therefore checks the due tasks first.</p>
+
+<h4 class="q">Why does the book use RPUSH and not LPUSH?</h4>
+<p>Some readers ask why the tasks are not pushed to the front with LPUSH. The book shows the problem with three tasks.</p>
+<p>The medium workers are busy. Three delayed tasks are pushed to the medium queue in order, 1, 2 and 3. With LPUSH, task 3 runs first, which breaks the expected order.</p>
+
+<figure class="diagram" id="dg-lpush-rpush">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two rows of task cells. With LPUSH, the cells read task 3, task 2, task 1, so task 3 runs first. With RPUSH, the cells read task 1, task 2, task 3, so task 1 runs first.">
+  <use href="#ic-warning" class="ic i3" x="20" y="62" width="30" height="30"/>
+  <text class="t-b" x="60" y="80">LPUSH</text><text class="t-sm t-mute" x="60" y="98">left end</text>
+  <rect class="b3" x="170" y="60" width="110" height="50" rx="8"/><text class="mid t-b" x="225" y="90">task 3</text>
+  <rect class="b3" x="290" y="60" width="110" height="50" rx="8"/><text class="mid t-b" x="345" y="90">task 2</text>
+  <rect class="b3" x="410" y="60" width="110" height="50" rx="8"/><text class="mid t-b" x="465" y="90">task 1</text>
+  <text class="mid t-sm t-mute" x="225" y="128">next out</text>
+  <text class="t-b" x="170" y="154">Task 3 runs first</text>
+  <use href="#ic-check" class="ic i2" x="20" y="202" width="30" height="30"/>
+  <text class="t-b" x="60" y="220">RPUSH</text><text class="t-sm t-mute" x="60" y="238">right end</text>
+  <rect class="b2" x="170" y="200" width="110" height="50" rx="8"/><text class="mid t-b" x="225" y="230">task 1</text>
+  <rect class="b2" x="290" y="200" width="110" height="50" rx="8"/><text class="mid t-b" x="345" y="230">task 2</text>
+  <rect class="b2" x="410" y="200" width="110" height="50" rx="8"/><text class="mid t-b" x="465" y="230">task 3</text>
+  <text class="mid t-sm t-mute" x="225" y="268">next out</text>
+  <text class="t-b" x="170" y="294">Task 1 runs first</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>LPUSH reverses the order.</b> The tasks are pushed in the order 1, 2, 3. The list shows only these three tasks. LPUSH makes task 3 run first, and RPUSH makes task 1 run first. This picture is not from the book.</figcaption>
+<div class="legend"><span><i class="l3"></i>Wrong order</span><span><i class="l2"></i>Right order</span></div>
+</figure>
+
+<p>The book's author wrote RPQueue, a Python package for delayed tasks. It offers similar behavior and more features.</p>
+<p>The book gives its web address as http://github.com/josiahcarlson/rpqueue/. Readers who use Redis can look there.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a delayed task queue?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Waiting tasks sit in Redis, not in a worker's memory. A worker crash does not lose them.</li>
+<li>Only one or two pollers are needed, so polling overhead stays low.</li>
+<li>Delayed tasks keep the priority of the queue they return to.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Polling uses network and processor time, even when no task is due.</li>
+<li>A sorted set has no blocking pop, so the poller must loop and retry.</li>
+<li>The sleep time is a trade-off. A long sleep can make a due task run late.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a delayed task queue?</h3>
+<p>The book rejects the first two designs. Each has a drawback that the sorted set avoids.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Delayed ZSET with a poller (this section)</td><td>Future tasks wait in a sorted set. A poller moves each task when it is due.</td><td>Tasks need a future run time, and a worker crash must not lose them.</td></tr>
+<tr><td>Worker re-enqueues the task</td><td>The worker checks the time, waits, and puts the task back.</td><td>Rarely. The book rejects it because it wastes worker time.</td></tr>
+<tr><td>Worker keeps a local waiting list</td><td>The worker stores future tasks in its own memory.</td><td>Rarely. The book rejects it because a crash loses the tasks.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>A task queue saves slow work now and runs it later, in a worker process.</li>
+<li>A first-in, first-out queue is a Redis LIST. RPUSH adds on the right, and BLPOP takes from the left.</li>
+<li>A generic worker calls the function that each item names, using a dictionary of callbacks.</li>
+<li>Priority queues are several lists. BLPOP checks them in order, so high-priority items run first.</li>
+<li>A delayed task queue stores future tasks in a sorted set, with the run time as the score.</li>
+<li>A poller moves each due task into a list queue. A lock keeps the move safe.</li>
+<li>Choose a delayed queue when work must run at a set future time.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="task-queue">Task queue</a> · <a data-ref="fifo-task-queue">First-in, first-out queue</a> · <a data-ref="worker-watch-queue">Generic worker</a> · <a data-ref="priority-queues">Priority queues</a> · <a data-ref="delayed-task-queue">Delayed task queue</a> · <a data-ref="blocking-list-pop">BLPOP and BRPOP</a> · <a data-ref="list-push-pop">LIST commands</a> · <a data-ref="sorted-set-zadd">Sorted sets (ZSET)</a> · <a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="fine-grained-locking">Fine-grained locking</a> · <a data-ref="schedule-and-delay-zsets">Schedule and delay ZSETs</a> · <a data-ref="pull-messaging">Pull messaging</a></p></div>

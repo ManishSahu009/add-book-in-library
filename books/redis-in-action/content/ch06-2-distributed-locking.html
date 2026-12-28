@@ -1,0 +1,754 @@
+<h1>Distributed locking</h1>
+<p class="lead">A lock gives one client exclusive access to shared data. This section shows why Redis needs locks, and how to build one with simple commands. It also covers lock timeouts, for clients that crash.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What do acquire, operate and release mean for a lock?</li>
+<li>Why does WATCH become slow when many clients compete?</li>
+<li>How do SETNX and a unique identifier make a lock?</li>
+<li>What goes wrong when a lock expires or a client crashes?</li>
+<li>How do timeouts and fine-grained locks help?</li>
+</ul></div>
+
+<h2 id="distributed-locking">Distributed locking</h2>
+<div class="tldr"><p>A distributed lock lets clients on many machines take turns on shared data. The lock lives in Redis, so every client can see it. Clients acquire the lock, do their work, and release it.</p></div>
+<div class="block note" data-label="Listing from the previous section"><p>Listing 6.5 (join_guild() and leave_guild()) is printed just above this section. It belongs to the autocomplete section. Read it on the <a href="ch06-1-autocomplete.html">autocomplete page</a>.</p></div>
+
+<h3 class="q" data-step="what" id="c-distributed-lock" data-def="A distributed lock is a lock that clients on different machines can acquire and release through Redis. Its three steps are acquire, operate and release.">What is a distributed lock?</h3>
+<p>A lock gives one client exclusive access to data. The client first <dfn>acquires</dfn> the lock, then <dfn>operates</dfn> on the data. Finally, it <dfn>releases</dfn> the lock for others.</p>
+<p>Programmers know this pattern well for threads inside one program. A distributed lock uses the same pattern. The difference is that clients on different machines share the lock through Redis.</p>
+<p>For example, two app servers on different machines can use one lock for the same item.</p>
+
+<h3 class="q" data-step="why">Why do we need a lock in Redis?</h3>
+<p>Clients need a lock that all of them can see. Redis is that shared place. Operating system and language locks only help code on one machine.</p>
+<p>Redis has a basic lock command called <code>SETNX</code>. SETNX stands for SET if Not eXists. It is not full-featured, so it lacks the advanced lock features that users expect.</p>
+<p>We already used <a data-ref="watch-multi-exec">WATCH</a>, a command that reports when a key changes, as a stand-in for a lock. We call this optimistic locking. WATCH does not stop others; it only reports when someone changed the data first.</p>
+<p>Whether you need a lock depends on the application. Some need no lock, and some need locks for a few parts. Others need a lock at every step.</p>
+<p>Throughout this section, we will see how an overloaded WATCHed key hurts performance. We will build a lock piece by piece, until it can replace WATCH in some situations.</p>
+
+<h3 class="q" data-step="how">How does the acquire, operate, release cycle work?</h3>
+<ol class="steps">
+<li><b>Acquire.</b> The client asks for the lock. It keeps trying until it gets the lock or runs out of time.</li>
+<li><b>Operate.</b> While it holds the lock, the client reads and changes the shared data.</li>
+<li><b>Release.</b> The client gives the lock back, so another client can acquire it.</li>
+</ol>
+<figure class="diagram" id="dg-lock-cycle">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Three steps of a lock: acquire, operate and release. The lock key is stored in Redis.">
+  <circle class="step" cx="48" cy="24" r="11"/><text class="step-t" x="48" y="28">1</text>
+  <rect class="b1" x="30" y="40" width="190" height="90" rx="10"/>
+  <use href="#ic-lock" class="ic i1" x="46" y="62" width="40" height="40"/>
+  <text class="t-b" x="98" y="78">Acquire</text><text class="t-sm t-mute" x="98" y="96">take the lock</text><text class="t-sm t-mute" x="98" y="114">one client wins</text>
+  <circle class="step" cx="283" cy="24" r="11"/><text class="step-t" x="283" y="28">2</text>
+  <rect class="b2" x="265" y="40" width="190" height="90" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="281" y="62" width="40" height="40"/>
+  <text class="t-b" x="333" y="78">Operate</text><text class="t-sm t-mute" x="333" y="96">read and change</text><text class="t-sm t-mute" x="333" y="114">the shared data</text>
+  <circle class="step" cx="518" cy="24" r="11"/><text class="step-t" x="518" y="28">3</text>
+  <rect class="b1" x="500" y="40" width="190" height="90" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="516" y="62" width="40" height="40"/>
+  <text class="t-b" x="568" y="78">Release</text><text class="t-sm t-mute" x="568" y="96">free the lock</text><text class="t-sm t-mute" x="568" y="114">others may enter</text>
+  <path class="ln arr" d="M220 85 H 265"/>
+  <path class="ln arr" d="M455 85 H 500"/>
+  <rect class="zone" x="30" y="160" width="660" height="54" rx="12"/>
+  <use href="#ic-database" class="ic i4" x="48" y="169" width="36" height="36"/>
+  <text class="t-b" x="98" y="186">Redis holds the lock</text><text class="t-sm t-mute" x="98" y="204">every client can see this key</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The acquire, operate, release cycle.</b> One client takes the lock, works on the data, and then frees the lock. The lock itself is stored in Redis.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client steps</span><span><i class="l4"></i>Lock stored in Redis</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: what does one lock protect?</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Two buyers want the same last item at the same time. Without a lock, both may read that the item is for sale and try to buy it.</p>
+<p>With a lock, the first buyer gets the lock and buys the item. The second buyer waits, then finds the item gone.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of distributed locks?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Clients on many machines can share one lock.</li>
+<li>Only one client changes the locked data at a time, so retries can stop. Table 6.2 shows this.</li>
+<li>You choose how big the locked part is. Smaller parts cause less waiting.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Redis does not enforce locks. Every client must use the lock correctly.</li>
+<li>Many lock versions are only mostly correct. They fail in ways you do not expect.</li>
+<li>Using many small locks can cause deadlocks, where clients wait for each other forever. Then no work gets done at all.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a distributed lock?</h3>
+<p>Some applications do not need a lock at all. The table compares the main options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Distributed lock</td><td>Clients take turns through a lock stored in Redis.</td><td>Many clients on many machines need exclusive access.</td></tr>
+<tr><td>WATCH (optimistic locking)</td><td>Nothing waits. The change is cancelled if a watched key changed.</td><td>Conflicts are rare, or a retry costs little.</td></tr>
+<tr><td>Operating system (OS) or language lock</td><td>Works only for code on one machine.</td><td>All the code runs on one machine.</td></tr>
+<tr><td>No lock</td><td>Clients run without any coordination.</td><td>The application stays correct without exclusive access.</td></tr>
+</tbody></table>
+
+<h2 id="why-locks-are-important">Why locks are important</h2>
+<div class="tldr"><p>WATCH can fail again and again when many clients change the same data. A lock makes clients take turns. Fewer retries happen, and more sales finish.</p></div>
+
+<h3 class="q" data-step="what">What is the marketplace in this section?</h3>
+<p>The marketplace is an in-game market. Players list items for sale, and other players buy them. The book introduced it in section 4.6.</p>
+<p>The whole market is one sorted set, called a <a data-ref="sorted-set-zadd">ZSET</a>. Each member joins an item name and a seller ID, such as <code>ItemA.4</code>. The price is the score.</p>
+<p>Each user has a <a data-ref="hash-hset-hget">HASH</a>. A HASH stores field and value pairs, such as name and funds. Each user also has an inventory <a data-ref="set-sadd-srem">SET</a> of unique item names.</p>
+<figure class="book-fig" id="fig-6-2"><div class="fig-frame"><img src="assets/figures/fig-6-2.png" alt="Left: a sorted set named market with four rows, ItemA.4 at 35, ItemC.7 at 48, ItemE.2 at 60 and ItemG.3 at 73. Middle: hashes for users 17 and 27, Frank and Bill, with their funds. Right: two inventory sets with three items each." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-2</span><b>The marketplace data.</b> The market is one sorted set with four items. Each user has a HASH for funds, and an inventory SET.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left. The box labelled <i>market:</i> holds four items, each with a price.</li>
+<li>Each row shows a member such as <i>ItemA.4</i> and a price such as <i>35</i>. The number after the dot is the seller ID.</li>
+<li>The middle boxes are <i>users:17</i> (Frank, funds 43) and <i>users:27</i> (Bill, funds 125).</li>
+<li>The right boxes are the inventories, <i>inventory:17</i> and <i>inventory:27</i>. Each lists three item names.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why" id="c-watch-retry-contention" data-def="WATCH retries under load happen when many clients change the same watched keys. Each failed WATCH transaction must run again, which wastes work.">Why do WATCH transactions fail under load?</h3>
+<p>To list an item, the code WATCHes the seller's inventory and checks that the item is still there. Then it adds the item to the market in a <a data-ref="multi-exec">MULTI/EXEC</a> transaction, which is a group of commands that run together.</p>
+<p>If another client changes a watched key first, EXEC fails. The code must then retry from the start. When many clients compete, many attempts fail.</p>
+<figure class="diagram" id="dg-watch-loop">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Flow of a WATCH transaction. Watch the keys, read and check, then run MULTI and EXEC. If a watched key changed, the code retries. Otherwise the changes are saved.">
+  <rect class="b1" x="260" y="24" width="200" height="60" rx="10"/>
+  <use href="#ic-search" class="ic i1" x="274" y="40" width="28" height="28"/>
+  <text class="t-b" x="312" y="50">WATCH the keys</text><text class="t-sm t-mute" x="312" y="68">market and buyer</text>
+  <path class="ln arr" d="M360 84 V 112"/>
+  <rect class="b1" x="260" y="112" width="200" height="60" rx="10"/>
+  <use href="#ic-table" class="ic i1" x="274" y="128" width="28" height="28"/>
+  <text class="t-b" x="312" y="138">Read and check</text><text class="t-sm t-mute" x="312" y="156">price and funds</text>
+  <path class="ln arr" d="M360 172 V 200"/>
+  <rect class="b1" x="260" y="200" width="200" height="60" rx="10"/>
+  <use href="#ic-transaction" class="ic i1" x="274" y="216" width="28" height="28"/>
+  <text class="t-b" x="312" y="226">MULTI and EXEC</text><text class="t-sm t-mute" x="312" y="244">send all changes</text>
+  <path class="ln arr" d="M360 260 V 288"/>
+  <rect class="b3" x="230" y="288" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="322">Watched key changed?</text>
+  <path class="ln5 arr5" d="M230 316 H 150 V 54 H 258"/>
+  <text class="end t-sm" x="140" y="196">yes: WatchError</text><text class="end t-sm" x="140" y="214">then retry</text>
+  <path class="ln2 arr2" d="M490 316 H 530"/>
+  <text class="mid t-sm" x="510" y="308">no</text>
+  <rect class="b2" x="530" y="288" width="170" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="542" y="302" width="28" height="28"/>
+  <text class="t-b" x="582" y="326">Changes saved</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A WATCH transaction with retries.</b> The code watches keys, reads them, and runs EXEC. If a watched key changed, EXEC fails and the code starts again.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client steps</span><span><i class="l3"></i>Check</span><span><i class="l2"></i>Success</span><span><i class="l5"></i>Retry on conflict</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do list_item() and purchase_item() use WATCH?</h3>
+<p>The book's earlier code uses WATCH for two actions. Listing 6.6 lists an item for sale, and listing 6.7 buys one. Both show only the core logic.</p>
+<p class="listing-cap"><b>Listing 6.6</b> The list_item() function from section 4.4.2</p>
+<pre><code class="lang-python">def list_item(conn, itemid, sellerid, price):
+    #...
+            pipe.watch(inv)
+            if not pipe.sismember(inv, itemid):
+                pipe.unwatch()
+                return None
+
+            pipe.multi()
+            pipe.zadd("market:", item, price)
+            pipe.srem(inv, itemid)
+            pipe.execute()
+            return True
+    #...</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def list_item(conn, itemid, sellerid, price):</code> starts the function. It takes a Redis connection, an item ID, the seller ID and a price.</li>
+<li><code>#...</code> marks code the book left out. That code holds the setup and the WATCH handling.</li>
+<li><code>pipe.watch(inv)</code> watches the seller's inventory set. A change to that set makes the next EXEC fail.</li>
+<li><code>if not pipe.sismember(inv, itemid):</code> checks whether the item is still in the inventory.</li>
+<li><code>pipe.unwatch()</code> and <code>return None</code> stop the work when the item is gone.</li>
+<li><code>pipe.multi()</code> starts a transaction. The commands after it are queued, not run yet.</li>
+<li><code>pipe.zadd("market:", item, price)</code> adds the item to the market sorted set. The price is the score.</li>
+<li><code>pipe.srem(inv, itemid)</code> removes the item from the seller's inventory set.</li>
+<li><code>pipe.execute()</code> runs all queued commands together. <code>return True</code> reports success.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<p><b>Side notes in the book:</b></p>
+<ul><li>"Watch for changes to the user's inventory."</li><li>"Verify that the user still has the item to be listed."</li><li>"Actually list the item."</li></ul>
+<p class="listing-cap"><b>Listing 6.7</b> The purchase_item() function from section 4.4.3</p>
+<pre><code class="lang-python">def purchase_item(conn, buyerid, itemid, sellerid, lprice):
+    #...
+            pipe.watch("market:", buyer)
+
+            price = pipe.zscore("market:", item)
+            funds = int(pipe.hget(buyer, 'funds'))
+            if price != lprice or price &gt; funds:
+                pipe.unwatch()
+                return None
+
+            pipe.multi()
+            pipe.hincrby(seller, 'funds', int(price))
+            pipe.hincrby(buyerid, 'funds', int(-price))
+            pipe.sadd(inventory, itemid)
+            pipe.zrem("market:", item)
+            pipe.execute()
+            return True
+    #...</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def purchase_item(conn, buyerid, itemid, sellerid, lprice):</code> starts the function. <code>lprice</code> is the price the buyer saw.</li>
+<li><code>#...</code> marks omitted setup code. Names such as <code>buyer</code>, <code>seller</code> and <code>inventory</code> come from it.</li>
+<li><code>pipe.watch("market:", buyer)</code> watches the market sorted set and the buyer's HASH.</li>
+<li><code>price = pipe.zscore("market:", item)</code> reads the item's current price from the market.</li>
+<li><code>funds = int(pipe.hget(buyer, 'funds'))</code> reads the buyer's funds and converts them to a whole number.</li>
+<li><code>if price != lprice or price &gt; funds:</code> stops the purchase if the price changed or the buyer cannot pay.</li>
+<li><code>pipe.unwatch()</code> and <code>return None</code> cancel the purchase.</li>
+<li><code>pipe.hincrby(seller, 'funds', int(price))</code> adds the price to the seller's funds.</li>
+<li><code>pipe.hincrby(buyerid, 'funds', int(-price))</code> takes the price from the buyer's funds. It passes <code>buyerid</code>, not the <code>buyer</code> key that WATCH uses. Listing 6.9 repeats this pattern.</li>
+<li><code>pipe.sadd(inventory, itemid)</code> adds the item to the buyer's inventory.</li>
+<li><code>pipe.zrem("market:", item)</code> removes the item from the market.</li>
+<li><code>pipe.execute()</code> runs the queued changes together. <code>return True</code> reports success.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<p><b>Side notes in the book:</b></p>
+<ul><li>"Watch for changes to the market and the buyer's account information."</li><li>"Check for a sold/repriced item or insufficient funds."</li><li>"Transfer funds from the buyer to the seller, and transfer the item to the buyer."</li></ul>
+
+<h3 class="q" data-step="solution">How can we stop the retries?</h3>
+<p>Keeping data correct matters. Getting work done matters too. To sell at scale, only one listing or sale of an item may run at a time.</p>
+<p>A lock can enforce that rule. The next parts of this section build that lock.</p>
+
+<h3 class="q" data-step="example">Example: the marketplace under heavy load</h3>
+<div class="example book"><div class="example-head">Book example: three simulated runs</div><div class="example-body">
+<p>The book ran three simulations, each for 60 seconds. The first had one listing process and one buying process. The others had more listers and buyers.</p>
+<p class="listing-cap"><b>Table 6.1</b> Performance of a heavily loaded marketplace over 60 seconds</p>
+<table><thead><tr><th></th><th>Listed items</th><th>Bought items</th><th>Purchase retries</th><th>Average wait per purchase</th></tr></thead><tbody>
+<tr><td>1 lister, 1 buyer</td><td>145,000</td><td>27,000</td><td>80,000</td><td>14ms</td></tr>
+<tr><td>5 listers, 1 buyer</td><td>331,000</td><td>&lt;200</td><td>50,000</td><td>150ms</td></tr>
+<tr><td>5 listers, 5 buyers</td><td>206,000</td><td>&lt;600</td><td>161,000</td><td>498ms</td></tr>
+</tbody></table>
+</div></div>
+<p>With one lister and one buyer, retries are about 3 for each completed sale. The book says that rises to about 250 retries per sale under the heaviest load.</p>
+<p>The average wait per purchase rises from 14 ms to 498 ms in these runs.</p>
+<div class="block warn" data-label="Note on the book"><p>The text says the moderate run takes under 10 milliseconds. Table 6.1 shows 14 ms for the same run. This page uses the table value.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of WATCH here?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Nothing waits on a lock. A client only retries when a conflict happens.</li>
+<li>The code stays simple when conflicts are rare.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Under heavy load, retries pile up. Each retry repeats the work from the start.</li>
+<li>Latency (the wait for one purchase) grows. The overloaded run averages nearly 500 ms.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to WATCH on the whole market?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lock on the whole market</td><td>One lock covers every listing and purchase.</td><td>Many clients change the same structure, and retries cost more than waiting.</td></tr>
+<tr><td>WATCH with retries</td><td>No lock. Each failed transaction runs again.</td><td>Conflicts are rare.</td></tr>
+<tr><td>Fine-grained lock</td><td>One lock per item, so other items are not blocked.</td><td>Only one small piece of data needs protection at a time.</td></tr>
+</tbody></table>
+
+<h2 id="simple-locks">Simple locks</h2>
+<div class="tldr"><p>A simple lock is the first, basic version. It acquires, operates and releases, but it does not handle failures yet. Many simple locks are only mostly correct.</p></div>
+
+<h3 class="q" data-step="what">What is a simple lock?</h3>
+<p>A simple lock has only the three basic steps: acquire, operate and release. We build these steps first. We add failure handling after the basics work.</p>
+<p>One common failure is a client that crashes while it holds the lock. A timeout fixes that case. The lock is released automatically when the time ends.</p>
+
+<h3 class="q" data-step="why" id="c-lock-failure-scenarios" data-def="Lock failure scenarios are the ways a lock can break. The main ones are a holder that runs too long, a holder that crashes, and two clients that both think they hold the lock.">Why are simple locks not enough?</h3>
+<p>Many Redis lock versions are only mostly correct. They fail in ways we do not expect, and often only under load. The book lists four failure scenarios:</p>
+<ul class="points">
+<li><b>Too slow.</b>A process held a lock but took too long. The lock was released automatically. The process does not know it lost the lock, and may release a lock another process now holds.</li>
+<li><b>Crashed.</b>A process held a lock for a long task, then crashed. Other processes cannot tell who holds the lock. They wait for a release that never comes.</li>
+<li><b>Timed out, then shared.</b>A lock timed out. Several processes try to get it at the same time, and more than one succeeds.</li>
+<li><b>Many holders.</b>A mix of the first and third cases leaves many processes holding the lock. Each one believes it is the only holder.</li>
+</ul>
+<p>For example, a client that crashes while it holds the lock can block every other client.</p>
+<p>Even if each problem had a one-in-a-million chance, they would still come up under load. Redis can run 100,000 operations per second on recent hardware. It can run up to 225,000 on high-end hardware.</p>
+<div class="block note" data-label="Footnote from the book"><p>The author tested several Redis lock versions that support timeouts. He caused lock duplication in at least half of them. Five clients acquired and released the same lock for 10 seconds.</p></div>
+
+<h3 class="q" data-step="how">How does a timeout help?</h3>
+<p>A timeout limits how long a lock can stay taken. Redis deletes the lock key when the time ends. The lock then becomes free for other clients.</p>
+<p>The <a href="#locks-with-timeouts">locks with timeouts</a> part of this section adds this rule to the lock.</p>
+
+<h3 class="q" data-step="example">Example: two clients hold the same lock</h3>
+<p>The diagram shows the worst case. Client A works past the timeout, so Redis deletes the key. Client B takes the lock, and then A releases it late.</p>
+<figure class="diagram seq" id="dg-seq-expired-lock" data-seq-why="The problem depends on the order of events: a timeout, a new holder, then a late release. A timeline shows that order best.">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Sequence: client A takes the lock. Its time runs out and Redis deletes the key. Client B takes the lock. Client A then deletes the key, which removes the lock held by B.">
+  <rect class="b1" x="60" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="68" y="30" width="24" height="24"/><text class="mid t-b" x="130" y="47">Client A</text>
+  <rect class="b2" x="290" y="20" width="140" height="44" rx="10"/><use href="#ic-database" class="ic i2" x="298" y="30" width="24" height="24"/><text class="mid t-b" x="360" y="39">Redis</text><text class="mid t-sm t-mute" x="360" y="56">lock key</text>
+  <rect class="b1" x="520" y="20" width="140" height="44" rx="10"/><use href="#ic-user" class="ic i1" x="528" y="30" width="24" height="24"/><text class="mid t-b" x="590" y="47">Client B</text>
+  <path class="life" d="M130 64 V 362"/><path class="life" d="M360 64 V 362"/><path class="life" d="M590 64 V 362"/>
+  <rect class="act" x="124" y="100" width="12" height="236" rx="3"/>
+  <circle class="step" cx="34" cy="110" r="11"/><text class="step-t" x="34" y="114">1</text>
+  <path class="ln1 arr1" d="M136 110 H 354"/><text class="mid t-sm" x="245" y="102">A: SETNX, OK</text>
+  <text class="t-sm t-mute" x="150" y="172">A works, slowly</text>
+  <circle class="step" cx="34" cy="200" r="11"/><text class="step-t" x="34" y="204">2</text>
+  <rect class="b5" x="296" y="186" width="128" height="28" rx="6"/><text class="mid t-sm" x="360" y="205">key deleted</text>
+  <circle class="step" cx="34" cy="250" r="11"/><text class="step-t" x="34" y="254">3</text>
+  <path class="ln1 arr1" d="M584 250 H 366"/><text class="mid t-sm" x="475" y="242">B: SETNX, OK</text>
+  <circle class="step" cx="34" cy="330" r="11"/><text class="step-t" x="34" y="334">4</text>
+  <path class="ln5 arr5" d="M136 330 H 354"/><text class="mid t-sm" x="245" y="322">A: DEL lock</text>
+  <rect class="b5" x="296" y="338" width="128" height="28" rx="6"/><text class="mid t-sm" x="360" y="357">B's lock deleted</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A timeout lets two clients hold one lock.</b> A works too long, so Redis deletes the key. B takes the lock. A then deletes the key, which removes B's lock. The key name is only an example.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l5"></i>Problem</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of simple locks?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Easy to build. The first version needs only SETNX and a delete.</li>
+<li>While a client holds the lock, WATCH retries stop. Table 6.2 shows zero retries with a lock.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Without a timeout, a crashed client holds the lock forever.</li>
+<li>With a timeout, a slow client can lose the lock while it still works.</li>
+<li>Failures are rare, but they are hard to predict and hard to test.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a simple lock?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Simple lock</td><td>One key marks the lock as taken. Failures are not handled yet.</td><td>You are learning the basic steps, and no holder can crash.</td></tr>
+<tr><td>Lock with timeout</td><td>The key expires after a set time, so a crash cannot block forever.</td><td>Clients can crash while they hold the lock.</td></tr>
+<tr><td>WATCH</td><td>No lock. A changed key cancels the change.</td><td>Conflicts are rare, or a retry costs little.</td></tr>
+</tbody></table>
+
+<h2 id="building-a-lock-in-redis">Building a lock in Redis</h2>
+<div class="tldr"><p>A basic lock uses SETNX to set a key only when the key is free. Each lock gets a unique identifier. Release checks that identifier before it deletes the key.</p></div>
+
+<h3 class="q" data-step="what" id="c-redis-lock-setnx" data-def="A lock with SETNX stores a unique identifier in a key. SETNX sets the key only when the key does not exist yet, so only one client can set it.">What is a lock built with SETNX?</h3>
+<p>The natural building block for a lock is the <code>SETNX</code> command. It sets a key only if the key does not exist yet. A key is a named value stored in Redis.</p>
+<p>The lock uses a key named <code>lock:</code> plus the lock name. The key's value is a unique identifier, which the book makes as a random 128-bit UUID.</p>
+<p>A UUID (universally unique identifier) is a long random ID. It almost never repeats.</p>
+<p>Two clients cannot both set the same key. For example, after client A sets the key, client B's SETNX fails.</p>
+<figure class="diagram" id="dg-setnx-key">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two cases for SETNX. Left: the key is free, so SETNX sets it and returns 1. Right: the key exists, so SETNX changes nothing and returns 0.">
+  <rect class="zone" x="20" y="16" width="330" height="268" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">KEY IS FREE</text>
+  <use href="#ic-user" class="ic i1" x="40" y="54" width="40" height="40"/>
+  <text class="t-b" x="92" y="72">Client A</text><text class="t-sm t-mute" x="92" y="90">runs SETNX</text>
+  <path class="ln1 arr1" d="M120 100 V 128"/>
+  <text class="t-sm" x="132" y="118">SETNX</text>
+  <rect class="b2" x="40" y="130" width="290" height="72" rx="10"/>
+  <use href="#ic-key" class="ic i2" x="54" y="146" width="32" height="32"/>
+  <text class="t-b" x="98" y="162">lock:market</text><text class="t-sm t-mute" x="98" y="182">value: UUID A (new)</text>
+  <rect class="b2" x="40" y="222" width="290" height="46" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="54" y="231" width="28" height="28"/>
+  <text class="t-b" x="92" y="246">Returns 1</text><text class="t-sm t-mute" x="92" y="262">Client A has the lock</text>
+  <rect class="zone" x="370" y="16" width="330" height="268" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="40">KEY ALREADY EXISTS</text>
+  <use href="#ic-user" class="ic i3" x="390" y="54" width="40" height="40"/>
+  <text class="t-b" x="442" y="72">Client B</text><text class="t-sm t-mute" x="442" y="90">runs SETNX</text>
+  <path class="ln3 arr3" d="M420 100 V 128"/>
+  <text class="t-sm" x="432" y="118">SETNX</text>
+  <rect class="b7" x="390" y="130" width="290" height="72" rx="10"/>
+  <use href="#ic-key" class="ic i7" x="404" y="146" width="32" height="32"/>
+  <text class="t-b" x="448" y="162">lock:market</text><text class="t-sm t-mute" x="448" y="182">value: UUID A (unchanged)</text>
+  <rect class="b3" x="390" y="222" width="290" height="46" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="404" y="231" width="28" height="28"/>
+  <text class="t-b" x="442" y="246">Returns 0</text><text class="t-sm t-mute" x="442" y="262">wait, then try again</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>SETNX with a free key and a taken key.</b> Left: the key is new, so SETNX sets it and returns 1. Right: the key exists, so SETNX changes nothing and returns 0. The book does not print these return values.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l2"></i>Lock set</span><span><i class="l3"></i>Waiting</span><span><i class="l7"></i>Existing key</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does each lock need a unique identifier?</h3>
+<p>The identifier lets a client prove it still holds the lock. Release compares the stored value with this identifier first. Without that check, a client could delete a lock that another client took later.</p>
+
+<h3 class="q" data-step="how">How does acquire_lock() get the lock?</h3>
+<p>The function sends SETNX again and again. It stops when it gets the lock, or when its time limit runs out. The default limit is 10 seconds.</p>
+<p>Between tries, it waits 0.001 seconds, or 1 millisecond. This stops the loop from running at full speed.</p>
+<p class="listing-cap"><b>Listing 6.8</b> The acquire_lock() function</p>
+<pre><code class="lang-python">def acquire_lock(conn, lockname, acquire_timeout=10):
+    identifier = str(uuid.uuid4())
+
+    end = time.time() + acquire_timeout
+    while time.time() &lt; end:
+        if conn.setnx('lock:' + lockname, identifier):
+            return identifier
+
+        time.sleep(.001)
+
+    return False</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def acquire_lock(conn, lockname, acquire_timeout=10):</code> starts the function. The inputs are a Redis connection, a lock name and a time limit of 10 seconds by default.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a random 128-bit UUID and turns it into text. This value marks the lock as ours.</li>
+<li><code>end = time.time() + acquire_timeout</code> sets the stop time. It is the current time plus the time limit.</li>
+<li><code>while time.time() &lt; end:</code> repeats while the time limit has not passed.</li>
+<li><code>if conn.setnx('lock:' + lockname, identifier):</code> tries to set the key <code>lock:</code> plus the lock name. The value is our identifier. It is true only when the key was free.</li>
+<li><code>return identifier</code> gives back the identifier. The caller keeps it to release the lock later.</li>
+<li><code>time.sleep(.001)</code> waits 1 millisecond before the next try.</li>
+<li><code>return False</code> runs when time runs out. The caller did not get the lock.</li>
+</ul>
+<p><b>Side notes in the book:</b> "A 128-bit random identifier." "Get the lock."</p>
+<p><b>Input and output:</b> the book gives no sample run. By the code, the function returns the identifier on success, or False on failure.</p>
+
+<h3 class="q" data-step="example" id="c-purchase-item-with-lock" data-def="purchase_item_with_lock() takes the lock on the market, checks the price and funds, moves the money and the item, and then releases the lock.">Example: purchase_item_with_lock()</h3>
+<p>The purchase now runs inside the market lock. The lock covers the market data, not the code itself. Listing 6.9 shows the function.</p>
+<p>Inside the lock, the code checks the price and funds. Then it moves the money and the item. The lock is released at the end.</p>
+<p class="listing-cap"><b>Listing 6.9</b> The purchase_item_with_lock() function</p>
+<pre><code class="lang-python">def purchase_item_with_lock(conn, buyerid, itemid, sellerid):
+    buyer = "users:%s"%buyerid
+    seller = "users:%s"%sellerid
+    item = "%s.%s"%(itemid, sellerid)
+    inventory = "inventory:%s"%buyerid
+    end = time.time() + 30
+
+    locked = acquire_lock(conn, market)
+        return False
+
+    pipe = conn.pipeline(True)
+    try:
+        while time.time() &lt; end:
+            try:
+                pipe.watch(buyer)
+                pipe.zscore("market:", item)
+                pipe.hget(buyer, 'funds')
+                price, funds = pipe.execute()
+                if price is None or price &gt; funds:
+                    pipe.unwatch()
+                    return None
+
+                pipe.hincrby(seller, int(price))
+                pipe.hincrby(buyerid, int(-price))
+                pipe.sadd(inventory, itemid)
+                pipe.zrem("market:", item)
+                pipe.execute()
+                return True
+            except redis.exceptions.WatchError:
+                pass
+    finally:
+        release_lock(conn, market, locked)</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def purchase_item_with_lock(conn, buyerid, itemid, sellerid):</code> starts the function. It takes the buyer ID, the item ID and the seller ID.</li>
+<li><code>buyer = "users:%s"%buyerid</code> builds the key of the buyer's HASH, such as <code>users:27</code>.</li>
+<li><code>seller = "users:%s"%sellerid</code> builds the key of the seller's HASH.</li>
+<li><code>item = "%s.%s"%(itemid, sellerid)</code> builds the market member name, such as <code>ItemA.4</code>.</li>
+<li><code>inventory = "inventory:%s"%buyerid</code> builds the key of the buyer's inventory SET.</li>
+<li><code>end = time.time() + 30</code> sets a stop time 30 seconds from now.</li>
+<li><code>locked = acquire_lock(conn, market)</code> takes the lock on the market. The result is the identifier, or False.</li>
+<li><code>return False</code> is meant to stop the function when the lock is not taken. See the note below about this line.</li>
+<li><code>pipe = conn.pipeline(True)</code> creates a pipeline, a group of commands sent together.</li>
+<li><code>try:</code> starts a block. The <code>finally</code> part at the end always runs, so the lock is released.</li>
+<li><code>while time.time() &lt; end:</code> retries until the time limit passes.</li>
+<li><code>pipe.watch(buyer)</code> watches the buyer's HASH for changes.</li>
+<li><code>pipe.zscore("market:", item)</code> reads the item's price. <code>pipe.hget(buyer, 'funds')</code> reads the buyer's funds.</li>
+<li><code>price, funds = pipe.execute()</code> runs both reads and stores the two results.</li>
+<li><code>if price is None or price &gt; funds:</code> stops when the item is gone or the buyer cannot pay. It then returns None.</li>
+<li><code>pipe.hincrby(seller, int(price))</code> adds the price to the seller's funds. <code>pipe.hincrby(buyerid, int(-price))</code> takes the price from the buyer. See the note below about these two lines.</li>
+<li><code>pipe.sadd(inventory, itemid)</code> adds the item to the buyer's inventory.</li>
+<li><code>pipe.zrem("market:", item)</code> removes the item from the market.</li>
+<li><code>pipe.execute()</code> runs the changes. <code>return True</code> reports a completed sale.</li>
+<li><code>except redis.exceptions.WatchError:</code> runs if a watched key changed. <code>pass</code> does nothing, so the loop tries again.</li>
+<li><code>finally:</code> runs when the try block ends, with or without an error.</li>
+<li><code>release_lock(conn, market, locked)</code> releases the market lock.</li>
+</ul>
+<p><b>Side notes in the book:</b></p>
+<ul><li>"Get the lock."</li><li>"Check for a sold item or insufficient funds."</li><li>"Transfer funds from the buyer to the seller, and transfer the item to the buyer."</li><li>"Release the lock."</li></ul>
+<p><b>Input and output:</b> the book gives no sample run.</p>
+<p>By the code, the function returns True after a sale. It returns None when the item is gone or funds are short. It returns False when the lock is not taken.</p>
+<div class="block warn" data-label="Notes on the printed listing"><ul>
+<li>The line <code>if not locked:</code> is missing before <code>return False</code>. As printed, the indentation is not valid Python.</li>
+<li>Both <code>hincrby</code> calls leave out the <code>'funds'</code> field name. Listing 6.7 includes it. The second call also passes <code>buyerid</code>, not the buyer's key.</li>
+<li>The name <code>market</code> is not defined in the printed listing. It is probably the lock name for the market.</li>
+<li>Not from the book: there is no <code>pipe.multi()</code> line before the writes, unlike listings 6.6 and 6.7. In redis-py, <code>pipeline(True)</code> already wraps the queued commands in MULTI and EXEC.</li>
+</ul></div>
+
+<h3 class="q" data-step="how">How does release_lock() avoid freeing someone else's lock?</h3>
+<p>Between acquire and release, someone may change the lock. So release checks the value first. The code WATCHes the lock key and compares its value with our identifier.</p>
+<p>It deletes the key only when the values match. This also stops us from releasing the same lock twice.</p>
+<p>The loop normally runs once. The book keeps it as a safety step. A newer acquire function could, if mixed with old code, make release fail.</p>
+<p class="listing-cap"><b>Listing 6.10</b> The release_lock() function</p>
+<pre><code class="lang-python">def release_lock(conn, lockname, identifier):
+    pipe = conn.pipeline(True)
+    lockname = 'lock:' + lockname
+
+    while True:
+        try:
+            pipe.watch(lockname)
+            if pipe.get(lockname) == identifier:
+                pipe.multi()
+                pipe.delete(lockname)
+                pipe.execute()
+                return True
+            pipe.unwatch()
+            break
+
+        except redis.exceptions.WatchError:
+            pass
+
+    return False</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def release_lock(conn, lockname, identifier):</code> starts the function. It needs the lock name and our identifier.</li>
+<li><code>pipe = conn.pipeline(True)</code> creates a pipeline for the transaction.</li>
+<li><code>lockname = 'lock:' + lockname</code> builds the real key name, such as <code>lock:market</code>.</li>
+<li><code>while True:</code> repeats until the code breaks out of the loop.</li>
+<li><code>pipe.watch(lockname)</code> watches the lock key for changes.</li>
+<li><code>if pipe.get(lockname) == identifier:</code> checks that the key still holds our identifier.</li>
+<li><code>pipe.multi()</code>, <code>pipe.delete(lockname)</code> and <code>pipe.execute()</code> delete the key as one transaction.</li>
+<li><code>return True</code> reports that the lock was released.</li>
+<li><code>pipe.unwatch()</code> and <code>break</code> run when the key holds another identifier. The loop then stops.</li>
+<li><code>except redis.exceptions.WatchError:</code> runs when the key changed during the check. <code>pass</code> lets the loop try again.</li>
+<li><code>return False</code> runs when we no longer hold the lock.</li>
+</ul>
+<p><b>Side notes in the book:</b></p>
+<ul><li>"Check and verify that we still have the lock."</li><li>"Release the lock."</li><li>"Someone else did something with the lock; retry."</li><li>"We lost the lock."</li></ul>
+<p><b>Input and output:</b> the book gives no sample run. The function returns True after a release and False when we no longer hold the lock.</p>
+
+<p>Table 6.2 adds rows for the lock-based code. The rows with a lock sit under the earlier rows.</p>
+<p class="listing-cap"><b>Table 6.2</b> Performance of locking over 60 seconds</p>
+<table><thead><tr><th></th><th>Listed items</th><th>Bought items</th><th>Purchase retries</th><th>Average wait per purchase</th></tr></thead><tbody>
+<tr><td>1 lister, 1 buyer, no lock</td><td>145,000</td><td>27,000</td><td>80,000</td><td>14ms</td></tr>
+<tr><td>1 lister, 1 buyer, with lock</td><td>51,000</td><td>50,000</td><td>0</td><td>1ms</td></tr>
+<tr><td>5 listers, 1 buyer, no lock</td><td>331,000</td><td>&lt;200</td><td>50,000</td><td>150ms</td></tr>
+<tr><td>5 listers, 1 buyer, with lock</td><td>68,000</td><td>13,000</td><td>&lt;10</td><td>5ms</td></tr>
+<tr><td>5 listers, 5 buyers, no lock</td><td>206,000</td><td>&lt;600</td><td>161,000</td><td>498ms</td></tr>
+<tr><td>5 listers, 5 buyers, with lock</td><td>21,000</td><td>20,500</td><td>0</td><td>14ms</td></tr>
+</tbody></table>
+<p>The lock version lists fewer items. But it never retries. Its sales match the ratio of listers to buyers, which is close to the limit of contention.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this lock?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>SETNX checks and sets the key in one step. Two clients cannot both win.</li>
+<li>With the lock, retries drop to 0 (Table 6.2). The 1 lister run waits 1 ms instead of 14 ms.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>There is no timeout yet. A crashed client keeps the lock forever. Later parts fix this.</li>
+<li>The release code is complex. It needs WATCH and a loop.</li>
+<li>Redis does not enforce the lock. A client that skips it can still change the data.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this lock design?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>SETNX lock with an identifier</td><td>One key marks the lock. Release checks the identifier first.</td><td>Exclusive access is needed, and the lock is short-lived.</td></tr>
+<tr><td>WATCH only</td><td>No lock. Each failed transaction runs again.</td><td>Conflicts are rare, or a retry costs little.</td></tr>
+<tr><td>Lock with timeout</td><td>The key expires after a set time, so a crash cannot block forever.</td><td>Clients can crash while they hold the lock.</td></tr>
+</tbody></table>
+
+<h2 id="fine-grained-locking">Fine-grained locking</h2>
+<div class="tldr"><p>Fine-grained locking locks one item instead of the whole market. Clients that work on other items can keep going, so more work finishes.</p></div>
+
+<h3 class="q" data-step="what" id="c-fine-grained-locking" data-def="Fine-grained locking uses a lock on one small piece of data, such as one item, instead of a lock on the whole structure. Less contention means less waiting.">What is fine-grained locking?</h3>
+<p>The first market lock covered the whole market key. That matches the granularity of WATCH. Granularity means how big the locked piece is.</p>
+<p>Our code cares about one item at a time, though. So we can lock only the item being listed or sold. This is fine-grained locking.</p>
+<p>For example, a lock on ItemA lets a sale of ItemC run at the same time.</p>
+
+<h3 class="q" data-step="how">How does the item lock change the code?</h3>
+<p>The book replaces the market-level lock with a lock for one item. The rest of the logic stays the same.</p>
+<p>The change appears only in words and tables. The book prints no new listing for it.</p>
+<figure class="diagram" id="dg-granularity">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Left: one lock on the whole market covers four items, so every sale waits. Right: one lock covers only ItemA, so the other items can still sell.">
+  <rect class="zone" x="20" y="16" width="330" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="40">ONE LOCK ON THE MARKET</text>
+  <rect class="b4" x="40" y="54" width="290" height="192" rx="10"/>
+  <use href="#ic-lock" class="ic i4" x="52" y="60" width="26" height="26"/>
+  <text class="t-b" x="86" y="78">market lock</text>
+  <rect class="b0" x="56" y="92" width="258" height="30" rx="6"/><text class="t-sm" x="72" y="112">ItemA</text>
+  <rect class="b0" x="56" y="130" width="258" height="30" rx="6"/><text class="t-sm" x="72" y="150">ItemC</text>
+  <rect class="b0" x="56" y="168" width="258" height="30" rx="6"/><text class="t-sm" x="72" y="188">ItemE</text>
+  <rect class="b0" x="56" y="206" width="258" height="30" rx="6"/><text class="t-sm" x="72" y="226">ItemG</text>
+  <rect class="b5" x="40" y="252" width="290" height="20" rx="6"/><text class="mid t-sm" x="185" y="266">Every sale waits</text>
+  <rect class="zone" x="370" y="16" width="330" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="40">ONE LOCK PER ITEM</text>
+  <rect class="b3" x="390" y="54" width="290" height="36" rx="8"/>
+  <use href="#ic-lock" class="ic i3" x="402" y="58" width="28" height="28"/>
+  <text class="t-b" x="440" y="78">ItemA</text><text class="t-sm" x="540" y="78">locked</text>
+  <rect class="b0" x="390" y="100" width="290" height="30" rx="6"/><text class="t-sm" x="406" y="120">ItemC</text>
+  <rect class="b0" x="390" y="138" width="290" height="30" rx="6"/><text class="t-sm" x="406" y="158">ItemE</text>
+  <rect class="b0" x="390" y="176" width="290" height="30" rx="6"/><text class="t-sm" x="406" y="196">ItemG</text>
+  <rect class="b2" x="390" y="252" width="290" height="20" rx="6"/><text class="mid t-sm" x="535" y="266">Other items sell at once</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Market lock versus item lock.</b> On the left, one lock covers the whole market, so every sale waits. On the right, only ItemA is locked. The other items can still sell.</figcaption>
+<div class="legend"><span><i class="l4"></i>Market-wide lock</span><span><i class="l3"></i>Locked item</span><span><i class="l5"></i>Every sale waits</span><span><i class="l2"></i>Sales continue</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does a smaller lock help?</h3>
+<p>Contention means many clients compete for the same data at once. With one market lock, every listing and purchase waits in line.</p>
+<p>With an item lock, only work on that item waits. The other items keep moving, so there is less contention and better performance.</p>
+
+<h3 class="q" data-step="example">Example: the simulation with item locks</h3>
+<p>The book repeated the same simulation with item locks. Table 6.3 adds the fine-grained rows to the earlier rows.</p>
+<p class="listing-cap"><b>Table 6.3</b> Performance of fine-grained locking over 60 seconds</p>
+<table><thead><tr><th></th><th>Listed items</th><th>Bought items</th><th>Purchase retries</th><th>Average wait per purchase</th></tr></thead><tbody>
+<tr><td>1 lister, 1 buyer, no lock</td><td>145,000</td><td>27,000</td><td>80,000</td><td>14ms</td></tr>
+<tr><td>1 lister, 1 buyer, with lock</td><td>51,000</td><td>50,000</td><td>0</td><td>1ms</td></tr>
+<tr><td>1 lister, 1 buyer, with fine-grained lock</td><td>113,000</td><td>110,000</td><td>0</td><td>&lt;1ms</td></tr>
+<tr><td>5 listers, 1 buyer, no lock</td><td>331,000</td><td>&lt;200</td><td>50,000</td><td>150ms</td></tr>
+<tr><td>5 listers, 1 buyer, with lock</td><td>68,000</td><td>13,000</td><td>&lt;10</td><td>5ms</td></tr>
+<tr><td>5 listers, 1 buyer, with fine-grained lock</td><td>192,000</td><td>36,000</td><td>0</td><td>&lt;2ms</td></tr>
+<tr><td>5 listers, 5 buyers, no lock</td><td>206,000</td><td>&lt;600</td><td>161,000</td><td>498ms</td></tr>
+<tr><td>5 listers, 5 buyers, with lock</td><td>21,000</td><td>20,500</td><td>0</td><td>14ms</td></tr>
+<tr><td>5 listers, 5 buyers, with fine-grained lock</td><td>116,000</td><td>111,000</td><td>0</td><td>&lt;3ms</td></tr>
+</tbody></table>
+<p>With fine-grained locking, the system runs about 220,000 to 230,000 listing and buying operations. This holds for every load in the table.</p>
+<p>Retries stay at zero. Even at full load, latency stays under 3 ms. The listed-to-bought ratio is close to the listers-to-buyers ratio.</p>
+
+<figure class="book-fig" id="fig-6-3"><div class="fig-frame"><img src="assets/figures/fig-6-3.png" alt="Line chart of items purchased in 60 seconds for three runs. The dotted blue heavy-load line, with no lock, falls to almost zero. The solid red line, with lock, is about 50,000, 13,000 and 20,500. The dashed orange fine-grained line is highest, at about 110,000, 36,000 and 111,000." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-3</span><b>Items purchased in 60 seconds.</b> The V shape comes from overload. With five listers and one buyer, the listed-to-bought ratio is about 5 to 1.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the vertical axis first. It counts items purchased in 60 seconds. Higher is better.</li>
+<li>The labels on the horizontal axis show listers and buyers. <i>1L/1B</i> means one lister and one buyer.</li>
+<li>The dotted blue line (heavy load) matches the no-lock rows of Table 6.3. It falls to almost zero at 5L/1B.</li>
+<li>The solid red line (with lock) and the dashed orange line (fine-grained lock) stay far higher.</li>
+<li>The dashed orange line is the highest in every run. It reaches about 110,000 in the 1L/1B run.</li>
+</ol></div></figure>
+
+<figure class="book-fig" id="fig-6-4"><div class="fig-frame"><img src="assets/figures/fig-6-4.png" alt="Line chart of retries in 60 seconds. The dotted blue heavy-load line rises from about 80,000 to about 160,000. The solid red and dashed orange lines stay near zero." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-4</span><b>Retries in 60 seconds.</b> Lower is better. Neither lock version has any retries, so the lines sit on the axis.</figcaption>
+<div class="fig-notes"><ol>
+<li>The vertical axis counts retries in 60 seconds. Lower is better.</li>
+<li>The dotted blue line (heavy load, no lock) climbs to about 160,000 at 5L/5B.</li>
+<li>The solid red and dashed orange lines stay at zero.</li>
+<li>The red line is hidden behind the orange line. Both lock versions have no retries.</li>
+</ol></div></figure>
+
+<p>The WATCH version needs many thousands of expensive retries to finish a few sales.</p>
+<figure class="book-fig" id="fig-6-5"><div class="fig-frame"><img src="assets/figures/fig-6-5.png" alt="Line chart of average purchase latency in milliseconds. The dotted blue no-lock line rises from about 14 to about 500. The solid red and dashed orange lines stay near the bottom of the chart." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-5</span><b>Average purchase latency.</b> Times are in milliseconds. Without a lock, latency grows to nearly 500 ms. Both lock versions stay at about 14 ms or less.</figcaption>
+<div class="fig-notes"><ol>
+<li>The vertical axis shows the average wait per purchase, in milliseconds.</li>
+<li>The dotted blue line (no lock) starts near 14 ms and reaches about 500 ms at 5L/5B.</li>
+<li>The solid red and dashed orange lines stay near the bottom of the chart.</li>
+<li>Both lock versions stay at about 14 ms or less, so their lines are hard to tell apart.</li>
+</ol></div></figure>
+
+<p>The charts show the same story. Under heavy load, a lock cuts retries and latency. It also raises performance, and it can be tuned to the granularity we need.</p>
+
+<h3 class="q" data-step="problem" id="c-dogpiling" data-def="Dogpiling happens when slow transactions overlap more and more. Each one then takes longer, and more time-limited transactions fail.">What does the simulation leave out?</h3>
+<p>The simulation is limited. It does not model buyers who wait for others to finish. It also does not model dogpiling.</p>
+<p>Dogpiling happens when transactions take longer to finish. More transactions then overlap and try to finish together. Time-limited transactions fail more often.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Suppose ten buyers try to buy one item at the same moment. Each WATCH fails while the others change the market. The retries add load, so even more attempts overlap.</p>
+</div></div>
+<p>The book says this effect hurts the WATCH version most.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of fine-grained locks?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Less contention. Work on different items does not wait for each other.</li>
+<li>No retries in the table. Latency stays under 3 ms, even at full load.</li>
+<li>The listed-to-bought ratio matches the listers-to-buyers ratio.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Many small locks can cause deadlocks, which can stop all work.</li>
+<li>You must pick the right piece to lock. A change that touches several pieces is harder.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a per-item lock?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Fine-grained lock per item</td><td>Each item has its own lock. Other items keep moving.</td><td>Only one small piece of data is changed at a time.</td></tr>
+<tr><td>Lock on the whole market</td><td>One lock covers every item.</td><td>The whole structure must change together.</td></tr>
+<tr><td>WATCH only</td><td>No lock. Failed attempts run again.</td><td>Conflicts are rare.</td></tr>
+</tbody></table>
+<p>Choosing between one big lock and small locks can be hard. Several small locks can deadlock and stop all work.</p>
+<p>In the marketplace, the critical data is one item, so a small lock made sense.</p>
+
+<h2 id="locks-with-timeouts">Locks with timeouts</h2>
+<div class="tldr"><p>A timeout makes Redis delete a lock after a set time. This stops a crashed client from holding the lock forever.</p></div>
+
+<h3 class="q" data-step="what" id="c-lock-timeout-expire" data-def="A lock timeout is a time limit on a lock. EXPIRE sets the limit, Redis deletes the lock key when the limit ends, and TTL shows how many seconds are left.">What is a lock timeout?</h3>
+<p>A lock timeout ends a lock after a set number of seconds. Redis sets it with the <a data-ref="expire-command">EXPIRE</a> command. EXPIRE asks Redis to delete a key after a time.</p>
+<p><a data-ref="key-expiration-ttl">TTL</a> stands for time to live. It is the number of seconds a key has left before Redis deletes it.</p>
+<p>For example, EXPIRE with a 10-second timeout deletes the lock key 10 seconds later.</p>
+
+<h3 class="q" data-step="why">Why do we need a timeout?</h3>
+<p>A client may crash while it holds a lock. Without a timeout, the lock stays taken forever. Other clients would wait for it forever.</p>
+<p>A holder that fails and keeps the lock is the same problem. A timeout handles both cases.</p>
+
+<h3 class="q" data-step="how">How do we add the timeout?</h3>
+<p>The natural place for EXPIRE is right after the lock is acquired. But a crash between SETNX and EXPIRE leaves the lock with no timeout.</p>
+<p>To fix that, a client that fails to get the lock checks the timeout. If none is set, it sets one. Because many clients check, the lock always gets a timeout.</p>
+<p>If several clients set the timeout at the same time, they set essentially the same expiry time.</p>
+<figure class="diagram" id="dg-ttl-timeline">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Timeline of a lock. SETNX takes the lock. A crash before EXPIRE leaves no timeout. EXPIRE starts the timeout, the TTL counts down, and then Redis deletes the key.">
+  <use href="#ic-lock" class="ic i1" x="92" y="44" width="36" height="36"/>
+  <use href="#ic-crash" class="ic i5" x="162" y="44" width="36" height="36"/>
+  <use href="#ic-clock" class="ic i4" x="232" y="44" width="36" height="36"/>
+  <use href="#ic-cross" class="ic i5" x="582" y="44" width="36" height="36"/>
+  <rect class="b3" x="250" y="110" width="350" height="22" rx="11"/>
+  <text class="mid t-sm" x="425" y="125">TTL counts down</text>
+  <path class="ln arr" d="M50 150 H 690"/>
+  <text class="end t-sm t-mute" x="690" y="172">time</text>
+  <text class="mid t-b" x="110" y="184">SETNX</text><text class="mid t-sm t-mute" x="110" y="202">lock is taken</text>
+  <text class="mid t-sm" x="180" y="184">crash here</text>
+  <text class="mid t-b" x="250" y="184">EXPIRE</text><text class="mid t-sm t-mute" x="250" y="202">timeout starts</text>
+  <text class="mid t-b" x="600" y="184">Timeout ends</text><text class="mid t-sm t-mute" x="600" y="202">key deleted</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The timeline of a lock.</b> SETNX takes the lock. EXPIRE starts the timeout, and the TTL counts down. When the TTL reaches zero, Redis deletes the key. A crash before EXPIRE leaves no timeout.</figcaption>
+<div class="legend"><span><i class="l1"></i>Set the lock</span><span><i class="l4"></i>Set the timeout</span><span><i class="l3"></i>Time left (TTL)</span><span><i class="l5"></i>Crash or deletion</span></div>
+</figure>
+
+<p>The timeout-aware acquire function is listing 6.11. It has the same loop as listing 6.8, with the timeout added.</p>
+<p class="listing-cap"><b>Listing 6.11</b> The acquire_lock_with_timeout() function</p>
+<pre><code class="lang-python">def acquire_lock_with_timeout(
+    conn, lockname, acquire_timeout=10, lock_timeout=10):
+    identifier = str(uuid.uuid4())
+    lock_timeout = int(math.ceil(lock_timeout))
+
+    end = time.time() + acquire_timeout
+    while time.time() &lt; end:
+        if conn.setnx(lockname, identifier):
+            conn.expire(lockname, lock_timeout)
+            return identifier
+        elif not conn.ttl(lockname):
+            conn.expire(lockname, lock_timeout)
+
+        time.sleep(.001)
+
+    return False</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def acquire_lock_with_timeout(</code> starts the function. The second line holds its inputs. <code>lock_timeout</code> defaults to 10 seconds.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes the random 128-bit identifier, as in listing 6.8.</li>
+<li><code>lock_timeout = int(math.ceil(lock_timeout))</code> rounds the timeout up to a whole number. EXPIRE accepts only integers.</li>
+<li><code>end = time.time() + acquire_timeout</code> sets the stop time for the attempts.</li>
+<li><code>while time.time() &lt; end:</code> repeats until the time limit passes.</li>
+<li><code>if conn.setnx(lockname, identifier):</code> tries to take the lock. Note that this line uses <code>lockname</code> directly. See the note below.</li>
+<li><code>conn.expire(lockname, lock_timeout)</code> sets the timeout right after the lock is taken.</li>
+<li><code>return identifier</code> gives back the identifier for the release step.</li>
+<li><code>elif not conn.ttl(lockname):</code> runs when the lock is held by someone else. It checks whether the key has a timeout. See the note below.</li>
+<li><code>conn.expire(lockname, lock_timeout)</code> sets the timeout for a lock that has none.</li>
+<li><code>time.sleep(.001)</code> waits 1 millisecond before the next try.</li>
+<li><code>return False</code> runs when time runs out without a lock.</li>
+</ul>
+<p><b>Side notes in the book:</b></p>
+<ul><li>"A 128-bit random identifier."</li><li>"Only pass integers to our EXPIRE calls."</li><li>"Get the lock and set the expiration."</li><li>"Check and update the expiration time as necessary."</li></ul>
+<p><b>Input and output:</b> the book gives no sample run. The function returns the identifier when it gets the lock, or False when it does not.</p>
+<div class="block warn" data-label="Note on the printed listing"><ul>
+<li>This listing calls <code>setnx(lockname, ...)</code>, but listings 6.8 and 6.10 use <code>'lock:' + lockname</code>. The two versions do not use the same key as printed.</li>
+</ul></div>
+<div class="block note" data-label="Version note (not from the book)"><p>redis-py is the Python library for Redis, and the elif test depends on its version. In redis-py 2.10, TTL returns None when a key has no timeout, so the branch runs. In redis-py 3.5 and 5.0, TTL returns -1, which Python treats as true, so the branch does not run.</p></div>
+<div class="block note" data-label="Note from the book"><p>As of Redis 2.6.12, the SET command can combine SETNX with SETEX, which sets a key and its timeout in one command. That makes the acquire function trivial. The complicated release function is still needed.</p></div>
+<div class="block tip" data-label="Not from the book"><p>In redis-py, one call can set the key, the value and the timeout. For example, <code>conn.set(lockname, identifier, nx=True, ex=lock_timeout)</code> replaces the SETNX and EXPIRE pair.</p></div>
+
+<p>The book says this function makes locks expire as needed. It also says locks are not stolen from clients that rightfully hold them. That holds only while a holder finishes before its timeout.</p>
+<p>A slow holder can still lose its lock, as the simple locks part showed. The release function still works.</p>
+
+<h3 class="q" data-step="example">Example: a lock that expires</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Client A takes the market lock with a timeout of 10 seconds. Then it crashes before it releases the lock.</p>
+<p>Ten seconds later, Redis deletes the key. Client B can now take the lock, so the crash no longer blocks the market.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of lock timeouts?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A crashed client cannot block other clients forever.</li>
+<li>Another client can get the lock after its holder's time runs out.</li>
+<li>The release function still works, as the book notes.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A slow client can lose its lock while it still works. The many-holders problem can return.</li>
+<li>The timeout must be long enough for the work, but short enough to recover from crashes.</li>
+<li>Clients that fail to get the lock make extra TTL and EXPIRE calls.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a timeout inside this lock?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lock with timeout</td><td>EXPIRE sets a time limit. Waiting clients repair a missing timeout.</td><td>Clients can crash while they hold the lock.</td></tr>
+<tr><td>SET with NX and EX</td><td>One command sets the value and the timeout only if the key is free. NX means only if free. EX sets the timeout in seconds. Needs Redis 2.6.12 or later.</td><td>Your Redis version supports it, and you want a shorter acquire function.</td></tr>
+<tr><td>Lock with no timeout</td><td>The lock stays taken until its holder releases it.</td><td>Holders cannot crash, and every holder always finishes.</td></tr>
+</tbody></table>
+<p>Section 6.1.2 built the address book autocomplete with a ZSET. It needed start and end entries, filtering of entries with curly braces, and WATCH with retries. Each piece added complexity, and a lock could have simplified them.</p>
+<p>Redis does not respect our locks. Our code must use them every time, in addition to or instead of WATCH, MULTI and EXEC.</p>
+<p>In other databases, locks are built in and automatic. With Redis, client-side locks give better performance and a more familiar programming concept. They still need careful use.</p>
+
+<div class="takeaways"><ul>
+<li>A <a data-ref="distributed-lock">distributed lock</a> makes clients take turns through a key in Redis. Clients acquire it, operate on the data, and release it.</li>
+<li>WATCH is optimistic. Under heavy load, its <a data-ref="watch-retry-contention">retries</a> waste work and slow sales.</li>
+<li>A <a data-ref="redis-lock-setnx">SETNX lock</a> sets a key only when it is free. Each lock uses a unique UUID as its identifier.</li>
+<li>Release checks the identifier with WATCH before it deletes the key. A client never frees someone else's lock this way.</li>
+<li><a data-ref="lock-failure-scenarios">Failure scenarios</a> include crashes and expired locks. Without a timeout, a crash can block everyone.</li>
+<li>A <a data-ref="lock-timeout-expire">timeout</a> uses EXPIRE and TTL. Redis deletes the key when the time ends.</li>
+<li><a data-ref="fine-grained-locking">Fine-grained locks</a> cut contention. Too many small locks can cause deadlocks.</li>
+<li>Redis does not enforce locks. Every client must use them correctly.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="watch-retry-contention">WATCH retries under load</a> · <a data-ref="redis-lock-setnx">Lock with SETNX</a> · <a data-ref="lock-failure-scenarios">Lock failure scenarios</a> · <a data-ref="lock-timeout-expire">Lock timeouts</a> · <a data-ref="purchase-item-with-lock">purchase_item_with_lock()</a> · <a data-ref="fine-grained-locking">Fine-grained locking</a> · <a data-ref="dogpiling">Dogpiling</a> · <a data-ref="watch-multi-exec">WATCH and MULTI/EXEC</a> · <a data-ref="marketplace-zset">Marketplace data model</a> · <a data-ref="expire-command">EXPIRE</a></p></div>

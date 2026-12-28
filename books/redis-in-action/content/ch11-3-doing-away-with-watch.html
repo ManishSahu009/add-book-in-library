@@ -1,0 +1,384 @@
+<h1>Doing away with WATCH/MULTI/EXEC</h1>
+<p class="lead">WATCH, MULTI and EXEC can need many retries when many clients change the same data. A Lua script can do the same work in one call, with no retry loop. This section rewrites two earlier examples this way: group autocomplete and the marketplace.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why WATCH, MULTI and EXEC sometimes need many retries.</li>
+<li>How a Lua script replaces the retry loop in group autocomplete.</li>
+<li>How the marketplace purchase changes when it moves into Lua.</li>
+<li>How much faster the Lua versions are in the book's tests.</li>
+</ul></div>
+
+<h2 id="revisiting-group-autocomplete">Revisiting group autocomplete</h2>
+<div class="tldr"><p>The old autocomplete retried a WATCH/MULTI/EXEC transaction until it worked. A Lua script runs the same steps in one call, so no retries are needed.</p></div>
+
+<h3 class="q" data-step="what" id="c-replacing-watch-with-lua" data-def="Replacing WATCH/MULTI/EXEC with Lua means moving all the steps of one operation into a single Lua script that Redis runs without interruption.">What does it mean to replace WATCH/MULTI/EXEC with Lua?</h3>
+<p>Replacing WATCH/MULTI/EXEC with Lua moves all the steps into one <a data-ref="lua-scripting">Lua script</a>. Lua is a small scripting language. Redis can run Lua scripts on the server.</p>
+<p>Redis does not run other commands while a script runs. Illustrative example: suppose a script reads a value, checks it, and writes a new value. No other client can act in between.</p>
+
+<h3 class="q" data-step="why">Why do WATCH/MULTI/EXEC transactions need retries?</h3>
+<p>Earlier chapters used WATCH, MULTI and EXEC to build simple transactions. When few clients change the watched data, these transactions finish with few retries.</p>
+<p>An operation may need several round trips, which means several messages to Redis and back. It may also face high contention, where many clients change the same data.</p>
+<p>Network latency is the delay before a message arrives. When contention or latency is high, clients may need many retries to finish.</p>
+<p>Chapter 6 introduced an autocomplete that keeps user names in a sorted set (ZSET). A sorted set stores unique members, and each member has a score.</p>
+<p>The old code found two strings that surround the names with the prefix. It added them to the ZSET as markers, then read up to 10 names between them.</p>
+
+<h3 class="q" data-step="how">How does the original WATCH version work?</h3>
+<p>The original function uses a retry loop. Listing 11.10 shows the code from section 6.1.2.</p>
+<p class="listing-cap"><b>Listing 11.10</b> Our autocomplete code from section 6.1.2</p>
+<pre><code class="lang-python">def autocomplete_on_prefix(conn, guild, prefix):
+    start, end = find_prefix_range(prefix)
+    identifier = str(uuid.uuid4())
+    start += identifier
+    end += identifier
+    zset_name = 'members:' + guild
+
+    conn.zadd(zset_name, start, 0, end, 0)
+    pipeline = conn.pipeline(True)
+    while 1:
+        try:
+            pipeline.watch(zset_name)
+            sindex = pipeline.zrank(zset_name, start)
+            eindex = pipeline.zrank(zset_name, end)
+            erange = min(sindex + 9, eindex - 2)
+            pipeline.multi()
+            pipeline.zrem(zset_name, start, end)
+            pipeline.zrange(zset_name, sindex, erange)
+            items = pipeline.execute()[-1]
+            break
+        except redis.exceptions.WatchError:
+            continue
+
+    return [item for item in items if '{' not in item]</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def autocomplete_on_prefix(conn, guild, prefix):</code> starts the function. It takes a connection, a group name (guild) and the typed prefix.</li>
+<li><code>start, end = find_prefix_range(prefix)</code> finds the two marker strings for the prefix. The side note says: find the start and end range for the prefix.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a random unique identifier (ID). A UUID is a universally unique identifier.</li>
+<li><code>start += identifier</code> and <code>end += identifier</code> add the ID to both markers. This keeps this call's markers separate from other calls.</li>
+<li><code>zset_name = 'members:' + guild</code> builds the key of the group's sorted set.</li>
+<li><code>conn.zadd(zset_name, start, 0, end, 0)</code> adds both markers with score 0. The book's zadd call gives each member before its score. This is the older argument order.</li>
+<li><code>pipeline = conn.pipeline(True)</code> creates a pipeline, a group of commands sent together.</li>
+<li><code>while 1:</code> repeats until the transaction works. <code>try:</code> starts the part that can fail.</li>
+<li><code>pipeline.watch(zset_name)</code> watches the sorted set. If another client changes it, the transaction fails later with a WatchError. That error means a watched key changed.</li>
+<li><code>sindex</code> and <code>eindex</code> hold the positions (ranks) of the two markers. The side note says: find the ranks of our end points.</li>
+<li><code>erange = min(sindex + 9, eindex - 2)</code> picks the last position to read. This reads at most 10 names.</li>
+<li><code>pipeline.multi()</code> starts the transaction. Then <code>pipeline.zrem(zset_name, start, end)</code> removes both markers.</li>
+<li><code>pipeline.zrange(zset_name, sindex, erange)</code> reads the names in the range. The side note says: get the values inside our range, and clean up.</li>
+<li><code>items = pipeline.execute()[-1]</code> runs the transaction. It keeps the last result, which holds the names.</li>
+<li><code>break</code> leaves the loop, because the transaction worked.</li>
+<li><code>except redis.exceptions.WatchError:</code> runs when a watched key changed. <code>continue</code> starts the loop again. The side note says: retry if someone modified our autocomplete ZSET.</li>
+<li><code>return [item for item in items if '{' not in item]</code> removes marker text from the result. The marker strings contain the <code>{</code> character. The side note says: remove start and end entries if an autocomplete was in progress.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+<p>Much of this function handles retries. The book says this is roughly 40% of the code, depending on how you count lines.</p>
+
+<h3 class="q" data-step="solution">How does the Lua version remove the retries?</h3>
+<p>The new version moves the core work into a Lua script. The retry code is no longer needed, because the script runs as one step.</p>
+<p>Listing 11.11 shows the new function and its script. The script is a direct translation of the chapter 6 code.</p>
+<p class="listing-cap"><b>Listing 11.11</b> Autocomplete on prefix using Redis scripting</p>
+<pre><code class="lang-python">def autocomplete_on_prefix(conn, guild, prefix):
+    start, end = find_prefix_range(prefix)
+    identifier = str(uuid.uuid4())
+
+    items = autocomplete_on_prefix_lua(conn,
+        ['members:' + guild],
+        [start+identifier, end+identifier])
+    return [item for item in items if '{' not in item]
+
+autocomplete_on_prefix_lua = script_load('''
+redis.call('zadd', KEYS[1], 0, ARGV[1], 0, ARGV[2])
+local sindex = redis.call('zrank', KEYS[1], ARGV[1])
+local eindex = redis.call('zrank', KEYS[1], ARGV[2])
+eindex = math.min(sindex + 9, eindex - 2)
+redis.call('zrem', KEYS[1], unpack(ARGV))
+return redis.call('zrange', KEYS[1], sindex, eindex)
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def autocomplete_on_prefix(conn, guild, prefix):</code> has the same name and inputs as Listing 11.10.</li>
+<li><code>start, end = find_prefix_range(prefix)</code> and <code>identifier = str(uuid.uuid4())</code> do the same work as before. The side note says: get the range and identifier.</li>
+<li><code>items = autocomplete_on_prefix_lua(conn, ...)</code> calls the script once. The side note says: fetch the data from Redis with the Lua script.</li>
+<li><code>['members:' + guild]</code> is the list of keys. The script reads it as <code>KEYS[1]</code>.</li>
+<li><code>[start+identifier, end+identifier]</code> is the list of extra values. The script reads them as <code>ARGV[1]</code> and <code>ARGV[2]</code>.</li>
+<li><code>return [item for item in items if '{' not in item]</code> filters the result as before. The side note says: filter out any items that we don't want.</li>
+<li><code>autocomplete_on_prefix_lua = script_load('''</code> loads the script text into Redis. The helper comes from section 11.1.</li>
+<li><code>redis.call('zadd', KEYS[1], 0, ARGV[1], 0, ARGV[2])</code> adds both markers. The side note says: add our placeholder endpoints to the ZSET.</li>
+<li><code>local sindex</code> and <code>local eindex</code> find the positions of the two markers.</li>
+<li><code>eindex = math.min(sindex + 9, eindex - 2)</code> calculates the range to fetch. The side note says: calculate the proper range of values to fetch.</li>
+<li><code>redis.call('zrem', KEYS[1], unpack(ARGV))</code> removes both markers. <code>unpack</code> turns the list into separate values.</li>
+<li><code>return redis.call('zrange', KEYS[1], sindex, eindex)</code> returns the names in the range.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run. By the code, the function returns a Python list of names that match the prefix.</p>
+
+<figure class="diagram" id="dg-autocomplete-markers">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="A sorted set with a start marker at the top, three matching names, a row for more names, and an end marker at the bottom. A bracket shows up to 10 items read between the markers. Four numbered steps are listed on the right.">
+  <use href="#ic-table" class="ic i1" x="40" y="10" width="34" height="34"/>
+  <text class="t-b" x="86" y="30">Sorted set for one group</text><text class="t-sm t-mute" x="86" y="48">illustrative names</text>
+  <rect class="b3" x="40" y="74" width="320" height="32" rx="8"/><text class="t-b" x="56" y="95">start marker</text><text class="end t-sm" x="346" y="95">score 0</text>
+  <rect class="b2" x="40" y="116" width="320" height="32" rx="8"/><text class="t-b" x="56" y="137">jeff</text>
+  <rect class="b2" x="40" y="158" width="320" height="32" rx="8"/><text class="t-b" x="56" y="179">jenny</text>
+  <rect class="b2" x="40" y="200" width="320" height="32" rx="8"/><text class="t-b" x="56" y="221">jesse</text>
+  <rect class="b7" x="40" y="242" width="320" height="32" rx="8"/><text class="t-sm t-mute" x="56" y="263">more names, in name order</text>
+  <rect class="b3" x="40" y="284" width="320" height="32" rx="8"/><text class="t-b" x="56" y="305">end marker</text><text class="end t-sm" x="346" y="305">score 0</text>
+  <path class="ln thick" d="M372 116 H 380 V 274 H 372"/>
+  <text class="t-sm" x="390" y="186">read up to</text><text class="t-b" x="390" y="204">10 items</text>
+  <circle class="step" cx="500" cy="90" r="11"/><text class="step-t" x="500" y="94">1</text><text x="520" y="95">Add both markers</text>
+  <circle class="step" cx="500" cy="132" r="11"/><text class="step-t" x="500" y="136">2</text><text x="520" y="137">Find their ranks</text>
+  <circle class="step" cx="500" cy="174" r="11"/><text class="step-t" x="500" y="178">3</text><text x="520" y="179">Read names between</text>
+  <circle class="step" cx="500" cy="216" r="11"/><text class="step-t" x="500" y="220">4</text><text x="520" y="221">Remove both markers</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Markers around the matching names.</b> The two markers are added with score 0. Members with the same score sort by name. The script reads only the names between the markers.</figcaption>
+<div class="legend"><span><i class="l3"></i>Markers, removed at the end</span><span><i class="l2"></i>Names in the range</span><span><i class="l7"></i>Other names</span></div>
+</figure>
+
+<h3 class="q" data-step="example">How much faster is the Lua autocomplete?</h3>
+<p>The book ran 1, 2, 5 and 10 processes at the same time. Each process sent autocomplete requests for the same group as fast as possible.</p>
+<p>The test ran for 10 seconds. It counted the tries and the successful autocompletes. Table 11.3 shows the results.</p>
+<p class="listing-cap"><b>Table 11.3</b> Performance of our original autocomplete versus our Lua-based autocomplete over 10 seconds</p>
+<table><thead><tr><th>Benchmark configuration</th><th>Tries in 10 seconds</th><th>Autocompletes in 10 seconds</th></tr></thead><tbody>
+<tr><td>Original autocomplete, 1 client</td><td>26,339</td><td>26,339</td></tr>
+<tr><td>Original autocomplete, 2 clients</td><td>35,188</td><td>17,551</td></tr>
+<tr><td>Original autocomplete, 5 clients</td><td>59,544</td><td>10,989</td></tr>
+<tr><td>Original autocomplete, 10 clients</td><td>57,305</td><td>6,141</td></tr>
+<tr><td>Lua autocomplete, 1 client</td><td>64,440</td><td>64,440</td></tr>
+<tr><td>Lua autocomplete, 2 clients</td><td>89,140</td><td>89,140</td></tr>
+<tr><td>Lua autocomplete, 5 clients</td><td>125,971</td><td>125,971</td></tr>
+<tr><td>Lua autocomplete, 10 clients</td><td>128,217</td><td>128,217</td></tr>
+</tbody></table>
+<p>With more clients, the WATCH version finished a smaller share of its tries. Its total tries reached a peak limit. Every Lua try finished, and its totals rose as clients were added.</p>
+<p>With 10 clients, the Lua version finished 128,217 autocompletes. The WATCH version finished 6,141. The book says the Lua version completes more than 20 times as many.</p>
+<p>The book gives two reasons. The Lua version makes fewer network round trips. It also gets no WATCH errors caused by contention.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the Lua autocomplete?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The code is much shorter, because the retry code is gone.</li>
+<li>It makes fewer network round trips, so each try is quicker.</li>
+<li>It gets no WATCH errors from contention, so more tries finish.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A script can only use data that Redis and Lua can reach.</li>
+<li>While a script runs, no other command runs. A slow script delays every other client.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the Lua autocomplete?</h3>
+<p>The WATCH version still works well in some cases. The table compares the two approaches.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lua script (this section)</td><td>One script runs all the steps. No WATCH retries are needed.</td><td>Many clients use the same group, and speed matters.</td></tr>
+<tr><td>WATCH/MULTI/EXEC with retries</td><td>Clients watch the sorted set and retry when it changes.</td><td>Few clients write to the same group, so retries are rare.</td></tr>
+</tbody></table>
+
+<h2 id="improving-the-marketplace-again">Improving the marketplace, again</h2>
+<div class="tldr"><p>The lock version of the marketplace still watches a HASH for changes. A Lua script removes the lock, the WATCH and the timeouts, and does the purchase in one call.</p></div>
+
+<h3 class="q" data-step="what">What is the marketplace purchase?</h3>
+<p>The marketplace lets a buyer buy an item from a seller. Each item for sale is a member of a sorted set named <code>market:</code>.</p>
+<p>A member has the form item.seller, and its score is the price. Illustrative example: the member ItemA.4 with score 15 is item ItemA from seller 4 at a price of 15.</p>
+<p>The buyer's money is in the <code>funds</code> field of the buyer's user HASH. A HASH stores field and value pairs.</p>
+<p>The bought item goes into the buyer's inventory SET. A SET stores unique items, with no order.</p>
+
+<figure class="diagram" id="dg-marketplace-keys">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Four Redis keys: the market sorted set, the buyer's user HASH, the seller's user HASH and the buyer's inventory SET. A Lua purchase script sits below them and connects to all four.">
+  <rect class="b2" x="20" y="40" width="152" height="110" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="80" y="46" width="32" height="32"/>
+  <text class="mid t-b" x="96" y="100">market:</text><text class="mid t-sm t-mute" x="96" y="118">sorted set (ZSET)</text><text class="mid t-sm" x="96" y="136">member = item.seller</text>
+  <rect class="b2" x="192" y="40" width="152" height="110" rx="10"/>
+  <use href="#ic-user" class="ic i2" x="252" y="46" width="32" height="32"/>
+  <text class="mid t-b" x="268" y="100">users:buyer</text><text class="mid t-sm t-mute" x="268" y="118">HASH</text><text class="mid t-sm" x="268" y="136">field: funds</text>
+  <rect class="b2" x="364" y="40" width="152" height="110" rx="10"/>
+  <use href="#ic-user" class="ic i2" x="424" y="46" width="32" height="32"/>
+  <text class="mid t-b" x="440" y="100">users:seller</text><text class="mid t-sm t-mute" x="440" y="118">HASH</text><text class="mid t-sm" x="440" y="136">field: funds</text>
+  <rect class="b2" x="536" y="40" width="152" height="110" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="596" y="46" width="32" height="32"/>
+  <text class="mid t-b" x="612" y="100">inventory:buyer</text><text class="mid t-sm t-mute" x="612" y="118">SET</text><text class="mid t-sm" x="612" y="136">item IDs</text>
+  <path class="ln arr" d="M96 150 V 200"/><text x="104" y="172">read price</text><text x="104" y="188">remove item</text>
+  <path class="ln arr" d="M268 150 V 200"/><text x="276" y="178">read and pay</text>
+  <path class="ln arr" d="M440 150 V 200"/><text x="448" y="178">receive money</text>
+  <path class="ln arr" d="M612 150 V 200"/><text x="620" y="178">add item</text>
+  <rect class="b4" x="20" y="200" width="680" height="64" rx="12"/>
+  <use href="#ic-code" class="ic i4" x="320" y="210" width="32" height="32"/>
+  <text class="t-b" x="364" y="228">Lua purchase script</text><text class="t-sm" x="364" y="248">one call runs all the steps</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Keys used by one purchase.</b> The script reads the price and the buyer's funds. It then moves money to the seller and adds the item to the buyer's inventory.</figcaption>
+<div class="legend"><span><i class="l2"></i>Redis data</span><span><i class="l4"></i>Lua script</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is the lock version still hard to use?</h3>
+<p>The lock version takes the market lock first. Despite the lock, it still watches the buyer's user HASH. This check makes sure the buyer has enough money at purchase time.</p>
+<p>So the code has two kinds of protection. Some chunks handle the lock, and others handle WATCH errors. The book calls this the worst of both worlds.</p>
+<p>The book says this function is a prime candidate for rewriting in Lua.</p>
+
+<h3 class="q" data-step="how">How does the lock version work?</h3>
+<p>First the lock is acquired, and then the buyer's HASH is watched. The buyer can buy the item if they have enough money.</p>
+<p>Listing 11.12 shows the function from section 6.2.</p>
+<p class="listing-cap"><b>Listing 11.12</b> The purchase item with lock function from section 6.2</p>
+<pre><code class="lang-python">def purchase_item_with_lock(conn, buyerid, itemid, sellerid):
+    buyer = "users:%s" % buyerid
+    seller = "users:%s" % sellerid
+    item = "%s.%s" % (itemid, sellerid)
+    inventory = "inventory:%s" % buyerid
+    end = time.time() + 30
+    locked = acquire_lock(conn, 'market:')
+    if not locked:
+        return False
+
+    pipe = conn.pipeline(True)
+    try:
+        while time.time() &lt; end:
+            try:
+                pipe.watch(buyer)
+                pipe.zscore("market:", item)
+                pipe.hget(buyer, 'funds')
+                price, funds = pipe.execute()
+                if price is None or price &gt; funds:
+                    pipe.unwatch()
+                    return None
+
+                pipe.hincrby(seller, int(price))
+                pipe.hincrby(buyerid, int(-price))
+                pipe.sadd(inventory, itemid)
+                pipe.zrem("market:", item)
+                pipe.execute()
+                return True
+            except redis.exceptions.WatchError:
+                pass
+    finally:
+        release_lock(conn, 'market:', locked)</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def purchase_item_with_lock(conn, buyerid, itemid, sellerid):</code> starts the function. It takes the buyer ID, the item ID and the seller ID.</li>
+<li><code>buyer</code> and <code>seller</code> build the keys of the two user HASHes. <code>item</code> builds the market member name, such as ItemA.4 in the illustrative example above.</li>
+<li><code>inventory = "inventory:%s" % buyerid</code> builds the key of the buyer's inventory SET.</li>
+<li><code>end = time.time() + 30</code> sets a stop time 30 seconds from now.</li>
+<li><code>locked = acquire_lock(conn, 'market:')</code> takes the lock on the market. The side note says: get the lock.</li>
+<li><code>if not locked:</code> and <code>return False</code> stop the function when the lock is not taken.</li>
+<li><code>pipe = conn.pipeline(True)</code> creates a pipeline. The <code>try:</code> block ends with a <code>finally</code> part, which always runs.</li>
+<li><code>while time.time() &lt; end:</code> retries until the time limit passes.</li>
+<li><code>pipe.watch(buyer)</code> watches the buyer's HASH. The next two lines read the item price and the buyer's funds.</li>
+<li><code>price, funds = pipe.execute()</code> runs the reads and keeps both results.</li>
+<li><code>if price is None or price &gt; funds:</code> stops when the item is gone or the buyer cannot pay. The side note says: check for a sold item or insufficient funds.</li>
+<li><code>pipe.hincrby(seller, int(price))</code> and <code>pipe.hincrby(buyerid, int(-price))</code> move the money. The side note says: transfer funds from the buyer to the seller, and transfer the item to the buyer. See the note below about these two lines.</li>
+<li><code>pipe.sadd(inventory, itemid)</code> adds the item to the buyer's inventory. <code>pipe.zrem("market:", item)</code> removes it from the market.</li>
+<li><code>pipe.execute()</code> runs the queued changes. <code>return True</code> reports a completed sale.</li>
+<li><code>except redis.exceptions.WatchError:</code> runs when a watched key changed. <code>pass</code> does nothing, so the loop tries again.</li>
+<li><code>finally:</code> runs with or without an error. <code>release_lock(conn, 'market:', locked)</code> releases the lock. The side note says: release the lock.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run.</p>
+<p>By the code, the function returns True after a sale. It returns None when the item is gone or the funds are short. It returns False when the lock is not taken.</p>
+<div class="block warn" data-label="Notes on the printed listing"><ul>
+<li>Both <code>hincrby</code> lines leave out the <code>'funds'</code> field name. The section 4.4 version of this code, on PDF page 108, includes it.</li>
+<li>The second <code>hincrby</code> line passes <code>buyerid</code>, not the <code>buyer</code> key that WATCH uses. The same two lines also appear in the section 6.2 text on PDF page 147.</li>
+</ul></div>
+
+<h3 class="q" data-step="solution">How does the Lua purchase work?</h3>
+<p>The Lua version removes the lock, the WATCH and the timeout. The Python function builds the keys, and one script call does the purchase.</p>
+<figure class="diagram" id="dg-lock-vs-lua">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="Top: five steps with a lock and WATCH, and a red retry arrow from the move-money step back to the WATCH step. Bottom: one Lua script call that does the same work.">
+  <text class="t-b" x="22" y="32">Before: lock and WATCH</text>
+  <rect class="b3" x="22" y="44" width="116" height="80" rx="10"/><use href="#ic-lock" class="ic i3" x="66" y="50" width="28" height="28"/><text class="mid" x="80" y="108">Get the lock</text>
+  <rect class="b3" x="162" y="44" width="116" height="80" rx="10"/><use href="#ic-sync" class="ic i3" x="206" y="50" width="28" height="28"/><text class="mid" x="220" y="108">WATCH buyer</text>
+  <rect class="b3" x="302" y="44" width="116" height="80" rx="10"/><use href="#ic-search" class="ic i3" x="346" y="50" width="28" height="28"/><text class="mid" x="360" y="98">Read price</text><text class="mid" x="360" y="116">and funds</text>
+  <rect class="b3" x="442" y="44" width="116" height="80" rx="10"/><use href="#ic-transaction" class="ic i3" x="486" y="50" width="28" height="28"/><text class="mid" x="500" y="98">Move money</text><text class="mid" x="500" y="116">and item</text>
+  <rect class="b3" x="582" y="44" width="116" height="80" rx="10"/><use href="#ic-key" class="ic i3" x="626" y="50" width="28" height="28"/><text class="mid" x="640" y="98">Release</text><text class="mid" x="640" y="116">the lock</text>
+  <path class="ln arr" d="M138 84 H 161"/><path class="ln arr" d="M278 84 H 301"/><path class="ln arr" d="M418 84 H 441"/><path class="ln arr" d="M558 84 H 581"/>
+  <path class="ln5 dash arr5" d="M500 124 V 148 H 220 V 124"/>
+  <text class="mid t-sm" x="360" y="166">WatchError: try again</text>
+  <text class="t-b" x="22" y="222">After: one Lua script</text>
+  <rect class="b4" x="22" y="236" width="676" height="64" rx="12"/>
+  <use href="#ic-code" class="ic i4" x="56" y="252" width="32" height="32"/>
+  <text class="t-b" x="104" y="268">One script call</text><text class="t-sm" x="104" y="288">reads, checks, moves money and the item</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Lock and WATCH versus one script.</b> The top path can retry many times. The bottom path runs the same work in one call, with no lock and no WATCH.</figcaption>
+<div class="legend"><span><i class="l3"></i>Lock and WATCH steps</span><span><i class="l5"></i>Retry on failure</span><span><i class="l4"></i>Lua script</span></div>
+</figure>
+<p>Listing 11.13 shows the rewritten function. The book's benchmark code uses this version.</p>
+<p class="listing-cap"><b>Listing 11.13</b> The purchase item function rewritten with Lua</p>
+<pre><code class="lang-python">def purchase_item(conn, buyerid, itemid, sellerid):
+    buyer = "users:%s" % buyerid
+    seller = "users:%s" % sellerid
+    item = "%s.%s"%(itemid, sellerid)
+    inventory = "inventory:%s" % buyerid
+
+    return purchase_item_lua(conn,
+        ['market:', buyer, seller, inventory], [item, itemid])
+
+purchase_item_lua = script_load('''
+local price = tonumber(redis.call('zscore', KEYS[1], ARGV[1]))
+local funds = tonumber(redis.call('hget', KEYS[2], 'funds'))
+if price and funds and funds &gt;= price then
+    redis.call('hincrby', KEYS[3], 'funds', price)
+    redis.call('hincrby', KEYS[2], 'funds', -price)
+    redis.call('sadd', KEYS[4], ARGV[2])
+    redis.call('zrem', KEYS[1], ARGV[1])
+    return true
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def purchase_item(conn, buyerid, itemid, sellerid):</code> starts the function, with the same inputs as Listing 11.12.</li>
+<li><code>buyer</code>, <code>seller</code>, <code>item</code> and <code>inventory</code> build the keys and names. The side note says: prepare all of the keys and arguments for the Lua script.</li>
+<li><code>return purchase_item_lua(conn, ...)</code> calls the script. The list <code>['market:', buyer, seller, inventory]</code> holds the keys, which the script reads as <code>KEYS[1]</code> to <code>KEYS[4]</code>.</li>
+<li>The list <code>[item, itemid]</code> holds the arguments. The script reads them as <code>ARGV[1]</code> and <code>ARGV[2]</code>.</li>
+<li><code>local price = tonumber(redis.call('zscore', KEYS[1], ARGV[1]))</code> reads the item price. The side note says: get the item price and the buyer's available funds.</li>
+<li><code>local funds = tonumber(redis.call('hget', KEYS[2], 'funds'))</code> reads the buyer's funds.</li>
+<li><code>if price and funds and funds &gt;= price then</code> checks that the item is still for sale and the buyer can pay. The side note says: if the item is still available and the buyer has enough money, transfer the item.</li>
+<li><code>redis.call('hincrby', KEYS[3], 'funds', price)</code> adds the price to the seller's funds. <code>KEYS[3]</code> is the seller.</li>
+<li><code>redis.call('hincrby', KEYS[2], 'funds', -price)</code> takes the price from the buyer's funds. <code>KEYS[2]</code> is the buyer.</li>
+<li><code>redis.call('sadd', KEYS[4], ARGV[2])</code> adds the item to the buyer's inventory. <code>redis.call('zrem', KEYS[1], ARGV[1])</code> removes the item from the market.</li>
+<li><code>return true</code> reports a completed purchase. The side note says: signify that the purchase completed successfully.</li>
+<li><code>end</code> closes the <code>if</code>. If the check fails, the script ends with no changes.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample run.</p>
+<p>By the code, the Python function returns True after a sale. It returns no value when the check fails.</p>
+<p>Just comparing the two listings, the Lua version is far easier to read. Each purchase also avoids several round trips: locking, watching, reading, buying and unlocking.</p>
+<ol class="steps">
+<li>The Python function sends the keys and arguments to the script.</li>
+<li>The script reads the item price and the buyer's funds.</li>
+<li>If the item is still for sale and the funds cover the price, the script moves the money and the item.</li>
+<li>Redis finishes the script before it runs any other command.</li>
+</ol>
+
+<h3 class="q" data-step="example">How much faster is the Lua purchase? (Table 11.4)</h3>
+<p>The book reran the test with five listers and five buyers. Listers add items to the market, and buyers purchase them. Each row ran for 60 seconds.</p>
+<p>The first row has no lock. Its purchases use WATCH, so they retry often. Table 11.4 shows the results.</p>
+<p class="listing-cap"><b>Table 11.4</b> Performance of Lua compared with no locking, coarse-grained locks, and fine-grained locks over 60 seconds</p>
+<table><thead><tr><th></th><th>Listed items</th><th>Bought items</th><th>Purchase retries</th><th>Average wait per purchase</th></tr></thead><tbody>
+<tr><td>5 listers, 5 buyers, no lock</td><td>206,000</td><td>&lt;600</td><td>161,000</td><td>498ms</td></tr>
+<tr><td>5 listers, 5 buyers, with lock</td><td>21,000</td><td>20,500</td><td>0</td><td>14ms</td></tr>
+<tr><td>5 listers, 5 buyers, with fine-grained lock</td><td>116,000</td><td>111,000</td><td>0</td><td>&lt;3ms</td></tr>
+<tr><td>5 listers, 5 buyers, using Lua</td><td>505,000</td><td>480,000</td><td>0</td><td>&lt;1ms</td></tr>
+</tbody></table>
+<p>The Lua row has no retries. The book says the Lua version improves listing and buying by more than 4.25 times over fine-grained locking.</p>
+<p>Purchases take under 1 millisecond. The actual time was consistently around 0.61 milliseconds. A millisecond is one thousandth of a second.</p>
+<p>The book also notes a limit. Lua scripts can only use data that Lua and Redis can reach. Locks and WATCH have no such limit.</p>
+<div class="block tip" data-label="Exercise from the book"><p>The book rewrote the purchase function in Lua. Can you rewrite the item-listing function from section 4.4.2 in Lua? The book's source code has the answers to almost all exercises.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the Lua purchase?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>No lock code, no timeouts and no WATCH retry loop.</li>
+<li>One call replaces several round trips.</li>
+<li>In the book's test, it beats fine-grained locks by more than 4.25 times.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The script can only use data that Lua and Redis can reach.</li>
+<li>While the script runs, no other command runs. A slow script delays other clients.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the Lua purchase?</h3>
+<p>The other approaches still fit some cases. The table compares the main choices.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lua script (this section)</td><td>One script checks and moves the money and item. No lock or WATCH.</td><td>All the data is in Redis, and speed matters most.</td></tr>
+<tr><td>Coarse-grained lock</td><td>One lock covers the whole market.</td><td>Lua cannot reach the data you need, and waiting for the lock is acceptable.</td></tr>
+<tr><td>Fine-grained lock</td><td>One lock per item, so other items are not blocked.</td><td>Lua cannot be used, and you need less waiting than one market lock.</td></tr>
+<tr><td>WATCH/MULTI/EXEC with retries</td><td>No lock. A failed transaction runs again.</td><td>Few clients buy at the same time, so retries are rare.</td></tr>
+</tbody></table>
+<p>Lua can speed up work and simplify code. Its limit is that scripts see only Redis data. The next section uses Lua to save memory with a <a data-ref="sharded-list">sharded LIST</a>.</p>
+
+<div class="takeaways"><ul>
+<li>WATCH, MULTI and EXEC can need many retries when there is contention, latency or many round trips.</li>
+<li>A Lua script runs its steps in one call, so no WATCH retry loop is needed.</li>
+<li>Group autocomplete keeps the same logic in a Lua script, and the book measured more than 20 times as many autocompletes with 10 clients.</li>
+<li>The marketplace purchase in Lua removes the lock, the WATCH and the timeouts.</li>
+<li>The Lua purchase was more than 4.25 times faster than fine-grained locking in the book's test.</li>
+<li>Lua scripts can only use data that Lua and Redis can reach. Locks and WATCH do not have this limit.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="replacing-watch-with-lua">Replacing WATCH/MULTI/EXEC with Lua</a> · <a data-ref="watch-multi-exec">WATCH, MULTI and EXEC</a> · <a data-ref="lua-scripting">Lua scripting in Redis</a> · <a data-ref="lua-script-eval">EVAL, EVALSHA and SCRIPT LOAD</a> · <a data-ref="script-atomicity">Script atomicity</a> · <a data-ref="zset-prefix-autocomplete">Prefix autocomplete with ZSETs</a> · <a data-ref="purchase-item-with-lock">Purchase with a lock</a> · <a data-ref="fine-grained-locking">Fine-grained locking</a> · <a data-ref="lua-lock">Locks rewritten in Lua</a></p></div>

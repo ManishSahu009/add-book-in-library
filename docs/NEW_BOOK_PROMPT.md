@@ -1,23 +1,41 @@
 # Master prompt — add a new book to the Learning Library
 
-Copy everything below the line into a new chat. Fill in the three `<…>` values at the top.
+Copy everything below the line into a new chat. Fill in the `<…>` values at the top.
 
 ---
 
 Add a new book to my offline Learning Library and build its full illustrated, simple-English study edition.
 
-- **Book PDF:** `<absolute path to the PDF, wherever it is>` — copy it into the project's `pdfs/` folder (see step B.1) and always work from that copy, so the book can be consulted later. Never leave a copy in the chat or session folder.
+- **Book PDF:** `<absolute path to the PDF, wherever it is>` — read it in place. Never copy it into the project, a `pdfs/` folder or the chat/session folder, and never symlink it.
 - **Slug:** `<short-lowercase-slug, e.g. system-design-vol1>`
 - **Card colour hue (0–360):** `<e.g. 210>`
+- **Mode (optional):** `mode=full` (default) or `mode=short` — see section A0.
 
 **Project root:** `/Users/m0s1a4v/code/add-book-in-library` — this is a normal project folder, not the chat's session folder.
 Do all work there with absolute paths. Do not copy or create project files in the session folder.
-**Run everything from the project root.** **Output:** `library/`. **Zip:** `learning-library.zip` at the root.
+**Run everything from the project root.** **Output:** `library/`. **Zip:** do not create or change `learning-library.zip` unless I explicitly ask for it.
 
 The detailed specs are in `docs/`. Read them before you start: `docs/ADDING_A_BOOK.md`, `docs/AUTHORING2.md`, `docs/AUTHORING.md`
 (components and cross-references), `docs/DIAGRAMS.md` (rubric), `docs/PRIORITY.md`, `docs/PLAIN_PASS.md` and `docs/VISUAL_PASS.md`.
 **Where they conflict, the rules in this prompt win, then `docs/VISUAL_PASS.md`.** In particular, ignore the old rules that
 say "redraw book figures as SVG" and "every topic needs an architecture diagram and a sequence diagram".
+
+## A0. Mode: full (default) or short
+`mode=short` can be given in any position in the arguments. If it is missing, the mode is `full`. Save it as `"mode"` in `books/<slug>/book.json`.
+Every brief for a content job must state the mode and repeat the short-mode rules below when the mode is `short`.
+- **full**: everything in section A, as written.
+- **short**: the same site, with shorter theory. **Only the length of the explanatory prose changes.** Nothing else is dropped:
+  - **Same as full:** every topic (every h2) and every concept in `concepts.txt`; every book figure (colour-filled, with caption, alt text and fig-notes);
+    every new diagram and sequence diagram under the same rules (rule 4); **every code listing in full**, with its caption; the page furniture
+    (rule 6), the explanation steps (rule 5), priority tags (rule 7), simple English (rule 2) and all the checks.
+  - **Shorter theory (aim for about 60% of the words of a full page):**
+    - Write the simple-English summary of each part: `what` in 1–2 sentences, `why` in 1–2, `how` as the key steps only (at most 6 short steps).
+    - `.tldr` is one sentence. `proscons` has 2–3 bullets per side. `alternatives` keeps every row, with short cells.
+    - Keep each definition, key number, named system/tool/model, warning and edge case that matters. Leave out long background, repeated explanations, side stories and extra analogies.
+    - Examples: keep the book's main example for each concept, told briefly (`.example.book`). Add an illustrative one only when the book has none.
+    - Code: the listing is never shortened. After it, write a short plain explanation of the key lines, plus the expected input and output where the book gives them.
+  - Rule 1 in short mode: every concept appears with at least its definition and its key facts. Minor detail may be summarised, but no topic, figure or listing may be skipped to save space.
+  - Do not use short mode to skip a required step part. If a part would be empty, use `steps-skip` honestly (rule 5).
 
 ## A. My rules (all of them apply to every page)
 
@@ -30,6 +48,7 @@ say "redraw book figures as SVG" and "every topic needs an architecture diagram 
   plain-English line-by-line explanation, and the expected input and output where the book gives them. Check at the end that
   the number of listings on the pages matches the book (compare against the source text).
 - Before you finish a page, re-read its source pages and tick off each paragraph against what you wrote.
+- (In `mode=short`, tick off each topic, figure and listing. Paragraph detail may be summarised, see A0.)
 - Never invent facts or numbers. Your own examples and analogies must be correct and marked as illustrative.
 - If the book contradicts itself or has a typo, say so on the page in a short note and list it in your report.
 - Use the book's real cover.
@@ -115,38 +134,43 @@ Use question headings `<h3 class="q" data-step="…">`, in this order:
 ### 8. Back up before every change, so it is easy to roll back
 The library sits inside the home-folder git repo, so there is no useful git history. Make your own backups:
 - **Before any step that changes files** (setup, colour filling, priorities, each wave of content jobs, any fix pass,
-  build, zip), take a timestamped snapshot of what that step can touch. Always run `tar` **from the root**, with
+  build), take a timestamped snapshot of what that step can touch. Always run `tar` **from the root**, with
   root-relative paths, so a restore lands in the right place:
   `tar czf backups/<slug>-<step>-$(date +%Y%m%d-%H%M%S).tgz <paths>`.
   - Content and book data: `books/<slug>`.
   - Shared files, if you change them: `src`, `scripts`, `docs/*.md`, `jobs/jobs.json`.
-  - The built site and zip, before a rebuild or re-zip: `library` and `learning-library.zip`.
+  - The built site, before a rebuild: `library`. (Only if I explicitly ask for a zip: also `learning-library.zip`, before re-zipping.)
 - **Never change another book's files.** If a shared file such as `site.css`, `build.py` or `icons.svg` must change,
   back it up first and say so in your report.
 - **Before editing a single file by hand**, copy it to `backups/files/<name>.<timestamp>.bak`.
 - Keep a log in `backups/BACKUPS.md`. Add one line per backup: time, file name, what it covers, and the reason
   (e.g. "before wave 3 of the content jobs").
-- Never delete or overwrite an existing backup.
+- Never delete or overwrite an existing backup. The only exception is step B.10: after I confirm, delete the backups made in this run.
+- Keep a list of the backup files made in this run (the `backups/BACKUPS.md` lines you added), so step B.10 can delete exactly those and nothing else.
 - **Roll back a snapshot:** `tar xzf backups/<file>.tgz` from the root. It restores the paths it holds to the
   state when the backup was taken. Before rolling back, take a fresh backup of the current state.
 - In your final report, list the backups you made and the command to roll back to the state before you started.
+- Remember the mode: every book has `"mode": "full"` or `"short"` in its `book.json`. Books made before modes existed are `full`.
 
 ## B. Pipeline (run from ``)
 1. **Set up the book** (see ADDING_A_BOOK.md steps 1–5):
-   - Copy the PDF I gave into `/Users/m0s1a4v/code/add-book-in-library/pdfs/` with `cp` (keep its file name; leave my original untouched).
-   - Create `books/<slug>/book.json` and make `books/<slug>/book.pdf` a symlink to the copy in `pdfs/`.
-     Make the cover as well.
-   - Run `extract.py`, `manifest2.py` and `figs3.py`.
+   - Use the PDF at the path I gave, in place and read-only. **Do not copy it, move it or symlink it** into the project.
+     Do not create or use a `pdfs/` folder or a `books/<slug>/book.pdf`, and put no other PDF under the project root.
+     Put the path in an environment variable for the scripts that need it: `export BOOK_PDF="<the path I gave>"` (quote it; it may contain spaces).
+   - Create `books/<slug>/book.json` (include `"mode": "full"` or `"short"`). Make the cover as well (`figs3.py` writes `cover.jpg`).
+     Make sure the cover and every figure are PNG/JPG files inside `books/<slug>/`, never PDF links.
+   - Run `extract.py "$BOOK_PDF"`, `manifest2.py` and `figs3.py` (it reads `BOOK_PDF`; `figs_vector.py` and `pageimg.py` do the same).
    - Write `concepts.txt`.
 2. **Colour-fill the figures:** run `node scripts/colorize.mjs --book <slug>` and review the results. Remove colour
    versions that spoil charts.
 3. **Priorities:** run `scripts/topiclist.py <slug>`, rate each topic, and save `priority.json`. Priority sets which
    steps each topic must have, so do this before writing.
 4. **Write the content:**
-   - Add the jobs to `jobs/jobs.json` and generate the briefs with `jobs/mkprompt.py`.
+   - Add the jobs with `python3 jobs/mknewbook.py <slug> --plan`, then write the briefs with `python3 jobs/mknewbook.py <slug>` (they land in `jobs/new/<slug>/`).
+     Do not use the old `jobs/mkprompt.py`: its rules are out of date and it ignores the mode.
    - One agent per job, in waves of up to 10. Agents use effort xhigh and run blocking.
    - Each brief must point to this prompt's rules: AUTHORING2 + DIAGRAMS for writing, PLAIN_PASS for language,
-     VISUAL_PASS for figures, icons, sequence diagrams and steps.
+     VISUAL_PASS for figures, icons, sequence diagrams and steps. Generate the briefs with `BOOK_PDF` set, so each brief carries the PDF path (read-only, for `pageimg.py`) and the mode.
 5. **Check every page.** Each of these must print OK:
    - `python3 scripts/build.py --check <file>`
    - `python3 scripts/plaincheck.py <file>`
@@ -159,9 +183,15 @@ The library sits inside the home-folder git repo, so there is no useful git hist
 7. **Check in the browser:** use the in-app browser on `library/index.html` and the new book. Look at the cover, the
    colour book figures, the icons, the step chips, pros/cons, the alternatives tables, the priority badges and dark mode.
 8. **Ship:**
-   - From the root, run `rm -f learning-library.zip && zip -qr learning-library.zip library`.
-   - Back up the old `library/` and zip first (rule A.8), and take a final snapshot of `books/<slug>`.
+   - **Do not create or update `learning-library.zip`.** Only if I explicitly ask for a zip, run from the root `rm -f learning-library.zip && zip -qr learning-library.zip library` (back up the old zip first, rule A.8).
+   - Back up the old `library/` first (rule A.8), and take a final snapshot of `books/<slug>`.
 9. **Report:** list the pages and topics written, the figures used and colour-filled, the new diagrams and sequence
    diagrams kept, the priority counts, the issues found in the book, and any check that is not clean.
 
-Work through the whole thing without stopping to ask me. Keep me updated with short progress notes after each wave.
+10. **Clean up the backups (always ask, never delete on your own):** after the report, ask me this question and wait for my answer:
+    "Does everything look good? Shall I clear the backups made in this run?" Show how many backup files there are and their total size.
+    - Only after I say yes: delete exactly the backup files made in this run (the `.tgz` snapshots and the `backups/files/*.bak` copies you made).
+      Never touch the backups of earlier runs or of other books. Mark those lines in `backups/BACKUPS.md` as `cleared <date>`, and say that rolling back is no longer possible.
+    - If I say no or do not answer, keep them and say where they are and how to roll back.
+
+Work through the whole thing without stopping to ask me (the only question is the backup question in step B.10). Keep me updated with short progress notes after each wave.

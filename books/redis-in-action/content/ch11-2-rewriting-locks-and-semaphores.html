@@ -1,0 +1,394 @@
+<h1>Rewriting locks and semaphores with Lua</h1>
+<p class="lead">Chapter 6 built a lock and a counting semaphore from several Redis commands. This section moves their core steps into Lua scripts. The result needs fewer round trips and is easier to check.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why do locks still need Lua, and when is Lua the wrong tool?</li>
+<li>How does one script take a lock, and why is that better?</li>
+<li>What does the benchmark in Table 11.2 show?</li>
+<li>How does a fair counting semaphore work in Lua?</li>
+</ul></div>
+
+<h2 id="why-locks-in-lua">Why locks in Lua?</h2>
+<div class="tldr"><p>A lock needs two or three round trips in the best case. Lua can cut that down, but only when the script knows its keys in advance.</p></div>
+
+<p>Chapter 6 showed that a lock can beat WATCH, MULTI and EXEC under heavy traffic. A lock is <dfn>pessimistic</dfn>: it makes other clients wait before they change the data. WATCH is <dfn>optimistic</dfn>: it lets clients work, then retries if a change conflicts.</p>
+<p>A lock still has costs. It needs two or three round trips to take or release it in the best case. It can also suffer contention when many clients try at once.</p>
+
+<h3 class="q" data-step="what">What is a lock in Redis, and what does it cost?</h3>
+<p>A lock lets one client change shared data at a time. In Redis, a lock is a key. Taking the lock means setting that key, and releasing it means deleting the key.</p>
+<p>Each of these steps is a request, so each one costs a round trip. Many steps mean more round trips and more waiting.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Client A sets the key <code>lock:inventory</code>. Client B tries to set the same key, but it already exists, so B must wait. When A deletes the key, B can take the lock.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why do we still need locks at all?</h3>
+<p>Locks help when many clients change the same data. When many clients change the same data, WATCH transactions can need many retries. A lock makes clients wait in line instead of retrying again and again.</p>
+<p>So the lock is still useful. The question is how to make its steps faster, and Lua is one way.</p>
+
+<h3 class="q" data-step="how">What are the two major reasons to use Lua for a lock?</h3>
+<p><b>Reason 1: the keys must be known.</b> A script should list every key it reads or writes in the KEYS list. Redis Cluster can then check the keys before the script runs.</p>
+<p>A key left out of KEYS can break the code when the system moves to Redis Cluster. If the keys are not known in advance, do not use Lua. Use WATCH, MULTI and EXEC, or locks, instead.</p>
+<p><b>Reason 2: some data is not ready at the first call.</b> Sometimes a write needs data from outside Redis. For example, the code reads a HASH, loads a row from a database and writes a copy back to Redis.</p>
+<p>A script cannot read the database, so this data must be fetched first. The book first met this case in section 2.4, which caches rows. That code had no lock, because writing the same row twice was not a serious problem.</p>
+<p>In other caches, reading the data many times costs too much. Also, older data can overwrite newer data.</p>
+<figure class="diagram" id="dg-lua-reasons">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="Three steps and one risk. Read values from a Redis HASH, load a row from a database, and write the copy back to Redis. The risk is that an older copy can overwrite newer data.">
+  <rect class="b2" x="20" y="50" width="190" height="90" rx="10"/><use href="#ic-hash" class="ic i2" x="34" y="66" width="32" height="32"/>
+  <text class="t-b" x="76" y="88">Read values</text><text class="t-sm t-mute" x="76" y="108">from a Redis HASH</text>
+  <path class="ln arr" d="M212 95 H 256"/>
+  <rect class="b4" x="260" y="50" width="190" height="90" rx="10"/><use href="#ic-database" class="ic i4" x="274" y="66" width="32" height="32"/>
+  <text class="t-b" x="316" y="88">Load a row</text><text class="t-sm t-mute" x="316" y="108">from a database</text>
+  <path class="ln arr" d="M452 95 H 496"/>
+  <rect class="b2" x="500" y="50" width="200" height="90" rx="10"/><use href="#ic-cache" class="ic i2" x="514" y="66" width="32" height="32"/>
+  <text class="t-b" x="556" y="88">Write the copy</text><text class="t-sm t-mute" x="556" y="108">back into Redis</text>
+  <path class="ln arr" d="M600 140 V 172"/>
+  <rect class="b5" x="260" y="172" width="440" height="50" rx="10"/><use href="#ic-warning" class="ic i5" x="274" y="181" width="32" height="32"/>
+  <text class="t-b" x="316" y="203">An older copy can overwrite newer data</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why a row cache needs the data first.</b> The database step sits outside Redis, so a script cannot do all three steps at once. Two copies of the job can then write in the wrong order.</figcaption>
+<div class="legend"><span><i class="l2"></i>Redis data</span><span><i class="l4"></i>Database</span><span><i class="l5"></i>Risk</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What happens when two row-cache jobs run at once?</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Two copies of a row-cache job run at the same time. The first copy reads a row at 10:00. The second copy reads a newer row at 10:01 and writes it first.</p>
+<p>The first copy then writes its older row last. The newer data is lost. A lock makes the two copies take turns.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a Lua lock?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each lock step can run as one script, so it needs fewer round trips.</li>
+<li>The check and the change happen in one step, without a retry loop.</li>
+<li>The lock steps are shorter and easier to verify, as the next part shows.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The lock key must be listed in KEYS, and the keys must be known in advance.</li>
+<li>Steps that need data from outside Redis cannot run in the script.</li>
+<li>The team must maintain Lua code as well as Python code.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a Lua lock?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lua lock</td><td>Each step is one script. Fewer round trips.</td><td>The keys are known, and Lua is available on the server.</td></tr>
+<tr><td>Python lock with SETNX and EXPIRE (section 6.2.5)</td><td>Each step is several commands. Retries run in Python.</td><td>Lua cannot be used, or all the logic should stay in Python.</td></tr>
+<tr><td><a data-ref="watch-multi-exec">WATCH, MULTI and EXEC</a></td><td>No lock. Retries happen when a watched key changes.</td><td>Few clients write the same keys, so retries are rare.</td></tr>
+</tbody></table>
+
+<h2 id="rewriting-our-lock">Rewriting our lock</h2>
+<div class="tldr"><p>The Lua lock uses one script to take the lock and one script to release it. The book’s benchmark shows more successful acquires than the original lock.</p></div>
+
+<h3 class="q" data-step="what" id="c-lua-lock" data-def="A Lua lock is a lock whose take and release steps run as Lua scripts inside Redis.">What is the Lua lock?</h3>
+<p>A <dfn>Lua lock</dfn> is a lock whose take and release steps run as Lua scripts inside Redis. The client still makes a random identifier. The identifier shows who holds the lock.</p>
+<p>The identifier is a 128-bit random value, made with <code>uuid4</code>. UUID is short for universally unique identifier, a value that is very unlikely to repeat.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>For a lock named <code>inventory</code>, the key is <code>lock:inventory</code>. Its value is the holder’s identifier. The key also gets a timeout, so it expires if the holder stops.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why was the original lock hard to follow?</h3>
+<p>The original lock makes an ID, sets a key with SETNX, and then sets its timeout with EXPIRE. SETNX sets a key only when it does not already exist. The code also has to handle failures and retries, which made it long.</p>
+<p class="listing-cap"><b>Listing 11.4</b> Our final acquire_lock_with_timeout() function from section 6.2.5</p>
+<pre><code class="lang-python">def acquire_lock_with_timeout(
+    conn, lockname, acquire_timeout=10, lock_timeout=10):
+    identifier = str(uuid.uuid4())
+    lockname = 'lock:' + lockname
+    lock_timeout = int(math.ceil(lock_timeout))
+
+    end = time.time() + acquire_timeout
+    while time.time() &lt; end:
+        if conn.setnx(lockname, identifier):
+            conn.expire(lockname, lock_timeout)
+            return identifier
+        elif not conn.ttl(lockname):
+            conn.expire(lockname, lock_timeout)
+
+        time.sleep(.001)
+
+    return False</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def acquire_lock_with_timeout(...)</code> takes a connection, a lock name, how long to try (<code>acquire_timeout</code>) and how long the lock lasts (<code>lock_timeout</code>). Both times default to 10 seconds.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a 128-bit random identifier. The side note says the same thing.</li>
+<li><code>lockname = 'lock:' + lockname</code> adds the prefix <code>lock:</code> to the key name.</li>
+<li><code>lock_timeout = int(math.ceil(lock_timeout))</code> rounds the timeout up to a whole number. The side note says: only pass integers to EXPIRE.</li>
+<li><code>end = time.time() + acquire_timeout</code> sets the time when the code stops trying.</li>
+<li><code>while time.time() &lt; end:</code> repeats the attempt until that time passes.</li>
+<li><code>if conn.setnx(lockname, identifier):</code> tries to take the lock. The side note says: get the lock.</li>
+<li><code>conn.expire(lockname, lock_timeout)</code> sets the timeout after the lock is taken. The side note says: set the expiration.</li>
+<li><code>return identifier</code> gives the identifier back, which means the lock is held.</li>
+<li><code>elif not conn.ttl(lockname):</code> checks the time left on a lock. The side note says: check and update the expiration as needed.</li>
+<li><code>time.sleep(.001)</code> waits 0.001 seconds, or 1 millisecond, before the next try.</li>
+<li><code>return False</code> means the time ran out and the lock was not taken.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<h3 class="q" data-step="how">How does the Lua version take the lock?</h3>
+<p>The Python function still does the waiting and the retries. Only the check-and-set step moves into Lua. The Lua script runs as one call, so the check and the set cannot be split.</p>
+<p class="listing-cap"><b>Listing 11.5</b> A rewritten acquire_lock_with_timeout() that uses Lua</p>
+<pre><code class="lang-python">def acquire_lock_with_timeout(
+    conn, lockname, acquire_timeout=10, lock_timeout=10):
+    identifier = str(uuid.uuid4())
+    lockname = 'lock:' + lockname
+    lock_timeout = int(math.ceil(lock_timeout))
+
+    acquired = False
+    end = time.time() + acquire_timeout
+    while time.time() &lt; end and not acquired:
+        acquired = acquire_lock_with_timeout_lua(
+            conn, [lockname], [lock_timeout, identifier]) == 'OK'
+
+        time.sleep(.001 * (not acquired))
+
+    return acquired and identifier
+
+acquire_lock_with_timeout_lua = script_load('''
+if redis.call('exists', KEYS[1]) == 0 then
+    return redis.call('setex', KEYS[1], unpack(ARGV))
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li>The first lines (the def, identifier, lock name and timeout lines) match Listing 11.4. The book says there are no significant changes there. The one real change is that an acquired lock always gets a timeout.</li>
+<li><code>acquired = False</code> is the flag that records whether the lock was taken.</li>
+<li><code>while time.time() &lt; end and not acquired:</code> stops when the time runs out or the lock is taken.</li>
+<li><code>acquired = acquire_lock_with_timeout_lua(...) == 'OK'</code> calls the Lua script. The lock name is the only key. The timeout and identifier are the arguments. The side note says: check that the Lua call completed.</li>
+<li><code>time.sleep(.001 * (not acquired))</code> waits 1 millisecond only when the lock was not taken. In Python, True counts as 1 and False counts as 0.</li>
+<li><code>return acquired and identifier</code> returns the identifier when the lock was taken, and False when it was not.</li>
+<li>Inside Lua, <code>redis.call('exists', KEYS[1]) == 0</code> checks that the key is missing. The side note says Lua tables start at 1, so the first key is <code>KEYS[1]</code>.</li>
+<li><code>return redis.call('setex', KEYS[1], unpack(ARGV))</code> sets the key with its timeout and identifier. The side note says: set the key with the expiration and identifier.</li>
+<li>If the key exists, the <code>if</code> is false. The script returns nothing, so Python gets None and the check fails.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing. The script returns the status <code>'OK'</code> when it takes the lock.</p>
+
+<figure class="diagram seq" id="dg-seq-lock-trips" data-seq-why="The point is the number of trips over time. A timeline shows two trips for the original lock and one for the Lua lock.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Two timelines. Original lock: the client sends SETNX and then EXPIRE, each with a reply. Lua lock: the client sends one EVALSHA call and gets one reply.">
+  <text class="t-b" x="20" y="24">Original lock: two round trips in the best case</text>
+  <rect class="b1" x="60" y="40" width="160" height="50" rx="10"/><use href="#ic-laptop" class="ic i1" x="72" y="49" width="32" height="32"/><text class="t-b" x="112" y="71">Your code</text>
+  <rect class="b2" x="500" y="40" width="160" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="512" y="49" width="32" height="32"/><text class="t-b" x="552" y="71">Redis server</text>
+  <path class="life" d="M140 90 V 232"/><path class="life" d="M580 90 V 232"/>
+  <circle class="step" cx="30" cy="118" r="11"/><text class="step-t" x="30" y="122">1</text>
+  <path class="ln1 arr1" d="M140 118 H 572"/><text class="mid t-sm" x="356" y="110">SETNX the lock key</text>
+  <path class="ln arr" d="M572 152 H 148"/><text class="mid t-sm t-mute" x="360" y="144">1: the key was set</text>
+  <circle class="step" cx="30" cy="186" r="11"/><text class="step-t" x="30" y="190">2</text>
+  <path class="ln1 arr1" d="M140 186 H 572"/><text class="mid t-sm" x="356" y="178">EXPIRE the lock key</text>
+  <path class="ln arr" d="M572 220 H 148"/><text class="mid t-sm t-mute" x="360" y="212">1: the timeout was set</text>
+  <path class="ln dash" d="M20 252 H 700"/>
+  <text class="t-b" x="20" y="284">Lua lock: one round trip</text>
+  <rect class="b1" x="60" y="296" width="160" height="50" rx="10"/><use href="#ic-laptop" class="ic i1" x="72" y="305" width="32" height="32"/><text class="t-b" x="112" y="327">Your code</text>
+  <rect class="b2" x="500" y="296" width="160" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="512" y="305" width="32" height="32"/><text class="t-b" x="552" y="327">Redis server</text>
+  <path class="life" d="M140 346 V 440"/><path class="life" d="M580 346 V 440"/>
+  <circle class="step" cx="30" cy="384" r="11"/><text class="step-t" x="30" y="388">1</text>
+  <path class="ln1 arr1" d="M140 384 H 572"/><text class="mid t-sm" x="356" y="376">EVALSHA the lock script</text>
+  <path class="ln arr" d="M572 424 H 148"/><text class="mid t-sm t-mute" x="360" y="416">OK: the lock was taken</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Fewer trips with one script.</b> The original lock sends SETNX and EXPIRE as two trips. The Lua lock sends one call. The book says a lock needs two or three trips in the best case.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l7"></i>Reply</span><span><i class="l2"></i>Redis server</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the Lua version release the lock?</h3>
+<p>Releasing the lock must delete the key only when it still holds this client’s identifier. Otherwise, a late client could delete a lock that another client now holds.</p>
+<p>The old release code watched the lock key and then checked its value. If the value matched, it removed the lock. Otherwise it reported that the lock was lost.</p>
+<p class="listing-cap"><b>Listing 11.6</b> A rewritten release_lock() that uses Lua</p>
+<pre><code class="lang-python">def release_lock(conn, lockname, identifier):
+    lockname = 'lock:' + lockname
+    return release_lock_lua(conn, [lockname], [identifier])
+
+release_lock_lua = script_load('''
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1]) or true
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def release_lock(conn, lockname, identifier):</code> takes the identifier that the holder got when it took the lock.</li>
+<li><code>lockname = 'lock:' + lockname</code> adds the same prefix that the acquire code uses.</li>
+<li><code>return release_lock_lua(conn, [lockname], [identifier])</code> calls the Lua function. The side note says: call the Lua function that releases the lock.</li>
+<li><code>if redis.call('get', KEYS[1]) == ARGV[1] then</code> reads the stored identifier and checks that it matches. The side note says: make sure that the lock matches.</li>
+<li><code>return redis.call('del', KEYS[1]) or true</code> deletes the key. DEL returns the number of keys it removed, so the reply is 1 when the lock was deleted.</li>
+<li>The book’s side note says the script returns true. Not from the book: in Lua, the number 1 is already true, so Python gets the integer 1.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+<p>The release code is shorter than the old version. The old version had to use WATCH, MULTI and EXEC. The Lua script does the check and the delete in one step.</p>
+
+<h3 class="q" data-step="example">Does the Lua lock perform better?</h3>
+<div class="example book"><div class="example-head">Book example: a benchmark of both locks</div><div class="example-body">
+<p>The book ran 1, 2, 5 and 10 parallel processes. Each process tried to take and release the lock again and again, for 10 seconds. The table counts tries and acquires.</p>
+<p>Shorter code is not enough, so the book also measured speed.</p>
+<p class="listing-cap"><b>Table 11.2</b> Performance of our original lock against a Lua-based lock over 10 seconds</p>
+<table><thead><tr><th>Benchmark configuration</th><th>Tries in 10 seconds</th><th>Acquires in 10 seconds</th></tr></thead><tbody>
+<tr><td>Original lock, 1 client</td><td>31,359</td><td>31,359</td></tr>
+<tr><td>Original lock, 2 clients</td><td>30,085</td><td>22,507</td></tr>
+<tr><td>Original lock, 5 clients</td><td>47,694</td><td>19,695</td></tr>
+<tr><td>Original lock, 10 clients</td><td>71,917</td><td>14,361</td></tr>
+<tr><td>Lua lock, 1 client</td><td>44,494</td><td>44,494</td></tr>
+<tr><td>Lua lock, 2 clients</td><td>50,404</td><td>42,199</td></tr>
+<tr><td>Lua lock, 5 clients</td><td>70,807</td><td>40,826</td></tr>
+<tr><td>Lua lock, 10 clients</td><td>96,871</td><td>33,990</td></tr>
+</tbody></table>
+</div></div>
+<p>The right column counts successful acquires. The book says the Lua lock acquires more than 40% more often with 1 client. It says 87% more with 2 clients, and more than 100% more with 5 or 10 clients.</p>
+<p>Not from the book: our own arithmetic from Table 11.2 gives 41.9%, 87.5%, 107.3% and 136.7%. These agree with the book’s figures, which it rounds.</p>
+<p>Comparing the middle and right columns shows how much faster the Lua lock makes attempts. The book says the main reason is the smaller number of round trips.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the rewritten lock?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Fewer round trips. Table 11.2 shows more successful acquires for every client count.</li>
+<li>The book says the code is easier to understand and to verify as correct.</li>
+<li>Releasing is shorter, because it needs no WATCH, MULTI and EXEC steps.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The lock key must be listed in KEYS, so the lock name must be known in advance.</li>
+<li>Lua must be available on the server, and the team must maintain the scripts.</li>
+<li>The benchmark comes from one test in the book. Other systems may show different numbers.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the rewritten lock?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lua acquire and release (this section)</td><td>Each step is one script. The timeout is set inside the script.</td><td>The keys are known, and Lua is available.</td></tr>
+<tr><td>Python with SETNX and EXPIRE (Listing 11.4)</td><td>Several commands. Retries run in Python.</td><td>Lua cannot be used.</td></tr>
+<tr><td>SET with the NX and EX options (chapter 6 note)</td><td>One command sets the key and its timeout. The book says the release still needs the complicated check.</td><td>Your Redis is 2.6.12 or later, and you want a short acquire step.</td></tr>
+</tbody></table>
+
+<h2 id="counting-semaphores-in-lua">Counting semaphores in Lua</h2>
+<div class="tldr"><p>A counting semaphore lets a fixed number of clients use a resource at once. The Lua version needs no lock and no counter, and the first clients to ask get the slots.</p></div>
+
+<h3 class="q" data-step="what" id="c-lua-semaphore" data-def="A fair counting semaphore in Lua allows a set number of clients at once, and the first clients to ask get the slots.">What is a fair counting semaphore in Lua?</h3>
+<p>A <dfn>counting semaphore</dfn> limits how many clients can use a resource at the same time. The limit is a number, such as 2. Each client that gets a slot holds it until it releases the slot or its time runs out.</p>
+<p>A <dfn>fair</dfn> semaphore gives slots in the order that clients ask. The Lua version is fair, and it is also simpler and faster than the version in chapter 6.</p>
+<p><b>Book note:</b> the section introduction says the book will build a completely fair lock. It means a completely fair semaphore.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>With a limit of 2, at most two clients hold a slot. A third client gets nothing until one holder releases its slot or its time runs out. The worked example below shows the numbers.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How did the old semaphore work?</h3>
+<p>Chapter 6 used a counter and an owner sorted set (ZSET) to order the clients. A sorted set keeps each member with a score, and it sorts members by that score. The old code still needed a lock to be safe, because it had race conditions.</p>
+<p><b>Book note:</b> the caption of Listing 11.7 says section 6.3.2. The same function is printed in section 6.3.1 (Listing 6.12), before the fair semaphores begin.</p>
+<p class="listing-cap"><b>Listing 11.7</b> The acquire_semaphore() function from section 6.3.2</p>
+<pre><code class="lang-python">def acquire_semaphore(conn, semname, limit, timeout=10):
+    identifier = str(uuid.uuid4())
+    now = time.time()
+
+    pipeline = conn.pipeline(True)
+    pipeline.zremrangebyscore(semname, '-inf', now - timeout)
+    pipeline.zadd(semname, identifier, now)
+    pipeline.zrank(semname, identifier)
+    if pipeline.execute()[-1] &lt; limit:
+        return identifier
+
+    conn.zrem(semname, identifier)
+    return None</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def acquire_semaphore(conn, semname, limit, timeout=10):</code> takes the semaphore name, the slot limit and the timeout in seconds.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a 128-bit random identifier. The side note says the same thing.</li>
+<li><code>now = time.time()</code> gets the current time.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a batch of commands, as described for <a data-ref="pipelines">pipelines</a>.</li>
+<li><code>pipeline.zremrangebyscore(semname, '-inf', now - timeout)</code> removes holders whose time is older than the timeout. The side note says: time out old semaphore holders.</li>
+<li><code>pipeline.zadd(semname, identifier, now)</code> adds this client with the current time as its score.</li>
+<li><code>pipeline.zrank(semname, identifier)</code> gets this client’s position. Positions start at 0.</li>
+<li><code>if pipeline.execute()[-1] &lt; limit:</code> checks the last reply, which is the position. A position below the limit means the client has a slot. The side notes say: check to see if we have it, and try to acquire the semaphore.</li>
+<li><code>return identifier</code> returns the identifier when the slot is taken.</li>
+<li><code>conn.zrem(semname, identifier)</code> removes this client again. The side note says: we failed to get the semaphore, so discard our identifier.</li>
+<li><code>return None</code> means no slot was free.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<h3 class="q" data-step="how">How does the Lua semaphore take a slot?</h3>
+<p>The Lua version needs only one script. The old counter and owner ZSET are not needed. Only the holder ZSET remains, and the first client to run the script gets the slot.</p>
+<p>After old holders are removed, the script knows at once whether a slot is free. So the code is simpler when no slot is free.</p>
+<p class="listing-cap"><b>Listing 11.8</b> The acquire_semaphore() function rewritten with Lua</p>
+<pre><code class="lang-python">def acquire_semaphore(conn, semname, limit, timeout=10):
+    now = time.time()
+    return acquire_semaphore_lua(conn, [semname],
+        [now-timeout, limit, now, str(uuid.uuid4())])
+
+acquire_semaphore_lua = script_load('''
+redis.call('zremrangebyscore', KEYS[1], '-inf', ARGV[1])
+
+if redis.call('zcard', KEYS[1]) &lt; tonumber(ARGV[2]) then
+    redis.call('zadd', KEYS[1], ARGV[3], ARGV[4])
+    return ARGV[4]
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>now = time.time()</code> gets the current timestamp for the timeouts. The side note says the same thing.</li>
+<li><code>return acquire_semaphore_lua(conn, [semname], [...])</code> passes the semaphore name in KEYS. The side note says: pass all of the required arguments.</li>
+<li>The four values in ARGV are the cutoff time (<code>now - timeout</code>), the limit, the current time and a new identifier.</li>
+<li><code>redis.call('zremrangebyscore', KEYS[1], '-inf', ARGV[1])</code> removes expired holders. The side note says: clean out all of the expired semaphores.</li>
+<li><code>if redis.call('zcard', KEYS[1]) &lt; tonumber(ARGV[2]) then</code> counts the holders. The side note says: if we have not hit the limit, acquire the semaphore. <code>tonumber()</code> converts the limit from text, because ARGV values arrive as text.</li>
+<li><code>redis.call('zadd', KEYS[1], ARGV[3], ARGV[4])</code> adds the holder with the current time as its score. The side note says: add the timestamp to the timeout ZSET.</li>
+<li><code>return ARGV[4]</code> returns the new identifier.</li>
+<li>When the limit is reached, the <code>if</code> is false. The script returns nothing, so Python gets None.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+<p>This updated semaphore keeps the fairness of the lock-wrapped version from chapter 6. The book names it acquire_fair_semaphore_with_lock(), but chapter 6 names it acquire_semaphore_with_lock().</p>
+<p>It also avoids ZINTERSTORE and ZREMRANGEBYRANK, which the old fair version used. With no lock and fewer commands, it runs faster and has fewer steps to get wrong.</p>
+
+<figure class="diagram" id="dg-semaphore-flow">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Acquire steps in one script. Remove expired holders. If the count is below the limit, add this client and return its ID. Otherwise return nil. The refresh step checks the holder and updates its time.">
+  <rect class="b1" x="40" y="30" width="260" height="70" rx="10"/><use href="#ic-clock" class="ic i1" x="54" y="50" width="32" height="32"/>
+  <text class="t-b" x="100" y="58">1. Remove expired holders</text><text class="t-sm t-mute" x="100" y="78">scores older than the timeout</text>
+  <path class="ln arr" d="M300 65 H 420"/>
+  <rect class="b3" x="420" y="30" width="260" height="70" rx="10"/><use href="#ic-filter" class="ic i3" x="434" y="50" width="32" height="32"/>
+  <text class="t-b" x="480" y="58">2. Below the limit?</text><text class="t-sm t-mute" x="480" y="78">count the holders</text>
+  <path class="ln arr" d="M460 100 V 140 H 170 V 180"/>
+  <text class="t-sm t-b" x="250" y="132">No</text>
+  <path class="ln arr" d="M600 100 V 180"/>
+  <text class="t-sm t-b" x="620" y="144">Yes</text>
+  <rect class="b5" x="40" y="180" width="260" height="70" rx="10"/><use href="#ic-cross" class="ic i5" x="54" y="200" width="32" height="32"/>
+  <text class="t-b" x="100" y="208">3b. Return nil</text><text class="t-sm t-mute" x="100" y="228">Python gets None: no slot</text>
+  <rect class="b2" x="420" y="180" width="260" height="70" rx="10"/><use href="#ic-check" class="ic i2" x="434" y="200" width="32" height="32"/>
+  <text class="t-b" x="480" y="208">3a. Add this holder</text><text class="t-sm t-mute" x="480" y="228">ZADD with the current time</text>
+  <rect class="b4" x="40" y="286" width="640" height="60" rx="10"/><use href="#ic-sync" class="ic i4" x="54" y="300" width="32" height="32"/>
+  <text class="t-b" x="100" y="314">Refresh: check the holder, then update its time</text><text class="t-sm t-mute" x="100" y="334">ZSCORE checks, then ZADD sets the new time</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One script, three steps.</b> The acquire script removes old holders first. It then adds the client only when a slot is free. The refresh script updates the time of a holder that is still there.</figcaption>
+<div class="legend"><span><i class="l1"></i>Clean up</span><span><i class="l3"></i>Check</span><span><i class="l2"></i>Slot taken</span><span><i class="l5"></i>No slot</span><span><i class="l4"></i>Refresh</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the Lua semaphore refresh a holder?</h3>
+<p>A holder that works for a long time must refresh its time. Otherwise the timeout removes it while it still works. The refresh script updates the holder’s time only when the holder is still listed.</p>
+<p>This Lua function replaces the refresh_fair_semaphore() function from section 6.3.3. The release step does not change, so the original release code still works.</p>
+<p class="listing-cap"><b>Listing 11.9</b> A refresh_semaphore() function written with Lua</p>
+<pre><code class="lang-python">def refresh_semaphore(conn, semname, identifier):
+    return refresh_semaphore_lua(conn, [semname],
+        [identifier, time.time()]) != None
+
+refresh_semaphore_lua = script_load('''
+if redis.call('zscore', KEYS[1], ARGV[1]) then
+    return redis.call('zadd', KEYS[1], ARGV[2], ARGV[1]) or true
+end
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def refresh_semaphore(conn, semname, identifier):</code> takes the holder’s identifier.</li>
+<li><code>[identifier, time.time()]</code> passes the identifier and the new time as ARGV.</li>
+<li><code>!= None</code> compares the Lua result with None, so the function returns True or False. The side note describes the Lua call: when the semaphore is not refreshed, the Lua call gives Python None. The comparison then turns that None into False.</li>
+<li><code>if redis.call('zscore', KEYS[1], ARGV[1]) then</code> checks that the holder is still in the sorted set. ZSCORE returns nothing when the member is missing. The side note says: if the semaphore is still valid.</li>
+<li><code>return redis.call('zadd', KEYS[1], ARGV[2], ARGV[1]) or true</code> sets the holder’s new time. ZADD returns 0 when it only changes a score. Not from the book: in Lua, 0 counts as true. The reply is therefore 0, and Python does not read it as None.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<h3 class="q" data-step="example">Example: how the limit and the timeout work together</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>The limit is 2, and the timeout is 10 seconds. The sorted set already holds client A with score 85 and client B with score 95.</p>
+<ul>
+<li><b>Call 1, client C at time 100:</b> the cutoff is 100 minus 10, which is 90. Client A (85) is removed. One holder is left, which is below the limit. Client C is added with score 100 and gets its identifier.</li>
+<li><b>Call 2, client D at time 101:</b> the cutoff is 91, so nothing is removed. Holders B and C fill both slots. Client D gets None.</li>
+</ul>
+</div></div>
+<p>With acquire and refresh rewritten in Lua, the semaphore is completely fair, faster and easier to understand. Because of this simplification, the original release_semaphore() code from section 6.3.1 still works.</p>
+
+<p>Now that locks and semaphores use Lua, the next section removes WATCH, MULTI and EXEC from two earlier examples.</p>
+<p>It shows how to simplify the code and speed it up. Its first listing is Listing 11.10, which is printed on that page. Read it there: <a href="ch11-3-doing-away-with-watch.html">Doing away with WATCH/MULTI/EXEC</a>.</p>
+
+<div class="takeaways"><ul>
+<li>A lock needs two or three round trips in the best case. A Lua script can cut that to one.</li>
+<li>A lock is pessimistic: it makes clients wait. WATCH is optimistic: it retries when a conflict happens.</li>
+<li>Use Lua only when the keys are known in advance. Otherwise use WATCH, MULTI and EXEC, or locks.</li>
+<li>The Lua lock uses one script to take the lock and one script to release it.</li>
+<li>The benchmark shows more successful acquires with the Lua lock, for every client count in Table 11.2.</li>
+<li>The release script deletes the key only when the identifier still matches.</li>
+<li>The Lua semaphore needs no lock and no counter. It removes expired holders, then adds a client only when a slot is free.</li>
+<li>A holder that works for a long time must refresh its time, or it expires.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="redis-lock-setnx">Lock with SETNX</a> · <a data-ref="lock-timeout-expire">Lock timeouts</a> · <a data-ref="watch-retry-contention">WATCH retries under load</a> · <a data-ref="counting-semaphore">Counting semaphore</a> · <a data-ref="fair-semaphore">Fair semaphore</a> · <a data-ref="refresh-semaphore">Refreshing semaphores</a> · <a data-ref="lua-lock">Locks rewritten in Lua</a> · <a data-ref="lua-semaphore">Fair counting semaphore in Lua</a> · <a data-ref="lua-scripting">Lua scripting in Redis</a></p></div>

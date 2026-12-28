@@ -1,0 +1,463 @@
+<h1>Autocomplete</h1>
+<p class="lead">Autocomplete suggests matching items while a user types. This section builds two kinds of autocomplete with <a data-ref="redis-overview">Redis</a>, a data store that keeps its data in memory. One design suits short lists, and the other suits long lists.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is autocomplete, and where do we see it?</li>
+<li>How does a LIST keep the 100 most recent contacts?</li>
+<li>How does a sorted set find all names that start with a prefix?</li>
+<li>How do WATCH and retries keep the guild lists correct?</li>
+<li>When should you choose each design?</li>
+</ul></div>
+
+<h2 id="what-is-autocomplete">Autocomplete at a glance</h2>
+<div class="tldr"><p>Autocomplete finds the items that start with the letters a user has typed. The first letters of a word are its prefix.</p></div>
+
+<h3 id="c-autocomplete" class="q" data-step="what" data-def="Autocomplete is a method that finds the items that start with the letters a user has typed.">What is autocomplete?</h3>
+<p><dfn>Autocomplete</dfn> is a method that finds things quickly, without a full search. It takes the letters you type and finds all the words that start with those letters.</p>
+<p>The first letters of a word are its <dfn>prefix</dfn>. For example, the prefix je is the start of Jean, Jeannie and Jeff.</p>
+<div class="example book" data-title="Autocomplete examples from the book"><p>Google's search shows that Betty White's SNL (Saturday Night Live) appearance is still popular, even years later (which is no surprise, she is a firecracker). Your browser suggests the URLs (web addresses) you visited before. Login boxes help you remember login names.</p></div>
+<p>Google's search box is backed by many terabytes of remote data. Browser history and login boxes use much smaller local databases. A terabyte is about 1,000 gigabytes.</p>
+<figure class="diagram" id="dg-ch061-prefix-filter">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Typed letters je pass through a filter. Only the names that start with je stay in the list.">
+  <rect class="b1" x="24" y="64" width="200" height="164" rx="12"/>
+  <use href="#ic-search" class="ic i1" x="42" y="82" width="32" height="32"/>
+  <text class="t-b" x="86" y="104">Typed letters</text>
+  <text class="t-xl" x="42" y="172">je</text>
+  <path class="ln arr" d="M224 146 H 344"/>
+  <use href="#ic-filter" class="ic i4" x="262" y="96" width="40" height="40"/>
+  <rect class="zone" x="344" y="24" width="352" height="256" rx="12"/>
+  <text class="t-sm t-mute t-b" x="360" y="48">NAMES IN THE LIST</text>
+  <rect class="b2" x="364" y="62" width="324" height="34" rx="8"/>
+  <use href="#ic-check" class="ic i2" x="374" y="67" width="24" height="24"/>
+  <text class="t-b" x="408" y="84">Jean</text>
+  <rect class="b2" x="364" y="104" width="324" height="34" rx="8"/>
+  <use href="#ic-check" class="ic i2" x="374" y="109" width="24" height="24"/>
+  <text class="t-b" x="408" y="126">Jeannie</text>
+  <rect class="b2" x="364" y="146" width="324" height="34" rx="8"/>
+  <use href="#ic-check" class="ic i2" x="374" y="151" width="24" height="24"/>
+  <text class="t-b" x="408" y="168">Jeff</text>
+  <rect class="b7" x="364" y="188" width="324" height="34" rx="8"/>
+  <use href="#ic-cross" class="ic i7" x="374" y="193" width="24" height="24"/>
+  <text x="408" y="210">Mark</text>
+  <rect class="b7" x="364" y="230" width="324" height="34" rx="8"/>
+  <use href="#ic-cross" class="ic i7" x="374" y="235" width="24" height="24"/>
+  <text x="408" y="252">Sam</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Typed letters filter a list.</b> This example is illustrative. Only the names that start with je stay visible.</figcaption>
+<div class="legend"><span><i class="l2"></i>Starts with je</span><span><i class="l7"></i>Does not match</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does an autocomplete look like?</h3>
+<div class="example illustrative" data-title="Illustrative: typing je"><p>A user types je into a search box. The names Jean, Jeannie and Jeff start with je, so they appear.</p><p>Mark and Sam do not start with je, so they stay hidden. Mark and Sam are made-up names for this example.</p></div>
+
+<h3 class="q" data-step="why">Why do we need two kinds of autocomplete?</h3>
+<p>The examples in this section come from Fake Game Company, a fictional game company. Its games have more than a million daily players on YouTwit-Face, a fictional social network. The <a href="chapter-06.html">chapter 6 overview</a> describes the company in more detail.</p>
+<p>The company needs two designs. The first keeps each user's 100 most recent chat contacts, and it uses little memory. The second serves in-game mail, which can go only to members of the same guild.</p>
+<p>A guild is a social group in the game. Guilds can be large, so the second design must handle long lists.</p>
+
+<h3 class="q" data-step="how">How does each kind work?</h3>
+<ol class="steps">
+<li>Store each user's contacts in a Redis LIST, or each guild's members in a sorted set.</li>
+<li>For the LIST design, fetch the whole list and filter it in Python.</li>
+<li>For the sorted set design, let Redis find the names that match the prefix.</li>
+</ol>
+<ul class="points">
+<li><b>Recent contacts</b>A LIST keeps up to 100 names for each user. A LIST is a Redis type that keeps items in order. Python does the matching.</li>
+<li><b>Guild address book</b>A sorted set (ZSET) keeps one set for each guild. A ZSET keeps unique members, and each member has a score. Redis does the matching.</li>
+</ul>
+<p>The two designs also differ in the time each operation takes. Each design fits a different list size.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of autocomplete?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Users find information faster, with less work.</li>
+<li>It works with small local data and with huge remote data.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Fetching thousands or millions of names to find a few would waste time.</li>
+<li>Each user or guild needs its own list, so memory use grows with the number of users.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives?</h3>
+<p>The book gives two designs. They trade memory for speed in different ways.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Recent-contacts LIST</td><td>Redis stores the names. Python does the matching.</td><td>Lists are short, such as 100 names, and memory use matters most.</td></tr>
+<tr><td>Guild sorted set (ZSET)</td><td>Redis finds the matching names. Each list uses more memory.</td><td>Lists have thousands of members, and the client should get only the matches.</td></tr>
+</tbody></table>
+
+<h2 id="autocomplete-for-recent-contacts">Autocomplete for recent contacts</h2>
+<div class="tldr"><p>Each user gets one LIST with up to 100 recent contacts. Redis stores the list. Python does the name matching.</p></div>
+
+<h3 class="q" data-step="what">What is a recent-contacts autocomplete?</h3>
+<p id="c-recent-contacts-list" data-def="Recent-contacts autocomplete keeps each user's 100 latest contacts in a Redis LIST and filters them in Python when the user types a name.">A <dfn>recent-contacts autocomplete</dfn> keeps the people each user has chatted with most recently. The goal is to remember the most recent 100 people for each user.</p>
+<p>When someone starts a chat, they type a name. The autocomplete then shows the users whose screen names start with those letters.</p>
+<figure class="book-fig" id="fig-6-1"><div class="fig-frame"><img src="assets/figures/fig-6-1.png" alt="A chat box with the typed letters je at the top. Below it, a recent contacts list shows Jean, Jeannie and Jeff." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-1</span>A recent contacts autocomplete. The user types <code>je</code>, and the list shows the users whose names start with je.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the label Chat with on the left. It names the box on the right.</li>
+<li>The top row of the box holds the typed letters, je.</li>
+<li>The centred line says recent contacts. It sits above the names.</li>
+<li>The three names are Jean, Jeannie and Jeff. Each one starts with je.</li>
+</ol></div></figure>
+<div class="example book" data-title="Figure 6.1 (from the book)"><p>The user types <code>je</code> in the Chat with box. The recent contacts list shows Jean, Jeannie and Jeff, because all three names start with je.</p></div>
+
+<h3 class="q" data-step="why">Why use a LIST for the contacts?</h3>
+<p>Each of the millions of users on the server has a list of up to 100 contacts. So each list must use little memory, yet still allow quick adds and removes.</p>
+<p>Redis LISTs keep items in a consistent order, and they use little memory. But a LIST cannot do prefix matching inside Redis. So Python does the matching, and Redis only stores and updates the lists.</p>
+
+<h3 class="q" data-step="how">How does the list stay up to date?</h3>
+<p>The first operation adds a contact, or moves an existing one, so it becomes the most recent contact. It takes three steps. The steps run in this order:</p>
+<ol class="steps">
+<li>Remove the contact from the list, if it is there. This uses LREM, which removes matching items.</li>
+<li>Add the contact to the front of the list. This uses LPUSH, which pushes an item onto the front.</li>
+<li>Trim the list if it has more than 100 items. This uses LTRIM, which keeps only a range of items.</li>
+</ol>
+<p>A <a data-ref="race-condition">race condition</a> is a bug that happens when two actions change the same data at the same time. To avoid it, the code runs the steps as one <a data-ref="multi-exec">MULTI/EXEC transaction</a>. A transaction is a group of commands that run as one unit.</p>
+<figure class="diagram" id="dg-ch061-list-update">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="A recent contacts list before and after one update. Jean moves from the back to the front. Three steps sit between the two lists.">
+  <text class="t-b" x="24" y="40">Before</text>
+  <text class="t-sm t-mute" x="24" y="58">Front (newest) is on the left</text>
+  <rect class="b2" x="200" y="70" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="260" y="96">Jill</text><text class="mid t-sm t-mute" x="260" y="116">index 0</text>
+  <rect class="b2" x="340" y="70" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="400" y="96">Jeff</text><text class="mid t-sm t-mute" x="400" y="116">index 1</text>
+  <rect class="b3" x="480" y="70" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="540" y="96">Jean</text><text class="mid t-sm t-mute" x="540" y="116">index 2</text>
+  <path class="ln arr" d="M400 128 V 168"/>
+  <rect class="b4" x="24" y="170" width="200" height="66" rx="10"/>
+  <circle class="step" cx="46" cy="192" r="11"/><text class="step-t" x="46" y="196">1</text>
+  <text class="t-b" x="66" y="190">LREM removes Jean</text><text class="t-sm t-mute" x="66" y="212">from the list</text>
+  <rect class="b4" x="260" y="170" width="200" height="66" rx="10"/>
+  <circle class="step" cx="282" cy="192" r="11"/><text class="step-t" x="282" y="196">2</text>
+  <text class="t-b" x="302" y="190">LPUSH adds Jean</text><text class="t-sm t-mute" x="302" y="212">to the front</text>
+  <rect class="b4" x="496" y="170" width="200" height="66" rx="10"/>
+  <circle class="step" cx="518" cy="192" r="11"/><text class="step-t" x="518" y="196">3</text>
+  <text class="t-b" x="538" y="190">LTRIM keeps</text><text class="t-sm t-mute" x="538" y="212">100 names at most</text>
+  <path class="ln arr" d="M400 236 V 268"/>
+  <text class="t-b" x="24" y="296">After</text>
+  <text class="t-sm t-mute" x="24" y="314">Jean is now first</text>
+  <rect class="b3" x="200" y="270" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="260" y="296">Jean</text><text class="mid t-sm t-mute" x="260" y="316">index 0</text>
+  <rect class="b2" x="340" y="270" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="400" y="296">Jill</text><text class="mid t-sm t-mute" x="400" y="316">index 1</text>
+  <rect class="b2" x="480" y="270" width="120" height="56" rx="8"/>
+  <text class="mid t-b" x="540" y="296">Jeff</text><text class="mid t-sm t-mute" x="540" y="316">index 2</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One update of a recent contacts LIST.</b> The names are illustrative. LREM removes the old Jean, LPUSH puts her at the front, and LTRIM keeps the list short enough.</figcaption>
+<div class="legend"><span><i class="l2"></i>Name in the list</span><span><i class="l3"></i>Name that moves</span><span><i class="l4"></i>Command step</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 6.1</b> The add_update_contact() function</p>
+<pre><code class="lang-python">def add_update_contact(conn, user, contact):
+    ac_list = 'recent:' + user
+    pipeline = conn.pipeline(True)
+    pipeline.lrem(ac_list, contact)
+    pipeline.lpush(ac_list, contact)
+    pipeline.ltrim(ac_list, 0, 99)
+    pipeline.execute()</code></pre>
+<ul>
+<li><code>def add_update_contact(conn, user, contact):</code> defines the function. Its inputs are a connection to Redis, a user name and a contact name.</li>
+<li><code>ac_list = 'recent:' + user</code> builds the key for this user's list. A key is the name that Redis uses to store a value. For user ann, the key is recent:ann (illustrative).</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a <a data-ref="pipelines">pipeline</a>, which is a group of commands. Side note: "Set up the atomic operation." Atomic means no other command runs in the middle of the group.</li>
+<li><code>pipeline.lrem(ac_list, contact)</code> removes the contact from the list, if it exists. Side note: "Remove the contact from the list if it exists."</li>
+<li><code>pipeline.lpush(ac_list, contact)</code> adds the contact to the front of the list. Side note: "Push the item onto the front of the list."</li>
+<li><code>pipeline.ltrim(ac_list, 0, 99)</code> keeps positions 0 to 99. That is 100 items. Side note: "Remove anything beyond the 100th item."</li>
+<li><code>pipeline.execute()</code> runs all the queued commands together. Side note: "Actually execute everything."</li>
+</ul>
+<div class="io"><div><b>Input</b>A user name and a contact name, plus the connection.</div><div><b>Expected output</b>None. The function returns no value. It changes the user's list in Redis.</div></div>
+
+<p>The second operation removes a contact when the user no longer wants to find them. It is one quick LREM call.</p>
+<p class="listing-cap"><b>Code in the text</b> The remove_contact() function. The book shows it without a listing number.</p>
+<pre><code class="lang-python">def remove_contact(conn, user, contact):
+    conn.lrem('recent:' + user, contact)</code></pre>
+<ul>
+<li><code>def remove_contact(conn, user, contact):</code> defines the function. Its inputs are a connection, a user name and a contact name.</li>
+<li><code>conn.lrem('recent:' + user, contact)</code> removes the contact from the user's list. It runs one command only.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does the list find matching contacts?</h3>
+<p>The third operation fetches the list and finds the matches. A LIST cannot match prefixes, so the code fetches every item first.</p>
+<p class="listing-cap"><b>Listing 6.2</b> The fetch_autocomplete_list() function</p>
+<pre><code class="lang-python">def fetch_autocomplete_list(conn, user, prefix):
+    candidates = conn.lrange('recent:' + user, 0, -1)
+    matches = []
+    for candidate in candidates:
+        if candidate.lower().startswith(prefix):
+            matches.append(candidate)
+    return matches</code></pre>
+<ul>
+<li><code>def fetch_autocomplete_list(conn, user, prefix):</code> defines the function. Its inputs are a connection, a user name and the typed prefix.</li>
+<li><code>candidates = conn.lrange('recent:' + user, 0, -1)</code> reads the whole list. Side note: "Fetch the autocomplete list." LRANGE from 0 to -1 means from the first item to the last.</li>
+<li><code>matches = []</code> starts an empty Python list for the results.</li>
+<li><code>for candidate in candidates:</code> loops over each name. Side note: "Check each candidate."</li>
+<li><code>if candidate.lower().startswith(prefix):</code> checks whether the lowercase name starts with the prefix.</li>
+<li><code>matches.append(candidate)</code> keeps the matching name. Side note: "We found a match."</li>
+<li><code>return matches</code> returns all the matches. Side note: "Return all of the matches."</li>
+</ul>
+<div class="io"><div><b>Input</b>A user name and a prefix, such as je.</div><div><b>Expected output</b>A Python list of the matching names. The names keep the list order, newest first.</div></div>
+<p>This filter is simple. If the server spends too much time on it, the client could do the filter instead. The client would then refetch the list only after an update.</p>
+<p>This design works for 100 names. It does not scale to much longer lists, because removing an item takes time that grows with the list length.</p>
+<p>For much larger most-recently-used (MRU) or least-recently-used (LRU) lists, the book suggests ZSETs with timestamps. MRU and LRU lists keep items in order of when they were last used.</p>
+<div class="block note" data-label="Note from the code (not from the book)"><p>Listing 6.2 lowercases each stored name, but it does not lowercase the prefix. A prefix with capital letters never matches, so type the prefix in lowercase, such as je.</p></div>
+
+<h3 class="q" data-step="example">What does one update look like?</h3>
+<div class="example illustrative" data-title="Illustrative: one update, then the new list"><p>The list for user ann holds Jill, Jeff and Jean, newest first. Adding Jean again moves her to the front. The list then holds Jean, Jill and Jeff.</p><p>If the list already holds 100 names, a new contact pushes the oldest name off the end.</p>
+<div class="io"><div><b>Input</b><code>add_update_contact(conn, 'ann', 'Jean')</code> on a list of Jill, Jeff and Jean.</div><div><b>Expected output</b>The list reads Jean, Jill and Jeff.</div></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the recent-contacts LIST?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A LIST of 100 names uses little memory.</li>
+<li>The newest contacts stay at the front, in a consistent order.</li>
+<li>Each update needs only three commands.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each fetch sends the whole list to Python.</li>
+<li>Removing an item takes longer as the list grows.</li>
+<li>The design works well only because the list is capped at 100 names.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the recent-contacts LIST?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Recent-contacts LIST</td><td>Redis keeps 100 names. Python does the matching.</td><td>Lists are short and memory use matters most.</td></tr>
+<tr><td>Guild sorted set (next topic)</td><td>Redis finds the matching names inside the sorted set.</td><td>Lists have thousands of members.</td></tr>
+<tr><td>ZSET with timestamps</td><td>Each score is a timestamp, so the order follows time.</td><td>You need much larger MRU or LRU lists.</td></tr>
+<tr><td>Client-side filter</td><td>The server sends the list, and the client does the matching.</td><td>The server spends too much time on the filter.</td></tr>
+</tbody></table>
+<h2 id="address-book-autocomplete">Address book autocomplete</h2>
+<div class="tldr"><p>For long lists, Redis itself finds the matching names. Each guild has one sorted set (ZSET). Two marker names mark the start and end of the matches.</p></div>
+
+<h3 class="q" data-step="what">What is prefix autocomplete with a ZSET?</h3>
+<p id="c-zset-prefix-autocomplete" data-def="Prefix autocomplete with ZSETs stores every name with score zero, then reads the names that lie between two marker names.">Prefix autocomplete with a ZSET stores every name with score zero. It then reads the names that lie between two marker names.</p>
+<p>The book thinks of names as a sorted list, such as abc, abca, abcb, ... abd. Names that start with abc sit between abbz... and abd.</p>
+<div class="example book" data-title="Names with the prefix abc (from the book)"><p>The names abc, abca and abcb all start with abc. The name abd does not start with abc, and it sorts after them.</p></div>
+
+<h3 class="q" data-step="why">Why not use the recent-contacts LIST for guilds?</h3>
+<p>Recent-contacts chat is one of the most-used social features in the game. In-game mail is the number-two feature, and it is gaining momentum. To keep the momentum going, the company adds an autocomplete for mail.</p>
+<p>A guild is an in-game social group. Players can send mail only to members of their own guild. This rule helps stop abusive and unsolicited messages.</p>
+<p>Guilds can grow to thousands of members. Fetching thousands of names to find a few would waste time and data.</p>
+<p>Each guild needs only one list, so each list can use more memory per member. The matching runs inside Redis, so less data goes to the client.</p>
+<p>A ZSET can quickly tell whether a member is present. It can also give a member's position, and it can return a range of members. This design uses all three abilities.</p>
+
+<h3 class="q" data-step="how">How does the range trick find the matches?</h3>
+<p>To read a range, Redis needs the positions (ranks) of both ends. The two words may not be in the set, so they have no position. So the code adds two marker names first.</p>
+<p>A marker is a temporary name, added for one search only. All the scores are zero. <a data-ref="zset-equal-score-order">When scores are equal</a>, a sorted set orders members by their names.</p>
+<p>The end marker is the prefix with a left curly brace, <code>{</code>, added at the end. In ASCII (a standard code that gives each character a number), the curly brace comes right after z. So abc{ sorts after every name that starts with abc.</p>
+<p>The start marker takes the prefix, replaces its last letter with the character before it, and adds a curly brace. In ASCII, the character before a is the back quote, <code>`</code>.</p>
+<p>Here are the markers for two prefixes:</p>
+<table><thead><tr><th>Prefix</th><th>Start marker</th><th>End marker</th></tr></thead><tbody>
+<tr><td>abc</td><td>abb{</td><td>abc{</td></tr>
+<tr><td>aba</td><td>ab`{</td><td>aba{</td></tr>
+</tbody></table>
+<div class="block note" data-label="Book text versus code"><p>The book's text gives the start marker for aba as ab`, without the curly brace. The code in Listing 6.3 adds the curly brace, so the marker is ab`{. Both markers sort before every name that starts with aba.</p></div>
+<p>The search then runs in seven steps. Listing 6.4 shows these steps in code.</p>
+<ol class="steps">
+<li>Build the start and end markers for the prefix. Listing 6.3 does this.</li>
+<li>Add a UUID (universally unique identifier) to both markers. A UUID is a random 128-bit ID, so two searches never share a marker.</li>
+<li>Add both markers to the guild's ZSET, with score 0.</li>
+<li><a data-ref="watch-unwatch-discard">WATCH</a> the ZSET, then read the rank of each marker. WATCH tells Redis to cancel the next transaction if the watched data changes.</li>
+<li>Start a MULTI transaction. Remove both markers, then read the names between the two ranks.</li>
+<li>Run the transaction with EXEC. If someone changed the ZSET, start again at step 4.</li>
+<li>Return the names. Skip any name that still contains a curly brace, because that is a marker.</li>
+</ol>
+<figure class="diagram" id="dg-ch061-zset-range">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="A guild sorted set with five names and two markers. The markers sit at each end of the names that start with je. After the markers are removed, jean, jeannie and jeff sit at ranks 1 to 3.">
+  <text class="t-b" x="24" y="30">After ZADD: 7 members</text>
+  <rect class="zone" x="126" y="44" width="468" height="118" rx="12"/>
+  <text class="t-sm t-b" x="138" y="62">Between the markers</text>
+  <rect class="b7" x="38" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="84" y="108">bob</text><text class="mid t-sm t-mute" x="84" y="128">rank 0</text>
+  <rect class="b4" x="130" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="176" y="108">jd{ + ID</text><text class="mid t-sm t-mute" x="176" y="128">rank 1</text>
+  <rect class="b2" x="222" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="268" y="108">jean</text><text class="mid t-sm t-mute" x="268" y="128">rank 2</text>
+  <rect class="b2" x="314" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="360" y="108">jeannie</text><text class="mid t-sm t-mute" x="360" y="128">rank 3</text>
+  <rect class="b2" x="406" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="452" y="108">jeff</text><text class="mid t-sm t-mute" x="452" y="128">rank 4</text>
+  <rect class="b4" x="498" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="544" y="108">je{ + ID</text><text class="mid t-sm t-mute" x="544" y="128">rank 5</text>
+  <rect class="b7" x="590" y="76" width="92" height="64" rx="8"/><text class="mid t-b" x="636" y="108">jill</text><text class="mid t-sm t-mute" x="636" y="128">rank 6</text>
+  <path class="ln arr" d="M360 166 V 204"/>
+  <text class="t-sm" x="376" y="190">ZREM removes both markers</text>
+  <text class="t-b" x="24" y="222">After ZREM: 5 members</text>
+  <rect class="zone" x="126" y="232" width="284" height="84" rx="12"/>
+  <rect class="b7" x="38" y="244" width="92" height="64" rx="8"/><text class="mid t-b" x="84" y="276">bob</text><text class="mid t-sm t-mute" x="84" y="296">rank 0</text>
+  <rect class="b2" x="130" y="244" width="92" height="64" rx="8"/><text class="mid t-b" x="176" y="276">jean</text><text class="mid t-sm t-mute" x="176" y="296">rank 1</text>
+  <rect class="b2" x="222" y="244" width="92" height="64" rx="8"/><text class="mid t-b" x="268" y="276">jeannie</text><text class="mid t-sm t-mute" x="268" y="296">rank 2</text>
+  <rect class="b2" x="314" y="244" width="92" height="64" rx="8"/><text class="mid t-b" x="360" y="276">jeff</text><text class="mid t-sm t-mute" x="360" y="296">rank 3</text>
+  <rect class="b7" x="406" y="244" width="92" height="64" rx="8"/><text class="mid t-b" x="452" y="276">jill</text><text class="mid t-sm t-mute" x="452" y="296">rank 4</text>
+  <text class="t-sm t-b" x="126" y="336">ZRANGE 1 to 3 returns these names</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Ranks before and after the markers are removed.</b> The guild is illustrative: bob, jean, jeannie, jeff and jill. ID stands for the random UUID added to each marker.</figcaption>
+<div class="legend"><span><i class="l4"></i>Marker name</span><span><i class="l2"></i>Name in the range</span><span><i class="l7"></i>Other name</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 6.3</b> The find_prefix_range() function</p>
+<pre><code class="lang-python">valid_characters = '`abcdefghijklmnopqrstuvwxyz{'
+
+def find_prefix_range(prefix):
+    posn = bisect.bisect_left(valid_characters, prefix[-1:])
+    suffix = valid_characters[(posn or 1) - 1]
+    return prefix[:-1] + suffix + '{', prefix + '{'</code></pre>
+<ul>
+<li><code>valid_characters = '`abcdefghijklmnopqrstuvwxyz{'</code> is the list of characters the code knows. Side note: "Set up our list of characters that we know about." The order is: back quote, then a to z, then the left curly brace.</li>
+<li><code>def find_prefix_range(prefix):</code> defines the function. Its input is the prefix, such as abc.</li>
+<li><code>posn = bisect.bisect_left(valid_characters, prefix[-1:])</code> finds the position of the prefix's last character. Side note: "Find the position of prefix character in our list of characters." bisect is a Python module that searches a sorted sequence.</li>
+<li><code>suffix = valid_characters[(posn or 1) - 1]</code> picks the character just before the last one, called its predecessor. Side note: "Find the predecessor character." The "or 1" part stops the index from becoming -1, which would pick the last character.</li>
+<li><code>return prefix[:-1] + suffix + '{', prefix + '{'</code> returns two markers. Side note: "Return the range." The first is the start marker. The second is the end marker, the prefix plus a curly brace.</li>
+</ul>
+<div class="io"><div><b>Input</b><code>find_prefix_range('abc')</code></div><div><b>Expected output</b>Not shown in the book. Worked out from the code: <code>('abb{', 'abc{')</code>.</div></div>
+
+<div class="block note" data-label="Sidebar: character sets and internationalization">
+<p>The method works well for the letters a to z. Other alphabets bring new challenges.</p>
+<ul>
+<li>Turn every character into bytes (small units of computer storage) with an encoding. Common encodings are UTF-8, UTF-16 and UTF-32 (Unicode Transformation Format).</li>
+<li>Only the big-endian forms of UTF-16 and UTF-32 work here. Big-endian means the most significant byte is stored first. Little-endian forms do not work.</li>
+<li>Choose the range of characters to support. The encoded form must leave at least one character before the range and one after it.</li>
+<li>Replace the back quote with a null, which is the character with code 0. Replace the left curly brace with the largest value that your encoding supports.</li>
+</ul>
+<p>The algorithm depends on the encoded order, not on the normal order of the characters. So you can pick UTF-8, or big-endian UTF-16 or UTF-32.</p>
+<p>Some language bindings allow only up to code point U+ffff for UTF-16, and U+2ffff for UTF-32. A code point is the number that Unicode gives to one character.</p>
+</div>
+
+<p>After the range is set, the code adds the two endpoints to the ZSET. It finds their ranks, then reads at most 10 names between them. Last, it removes the endpoints.</p>
+<p>The full function is Listing 6.4. Two users may search at once, so the code uses WATCH with MULTI and EXEC after it adds the endpoints.</p>
+<p class="listing-cap"><b>Listing 6.4</b> The autocomplete_on_prefix() function</p>
+<pre><code class="lang-python">def autocomplete_on_prefix(conn, guild, prefix):
+    start, end = find_prefix_range(prefix)
+    identifier = str(uuid.uuid4())
+    start += identifier
+    end += identifier
+    zset_name = 'members:' + guild
+
+    conn.zadd(zset_name, start, 0, end, 0)
+    pipeline = conn.pipeline(True)
+    while 1:
+        try:
+            pipeline.watch(zset_name)
+            sindex = pipeline.zrank(zset_name, start)
+            eindex = pipeline.zrank(zset_name, end)
+            erange = min(sindex + 9, eindex - 2)
+            pipeline.multi()
+            pipeline.zrem(zset_name, start, end)
+            pipeline.zrange(zset_name, sindex, erange)
+            items = pipeline.execute()[-1]
+            break
+        except redis.exceptions.WatchError:
+            continue
+    return [item for item in items if '{' not in item]</code></pre>
+<ul>
+<li><code>def autocomplete_on_prefix(conn, guild, prefix):</code> defines the function. Its inputs are a connection, a guild name and a prefix.</li>
+<li><code>start, end = find_prefix_range(prefix)</code> gets the two markers. Side note: "Find the start/end range for the prefix."</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a random UUID as text. The identifier is added to both markers, so two searches never share a marker.</li>
+<li><code>start += identifier</code> and <code>end += identifier</code> add the identifier to the end of each marker.</li>
+<li><code>zset_name = 'members:' + guild</code> builds the key of the guild's ZSET.</li>
+<li><code>conn.zadd(zset_name, start, 0, end, 0)</code> adds both markers to the ZSET with score 0. Side note: "Add the start/end range items to the ZSET." This uses the old argument order (see the note at the end of this section).</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline, which is a group of commands for the transaction.</li>
+<li><code>while 1:</code> repeats the block until it succeeds.</li>
+<li><code>try:</code> starts the block that may fail. The code catches a <a data-ref="redis-py">redis-py</a> WatchError. A WatchError is the error that redis-py raises when a watched key changed.</li>
+<li><code>pipeline.watch(zset_name)</code> watches the ZSET. Commands in this part run at once. Redis cancels the transaction if the ZSET changes.</li>
+<li><code>sindex = pipeline.zrank(zset_name, start)</code> and <code>eindex = pipeline.zrank(zset_name, end)</code> read the positions of the markers. Side note: "Find the ranks of our end points."</li>
+<li><code>erange = min(sindex + 9, eindex - 2)</code> sets the last position to read. The read covers at most 10 positions, so at most 10 names come back. Removing the start marker moves each later name down one place. So eindex - 2 is the last match.</li>
+<li><code>pipeline.multi()</code> starts the transaction. Commands after this line are queued, not run yet.</li>
+<li><code>pipeline.zrem(zset_name, start, end)</code> queues the removal of both markers. Side notes for this line and the next: "Get the values inside our range, and clean up."</li>
+<li><code>pipeline.zrange(zset_name, sindex, erange)</code> queues the read of the names in the range.</li>
+<li><code>items = pipeline.execute()[-1]</code> runs the transaction. The last result, at index -1, is the ZRANGE result.</li>
+<li><code>break</code> leaves the loop, because the transaction worked.</li>
+<li><code>except redis.exceptions.WatchError:</code> runs when the ZSET changed during the search. Side note: "Retry if someone modified our autocomplete ZSET."</li>
+<li><code>continue</code> starts the loop again, at the WATCH line.</li>
+<li><code>return [item for item in items if '{' not in item]</code> returns only the names that have no curly brace. Side note: "Remove start/end entries if an autocomplete was in progress." Names with a curly brace are markers left by other searches.</li>
+</ul>
+<div class="io"><div><b>Input</b>A guild name and a prefix, such as je.</div><div><b>Expected output</b>A Python list of the matching names. The book does not show an output for this listing.</div></div>
+<div class="example illustrative" data-title="Illustrative: a guild with five members"><p>The guild holds bob, jean, jeannie, jeff and jill. A user searches for the prefix je. The diagram above shows the ranks for this guild.</p><p>Redis reads ranks 1 to 3 after the markers are removed. The result is jean, jeannie and jeff, which all start with je.</p>
+<div class="io"><div><b>Input</b>The prefix je, in a guild with bob, jean, jeannie, jeff and jill.</div><div><b>Expected output</b>jean, jeannie and jeff.</div></div></div>
+
+<p>Most of Listing 6.4 is setup and cleanup. Its core steps are: add the markers, read their ranks, read the names between them, and remove the markers.</p>
+
+<h3 class="q" data-step="how">What happens when two users search at the same time?</h3>
+<p>Two searches in the same guild can run at once. If one app changes the ZSET after another app has started to watch it, the first EXEC fails.</p>
+<p>The figure shows the order for two apps, App A and App B. App B adds its own markers after App A starts to watch the ZSET.</p>
+<figure class="diagram seq" id="dg-seq-prefix-watch" data-seq-why="Two apps change one ZSET. The order of WATCH, the change and the failed EXEC is the reason for the retry loop.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: App A watches the guild ZSET and reads its markers. App B adds markers before App A runs EXEC, so EXEC fails and App A starts again at WATCH.">
+  <rect class="b1" x="60" y="20" width="140" height="48" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="72" y="32" width="24" height="24"/>
+  <text class="t-b" x="104" y="50">App A</text>
+  <rect class="b2" x="290" y="20" width="140" height="48" rx="10"/>
+  <use href="#ic-memory" class="ic i2" x="302" y="32" width="24" height="24"/>
+  <text class="t-b" x="334" y="50">Redis</text>
+  <rect class="b1" x="520" y="20" width="140" height="48" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="532" y="32" width="24" height="24"/>
+  <text class="t-b" x="564" y="50">App B</text>
+  <path class="life" d="M130 68 V 440"/><path class="life" d="M360 68 V 440"/><path class="life" d="M590 68 V 440"/>
+  <circle class="step" cx="36" cy="112" r="11"/><text class="step-t" x="36" y="116">1</text>
+  <path class="ln1 arr1" d="M130 112 H 354"/>
+  <text class="mid t-sm" x="242" y="104">ZADD markers for A</text>
+  <circle class="step" cx="36" cy="152" r="11"/><text class="step-t" x="36" y="156">2</text>
+  <path class="ln1 arr1" d="M130 152 H 354"/>
+  <text class="mid t-sm" x="242" y="144">WATCH the guild ZSET</text>
+  <circle class="step" cx="36" cy="192" r="11"/><text class="step-t" x="36" y="196">3</text>
+  <path class="ln1 arr1" d="M130 192 H 354"/>
+  <text class="mid t-sm" x="242" y="184">ZRANK start and end</text>
+  <path class="ln2 dash arr2" d="M354 226 H 136"/>
+  <text class="mid t-sm" x="242" y="218">two positions</text>
+  <path class="ln3 dash arr3" d="M590 266 H 366"/>
+  <text class="mid t-sm" x="478" y="258">ZADD markers for B</text>
+  <circle class="step" cx="36" cy="312" r="11"/><text class="step-t" x="36" y="316">4</text>
+  <path class="ln1 arr1" d="M130 312 H 354"/>
+  <text class="mid t-sm" x="242" y="304">MULTI, ZREM, ZRANGE</text>
+  <circle class="step" cx="36" cy="352" r="11"/><text class="step-t" x="36" y="356">5</text>
+  <path class="ln1 arr1" d="M130 352 H 354"/>
+  <text class="mid t-sm" x="242" y="344">EXEC</text>
+  <path class="ln5 dash arr5" d="M354 392 H 136"/>
+  <text class="mid t-sm" x="242" y="384">EXEC fails: ZSET changed</text>
+  <rect class="b5" x="60" y="414" width="600" height="40" rx="8"/>
+  <use href="#ic-warning" class="ic i5" x="76" y="420" width="28" height="28"/>
+  <text class="t-b" x="116" y="440">App A retries from WATCH</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A retry after a change by another app.</b> App A watches the ZSET and reads its markers. App B adds its markers before App A runs EXEC. EXEC fails, so App A starts again at WATCH.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l3"></i>Change by App B</span><span><i class="l5"></i>Failed EXEC</span></div>
+</figure>
+<p>The retry loop in Listing 6.4 handles this case. As the load grows, retries happen more often, and each retry wastes work. Section 6.2 shows how a <a data-ref="distributed-lock">distributed lock</a> can avoid many of these retries.</p>
+
+<h3 class="q" data-step="how">How do users join and leave a guild?</h3>
+<p>Joining and leaving a guild is simple. Only the guild's ZSET changes. The code uses <a data-ref="sorted-set-zadd">ZADD</a> to add a member, and ZREM to remove one.</p>
+<p class="listing-cap"><b>Listing 6.5</b> The join_guild() and leave_guild() functions</p>
+<pre><code class="lang-python">def join_guild(conn, guild, user):
+    conn.zadd('members:' + guild, user, 0)
+
+def leave_guild(conn, guild, user):
+    conn.zrem('members:' + guild, user)</code></pre>
+<ul>
+<li><code>def join_guild(conn, guild, user):</code> defines the function for a user who joins a guild.</li>
+<li><code>conn.zadd('members:' + guild, user, 0)</code> adds the user to the guild's ZSET with score 0. It uses the old argument order (see the note below).</li>
+<li><code>def leave_guild(conn, guild, user):</code> defines the function for a user who leaves a guild.</li>
+<li><code>conn.zrem('members:' + guild, user)</code> removes the user from the guild's ZSET.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection, a guild name and a user name.</div><div><b>Expected output</b>None. The functions return no value. The guild's ZSET changes.</div></div>
+<p>The add-then-remove range method works on any sorted index. Chapter 7 describes an improved method for some range queries. That method needs no endpoints, but it works only on some types of data.</p>
+<div class="block note" data-label="Not from the book"><p>Newer redis-py versions (3.0 and later) use different argument forms. For example, <code>zadd</code> takes a dictionary: <code>conn.zadd('members:' + guild, {user: 0})</code>.</p><p>Also, <code>lrem</code> takes the count first, such as <code>conn.lrem(key, 0, contact)</code>, where 0 removes every match. Check the documentation for your version.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the ZSET design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Redis does the matching, so only matching names reach the client.</li>
+<li>It suits guilds with thousands of members.</li>
+<li>The add-then-remove range method works for any sorted index.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It uses more memory per list than the LIST design.</li>
+<li>Each search adds and removes two markers, so it does more work.</li>
+<li>Under heavy load, the WATCH retries waste time.</li>
+<li>Names with characters outside a to z need the extra work in the sidebar.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the ZSET design?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Recent-contacts LIST</td><td>Python does the matching, and the whole list is fetched.</td><td>Lists are short, such as 100 names.</td></tr>
+<tr class="this"><td>Prefix autocomplete with a ZSET</td><td>Redis finds the range. Retries happen when many users search at once.</td><td>Lists have thousands of members, and clients should get only matches.</td></tr>
+<tr><td><a data-ref="distributed-lock">Distributed lock</a> (section 6.2)</td><td>A lock makes other callers wait, instead of retrying.</td><td>Retries under load waste too much work.</td></tr>
+<tr><td>Chapter 7 range method</td><td>It adds and removes no endpoints. It works only on some types of data.</td><td>Your data is one of the types that method supports.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Autocomplete finds the items that start with the letters a user has typed.</li>
+<li>The recent-contacts LIST keeps 100 names. Python does the matching.</li>
+<li>LREM, LPUSH and LTRIM update the list. They run as one transaction.</li>
+<li>The guild ZSET stores every name with score 0. Redis then finds the matches.</li>
+<li>For the prefix abc, the two markers are abb{ and abc{.</li>
+<li>WATCH cancels a transaction if the watched data changes. The code then retries.</li>
+<li>Joining and leaving a guild only add and remove names, with ZADD and ZREM.</li>
+<li>A LIST uses less memory per list. A ZSET uses more memory, but Redis does the matching.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="autocomplete">Autocomplete</a> · <a data-ref="recent-contacts-list">Recent-contacts autocomplete</a> · <a data-ref="zset-prefix-autocomplete">Prefix autocomplete with ZSETs</a> · <a data-ref="list-push-pop">LIST commands</a> · <a data-ref="ltrim-command">LTRIM</a> · <a data-ref="sorted-set-zadd">Sorted set commands</a> · <a data-ref="sorted-set-rank-score">ZRANK</a> · <a data-ref="zset-equal-score-order">ZSET order with equal scores</a> · <a data-ref="watch-multi-exec">Optimistic locking</a> · <a data-ref="multi-exec">MULTI/EXEC</a> · <a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="redis-py">redis-py</a></p></div>

@@ -1,0 +1,240 @@
+<h1>Non-transactional pipelines</h1>
+<p class="lead">A non-transactional <a data-ref="pipelines">pipeline</a> sends many Redis commands together, without <a data-ref="multi-exec">MULTI and EXEC</a> around them. The client waits fewer times for replies, so the work finishes faster. This section shows the idea with the <a data-ref="update-token-function">update_token()</a> function and a benchmark.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a non-transactional pipeline, and how is pipeline(False) different from pipeline()?</li>
+<li>Why does waiting for fewer replies make a client faster?</li>
+<li>How does update_token_pipeline() differ from update_token()?</li>
+<li>How much faster is a pipeline on fast and slow connections?</li>
+</ul></div>
+
+<h2 id="non-transactional-pipelines">Non-transactional pipelines</h2>
+<div class="tldr"><p>A pipeline sends a batch of commands in one go. A non-transactional pipeline does this without MULTI and EXEC. It saves round trips, so the same work finishes faster.</p></div>
+
+<p>The last step of Bill’s purchase is shown in <a href="ch04-4-redis-transactions.html#fig-4-6">Figure 4.6</a> on the Redis transactions page.</p>
+
+<h3 class="q" data-step="what" id="c-non-transactional-pipeline" data-def="A non-transactional pipeline is a batch of commands that the client sends together with pipeline(False), without MULTI and EXEC around them.">What is a non-transactional pipeline?</h3>
+<p>A pipeline is an object that collects commands. The client sends the collected commands to Redis together, not one at a time.</p>
+<p>A pipeline without MULTI and EXEC is a non-transactional pipeline. You create one by passing False to the pipeline() method.</p>
+<p>It collects commands the same way as a transactional pipeline. It just does not wrap them in MULTI and EXEC.</p>
+<p>Use it when one command’s result does not change the input of the next. It also suits commands that do not need to run as a group.</p>
+<p>The book first shows the normal call. This call wraps the commands in MULTI and EXEC:</p>
+<pre><code class="lang-python">pipe = conn.pipeline()</code></pre>
+<p>Line by line, this snippet does the following:</p>
+<ol class="steps">
+<li><b>pipe = conn.pipeline()</b> creates a pipeline object named <code>pipe</code>. Commands that you call on <code>pipe</code> are collected, not sent one by one.</li>
+<li><b>Passing True, or passing nothing.</b> The book says this wraps the collected commands in a MULTI and EXEC pair.</li>
+<li><b>Passing False.</b> The object still collects commands, but it sends no MULTI and no EXEC.</li>
+</ol>
+<p>The snippet has no output of its own. The collected commands run when you call <code>pipe.execute()</code>.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Suppose three counters do not depend on each other. A non-transactional pipeline can send all three updates in one batch.</p>
+<p>Other clients may run their own commands between your three updates, because there is no MULTI and EXEC.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why do we need a pipeline without transactions?</h3>
+<p>Each normal Redis call makes one round trip. A round trip is one request sent to Redis and one reply sent back.</p>
+<p>In chapter 3, the book called MULTI and EXEC a transaction. Everything between them runs without other clients doing anything in the middle.</p>
+<p>MULTI and EXEC also send several commands together. The book says they are not free, and they can delay other important commands.</p>
+<p>The Python library uses a pipeline inside MULTI and EXEC, which improves performance. The book says we can gain all the benefits of pipelining without MULTI and EXEC.</p>
+<p>Some commands take many items in one call, such as MGET, MSET, HMGET, HMSET, RPUSH, LPUSH, SADD, and ZADD. Chapter 2 showed that these commands can bring large speed gains.</p>
+<p>Those commands save calls when you repeat one operation. A non-transactional pipeline is not as drastic a gain, but it has many of the same advantages. It also lets you run a variety of commands at the same time.</p>
+
+<h3 class="q" data-step="how" id="how-a-pipeline-cuts-round-trips">How does a pipeline cut round trips?</h3>
+<p>Without a pipeline, the client sends one command and waits for its reply. Then it sends the next command. A pipeline changes this order.</p>
+<ol class="steps">
+<li>The client collects the commands in the pipeline.</li>
+<li>It sends all of the commands to Redis together.</li>
+<li>It waits until it has every reply, and then it reads them.</li>
+</ol>
+<p>The diagram below compares the two methods. Time flows downward, and each arrow is one message.</p>
+
+<figure class="diagram seq" id="dg-seq-round-trips" data-seq-why="The point is when the client waits. Only the order of sends and replies over time shows how many waits there are.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: five separate calls, each waiting for its reply. Then one batch of five commands is sent, and five replies come back together.">
+  <rect class="b1" x="60" y="14" width="200" height="54" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="74" y="27" width="28" height="28"/>
+  <text class="t-b" x="112" y="38">Web server</text><text class="t-sm t-mute" x="112" y="56">runs update_token()</text>
+  <rect class="b2" x="460" y="14" width="200" height="54" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="474" y="27" width="28" height="28"/>
+  <text class="t-b" x="512" y="38">Redis</text><text class="t-sm t-mute" x="512" y="56">holds the data</text>
+  <path class="life" d="M160 68 V 484"/><path class="life" d="M560 68 V 484"/>
+  <text class="mid t-b" x="360" y="96">Without a pipeline: 5 waits</text>
+  <path class="ln1 arr1" d="M160 126 H 554"/><text class="mid t-sm" x="360" y="118">HSET login:</text>
+  <path class="ln2 dash arr2" d="M554 146 H 166"/>
+  <path class="ln1 arr1" d="M160 180 H 554"/><text class="mid t-sm" x="360" y="172">ZADD recent:</text>
+  <path class="ln2 dash arr2" d="M554 200 H 166"/>
+  <path class="ln1 arr1" d="M160 234 H 554"/><text class="mid t-sm" x="360" y="226">ZADD viewed:(token)</text>
+  <path class="ln2 dash arr2" d="M554 254 H 166"/>
+  <path class="ln1 arr1" d="M160 288 H 554"/><text class="mid t-sm" x="360" y="280">ZREMRANGEBYRANK viewed:(token)</text>
+  <path class="ln2 dash arr2" d="M554 308 H 166"/>
+  <path class="ln1 arr1" d="M160 342 H 554"/><text class="mid t-sm" x="360" y="334">ZINCRBY viewed:</text>
+  <path class="ln2 dash arr2" d="M554 362 H 166"/>
+  <circle class="step" cx="32" cy="126" r="11"/><text class="step-t" x="32" y="130">1</text>
+  <circle class="step" cx="32" cy="180" r="11"/><text class="step-t" x="32" y="184">2</text>
+  <circle class="step" cx="32" cy="234" r="11"/><text class="step-t" x="32" y="238">3</text>
+  <circle class="step" cx="32" cy="288" r="11"/><text class="step-t" x="32" y="292">4</text>
+  <circle class="step" cx="32" cy="342" r="11"/><text class="step-t" x="32" y="346">5</text>
+  <text class="mid t-b" x="360" y="400">With a pipeline: 1 wait</text>
+  <path class="ln1 arr1" d="M160 426 H 554"/><text class="mid t-sm" x="360" y="418">5 commands sent in one batch</text>
+  <path class="ln2 dash arr2" d="M554 452 H 166"/><text class="mid t-sm" x="360" y="474">5 replies come back together</text>
+  <circle class="step" cx="32" cy="426" r="11"/><text class="step-t" x="32" y="430">6</text>
+  <circle class="step" cx="32" cy="452" r="11"/><text class="step-t" x="32" y="456">7</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>Five calls, with and without a pipeline.</b> Without a pipeline, the client waits for each reply, so it waits five times. With a pipeline, it sends everything first and waits once.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply (dashed)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: how many round trips does update_token() make?</h3>
+<div class="example book" data-title="update_token() from section 2.5"><div class="example-head"><span class="src-badge book">From the book</span>update_token() from section 2.5</div><div class="example-body">
+<p>Sections 2.1 and 2.5 wrote update_token(). It keeps a record of recent items and pages viewed. It also keeps the user’s login cookie updated.</p>
+<p>A cookie is a small piece of data that a browser sends back to the site on each visit.</p>
+<p>The book says the function makes three or five calls to Redis for each call of the function.</p>
+</div></div>
+<div class="block note" data-label="Book note: the call count"><p>The text says three or five calls. Counting Listing 4.7 gives two calls with no item, and five with an item.</p></div>
+<p>Each call sent on its own costs one round trip. With an item, the function makes five round trips.</p>
+<p>Listing 4.7 shows the code as the book prints it. The margin notes name each part.</p>
+<p class="listing-cap"><b>Listing 4.7</b> The update_token() function from section 2.5</p>
+<pre><code class="lang-python">def update_token(conn, token, user, item=None):
+    timestamp = time.time()
+    conn.hset('login:', token, user)
+    conn.zadd('recent:', token, timestamp)
+    if item:
+        conn.zadd('viewed:' + token, item, timestamp)
+        conn.zremrangebyrank('viewed:' + token, 0, -26)
+        conn.zincrby('viewed:', item, -1)</code></pre>
+<p>Line by line, the function does this:</p>
+<ol class="steps">
+<li><b>Line 1, the header.</b> The function takes the connection, a login token, a user, and an optional item.</li>
+<li><b>Line 2, the timestamp.</b> <code>time.time()</code> gives the current time. Margin note: “Get the timestamp.”</li>
+<li><b>Line 3, the login.</b> <code>hset</code> stores the token and the user in the <a data-ref="session-cookie-cache"><code>login:</code> HASH</a>. A HASH holds pairs of field names and values. Margin note: “Keep a mapping from the token to the logged-in user.”</li>
+<li><b>Line 4, last seen.</b> <code>zadd</code> adds the token to the <code>recent:</code> sorted set, with the timestamp as its score. Margin note: “Record when the token was last seen.”</li>
+<li><b>Lines 5 and 6, the item.</b> If an item is given, <code>zadd</code> adds it to the <code>viewed:</code> sorted set for this token. The timestamp is its score. Margin note: “Record that the user viewed the item.”</li>
+<li><b>Line 7, trim the list.</b> <code>zremrangebyrank</code> removes old items from the <a data-ref="recently-viewed-zset">recently viewed list</a>. The range 0 to -26 keeps only the newest 25. Margin note: “Remove old items, keeping the most recent 25.”</li>
+<li><b>Line 8, count the view.</b> <code>zincrby</code> adds -1 to the item’s score in the global <a data-ref="view-count-zset"><code>viewed:</code> sorted set</a>. Each view lowers the score by 1. Margin note: “Update the number of times the given item was viewed.”</li>
+</ol>
+<p>Expected input: a connection, a token (the login cookie value), a user, and an optional item.</p>
+<p>Expected output: the function returns nothing. Its result is the changed Redis data.</p>
+<div class="block note" data-label="Not from the book"><p>The book’s <code>zadd</code> calls put the member before the score. Newer redis-py versions take a mapping of member to score, so check your version before you reuse these calls.</p></div>
+
+<p>The book then estimates the time. Redis and the web server are connected by a LAN (local area network). With only one or two steps between them, a round trip takes about 1–2 milliseconds.</p>
+<p>Three to five round trips take 3–10 milliseconds. At that speed, one web server thread (one worker inside the server) handles 100–333 requests per second.</p>
+<p>These numbers come from simple division. One second has 1,000 milliseconds.</p>
+<p>At 3 milliseconds per call, a thread makes about 333 calls each second. At 10 milliseconds per call, it makes 100.</p>
+
+<h3 class="q" data-step="how" id="c-update-token-pipeline" data-def="update_token_pipeline() is update_token() rewritten to send all its commands through one non-transactional pipeline, which cuts the round trips.">How does update_token_pipeline() differ from update_token()?</h3>
+<p>The book makes a new version that uses a non-transactional pipeline. The new function changes only a few lines.</p>
+<p>It creates a pipeline, sends each command through that pipeline, and calls execute() at the end.</p>
+<p class="listing-cap"><b>Listing 4.8</b> The update_token_pipeline() function</p>
+<pre><code class="lang-python">def update_token_pipeline(conn, token, user, item=None):
+    timestamp = time.time()
+    pipe = conn.pipeline(False)
+    pipe.hset('login:', token, user)
+    pipe.zadd('recent:', token, timestamp)
+    if item:
+        pipe.zadd('viewed:' + token, item, timestamp)
+        pipe.zremrangebyrank('viewed:' + token, 0, -26)
+        pipe.zincrby('viewed:', item, -1)
+    pipe.execute()</code></pre>
+<p>Line by line, the new function does this:</p>
+<ol class="steps">
+<li><b>Line 1, the header.</b> The function takes the same arguments as update_token().</li>
+<li><b>Line 2, the timestamp.</b> It gets the timestamp the same way as Listing 4.7.</li>
+<li><b>Line 3, the pipeline.</b> <code>conn.pipeline(False)</code> creates a pipeline with no MULTI and EXEC around it. Margin note: “Set up the pipeline.”</li>
+<li><b>Lines 4 and 5, the login and last seen.</b> These calls match Listing 4.7, but they go to <code>pipe</code>. Redis does not run them yet.</li>
+<li><b>Lines 6 to 9, the item.</b> When an item is given, the three item calls also go to <code>pipe</code>.</li>
+<li><b>Line 10, send.</b> <code>pipe.execute()</code> sends the collected commands together and waits for the replies. Margin note: “Execute the commands in the pipeline.”</li>
+</ol>
+<p>Expected input: the same as update_token(). Expected output: the function returns nothing, and Redis holds the same data as Listing 4.7 produces.</p>
+<p>The book says the pipeline cuts round trips by a factor of 3–5. The estimate for update_token_pipeline() falls to 1–2 milliseconds.</p>
+<p>At that speed, one thread handles 500–1000 requests per second. This applies only if the thread just updates item views.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Suppose a visitor with token abc123 views ItemM. Five commands go into one pipeline and one execute() call.</p>
+<p>They set the login and update recent:. They also add ItemM to viewed:abc123, trim that list to 25, and lower ItemM’s score in viewed:.</p>
+</div></div>
+<p>These are estimates. The book then measures both functions on real connections.</p>
+
+<h3 class="q" data-step="example">How do we benchmark the two functions?</h3>
+<p>The book tests three setups: a copy of Redis on the same machine, a fast network, and a slow network.</p>
+<p>The slow network has high latency, which means a long delay before each message arrives.</p>
+<p>A benchmark is a test that measures speed. This benchmark calls one function over and over until a time limit ends.</p>
+<p>Then it divides the number of calls by the time used.</p>
+<p class="listing-cap"><b>Listing 4.9</b> The benchmark_update_token() function</p>
+<pre><code class="lang-python">def benchmark_update_token(conn, duration):
+    for function in (update_token, update_token_pipeline):
+        count = 0
+        start = time.time()
+        end = start + duration
+        while time.time() &lt; end:
+            count += 1
+            function(conn, 'token', 'user', 'item')
+        delta = time.time() - start
+        print function.__name__, count, delta, count / delta</code></pre>
+<p>Line by line, the benchmark does this:</p>
+<ol class="steps">
+<li><b>Line 1, the header.</b> The function takes a connection and a duration. The duration is the time limit for each test.</li>
+<li><b>Line 2, the two functions.</b> The loop runs once for update_token() and once for update_token_pipeline(). Margin note: “Execute both the update_token() and the update_token_pipeline() functions.”</li>
+<li><b>Lines 3 to 5, set up.</b> <code>count</code> starts at 0. <code>start</code> is the current time, and <code>end</code> is the start plus the duration. Margin note: “Set up our counters and our ending conditions.”</li>
+<li><b>Lines 6 to 8, the timed loop.</b> While the time is before <code>end</code>, the loop adds 1 to <code>count</code>. Then it calls the function once. Margin note: “Call one of the two functions.”</li>
+<li><b>Line 9, the time used.</b> <code>delta</code> is the time from <code>start</code> to now. Margin note: “Calculate the duration.”</li>
+<li><b>Line 10, print the result.</b> The line prints the function name, the call count, the time used, and the calls per second. Margin note: “Print information about the results.”</li>
+</ol>
+<p>Expected input: a connection and a duration. The book does not give a duration value.</p>
+<p>Expected output: the book does not print sample output. Each function gets one line, with its name, call count, seconds, and calls per second.</p>
+<div class="block note" data-label="Not from the book"><p>The last line uses the Python 2 print statement. In Python 3, the same line is written as print(function.__name__, count, delta, count / delta).</p></div>
+
+<h3 class="q" data-step="example" id="c-pipeline-benchmark-table" data-def="Table 4.4 lists how many update_token() and update_token_pipeline() calls per second four kinds of connection can handle.">What does table 4.4 show?</h3>
+<p>The book ran the benchmark on four connections and recorded the results in table 4.4. Calls per second means how many calls the connection handled in one second.</p>
+<p>Bandwidth is how much data a connection can carry each second. A megabit is one million bits, and a gigabit is one billion bits.</p>
+<p>Latency is the delay before a message arrives. Lower latency means messages arrive sooner.</p>
+<p class="listing-cap"><b>Table 4.4</b> Performance of pipelined and nonpipelined connections over different types of connections. For high-speed connections, we’ll tend to run at the limit of what a single processor can perform for encoding/decoding commands in Redis. For slower connections, we’ll run at the limit of bandwidth and/or latency.</p>
+<table><thead><tr><th>Description</th><th>Bandwidth</th><th>Latency</th><th>update_table() calls per second</th><th>update_table_pipeline() calls per second</th></tr></thead><tbody>
+<tr><td>Local machine, Unix domain socket</td><td>&gt;1 gigabit</td><td>0.015ms</td><td>3,761</td><td>6,394</td></tr>
+<tr><td>Local machine, localhost</td><td>&gt;1 gigabit</td><td>0.015ms</td><td>3,257</td><td>5,991</td></tr>
+<tr><td>Remote machine, shared switch</td><td>1 gigabit</td><td>0.271ms</td><td>739</td><td>2,841</td></tr>
+<tr><td>Remote machine, connected through VPN</td><td>1.8 megabit</td><td>48ms</td><td>3.67</td><td>18.2</td></tr>
+</tbody></table>
+<div class="block warn" data-label="Book error in Table 4.4"><p>The column headers say update_table() and update_table_pipeline(). The listings name these functions update_token() and update_token_pipeline().</p><p>A Unix domain socket connects two programs on one machine, without a network. Localhost is the machine’s own network address.</p></div>
+<div class="example book" data-title="Reading the VPN row"><div class="example-head"><span class="src-badge book">From the book</span>Reading the VPN row</div><div class="example-body">
+<p>The VPN row has 1.8 megabit of bandwidth and 48ms of latency. Without a pipeline, the connection handles 3.67 calls per second.</p>
+<p>With a pipeline, the same connection handles 18.2 calls per second.</p>
+</div></div>
+<p>On high-latency connections, pipelines give about five times the calls per second. The VPN row shows 18.2, compared with 3.67 without a pipeline. A VPN (virtual private network) is a secure link that runs over another network.</p>
+<p>Even on a very low-latency remote connection, a pipeline is almost four times faster. The shared switch row shows 2,841, compared with 739.</p>
+<p>On local connections, the gain is smaller, about 1.7 to 1.8 times. The book says Python hits its single-core limit here. One processor core is fully busy, so it cannot go faster.</p>
+<p>Encoding and decoding means turning commands into bytes and turning replies back into data. <a href="ch04-6-performance-considerations.html">Section 4.6</a> covers this single-core limit further.</p>
+<p>The 1.7 and 1.8 ratios are computed from the table. The book does not state them.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of non-transactional pipelines?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Fewer round trips, so the client waits fewer times. Table 4.4 shows about five times the calls per second on the VPN row.</li>
+<li>Works for a mix of different commands, not only one repeated command.</li>
+<li>Avoids the cost of MULTI and EXEC, which the book says are not free.</li>
+<li>The gain is largest on slow or distant connections.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>There is no transaction. Other clients can run commands between yours.</li>
+<li>You cannot read one reply and use it to choose the next command in the same batch.</li>
+<li>On a local machine, the gain is smaller, because Python reaches its single-core limit.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a non-transactional pipeline?</h3>
+<p>Pick the method that fits your commands. Each method suits a different need.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Non-transactional pipeline, pipeline(False)</td><td>Sends many commands in one batch. No MULTI and EXEC, so other clients can run in between.</td><td>The commands do not need to run as a group.</td></tr>
+<tr><td>Transactional pipeline, pipeline() or pipeline(True)</td><td>Wraps the batch in MULTI and EXEC, so the commands run as one group.</td><td>The commands must run together, with no other client in between.</td></tr>
+<tr><td>Multi-argument commands, such as MSET or RPUSH</td><td>One call sends many items for the same operation.</td><td>You repeat one operation on many items.</td></tr>
+<tr><td>One command at a time</td><td>Each command waits for its own reply before the next one starts.</td><td>A later command needs the reply of an earlier one.</td></tr>
+</tbody></table>
+<p>In short, a non-transactional pipeline suits many commands that do not depend on each other.</p>
+
+<div class="takeaways"><ul>
+<li>A non-transactional pipeline sends many commands together, without MULTI and EXEC.</li>
+<li>pipeline() wraps commands in MULTI and EXEC. pipeline(False) does not.</li>
+<li>Each normal call costs one round trip: one request and one reply.</li>
+<li>update_token_pipeline() sends the same commands as update_token(), through one pipeline.</li>
+<li>The book estimates 3–5 times fewer round trips, with 1–2 milliseconds instead of 3–10.</li>
+<li>Table 4.4 shows the biggest gains on slow connections, about five times on the VPN row.</li>
+</ul></div>
+
+<p>The next section, <a href="ch04-6-performance-considerations.html">Performance considerations</a>, asks what other standard ways can speed up Redis. It also shows how to compare your results with the redis-benchmark tool.</p>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="pipelines">Pipelines</a> · <a data-ref="multi-exec">MULTI/EXEC transactions</a> · <a data-ref="update-token-function">update_token() function</a> · <a data-ref="view-count-zset">View-count ZSET</a> · <a data-ref="hmset-hmget">HMSET and HMGET</a> · <a data-ref="redis-benchmark">redis-benchmark</a> · <a data-ref="watch-multi-exec">Optimistic locking with WATCH</a></p></div>

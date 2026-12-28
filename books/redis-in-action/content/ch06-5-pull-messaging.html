@@ -1,0 +1,431 @@
+<h1>Pull messaging</h1>
+<p class="lead">In pull messaging, receivers fetch their messages from a mailbox. This page builds two designs that replace PUBLISH and SUBSCRIBE. One serves a single recipient, and the other serves a group chat.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is pull messaging, and how is it different from push messaging?</li>
+<li>How does a single-recipient mailbox use one LIST for each user?</li>
+<li>How does a group chat deliver messages to every member?</li>
+<li>What do seen IDs in the ZSETs track, and when can messages be removed?</li>
+<li>What do Listings 6.24 to 6.28 show, line by line?</li>
+</ul></div>
+
+<h2 id="push-and-pull-messaging">Push and pull messaging</h2>
+<div class="tldr"><p>Push messaging sends each message to its recipients now. Pull messaging keeps each message in a mailbox until the recipient fetches it.</p></div>
+
+<h3 class="q" data-step="what" id="c-pull-messaging" data-def="Pull messaging is a way to deliver messages where receivers fetch their messages, which wait in a mailbox.">What is pull messaging?</h3>
+<p>Clients often send messages to each other. There are two common ways to deliver those messages.</p>
+<p>In <dfn>pull messaging</dfn>, the recipients fetch their messages. The messages wait in a mailbox until the recipient asks for them.</p>
+<p>For example, a chat user can open the app later and read the messages that arrived earlier.</p>
+
+<h3 class="q" data-step="why">Why do we need pull messaging?</h3>
+<p>Redis has built-in commands for push messaging. They are <a data-ref="publish-subscribe">PUBLISH and SUBSCRIBE</a>. In push messaging, the sender makes sure that every recipient gets the message.</p>
+<p>Push messaging has drawbacks. The book lists them in a footnote, and the <a data-ref="pubsub-reliability-tradeoff">reliability limits</a> are covered in chapter 3.</p>
+<ul class="points">
+<li><b>Connection needed</b>The client must be connected at all times to receive messages.</li>
+<li><b>Lost messages</b>A disconnect can cause the client to lose messages.</li>
+<li><b>Slow subscribers</b>Older Redis versions could become unusable, crash, or be killed by a slow subscriber.</li>
+</ul>
+<h3 class="q" data-step="how">How do push and pull differ?</h3>
+<ol class="steps">
+<li><b>Push:</b> the sender delivers to each connected subscriber at once. A subscriber that is offline misses the message.</li>
+<li><b>Pull:</b> the sender places the message in the recipient's mailbox. The recipient fetches it later, when it connects.</li>
+</ol>
+<p>The figure below compares the two designs side by side. Both designs are simplified pictures, not book figures.</p>
+
+<figure class="diagram" id="dg-push-vs-pull">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two panels. Left, push: a sender reaches a connected client at once, but a disconnected client loses the message. Right, pull: the sender stores the message in a mailbox, and the recipient fetches it later.">
+  <rect class="zone" x="20" y="20" width="360" height="250" rx="12"/>
+  <text class="t-b" x="36" y="50">Push: subscribers must be online</text>
+  <rect class="zone" x="400" y="20" width="300" height="250" rx="12"/>
+  <text class="t-b" x="416" y="50">Pull: messages wait in a mailbox</text>
+  <rect class="b1" x="40" y="120" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="100" y="146">Sender</text><text class="mid t-sm t-mute" x="100" y="164">publishes</text>
+  <rect class="b2" x="215" y="76" width="150" height="76" rx="10"/>
+  <use href="#ic-laptop" class="ic i2" x="276" y="80" width="28" height="28"/>
+  <text class="mid t-b" x="290" y="126">Client A</text><text class="mid t-sm t-mute" x="290" y="142">online: gets it</text>
+  <rect class="b5" x="215" y="170" width="150" height="76" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="276" y="174" width="28" height="28"/>
+  <text class="mid t-b" x="290" y="220">Client B</text><text class="mid t-sm t-mute" x="290" y="236">offline: lost</text>
+  <path class="ln arr" d="M161 150 H 188 V 114 H 214"/>
+  <path class="ln5 dash arr5" d="M161 150 H 188 V 208 H 214"/>
+  <rect class="b1" x="410" y="120" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="470" y="146">Sender</text><text class="mid t-sm t-mute" x="470" y="164">stores message</text>
+  <path class="ln arr" d="M531 150 H 569"/>
+  <rect class="b2" x="570" y="120" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="630" y="146">Mailbox</text><text class="mid t-sm t-mute" x="630" y="164">a LIST</text>
+  <path class="ln arr" d="M630 208 V 182"/>
+  <text class="t-sm" x="640" y="198">fetches</text>
+  <rect class="b1" x="570" y="210" width="120" height="50" rx="10"/>
+  <text class="mid t-b" x="630" y="240">Recipient</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Push and pull side by side.</b> Push sends to connected clients now, and an offline client loses the message. Pull keeps the message in a mailbox until the recipient fetches it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sender</span><span><i class="l2"></i>Delivered or stored</span><span><i class="l5"></i>Lost</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a messaging app need from pull messaging?</h3>
+<div class="example book" data-title="Fake Garage Startup's messaging app"><p>Fake Garage Startup wants a mobile messaging app. The app sends and receives SMS (short message service) and MMS (multimedia messaging service) style messages.</p><p>The web server handles logins and talks to Redis. Redis routes and stores the messages.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of pull messaging?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Messages wait for clients that are offline. Nothing is lost while the client is away.</li>
+<li>The sender can check the mailbox to see if a recipient has stopped connecting.</li>
+<li>A slow client does not make outgoing buffers grow, as push can.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The client must ask for messages. New messages appear only after a fetch.</li>
+<li>The single-recipient design sends each message to one client only.</li>
+<li>Group delivery needs extra bookkeeping and cleanup.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to pull messaging?</h3>
+<p>Push messaging is the main alternative. It suits clients that stay connected.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Pull messaging (this page)</td><td>Each message waits in a mailbox until the recipient fetches it.</td><td>Recipients can be offline, and messages must not be lost.</td></tr>
+<tr><td>Push messaging (PUBLISH and SUBSCRIBE)</td><td>The sender delivers to connected subscribers at once.</td><td>Subscribers stay connected, and missed messages do not matter.</td></tr>
+</tbody></table>
+
+<h2 id="single-recipient-publish-subscribe-replacement">Single-recipient publish/subscribe replacement</h2>
+<div class="tldr"><p>Each user gets one LIST as a mailbox. Senders push messages onto that LIST, and the user's client fetches them.</p></div>
+
+<h3 class="q" data-step="what" id="c-single-recipient-mailbox" data-def="A single-recipient mailbox is one Redis LIST per user that holds the messages waiting for that user.">What is a single-recipient mailbox?</h3>
+<p>A <dfn>single-recipient mailbox</dfn> is one LIST for each user. Each message goes to only one client, the owner of the mailbox.</p>
+<p>For example, the key mailbox:jack451 can hold the messages waiting for user jack451.</p>
+<div class="example book" data-title="jack451's mailbox"><p>The book shows the mailbox of user jack451. It holds two messages, one from Jill and one from his mother.</p></div>
+
+<figure class="book-fig" id="fig-6-11"><div class="fig-frame"><img src="assets/figures/fig-6-11.png" alt="A box labelled mailbox:jack451, with the word list at its top right. Two messages are inside. The first is from jill84 and asks whether jack451 is coming. The second is from mom65 and asks about aunt Elly." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-11</span><b>jack451 has two waiting messages.</b> Jill and his mother both sent messages. The messages wait in the LIST until jack451 fetches them.</figcaption>
+<div class="fig-notes"><ol>
+<li>The key name, mailbox:jack451, is at the top left. The type, list, is at the top right.</li>
+<li>The first message is from jill84. It asks, "Are you coming or not?"</li>
+<li>The second message is from mom65. It asks, "Did you hear about aunt Elly?"</li>
+<li>The three dots show that the figure leaves out part of each message.</li>
+</ol></div>
+</figure>
+
+<h3 class="q" data-step="why">Why does a mailbox help when clients disconnect?</h3>
+<p>Each message goes to a single client. This keeps the problem simple. The sender only needs to reach one mailbox.</p>
+<p>A client that is offline does not lose its messages. The messages wait in the LIST until the client fetches them.</p>
+<p>Under push, the sender cannot tell whether a message got through. A mailbox helps here.</p>
+<p>Senders can also check the LIST. They can see if a recipient has not connected recently, has not received earlier messages, or has many pending messages.</p>
+<p>Slow clients are a risk with push. Older Redis versions let outgoing buffers grow without limit. Newer versions disconnect slow clients instead.</p>
+
+<h3 class="q" data-step="how">How does a client get its messages?</h3>
+<p>Sending works like the first-in, first-out queue on the <a data-ref="fifo-task-queue">previous page</a>. The sender pushes each message onto the recipient's LIST.</p>
+<ol class="steps">
+<li><b>Request:</b> any time the client makes a request, it fetches the most recent messages.</li>
+<li><b>Choose a method:</b> the client can ask for all waiting messages, or make requests one at a time.</li>
+<li><b>Trim:</b> the client can fetch 10 messages and use <a data-ref="ltrim-command">LTRIM</a> to remove the first 10 items.</li>
+</ol>
+<p>HTTP (Hypertext Transfer Protocol) 1.1 can pipeline requests. Newer WebSocket support is another option for the client.</p>
+
+<h3 class="q" data-step="example">What does the code look like for a mailbox?</h3>
+<p>The book skips the code for sending messages. You already know how to push and pop items from the FIFO queue.</p>
+<p>The book gives no listing for the single-recipient design. The next part of this page shows the group chat code in full.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a single-recipient mailbox?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The design is simple. It reuses the LIST commands from the FIFO queue.</li>
+<li>Messages wait in the LIST until the client fetches them.</li>
+<li>The sender can see when a recipient stops connecting.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each message has only one recipient. Sending to a group needs another design.</li>
+<li>The client must fetch to learn about new messages.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a single-recipient mailbox?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Single-recipient mailbox (this section)</td><td>One LIST per user. Each message goes to one client.</td><td>Each message has one recipient, and the recipient may be offline.</td></tr>
+<tr><td>Group chat pull messaging (next section)</td><td>Messages sit in a ZSET, with a seen ID for each member.</td><td>Several recipients must each get every message.</td></tr>
+<tr><td>Push messaging (PUBLISH and SUBSCRIBE)</td><td>Connected subscribers receive messages at once.</td><td>Subscribers stay connected at all times.</td></tr>
+</tbody></table>
+
+<h2 id="multiple-recipient-publish-subscribe-replacement">Multiple-recipient publish/subscribe replacement</h2>
+<div class="tldr"><p>A group chat stores its messages in a sorted set (ZSET). Each member's client records the highest message ID it has seen, so it can fetch only the new messages.</p></div>
+
+<h3 class="q" data-step="what" id="c-group-chat-pull-messaging" data-def="Group chat pull messaging stores each chat's messages in a ZSET, and members fetch the messages they have not seen yet.">What is group chat pull messaging?</h3>
+<p>Group chat pull messaging lets many users read the same messages. Users can join or leave a chat at any time.</p>
+<p>For example, a chat with three members keeps one copy of each message. Each member fetches only the messages that are new to them.</p>
+<div class="example book" data-title="Who has seen what in chat:827"><p>In chat:827, jason22 and jeff24 take part. jason22 has seen five of the six messages in the chat.</p></div>
+
+<h3 class="q" data-step="why">Why not use PUBLISH and SUBSCRIBE for group chat?</h3>
+<p>Group chat members connect and disconnect at any time. The built-in PUBLISH and SUBSCRIBE commands need members to stay connected.</p>
+<p>The book compares PUBLISH and SUBSCRIBE to a group chat. There, being connected decides who is in the group.</p>
+<p>The book wants to remove that need to stay connected all the time.</p>
+
+<h3 class="q" data-step="how">How are chats and seen IDs stored?</h3>
+<p>Two kinds of ZSET hold the chat data. A chat ZSET lists the members of a chat. A seen ZSET lists the chats of one user.</p>
+
+<figure class="book-fig" id="fig-6-12"><div class="fig-frame"><img src="assets/figures/fig-6-12.png" alt="Four sorted set boxes. Top left, chat:827 lists jason22 with 5 and jeff24 with 6. Top right, seen:jason22 lists chat 827 with 5 and chat 729 with 10. Bottom left, chat:729 lists michelle19 with 10, jason22 with 10 and jenny530 with 11. Bottom right, seen:jeff24 lists chat 827 with 6." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-12</span><b>Example chat and user data.</b> The chat ZSETs show each member and the highest message ID that member has seen. The seen ZSETs show each user's chats, with the same kind of ID.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with chat:827 at the top left. Its members are jason22, with 5, and jeff24, with 6.</li>
+<li>Each score is the highest message ID that the member has seen in that chat.</li>
+<li>Next, look at seen:jason22 at the top right. It lists chat 827 with 5, and chat 729 with 10.</li>
+<li>Next, chat:729 at the bottom left has three members: michelle19 with 10, jason22 with 10, and jenny530 with 11.</li>
+<li>Last, seen:jeff24 at the bottom right lists only chat 827, with 6.</li>
+</ol></div>
+</figure>
+
+<h4 class="q">What are seen IDs?</h4>
+<p id="c-seen-id-zsets" data-def="Seen-ID ZSETs store the highest message ID that each user has seen, per user and per chat."><dfn>Seen IDs</dfn> are the highest message IDs a member has seen. A chat ZSET keeps them for each member. A seen ZSET keeps them for each user's chats.</p>
+<div class="example book" data-title="Seen IDs for jason22"><p>In Figure 6-12, chat:827 lists jason22 with 5. So jason22 has seen the first five of the six messages.</p><p>The seen:jason22 ZSET lists chat 827 with the same score, 5.</p></div>
+
+<h4 class="q">When can old messages be removed?</h4>
+<p>A message can go once every member has seen it. The code finds the lowest seen ID in the chat. Messages up to that ID have been seen by all members.</p>
+
+<figure class="diagram" id="dg-chat-seen">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Six messages in chat 827. Messages 1 to 5 are seen by both members. Message 6 is seen only by jeff24. jason22 has seen up to message 5, and jeff24 has seen up to message 6.">
+  <text class="t-b" x="40" y="36">Messages in chat 827 (IDs 1 to 6)</text>
+  <rect class="b2" x="40" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="82" y="80">msg 1</text>
+  <rect class="b2" x="140" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="182" y="80">msg 2</text>
+  <rect class="b2" x="240" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="282" y="80">msg 3</text>
+  <rect class="b2" x="340" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="382" y="80">msg 4</text>
+  <rect class="b2" x="440" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="482" y="80">msg 5</text>
+  <rect class="b3" x="540" y="50" width="84" height="50" rx="8"/><text class="mid t-b" x="582" y="80">msg 6</text>
+  <path class="ln" d="M40 112 V 120 H 524 V 112"/>
+  <text class="mid t-sm" x="282" y="142">seen by both: can be removed</text>
+  <text class="mid t-sm" x="582" y="116">only jeff24</text><text class="mid t-sm" x="582" y="132">has seen it</text>
+  <rect class="b1" x="40" y="176" width="300" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="56" y="186" width="36" height="36"/>
+  <text class="t-b" x="104" y="204">jason22</text><text class="t-sm t-mute" x="104" y="222">seen up to message 5</text>
+  <rect class="b1" x="380" y="176" width="300" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="396" y="186" width="36" height="36"/>
+  <text class="t-b" x="444" y="204">jeff24</text><text class="t-sm t-mute" x="444" y="222">seen up to message 6</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Which messages both members have seen.</b> Messages 1 to 5 are seen by both members, so they can be removed. Message 6 is seen only by jeff24. The values come from Figure 6-12.</figcaption>
+<div class="legend"><span><i class="l2"></i>Seen by both users</span><span><i class="l3"></i>Seen by one user only</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What do the chat functions look like in code?</h3>
+<p>The book shows five functions for group chat. They create a chat, send messages, fetch messages, join a chat and leave a chat.</p>
+
+<h4 class="q">How is a chat created?</h4>
+<p>To create a chat, the code gets a new chat ID. It then adds the users to the chat ZSET, and each user's seen ZSET gets the chat with the score 0.</p>
+
+<p class="listing-cap"><b>Listing 6.24</b> The create_chat() function</p>
+<pre><code class="lang-python">def create_chat(conn, sender, recipients, message, chat_id=None):
+    chat_id = chat_id or str(conn.incr('ids:chat:'))
+
+    recipients.append(sender)
+    recipientsd = dict((r, 0) for r in recipients)
+    pipeline = conn.pipeline(True)
+    pipeline.zadd('chat:' + chat_id, **recipientsd)
+    for rec in recipients:
+        pipeline.zadd('seen:' + rec, chat_id, 0)
+    pipeline.execute()
+
+    return send_message(conn, chat_id, sender, message)</code></pre>
+<p>Input: a sender, a list of recipients, a first message, and an optional chat ID. Output: the result of send_message(), which is the chat ID.</p>
+<ul>
+<li><code>def create_chat(conn, sender, recipients, message, chat_id=None):</code> starts the function. The chat ID is optional.</li>
+<li><code>chat_id = chat_id or str(conn.incr('ids:chat:'))</code> keeps the given chat ID. If there is none, it increments the global counter ids:chat: to get a new ID.</li>
+<li><code>recipients.append(sender)</code> adds the sender to the list of people in the chat.</li>
+<li><code>recipientsd = dict((r, 0) for r in recipients)</code> builds a dictionary that maps each user to the score 0. The side note says this sets up the users-to-scores dictionary.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a <a data-ref="pipelines">pipeline</a>, which sends several commands together. The True value makes it a transaction.</li>
+<li><code>pipeline.zadd('chat:' + chat_id, **recipientsd)</code> adds every user to the chat ZSET, with the score 0.</li>
+<li><code>for rec in recipients:</code> loops over the users.</li>
+<li><code>pipeline.zadd('seen:' + rec, chat_id, 0)</code> adds the chat to the user's seen ZSET, with the score 0. Nothing is seen yet.</li>
+<li><code>pipeline.execute()</code> sends all the queued commands.</li>
+<li><code>return send_message(conn, chat_id, sender, message)</code> sends the first message and returns the chat ID.</li>
+</ul>
+<p>The book uses a generator expression inside dict(). This shortcut makes a dictionary from pairs.</p>
+<p>The first item in each pair is the key, and the second is the value. Here the value is always 0. The dictionary lets ZADD set every user's score in one call.</p>
+<p>The book says more about generator expressions at http://mng.bz/TTKb.</p>
+<div class="block note" data-label="Not from the book"><p>Newer redis-py versions, 3.0 and later, take the dictionary as a normal argument, not with **. The same call is written pipeline.zadd('chat:' + chat_id, recipientsd).</p></div>
+
+<h4 class="q">How is a message sent safely?</h4>
+<p>To send a message, the code gets a new message ID. It then adds the message to the chat's messages ZSET.</p>
+<p>Two senders could clash here. This clash is a <a data-ref="race-condition">race condition</a>, a bug caused by timing. A lock prevents it.</p>
+<p>The book uses the lock for the same reasons as the <a data-ref="counting-semaphore">counting semaphore</a> from the previous section.</p>
+
+<p class="listing-cap"><b>Listing 6.25</b> The send_message() function</p>
+<pre><code class="lang-python">def send_message(conn, chat_id, sender, message):
+    identifier = acquire_lock(conn, 'chat:' + chat_id)
+    if not identifier:
+        raise Exception("Couldn't get the lock")
+    try:
+        mid = conn.incr('ids:' + chat_id)
+        ts = time.time()
+        packed = json.dumps({
+            'id': mid,
+            'ts': ts,
+            'sender': sender,
+            'message': message,
+        })
+
+        conn.zadd('msgs:' + chat_id, packed, mid)
+    finally:
+        release_lock(conn, 'chat:' + chat_id, identifier)
+    return chat_id</code></pre>
+<p>Input: a chat ID, a sender and a message text. Output: the chat ID.</p>
+<ul>
+<li><code>def send_message(conn, chat_id, sender, message):</code> starts the function.</li>
+<li><code>identifier = acquire_lock(conn, 'chat:' + chat_id)</code> gets a <a data-ref="distributed-lock">lock</a> on the chat. The lock name starts with chat:.</li>
+<li><code>if not identifier:</code> checks whether the lock was not got.</li>
+<li><code>raise Exception("Couldn't get the lock")</code> stops with an error message.</li>
+<li><code>try:</code> starts a block that always releases the lock at the end.</li>
+<li><code>mid = conn.incr('ids:' + chat_id)</code> gets the next message ID for this chat.</li>
+<li><code>ts = time.time()</code> gets the current time.</li>
+<li><code>packed = json.dumps({</code> starts a JSON text built from a dictionary. The side note says this prepares the message.</li>
+<li><code>'id': mid,</code> stores the message ID.</li>
+<li><code>'ts': ts,</code> stores the time the message was made.</li>
+<li><code>'sender': sender,</code> stores the sender.</li>
+<li><code>'message': message,</code> stores the message text.</li>
+<li><code>})</code> ends the dictionary and the JSON call.</li>
+<li><code>conn.zadd('msgs:' + chat_id, packed, mid)</code> adds the message to the messages ZSET. The score is the message ID. This older form of ZADD takes the member first and the score last.</li>
+<li><code>finally:</code> starts a block that runs even when an error happens.</li>
+<li><code>release_lock(conn, 'chat:' + chat_id, identifier)</code> releases the lock.</li>
+<li><code>return chat_id</code> gives the chat ID back to the caller.</li>
+</ul>
+<p>The book says most of the work is preparing the message. The lock covers that preparation and the add to the ZSET.</p>
+<p>The book notes that a value read from Redis, then used to build a new value, needs a WATCH/MULTI/EXEC transaction or a lock. It uses a lock for speed.</p>
+
+<div class="block note" data-label="Book note"><p>The text says the first message is placed in the chat ZSET. The code puts messages in the messages ZSET, msgs:chat ID, and the chat ZSET holds the members.</p></div>
+
+<h4 class="q">How does a user fetch new messages?</h4>
+<p>To fetch messages, the code reads the user's seen ZSET. It then asks each chat for the messages newer than the user's last seen ID. Finally, it updates the seen IDs and cleans up old messages.</p>
+
+<p class="listing-cap"><b>Listing 6.26</b> The fetch_pending_messages() function</p>
+<pre><code class="lang-python">def fetch_pending_messages(conn, recipient):
+    seen = conn.zrange('seen:' + recipient, 0, -1, withscores=True)
+
+    pipeline = conn.pipeline(True)
+
+    for chat_id, seen_id in seen:
+        pipeline.zrangebyscore(
+            'msgs:' + chat_id, seen_id+1, 'inf')
+
+    chat_info = zip(seen, pipeline.execute())
+
+    for i, ((chat_id, seen_id), messages) in enumerate(chat_info):
+        if not messages:
+            continue
+        messages[:] = map(json.loads, messages)
+        seen_id = messages[-1]['id']
+        conn.zadd('chat:' + chat_id, recipient, seen_id)
+
+        min_id = conn.zrange(
+            'chat:' + chat_id, 0, 0, withscores=True)
+
+        pipeline.zadd('seen:' + recipient, chat_id, seen_id)
+        if min_id:
+            pipeline.zremrangebyscore(
+                'msgs:' + chat_id, 0, min_id[0][1])
+        chat_info[i] = (chat_id, messages)
+    pipeline.execute()
+
+    return chat_info</code></pre>
+<p>Input: the recipient's user name. Output: a list with one entry per chat. A chat with no new messages has an empty message list.</p>
+<ul>
+<li><code>def fetch_pending_messages(conn, recipient):</code> starts the function for one user.</li>
+<li><code>seen = conn.zrange('seen:' + recipient, 0, -1, withscores=True)</code> gets every chat ID in the user's seen ZSET, with the last seen ID. The side note says this gets the last message IDs received.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline, so the reads are sent together.</li>
+<li><code>for chat_id, seen_id in seen:</code> loops over the user's chats.</li>
+<li><code>pipeline.zrangebyscore('msgs:' + chat_id, seen_id+1, 'inf')</code> asks for every message with an ID above the seen ID. The value 'inf' means no upper limit. The side note says this fetches all new messages.</li>
+<li><code>chat_info = zip(seen, pipeline.execute())</code> pairs each chat with its new messages.</li>
+<li><code>for i, ((chat_id, seen_id), messages) in enumerate(chat_info):</code> loops over the pairs. The index i lets the code replace a pair later.</li>
+<li><code>if not messages:</code> checks for a chat with no new messages.</li>
+<li><code>continue</code> skips that chat.</li>
+<li><code>messages[:] = map(json.loads, messages)</code> turns each JSON text into a Python dictionary.</li>
+<li><code>seen_id = messages[-1]['id']</code> gets the ID of the newest message fetched.</li>
+<li><code>conn.zadd('chat:' + chat_id, recipient, seen_id)</code> records in the chat ZSET that this user has seen up to that ID.</li>
+<li><code>min_id = conn.zrange('chat:' + chat_id, 0, 0, withscores=True)</code> finds the member with the lowest seen ID. This is the point that all members have passed.</li>
+<li><code>pipeline.zadd('seen:' + recipient, chat_id, seen_id)</code> updates the user's seen ZSET.</li>
+<li><code>if min_id:</code> checks that the chat has a lowest value.</li>
+<li><code>pipeline.zremrangebyscore('msgs:' + chat_id, 0, min_id[0][1])</code> deletes the messages with IDs up to the lowest seen ID. All members have seen them. The side note says this cleans out messages seen by all users.</li>
+<li><code>chat_info[i] = (chat_id, messages)</code> replaces the pair with the chat ID and its messages.</li>
+<li><code>pipeline.execute()</code> sends the queued commands.</li>
+<li><code>return chat_info</code> gives the list of new messages back to the caller.</li>
+</ul>
+<div class="block note" data-label="Not from the book"><p>In Python 3, zip() returns an iterator, and an iterator does not allow chat_info[i] = .... Write chat_info = list(zip(seen, pipeline.execute())) instead.</p></div>
+
+<h4 class="q">How does a user join a chat?</h4>
+<p>To join, the code gets the latest message ID for the chat. It then adds the user to the chat ZSET and the chat to the user's seen ZSET, both with that ID.</p>
+
+<p class="listing-cap"><b>Listing 6.27</b> The join_chat() function</p>
+<pre><code class="lang-python">def join_chat(conn, chat_id, user):
+    message_id = int(conn.get('ids:' + chat_id))
+
+    pipeline = conn.pipeline(True)
+    pipeline.zadd('chat:' + chat_id, user, message_id)
+    pipeline.zadd('seen:' + user, chat_id, message_id)
+    pipeline.execute()</code></pre>
+<p>Input: a chat ID and a user name. Output: the book shows no return value.</p>
+<ul>
+<li><code>def join_chat(conn, chat_id, user):</code> starts the function.</li>
+<li><code>message_id = int(conn.get('ids:' + chat_id))</code> reads the latest message ID for the chat, and turns it into a whole number. The side note says this gets the most recent message ID.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline for the two writes.</li>
+<li><code>pipeline.zadd('chat:' + chat_id, user, message_id)</code> adds the user to the chat member list. The side note says this adds the user to the member list.</li>
+<li><code>pipeline.zadd('seen:' + user, chat_id, message_id)</code> adds the chat to the user's seen ZSET. The new user starts at the latest message, so older messages are not sent to them.</li>
+<li><code>pipeline.execute()</code> sends both writes together.</li>
+</ul>
+
+<h4 class="q">How does a user leave a chat?</h4>
+<p>To leave, the code removes the user from the chat and the chat from the user's seen ZSET. If no members remain, it deletes the chat's data. If members remain, it cleans up old messages.</p>
+
+<p class="listing-cap"><b>Listing 6.28</b> The leave_chat() function</p>
+<pre><code class="lang-python">def leave_chat(conn, chat_id, user):
+    pipeline = conn.pipeline(True)
+    pipeline.zrem('chat:' + chat_id, user)
+    pipeline.zrem('seen:' + user, chat_id)
+    pipeline.zcard('chat:' + chat_id)
+
+    if not pipeline.execute()[-1]:
+        pipeline.delete('msgs:' + chat_id)
+        pipeline.delete('ids:' + chat_id)
+        pipeline.execute()
+    else:
+        oldest = conn.zrange(
+            'chat:' + chat_id, 0, 0, withscores=True)
+        conn.zremrangebyscore('chat:' + chat_id, 0, oldest)</code></pre>
+<p>Input: a chat ID and a user name. Output: the book shows no return value.</p>
+<ul>
+<li><code>def leave_chat(conn, chat_id, user):</code> starts the function.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline for the next commands.</li>
+<li><code>pipeline.zrem('chat:' + chat_id, user)</code> removes the user from the chat member list. The side note says this removes the user from the chat.</li>
+<li><code>pipeline.zrem('seen:' + user, chat_id)</code> removes the chat from the user's seen ZSET.</li>
+<li><code>pipeline.zcard('chat:' + chat_id)</code> counts the members left in the chat. The side note says this finds the number of remaining members.</li>
+<li><code>if not pipeline.execute()[-1]:</code> reads the last result, the count. If it is 0, no members remain.</li>
+<li><code>pipeline.delete('msgs:' + chat_id)</code> deletes the chat's messages. The side note says this deletes the chat.</li>
+<li><code>pipeline.delete('ids:' + chat_id)</code> deletes the chat's message ID counter.</li>
+<li><code>pipeline.execute()</code> runs both deletes.</li>
+<li><code>else:</code> runs when members remain.</li>
+<li><code>oldest = conn.zrange('chat:' + chat_id, 0, 0, withscores=True)</code> finds the member with the lowest seen ID. The side note says this finds the oldest message seen by all users.</li>
+<li><code>conn.zremrangebyscore('chat:' + chat_id, 0, oldest)</code> is the last line. The side note says it deletes old messages from the chat. See the note below.</li>
+</ul>
+<div class="block warn" data-label="Possible book error"><p>The side note says this line deletes old messages. The key used is chat:, which holds the member list, so the line would remove members. The score is also passed as a list of pairs, not a number.</p><p>Listing 6.26 uses min_id[0][1] for the score, and msgs: for the messages. The listing is reproduced as printed.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of group chat pull messaging?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Members can be offline. Their messages wait in the chat until they fetch them.</li>
+<li>Members can join and leave at any time.</li>
+<li>The sender does the locking work. Receivers then do less work, which the book says improves performance overall.</li>
+<li>A ZSET saves fetching the current message ID for every chat.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Sending needs a lock, so senders can wait for each other.</li>
+<li>Each fetch updates seen IDs in two places.</li>
+<li>Leaving a chat needs careful cleanup. A missed step can leak a ZSET or an ID.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to group chat pull messaging?</h3>
+<p>The book suggests one variant. With a bit of work, a LIST could replace the ZSET. The lock would then move from sending a message to cleaning up old messages.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Group chat with a ZSET (this section)</td><td>Messages are in a ZSET. Each member and each user keeps a seen ID.</td><td>Members come and go, and each must get every message.</td></tr>
+<tr><td>Single-recipient mailbox</td><td>One LIST per user. Each message goes to one client.</td><td>Each message has exactly one recipient.</td></tr>
+<tr><td>Push messaging (PUBLISH and SUBSCRIBE)</td><td>Connected subscribers receive messages at once.</td><td>All members stay connected, and missed messages do not matter.</td></tr>
+</tbody></table>
+<p>The book chose the ZSET because it saves fetching the current message ID for every chat.</p>
+<p>The next section uses this messaging system to send information about key names in Redis.</p>
+
+<div class="takeaways"><ul>
+<li>Pull messaging keeps each message in a mailbox until the recipient fetches it.</li>
+<li>A single-recipient mailbox is one LIST per user. Senders push, and the client fetches.</li>
+<li>A group chat stores its messages in a ZSET, with the message IDs as scores.</li>
+<li>Chat ZSETs and seen ZSETs record the highest message ID each member has seen.</li>
+<li>Messages up to the lowest seen ID have been seen by all members, so they can be removed.</li>
+<li>Sending uses a lock, which means senders do more work and receivers do less.</li>
+<li>Leaving a chat needs careful cleanup, or data can be left behind.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="pull-messaging">Pull messaging</a> · <a data-ref="single-recipient-mailbox">Single-recipient mailbox</a> · <a data-ref="group-chat-pull-messaging">Group chat pull messaging</a> · <a data-ref="seen-id-zsets">Seen-ID ZSETs</a> · <a data-ref="publish-subscribe">Publish/subscribe</a> · <a data-ref="pubsub-reliability-tradeoff">Pub/sub reliability limits</a> · <a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="multi-exec">MULTI/EXEC transactions</a> · <a data-ref="fifo-task-queue">First-in, first-out queue</a> · <a data-ref="ltrim-command">LTRIM</a></p></div>

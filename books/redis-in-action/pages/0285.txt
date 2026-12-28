@@ -1,0 +1,66 @@
+259Rewriting locks and semaphores with Lua
+conn.zrem(semname, identifier)
+return None
+In the process of translating this function into Lua, after cleaning out timed-out sema-
+phores, it becomes possible to know whether a semaphore is available to acquire, so
+we can simplify our code in the case where a semaphore isn’t available. Also, because
+everything is occurring inside Redis, we don’t need the counter or the owner ZSET,
+since the first client to execute their Lua function should be the one to get the sema-
+phore. The Lua version of acquire_semaphore() can be seen in the next listing.
+def acquire_semaphore(conn, semname, limit, timeout=10):
+now = time.time()
+return acquire_semaphore_lua(conn, [semname],
+[now-timeout, limit, now, str(uuid.uuid4())])
+acquire_semaphore_lua = script_load('''
+redis.call('zremrangebyscore', KEYS[1], '-inf', ARGV[1])
+if redis.call('zcard', KEYS[1]) < tonumber(ARGV[2]) then
+redis.call('zadd', KEYS[1], ARGV[3], ARGV[4])
+return ARGV[4]
+end
+''')
+This updated semaphore offers the same capabilities of the lock-wrapped
+acquire_fair_semaphore_with_lock(), including being completely fair. Further,
+because of the simplifications we’ve performed (no locks, no ZINTERSTORE, and no
+ZREMRANGEBYRANK), our new semaphore will operate significantly faster than the previ-
+ous semaphore implementation, while at the same time reducing the complexity of
+the semaphore itself.
+ Due to our simplification, releasing the semaphore can be done using the original
+release_semaphore() code from section 6.3.1. We only need to create a Lua-based
+refresh semaphore function to replace the fair semaphore version from section 6.3.3,
+shown next.
+def refresh_semaphore(conn, semname, identifier):
+return refresh_semaphore_lua(conn, [semname],
+[identifier, time.time()]) != None
+refresh_semaphore_lua = script_load('''
+if redis.call('zscore', KEYS[1], ARGV[1]) then
+return redis.call('zadd', KEYS[1], ARGV[2], ARGV[1]) or true
+end
+''')
+Listing 11.8 The acquire_semaphore() function rewritten with Lua
+Listing 11.9 A refresh_semaphore() function written with Lua
+We failed to get the semaphore; 
+discard our identifier.
+Get the current timestamp
+for handling timeouts. Pass all of the 
+required arguments 
+into the Lua function 
+to actually acquire 
+the semaphore.
+Clean out all of the 
+expired semaphores.
+If we haven’t yet 
+hit our semaphore 
+limit, then acquire 
+the semaphore.
+Add the timestamp
+to the timeout ZSET.
+If Lua had returned nil
+from the call (the
+semaphore wasn’t
+refreshed), Python will
+return None instead.
+If the semaphore
+is still valid, then
+we update the
+semaphore’s
+timestamp.

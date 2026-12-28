@@ -1,0 +1,384 @@
+<h1>Handling system failures</h1>
+<p class="lead">Redis runs on hardware, and hardware and power can fail. This part shows how to prepare for those failures and how to recover from them.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why does Redis need extra care when it is the only data store?</li>
+<li>How does the wait_for_sync() function confirm that a write is safe?</li>
+<li>How do redis-check-aof and redis-check-dump test backup files?</li>
+<li>Why can a damaged snapshot not be repaired?</li>
+<li>What is the difference between CRC64 checksums and SHA hashes?</li>
+<li>How do you replace a failed master server?</li>
+</ul></div>
+
+<h2 id="handling-system-failures">Handling system failures</h2>
+<div class="tldr"><p>Redis runs on hardware, so failures can happen. Replication and append-only files can make Redis resilient. The wait_for_sync() function checks that a write reached the slave and the disk.</p></div>
+
+<h3 class="q" data-step="what">What does handling system failures mean?</h3>
+<p>It means preparing for a failure before it happens. It also means knowing what to do when a failure does happen.</p>
+<p>The book’s goal is simple. If Redis is the only data store, you must never lose any data.</p>
+
+<h3 class="q" data-step="why">Why does Redis need extra care?</h3>
+<p>Redis is software, and it runs on hardware. Even perfect software needs hardware and power to run.</p>
+<p>Power can fail. A generator can run out of fuel, and a battery can run out of power.</p>
+<p>A traditional relational database, which stores data in tables, offers ACID guarantees. ACID stands for atomicity, consistency, isolation, and durability. These are promises about reliable transactions.</p>
+<p>With Redis, we must do a little extra work to keep the data consistent.</p>
+
+<figure class="diagram" id="dg-failure-layers">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Three layers. Redis software runs on a server. The server needs power. Bad hardware and power failures are marked in red.">
+  <rect class="b1" x="40" y="20" width="400" height="80" rx="10"/>
+  <use href="#ic-database" class="ic i1" x="62" y="40" width="40" height="40"/>
+  <text class="t-b" x="118" y="56">Redis</text><text class="t-sm t-mute" x="118" y="76">software that stores data</text>
+  <path class="ln arr" d="M240 100 V 130"/>
+  <text class="t-sm t-mute" x="256" y="120">runs on</text>
+  <rect class="b7" x="40" y="130" width="400" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="62" y="150" width="40" height="40"/>
+  <text class="t-b" x="118" y="166">Server</text><text class="t-sm t-mute" x="118" y="186">hardware that runs Redis</text>
+  <path class="ln arr" d="M240 210 V 240"/>
+  <text class="t-sm t-mute" x="256" y="230">needs</text>
+  <rect class="b3" x="40" y="240" width="400" height="110" rx="10"/>
+  <use href="#ic-power" class="ic i3" x="62" y="260" width="40" height="40"/>
+  <text class="t-b" x="118" y="276">Power</text><text class="t-sm t-mute" x="118" y="296">mains, generator or battery</text>
+  <rect class="b5" x="470" y="130" width="230" height="80" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="486" y="150" width="34" height="34"/>
+  <text class="t-b" x="532" y="168">Bad hard drive</text><text class="t-sm" x="532" y="188">or bad memory</text>
+  <rect class="b5" x="470" y="240" width="230" height="110" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="486" y="260" width="34" height="34"/>
+  <text class="t-b" x="532" y="278">Power goes out</text><text class="t-sm" x="532" y="298">Generator out of fuel</text><text class="t-sm" x="532" y="318">Battery out of power</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Redis depends on hardware and power.</b> Each layer can fail. The red boxes list the failures that the book names.</figcaption>
+<div class="legend"><span><i class="l1"></i>Software</span><span><i class="l7"></i>Hardware</span><span><i class="l3"></i>Power</span><span><i class="l5"></i>Failure causes</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does Redis confirm that a write is safe?</h3>
+<p>The book uses a function called <a data-ref="wait-for-sync">wait_for_sync()</a>. It waits until a change reaches a slave and the disk.</p>
+<p>A master is the main server. A slave is a copy of the master, also called a replica.</p>
+<p>The function runs six steps, in this order. The book’s side notes show the same six callouts.</p>
+<ol class="steps">
+<li>Add the token to the master. The token is a random ID called a UUID (universally unique identifier). It goes into a <a data-ref="sorted-set-zadd">ZSET</a> (a sorted set) named <code>sync:wait</code>.</li>
+<li>Wait for the slave to sync, if needed. The code is meant to wait until the slave is connected to the master. See the note below.</li>
+<li>Wait for the slave to receive the data change. The code checks the slave until it has the token.</li>
+<li>Wait up to one second. The code sets its deadline to 1.01 seconds.</li>
+<li>Check to see if the data is known to be on disk. The code checks the slave’s count of pending <a data-ref="file-syncing">disk syncs</a>. It stops when the count is 0.</li>
+<li>Clean up. The code removes this token. It also removes tokens older than 900 seconds that were left behind.</li>
+</ol>
+<div class="block note" data-label="Book error in Listing 4.3"><p>The first loop reads <code>while not sconn.info()['master_link_status'] != 'up':</code>. Read literally, this loop keeps running while the link is up.</p>
+<p>The likely intended line is <code>while sconn.info()['master_link_status'] != 'up':</code>. This looks like a typo in the book.</p></div>
+
+<figure class="diagram seq" id="dg-seq-wait-for-sync" data-seq-why="The checks must run in a fixed order: write to the master, confirm on the slave, then check the disk.">
+<svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Sequence: the client writes a token to the master. It then polls the slave for the link, the token and the disk. Last, it cleans up the master.">
+  <rect class="b1" x="60" y="18" width="180" height="54" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="74" y="31" width="28" height="28"/>
+  <text class="t-b" x="112" y="41">Client</text><text class="t-sm t-mute" x="112" y="60">wait_for_sync()</text>
+  <rect class="b2" x="290" y="18" width="180" height="54" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="304" y="31" width="28" height="28"/>
+  <text class="t-b" x="342" y="41">Master</text><text class="t-sm t-mute" x="342" y="60">mconn</text>
+  <rect class="b7" x="520" y="18" width="180" height="54" rx="10"/>
+  <use href="#ic-replica" class="ic i7" x="534" y="31" width="28" height="28"/>
+  <text class="t-b" x="572" y="41">Slave</text><text class="t-sm t-mute" x="572" y="60">sconn</text>
+  <path class="life" d="M150 72 V 412"/><path class="life" d="M380 72 V 412"/><path class="life" d="M610 72 V 412"/>
+  <path class="ln1 arr1" d="M150 120 H 374"/>
+  <text class="mid t-sm" x="265" y="112">zadd sync:wait</text>
+  <path class="ln2 arr2" d="M150 190 H 604"/>
+  <text class="mid t-sm" x="495" y="182">INFO: link status</text>
+  <text class="mid t-sm t-mute" x="495" y="206">repeat until up</text>
+  <path class="ln2 arr2" d="M150 262 H 604"/>
+  <text class="mid t-sm" x="495" y="254">ZSCORE sync:wait token</text>
+  <text class="mid t-sm t-mute" x="495" y="278">repeat until found</text>
+  <path class="ln3 arr3" d="M150 334 H 604"/>
+  <text class="mid t-sm" x="495" y="326">INFO: pending disk syncs</text>
+  <text class="mid t-sm t-mute" x="495" y="350">repeat up to 1 second</text>
+  <path class="ln1 arr1" d="M150 392 H 374"/>
+  <text class="mid t-sm" x="265" y="384">ZREM and ZREMRANGEBYSCORE</text>
+  <circle class="step" cx="36" cy="120" r="11"/><text class="step-t" x="36" y="124">1</text>
+  <circle class="step" cx="36" cy="190" r="11"/><text class="step-t" x="36" y="194">2</text>
+  <circle class="step" cx="36" cy="262" r="11"/><text class="step-t" x="36" y="266">3</text>
+  <circle class="step" cx="36" cy="304" r="11"/><text class="step-t" x="36" y="308">4</text>
+  <text class="t-sm" x="160" y="308">set 1.01 s deadline</text>
+  <circle class="step" cx="36" cy="334" r="11"/><text class="step-t" x="36" y="338">5</text>
+  <circle class="step" cx="36" cy="392" r="11"/><text class="step-t" x="36" y="396">6</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The steps of wait_for_sync().</b> The client writes to the master first. It then polls the slave, and it checks the disk. Each poll repeats until its condition is met.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client calls</span><span><i class="l2"></i>Master</span><span><i class="l7"></i>Slave</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: what does the wait_for_sync() code look like?</h3>
+<p>The code and its line-by-line explanation are in <a data-ref="wait-for-sync">Confirming writes reach disk</a> on the Replication page.</p>
+
+<div class="block note" data-label="Other information from the INFO command"><p>The INFO command reports many facts about a Redis server. These include memory used, connected clients, keys per database, and commands run since the last snapshot. The book calls INFO a good source of general status.</p></div>
+
+<p>The book explains the function in order. It checks the slave first, then waits for the token. Last, it checks the disk and waits one second at most, because heavy writing can hide when data reached disk.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of wait_for_sync()?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The function checks the slave and the disk before it returns.</li>
+<li>It uses ordinary Redis commands, such as INFO and ZSCORE, that you can also run by hand.</li>
+<li>Replication and append-only files together make Redis resilient, according to the book.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The disk check stops after one second. The book assumes the data is on disk by then, which heavy writing can disprove.</li>
+<li>Each confirmed write sends several extra requests to the server.</li>
+<li>The loops sleep and poll, so a confirmed write takes longer to finish.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this approach?</h3>
+<p>The right choice depends on how much failure you must survive. The table compares three options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Redis with replication and append-only files</td><td>Copies go to a slave and to an append-only file. wait_for_sync() adds a check.</td><td>Redis is your main data store, and you must keep data safe.</td></tr>
+<tr><td>Relational database with ACID guarantees</td><td>The database makes the reliability promises itself.</td><td>You need ACID promises and can use a relational database.</td></tr>
+<tr><td><a data-ref="redis-sentinel">Redis Sentinel</a></td><td>Watches masters and slaves. It handles failover on its own.</td><td>You want failover without a person running the steps.</td></tr>
+</tbody></table>
+<h2 id="verifying-snapshots-and-append-only-files">Verifying snapshots and append-only files</h2>
+<div class="tldr"><p>Redis includes two checking tools. One can repair an append-only file. A damaged snapshot cannot be repaired, so keep several backups and compare their hashes.</p></div>
+
+<h3 id="c-verify-snapshots-aof" class="q" data-step="what" data-def="Verifying files means running the redis-check-aof or redis-check-dump tool to test an append-only file or a snapshot after a failure.">What are redis-check-aof and redis-check-dump?</h3>
+<p>Redis includes two command-line tools. A command-line tool takes text commands in a terminal window.</p>
+<p>One tests an <a data-ref="persistence-append-only-file">append-only file</a> (AOF). The other tests a <a data-ref="persistence-snapshots">snapshot</a>.</p>
+<div class="example book" data-title="Running the tools without arguments"><div class="example-head"><span class="src-badge book">From the book</span>Running the tools without arguments</div><div class="example-body">
+<p>The book runs both tools with no arguments. Each one prints its basic help. This session comes from the text and has no listing number.</p>
+<pre><code class="lang-bash">$ redis-check-aof
+Usage: redis-check-aof [--fix] &lt;file.aof&gt;
+$ redis-check-dump
+Usage: redis-check-dump &lt;dump.rdb&gt;
+$</code></pre>
+</div></div>
+<ol class="steps">
+<li><code>$</code> is the shell prompt. You type the command after it.</li>
+<li><code>redis-check-aof</code> prints its usage line. The square brackets around <code>--fix</code> mean the option is optional. The angle brackets mean a value you supply, such as the file name.</li>
+<li><code>redis-check-dump</code> prints its usage line. <code>&lt;dump.rdb&gt;</code> is the snapshot file to check.</li>
+</ol>
+<p>Expected input and output: no arguments go in, and the two usage lines come out.</p>
+
+<h3 class="q" data-step="why">Why do we need these tools after a failure?</h3>
+<p>After a failure, a backup file may be damaged or incomplete. The tools help you find the damage and fix what they can.</p>
+<p>They help you recover when snapshots or append-only file logging were turned on.</p>
+
+<h3 class="q" data-step="how">How does redis-check-aof --fix repair a file?</h3>
+<p>The <code>--fix</code> option repairs an append-only file. It keeps every command before the first bad one. It works in four steps:</p>
+<ol class="steps">
+<li>Scan the append-only file from the start.</li>
+<li>Look for a command that is incomplete or incorrect.</li>
+<li>Stop at the first bad command.</li>
+<li>Trim the file to just before that command.</li>
+</ol>
+<p>For most situations, this discards only the last partial write command.</p>
+
+<figure class="diagram" id="dg-aof-fix">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Before and after. redis-check-aof with fix trims the file. Commands 1 and 2 stay. Command 3, the first bad one, and the commands after it are removed.">
+  <use href="#ic-log" class="ic i1" x="30" y="16" width="32" height="32"/>
+  <text class="t-b" x="72" y="38">AOF file before --fix</text>
+  <rect class="b2" x="30" y="66" width="270" height="36" rx="8"/><text x="48" y="89">command 1</text><use href="#ic-check" class="ic i2" x="262" y="70" width="28" height="28"/>
+  <rect class="b2" x="30" y="110" width="270" height="36" rx="8"/><text x="48" y="133">command 2</text><use href="#ic-check" class="ic i2" x="262" y="114" width="28" height="28"/>
+  <rect class="b5" x="30" y="154" width="270" height="36" rx="8"/><text x="48" y="177">command 3, first bad one</text><use href="#ic-crash" class="ic i5" x="262" y="158" width="28" height="28"/>
+  <rect class="b0 dash" x="30" y="198" width="270" height="36" rx="8"/><text class="t-mute" x="48" y="221">command 4</text>
+  <rect class="b0 dash" x="30" y="242" width="270" height="36" rx="8"/><text class="t-mute" x="48" y="265">command 5</text>
+  <path class="ln arr" d="M312 170 H 404"/>
+  <text class="mid t-b" x="358" y="158">--fix</text>
+  <text class="mid t-sm t-mute" x="358" y="190">trims the file</text>
+  <use href="#ic-log" class="ic i1" x="420" y="16" width="32" height="32"/>
+  <text class="t-b" x="462" y="38">AOF file after --fix</text>
+  <rect class="b2" x="420" y="66" width="270" height="36" rx="8"/><text x="438" y="89">command 1</text><use href="#ic-check" class="ic i2" x="652" y="70" width="28" height="28"/>
+  <rect class="b2" x="420" y="110" width="270" height="36" rx="8"/><text x="438" y="133">command 2</text><use href="#ic-check" class="ic i2" x="652" y="114" width="28" height="28"/>
+  <rect class="b0 dash" x="420" y="154" width="270" height="124" rx="8"/>
+  <text class="mid t-sm t-mute" x="555" y="216">commands 3 and up</text><text class="mid t-sm t-mute" x="555" y="236">are removed</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Trimming an append-only file.</b> The file keeps every command before the first bad one. The bad command and the commands after it are cut off.</figcaption>
+<div class="legend"><span><i class="l2"></i>Complete command</span><span><i class="l5"></i>Bad command</span><span><i class="l7"></i>Removed</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a cut-off last command</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Suppose a power cut stops Redis while it writes the last command. The last line of the file is cut short.</p>
+<p>Running <code>redis-check-aof --fix</code> on this file trims the cut-off line. The complete commands before it stay in the file.</p>
+</div></div>
+
+<h3 class="q" data-step="problem">Why can a damaged snapshot not be repaired?</h3>
+<p>The book says there is no supported method to repair a corrupted snapshot. A snapshot is compressed. One error partway through can make the rest of it unreadable.</p>
+<p>You may find where the first error is. The remaining data may still be lost, as the figure shows.</p>
+
+<figure class="diagram" id="dg-snapshot-no-repair">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="A snapshot bar. The readable part is green. One red error block is followed by an unreadable grey rest. Below, backup copies are checked with a SHA hash.">
+  <use href="#ic-file" class="ic i1" x="30" y="14" width="32" height="32"/>
+  <text class="t-b" x="72" y="36">Snapshot file (compressed)</text>
+  <rect class="b2" x="30" y="60" width="300" height="56" rx="10"/><text class="mid" x="180" y="93">readable part</text>
+  <rect class="b5" x="330" y="60" width="60" height="56" rx="10"/><use href="#ic-crash" class="ic i5" x="344" y="72" width="32" height="32"/>
+  <rect class="b0" x="390" y="60" width="300" height="56" rx="10"/><text class="mid t-mute" x="540" y="93">unreadable rest</text>
+  <use href="#ic-files" class="ic i1" x="30" y="154" width="32" height="32"/>
+  <text class="t-b" x="72" y="176">Keep backups and check hashes</text>
+  <rect class="b1" x="30" y="200" width="300" height="56" rx="10"/>
+  <use href="#ic-files" class="ic i1" x="46" y="212" width="32" height="32"/>
+  <text class="t-b" x="88" y="234">Several backup copies</text>
+  <path class="ln arr" d="M330 228 H 386"/>
+  <rect class="b4" x="390" y="200" width="300" height="56" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="406" y="212" width="32" height="32"/>
+  <text class="t-b" x="448" y="228">Compare SHA1 or SHA256</text><text class="t-sm t-mute" x="448" y="246">verify content when restoring</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A damaged snapshot and the backup plan.</b> The error blocks the rest of the snapshot. Several backups, checked with a SHA hash, give a safer restore.</figcaption>
+<div class="legend"><span><i class="l2"></i>Readable</span><span><i class="l5"></i>Damage</span><span><i class="l7"></i>Unreadable</span><span><i class="l1"></i>Backups</span><span><i class="l4"></i>Hash check</span></div>
+</figure>
+
+<p>The book gives two habits for this problem. Keep several backups of important snapshots. Calculate SHA1 or SHA256 hashes to check the content during restoration.</p>
+<p>Modern Linux and Unix systems include the <code>sha1sum</code> and <code>sha256sum</code> commands. They create and check these hashes.</p>
+
+<h3 id="c-checksums-crc64-sha" class="q" data-step="what" data-def="A CRC64 checksum finds common errors from transfers and disks, while SHA hashes are much better at finding any kind of error.">How do CRC64 checksums and SHA hashes differ?</h3>
+<p>A checksum is a short value calculated from a file’s contents. If the file changes, the checksum is likely to change too.</p>
+<p>A CRC (cyclic redundancy check) is one family of checksums. Redis versions 2.6 and later store a CRC64 checksum inside each snapshot. The book says CRC checksums find errors that often come from network transfers or disk corruption.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>A snapshot is copied over a network. One bit is flipped by mistake. The CRC64 value of the copy no longer matches the saved value, so the error shows up.</p>
+</div></div>
+<p>SHA (Secure Hash Algorithm) is a family of cryptographic hashes. The book says SHA hashes are much better at finding any kind of error.</p>
+<div class="block note" data-label="Why the book prefers SHA"><p>The book shows that CRC64 can be fooled. If you change bits inside a file, you can flip some of its last 64 bits to get the original checksum back. The book knows of no way to do this with SHA1 or SHA256.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these checks?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>redis-check-aof --fix can repair the common case of a partial last write.</li>
+<li>Snapshots carry a built-in CRC64 checksum from Redis 2.6 on.</li>
+<li>Backups with SHA hashes give a clear way to confirm that content is unchanged.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>There is no supported way to repair a corrupted snapshot.</li>
+<li>The snapshot is compressed, so one error can make the rest unreadable.</li>
+<li>Good backups take extra work. Someone must keep several copies and their hashes.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these checks?</h3>
+<p>Each option protects against a different kind of damage. You can combine them.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Repair an append-only file with redis-check-aof --fix</td><td>Cuts the file before the first bad command. It does not repair snapshots.</td><td>The damaged file is an append-only file.</td></tr>
+<tr><td>CRC64 checksum inside a snapshot</td><td>Built into the snapshot from Redis 2.6. It finds common transfer and disk errors.</td><td>You want a check that needs no extra work.</td></tr>
+<tr><td>Several backups with SHA1 or SHA256 hashes</td><td>Keeps old copies and checks their content with a strong hash.</td><td>A snapshot is damaged, and you need a good copy to restore.</td></tr>
+</tbody></table>
+<h2 id="replacing-a-failed-master">Replacing a failed master</h2>
+<div class="tldr"><p>When a master fails, its data must move to a new server. Copy a fresh snapshot to the new machine, start Redis there, and make the old slave follow it.</p></div>
+
+<h3 id="c-replace-failed-master" class="q" data-step="what" data-def="Replacing a failed master means making another server the new master, using a copy of the data, and pointing the other servers at it.">What does replacing a failed master mean?</h3>
+<p>A master is the Redis server that accepts writes. Replacing a failed master means choosing a new master. The other servers and the clients must then use the new one.</p>
+<p>The book’s plan builds the new master from a snapshot of the slave’s data.</p>
+<div class="example book" data-title="Machine A fails"><div class="example-head"><span class="src-badge book">From the book</span>Machine A fails</div><div class="example-body">
+<p>Machine A runs the master. Machine B runs a slave. Machine A has lost network connectivity, and the cause is not yet known.</p>
+<p>Machine C has Redis installed. The plan makes C the new master, using a snapshot from B.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why do masters fail?</h3>
+<p>Many things can stop a server. The book names a bad hard drive, bad memory, and a power cut.</p>
+<p>Regardless of the cause, you will eventually need to replace a Redis server.</p>
+
+<h3 class="q" data-step="how">How do you replace a failed master, step by step?</h3>
+<p>The plan has four steps.</p>
+<ol class="steps">
+<li>On machine B, run <code>SAVE</code>. This writes a fresh snapshot of the data.</li>
+<li>Copy the snapshot file, <code>dump.rdb</code>, from machine B to machine C.</li>
+<li>When the file is in the right path, start Redis on machine C.</li>
+<li>On machine B, run <code>SLAVEOF</code> with machine C. Machine B then follows C as its master.</li>
+</ol>
+<p>The figure shows the three machines before and after the plan. The numbers match the steps above.</p>
+
+<figure class="diagram" id="dg-replace-topology">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Before: machine A is the master but lost its link to slave B. Spare machine C is idle. After: machine C is the master, slave B follows C, and machine A is cut off.">
+  <rect class="zone" x="20" y="20" width="330" height="380" rx="12"/>
+  <text class="t-b" x="40" y="50">Before</text>
+  <rect class="zone" x="370" y="20" width="330" height="380" rx="12"/>
+  <text class="t-b" x="390" y="50">After</text>
+  <rect class="b5" x="50" y="70" width="290" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i5" x="64" y="88" width="36" height="36"/>
+  <text class="t-b" x="114" y="108">Machine A: master</text><text class="t-sm t-mute" x="114" y="128">lost network connection</text>
+  <use href="#ic-crash" class="ic i5" x="298" y="88" width="28" height="28"/>
+  <path class="ln5 dash" d="M195 142 V 190"/>
+  <text class="t-sm" x="206" y="170">link lost</text>
+  <rect class="b2" x="50" y="190" width="290" height="72" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="64" y="208" width="36" height="36"/>
+  <text class="t-b" x="114" y="228">Machine B: slave</text><text class="t-sm t-mute" x="114" y="248">1. SAVE a snapshot</text>
+  <path class="ln1 arr1 thick" d="M195 262 V 310"/>
+  <text class="t-sm" x="206" y="290">2. copy the snapshot</text>
+  <rect class="b7" x="50" y="310" width="290" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="64" y="328" width="36" height="36"/>
+  <text class="t-b" x="114" y="348">Machine C: spare</text><text class="t-sm t-mute" x="114" y="368">3. start Redis here</text>
+  <rect class="b2" x="400" y="70" width="290" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="414" y="88" width="36" height="36"/>
+  <text class="t-b" x="464" y="108">Machine C: master</text><text class="t-sm t-mute" x="464" y="128">started from the snapshot</text>
+  <rect class="b2" x="400" y="190" width="290" height="72" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="414" y="208" width="36" height="36"/>
+  <text class="t-b" x="464" y="228">Machine B: slave</text><text class="t-sm t-mute" x="464" y="248">4. follows machine C</text>
+  <path class="ln arr" d="M545 190 V 142"/>
+  <text class="t-sm" x="556" y="170">4. SLAVEOF</text>
+  <rect class="b7 dash" x="400" y="310" width="290" height="72" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="414" y="328" width="36" height="36"/>
+  <text class="t-b" x="464" y="348">Machine A: cut off</text><text class="t-sm t-mute" x="464" y="368">no longer the master</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Replacing the master.</b> Machine A is cut off. Machine C starts from B’s snapshot and becomes the master. B then follows C.</figcaption>
+<div class="legend"><span><i class="l5"></i>Failed or lost</span><span><i class="l2"></i>Redis in use</span><span><i class="l7"></i>Idle or cut off</span></div>
+</figure>
+
+<div class="block note" data-label="Why there is no race on machine B"><p>Machine B was a slave, so clients should not write to it. The snapshot therefore does not compete with client writes. The book explains this in footnote 3, which is about <a data-ref="race-condition">race conditions</a>.</p></div>
+
+<p>After the switch, update the client settings so they use the new servers. You may also update the on-disk server settings if you restart Redis.</p>
+
+<h3 class="q" data-step="example">Example: the book’s command session</h3>
+<p>Listing 4.4 shows the commands for this plan. Each line starts with a machine name or a Redis prompt. The margin notes name each part.</p>
+<p class="listing-cap"><b>Listing 4.4</b> An example sequence of commands for replacing a failed master node</p>
+<pre><code class="lang-bash">user@vpn-master ~:$ ssh root@machine-b.vpn
+Last login: Wed Mar 28 15:21:06 2012 from ...
+root@machine-b ~:$ redis-cli
+redis 127.0.0.1:6379&gt; SAVE
+OK
+redis 127.0.0.1:6379&gt; QUIT
+root@machine-b ~:$ scp \
+&gt; /var/local/redis/dump.rdb machine-c.vpn:/var/local/redis/
+dump.rdb                       100%   525MB 8.1MB/s   01:05
+root@machine-b ~:$ ssh machine-c.vpn
+Last login: Tue Mar 27 12:42:31 2012 from ...
+root@machine-c ~:$ sudo /etc/init.d/redis-server start
+Starting Redis server...
+root@machine-c ~:$ exit
+root@machine-b ~:$ redis-cli
+redis 127.0.0.1:6379&gt; SLAVEOF machine-c.vpn 6379
+OK
+redis 127.0.0.1:6379&gt; QUIT
+root@machine-b ~:$ exit
+user@vpn-master ~:$</code></pre>
+<p>Line by line, the session does this:</p>
+<ol class="steps">
+<li><b>Connect to machine B.</b> <code>ssh</code> is a secure remote login command. It opens a session on machine B over the VPN (a virtual private network). Margin note: “Connect to machine B on our VPN network.”</li>
+<li><b>Start the Redis client.</b> <code>redis-cli</code> starts the command-line client. The prompt <code>redis 127.0.0.1:6379&gt;</code> shows the server address and port. Margin note: “Start up the command-line redis client to do a few simple operations.”</li>
+<li><b>Save a snapshot.</b> <code>SAVE</code> writes the snapshot and replies <code>OK</code>. <code>QUIT</code> leaves the client. Margin note: “Start a SAVE, and when it’s done, QUIT so that we can continue.”</li>
+<li><b>Copy the snapshot.</b> <code>scp</code> is a secure copy command. It copies <code>/var/local/redis/dump.rdb</code> to the same path on machine C. The progress line shows 525 MB at 8.1 MB per second, in 1 minute 5 seconds. Margin note: “Copy the snapshot over to the new master, machine C.”</li>
+<li><b>Start Redis on machine C.</b> <code>ssh</code> logs in to machine C. The init script starts the server and prints “Starting Redis server...”. Margin note: “Connect to the new master and start Redis.”</li>
+<li><b>Point machine B at C.</b> <code>SLAVEOF machine-c.vpn 6379</code> makes B a slave of machine C on port 6379. The reply is <code>OK</code>. Margin note: “Tell machine B’s Redis that it should use C as the new master.”</li>
+</ol>
+<p>Expected input and output: each line you type is shown after its prompt. Lines such as <code>OK</code> and <code>Starting Redis server...</code> are the replies.</p>
+<p>The book says most of these commands are familiar to Unix or Linux users. The new parts are the SAVE on machine B and the later SLAVEOF on machine B.</p>
+<div class="block note" data-label="Not from the book"><p>Redis 5.0 and later add <code>REPLICAOF</code>, the newer name for <code>SLAVEOF</code>. Both names still work. The book uses <code>SLAVEOF</code>.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this manual plan?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The plan uses only SAVE, a file copy, and SLAVEOF.</li>
+<li>The snapshot comes from the slave, not from the failed master.</li>
+<li>Redis picks up where it left off once the new master runs.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A person must run each step by hand, on each machine.</li>
+<li>Copying a large snapshot takes time. The book’s 525 MB copy took about one minute.</li>
+<li>Clients must be updated to use the new servers.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to replacing the master by hand?</h3>
+<p>The book describes one other way, promoting the slave. It also names Redis Sentinel as an automatic option.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Copy a snapshot to a new master</td><td>A person runs each step. The old slave becomes a slave of the new master.</td><td>No automatic failover tool is in place.</td></tr>
+<tr><td>Promote the slave and create a new slave</td><td>The existing slave becomes the master. A new slave is then created. Redis picks up where it left off.</td><td>You want to keep the existing copy as the master.</td></tr>
+<tr><td><a data-ref="redis-sentinel">Redis Sentinel</a></td><td>Watches masters and slaves, and handles failover without a person.</td><td>You want failover to happen automatically.</td></tr>
+</tbody></table>
+<div class="block note" data-label="Redis Sentinel in the book"><p>The book calls Redis Sentinel a relatively recent addition. It says Sentinel watches masters and their slaves. It handles failover automatically if the master goes down.</p>
+<p>The book also says Sentinel should be complete by the final publication of the manuscript.</p></div>
+
+<div class="takeaways"><ul>
+<li>Redis runs on hardware and power, and both can fail.</li>
+<li>wait_for_sync() waits for the slave and the disk before it returns.</li>
+<li>redis-check-aof --fix trims an append-only file before its first bad command.</li>
+<li>A damaged snapshot cannot be repaired, so keep several backups and their SHA hashes.</li>
+<li>CRC64 checksums find common errors. SHA hashes are much better at finding any error.</li>
+<li>To replace a failed master, snapshot the slave, copy it, start the new master, and point the slave at it.</li>
+<li>Redis Sentinel can handle failover automatically. Chapter 10 covers it.</li>
+</ul></div>
+
+<p>The next section, <a href="ch04-4-redis-transactions.html">Redis transactions</a>, shows how to keep data correct when many clients change it.</p>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="wait-for-sync">Confirming writes reach disk</a> · <a data-ref="persistence-snapshots">Snapshot persistence</a> · <a data-ref="persistence-append-only-file">Append-only file persistence</a> · <a data-ref="save-command">SAVE</a> · <a data-ref="replication-master-slave">Master/slave replication</a> · <a data-ref="redis-sentinel">Redis Sentinel</a> · <a data-ref="verify-snapshots-aof">Verifying files</a> · <a data-ref="checksums-crc64-sha">Checksums and hashes</a> · <a data-ref="replace-failed-master">Replacing a failed master</a></p></div>

@@ -1,0 +1,502 @@
+<h1>Counting semaphores</h1>
+<p class="lead">A counting semaphore lets a fixed number of clients use a resource at the same time. This section builds one in Redis, one piece at a time. Each version fixes a weakness or adds a feature, until the last version is correct.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a counting semaphore, and when do we need one?</li>
+<li>How does a basic semaphore track its holders with a sorted set?</li>
+<li>Why do system clocks make the basic semaphore unfair?</li>
+<li>How does a fair semaphore use a counter to keep the order?</li>
+<li>How does a refresh keep a slot from timing out?</li>
+<li>How does a lock prevent the race condition in the last version?</li>
+</ul></div>
+
+<h2 id="building-a-basic-counting-semaphore">Building a basic counting semaphore</h2>
+<div class="tldr"><p>A counting semaphore is a lock with a fixed number of slots. The basic version stores each holder in a sorted set, with the time as the score. It is simple and fast, but it depends on system clocks.</p></div>
+
+<h3 id="c-counting-semaphore" class="q" data-step="what" data-def="A counting semaphore is a type of lock that limits how many processes can use a resource at the same time to a fixed number.">What is a counting semaphore?</h3>
+<p><dfn>Counting semaphore</dfn> is a type of lock. It limits how many processes can use a resource at once. A process is a running program, such as one copy of an app.</p>
+<p>You can think of the <a data-ref="lock-timeout-expire">lock with timeouts</a> as a counting semaphore with a limit of 1. Counting semaphores are used to limit how many resources are used at one time.</p>
+<p>Like other locks, a semaphore is acquired, used, and released.</p>
+<p>The difference is what happens when it is busy. A normal lock makes the caller wait. A semaphore usually fails at once when no slot is free.</p>
+
+<figure class="diagram" id="dg-semaphore-limit">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="A counting semaphore with a limit of five. Five holders take the five green slots. A sixth holder is refused in red, because no slot is free.">
+  <text class="mid t-b" x="360" y="34">Limit of 5 holders</text>
+  <rect class="b2" x="30" y="50" width="110" height="112" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="66" y="64" width="38" height="38"/>
+  <text class="mid t-b" x="85" y="126">Holder 1</text><text class="mid t-sm t-mute" x="85" y="146">has a slot</text>
+  <rect class="b2" x="164" y="50" width="110" height="112" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="200" y="64" width="38" height="38"/>
+  <text class="mid t-b" x="219" y="126">Holder 2</text><text class="mid t-sm t-mute" x="219" y="146">has a slot</text>
+  <rect class="b2" x="298" y="50" width="110" height="112" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="334" y="64" width="38" height="38"/>
+  <text class="mid t-b" x="353" y="126">Holder 3</text><text class="mid t-sm t-mute" x="353" y="146">has a slot</text>
+  <rect class="b2" x="432" y="50" width="110" height="112" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="468" y="64" width="38" height="38"/>
+  <text class="mid t-b" x="487" y="126">Holder 4</text><text class="mid t-sm t-mute" x="487" y="146">has a slot</text>
+  <rect class="b2" x="566" y="50" width="110" height="112" rx="10"/>
+  <use href="#ic-gear" class="ic i2" x="602" y="64" width="38" height="38"/>
+  <text class="mid t-b" x="621" y="126">Holder 5</text><text class="mid t-sm t-mute" x="621" y="146">has a slot</text>
+  <path class="ln dash" d="M30 184 H 676"/>
+  <text class="mid t-sm t-mute" x="353" y="206">all 5 slots in use</text>
+  <rect class="b5" x="230" y="222" width="260" height="60" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="246" y="237" width="30" height="30"/>
+  <text class="t-b" x="288" y="252">Holder 6</text><text class="t-sm" x="288" y="270">no slot free: busy</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A limit of five.</b> Five holders take the five slots. A sixth holder is refused at once, because no slot is free.</figcaption>
+<div class="legend"><span><i class="l2"></i>Got a slot</span><span><i class="l5"></i>Refused: busy</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need a counting semaphore?</h3>
+<p>Some resources can serve only a few clients at a time. A normal lock lets only one client in. A counting semaphore lets a set number of clients in, and no more.</p>
+<div class="example book" data-title="Fake Game Company marketplace"><p>Fake Game Company runs a marketplace inside its game. Users want to buy and sell items from outside the game, through an API.</p>
+<p>An API (application programming interface) is a set of calls that other programs can make. The API is already written. The company must limit each account to five processes at a time.</p>
+<p>A sixth process should fail early and report that the resource is busy. The team wraps each API call in an <code>acquire_semaphore()</code> and <code>release_semaphore()</code> pair.</p></div>
+<p>Building a semaphore raises three questions: who holds it, what happens when a holder crashes, and how timeouts work.</p>
+<p>Simple methods can skip the last two questions. The book says those methods do not help in the long run.</p>
+
+<h3 class="q" data-step="how">How does the basic semaphore work?</h3>
+<p>The basic semaphore uses a <a data-ref="sorted-set-zadd">sorted set</a> (ZSET) to store the holders. A sorted set keeps its members in order, by a number called a score. Here, each member is one holder's identifier, and each score is a time.</p>
+<p>Each process makes a unique identifier. A random identifier makes it very unlikely that two processes pick the same one. The ZSET is named after the semaphore, such as <code>semaphore:remote</code>.</p>
+<p>A process that wants a slot follows these steps.</p>
+<ol class="steps">
+<li>Make a unique identifier for this request.</li>
+<li>Remove holders whose timestamps are older than the timeout.</li>
+<li>Add the identifier to the ZSET, with the current time as its score.</li>
+<li>Check the identifier's rank. Rank is its position in the ZSET, counted from 0.</li>
+<li>If the rank is less than the limit, the caller holds the semaphore.</li>
+<li>If not, remove the identifier. The caller did not get a slot.</li>
+</ol>
+
+<p>The book's figure shows the ZSET for one semaphore. Each row is one holder.</p>
+<figure class="book-fig" id="fig-6-6"><div class="fig-frame"><img src="assets/figures/fig-6-6.png" alt="A box named semaphore:remote, type zset. Four rows. Each row has a long random identifier on the left and a timestamp score on the right. The scores rise from top to bottom." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-6</span><b>Basic semaphore ZSET.</b> Each row is one holder. The left side is its identifier, and the right side is its time score.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the box title first. The key name is <code>semaphore:remote</code>, and its type is zset.</li>
+<li>The left column lists identifiers. Each one is a random ID for one holder.</li>
+<li>The right column lists scores. Each score is the time when that holder asked for the semaphore.</li>
+<li>The scores rise from top to bottom, so the oldest request is at the top.</li>
+<li>The dashed line separates the identifiers from the scores.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">What do the acquire and release functions look like?</h3>
+<p>The book's acquire function is shown next. It returns the identifier if the caller gets a slot. It returns None if the semaphore is busy.</p>
+<p class="listing-cap"><b>Listing 6.12</b> The acquire_semaphore() function</p>
+<pre><code class="lang-python">def acquire_semaphore(conn, semname, limit, timeout=10):
+    identifier = str(uuid.uuid4())
+    now = time.time()
+
+    pipeline = conn.pipeline(True)
+    pipeline.zremrangebyscore(semname, '-inf', now - timeout)
+    pipeline.zadd(semname, identifier, now)
+    pipeline.zrank(semname, identifier)
+    if pipeline.execute()[-1] &lt; limit:
+        return identifier
+
+    conn.zrem(semname, identifier)
+    return None</code></pre>
+<p>What each line does:</p>
+<ul>
+<li><code>def acquire_semaphore(conn, semname, limit, timeout=10):</code> defines the function. It takes the Redis connection, the ZSET name, the holder limit, and a timeout. The default timeout is 10 seconds.</li>
+<li><code>identifier = str(uuid.uuid4())</code> makes a random identifier and turns it into text. A UUID (universally unique identifier) is a standard ID format. The book calls it a 128-bit random identifier. A version 4 UUID has 122 random bits, with the rest marking its version.</li>
+<li><code>now = time.time()</code> reads the current time, in seconds since 1970. This time becomes the score.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline. A pipeline sends several commands in one batch. The True value makes the batch run as one transaction. A transaction runs all its commands together, with no other command in between.</li>
+<li><code>pipeline.zremrangebyscore(semname, '-inf', now - timeout)</code> removes holders whose score is older than the timeout. The side note says: "Time out old semaphore holders."</li>
+<li><code>pipeline.zadd(semname, identifier, now)</code> adds the identifier, with the current time as its score. The side note says: "Try to acquire the semaphore."</li>
+<li><code>pipeline.zrank(semname, identifier)</code> asks for the rank of the identifier. The side note on this line and the if line says: "Check to see if we have it."</li>
+<li><code>if pipeline.execute()[-1] &lt; limit:</code> runs the batch. The [-1] picks the last result, which is the rank. If the rank is below the limit, the caller has a slot.</li>
+<li><code>return identifier</code> returns the identifier. The caller now holds the semaphore.</li>
+<li><code>conn.zrem(semname, identifier)</code> removes the identifier when the caller got no slot. The side note says: "We failed to get the semaphore; discard our identifier."</li>
+<li><code>return None</code> reports that the semaphore was busy.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection, a name such as <code>semaphore:remote</code>, a limit such as 5, and a timeout (10 seconds by default).</div><div><b>Output</b>An identifier string if the caller gets a slot. None if the semaphore is busy.</div></div>
+<div class="block note" data-label="Not from the book"><p>Recent versions of redis-py, the Python client library for Redis, take a dictionary of member and score pairs for ZADD, such as <code>pipeline.zadd(semname, {identifier: now})</code>. The listings keep the book's argument order.</p></div>
+
+<p>Releasing the semaphore is simple. The caller removes its identifier from the ZSET. The book's release function is shown next.</p>
+<p class="listing-cap"><b>Listing 6.13</b> The release_semaphore() function</p>
+<pre><code class="lang-python">def release_semaphore(conn, semname, identifier):
+    return conn.zrem(semname, identifier)</code></pre>
+<ul>
+<li><code>def release_semaphore(conn, semname, identifier):</code> takes the connection, the ZSET name, and the caller's identifier.</li>
+<li><code>return conn.zrem(semname, identifier)</code> removes the identifier from the ZSET. zrem returns how many items it removed, 1 or 0. The side note says: "Returns True if the semaphore was properly released, False if it had timed out." In Python, 1 counts as True and 0 counts as False.</li>
+</ul>
+<div class="io"><div><b>Input</b>The ZSET name and the identifier from the acquire call.</div><div><b>Output</b>1 if the identifier was removed. 0 if it was not there, because it had timed out.</div></div>
+
+<h3 id="c-clock-based-semaphore" class="q" data-step="problem" data-def="A clock-based semaphore uses each host's system clock to time out holders, so clock differences between hosts can make it unfair.">What is a clock-based semaphore, and why is it unfair?</h3>
+<p>The basic semaphore uses each host's system clock for its timestamps. A host is one computer on the network.</p>
+<p>Two clocks are rarely exactly the same. The difference between two clocks is called <dfn>clock skew</dfn>. For example, one host may run 10 milliseconds faster than another.</p>
+<p>Suppose host A runs 10 milliseconds faster than host B, and A takes the last slot. If B asks within 10 milliseconds, B can steal that slot without A knowing.</p>
+<p>A lock is unfair when a small clock difference changes who gets it. Unfair locks can keep clients from getting a slot they should get. The next subsection, fair semaphores, fixes this.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the basic semaphore?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It is simple, and the code is short.</li>
+<li>It is very fast. Each acquire sends one batch of commands.</li>
+<li>One sorted set tracks many holders at once.</li>
+<li>Old holders are removed on every acquire, so timeouts clean up by themselves.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It depends on every host having the same system time.</li>
+<li>A host with a faster clock can take a slot from another host.</li>
+<li>It is unfair, so some clients may never get a slot.</li>
+<li>It can occasionally go over the limit, as the trade-offs at the end of this section note.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the basic semaphore?</h3>
+<p>The book names two common ways to handle timeouts in Redis. One uses EXPIRE, a command that deletes a key after a set time, as standard locks do. The other uses ZSETs.</p>
+<p>The book chooses ZSETs because one structure can hold many holders.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Clock-based semaphore</td><td>Uses each host's clock for timeouts, in one ZSET.</td><td>Clocks agree closely, you never refresh, and occasional extra holders are acceptable.</td></tr>
+<tr><td>Fair semaphore</td><td>Adds a counter and an owner ZSET, so the counter sets the order.</td><td>Clocks may differ by 1 or 2 seconds.</td></tr>
+<tr><td>Expiring key (standard lock)</td><td>Redis deletes the key by itself when its EXPIRE time passes.</td><td>You need only one holder, as a normal lock does.</td></tr>
+</tbody></table>
+<h2 id="fair-semaphores">Fair semaphores</h2>
+<div class="tldr"><p>A fair semaphore gives slots in the order that clients ask. It adds a counter and a second sorted set, the owner ZSET. Its clocks need to agree within about one or two seconds.</p></div>
+
+<h3 id="c-fair-semaphore" class="q" data-step="what" data-def="A fair semaphore uses a counter and an owner sorted set, so the client that takes the next counter number first also gets the next free slot.">What is a fair semaphore?</h3>
+<p>A <dfn>fair semaphore</dfn> gives each slot to the client that asked first. It adds a counter, which is a number that only goes up. Each attempt takes the next counter number with <a data-ref="incr-command">INCR</a>.</p>
+<p>The counter works like a timer that only moves forward. The client with the lowest counter number is first in line. For example, a client that got 7350 is ahead of one that got 7353.</p>
+
+<h3 class="q" data-step="why">Why do we need fair semaphores?</h3>
+<p>The basic semaphore trusts each host's clock. A host with a slow clock can take slots from hosts with fast clocks. This is unfair, and some clients may never get a slot.</p>
+<p>The fair version reduces the effect of wrong clocks. The goal is that clocks within 1 second cause no theft and no early expiry.</p>
+<div class="block warn" data-label="Book inconsistency"><p>The book gives both numbers. Page 129 says clocks must be within 1 second.</p>
+<p>Pages 132 and 133 say 1 or 2 seconds. The safer reading is the stricter one, 1 second.</p></div>
+
+<h3 class="q" data-step="how">How does the fair semaphore use the counter and owner ZSET?</h3>
+<p>The fair semaphore keeps two sorted sets. The timeout ZSET stores timestamps, as the basic version does.</p>
+<p>The owner ZSET stores counter numbers as scores. The counter is a plain string. Its key name ends with <code>:counter</code>.</p>
+<p>A request for a slot follows these steps.</p>
+<ol class="steps">
+<li>Make a unique identifier for this request.</li>
+<li>Remove timed-out holders from the timeout ZSET.</li>
+<li>Save the owner ZSET with only the entries that are still in the timeout ZSET. The <a data-ref="zinterstore-command">ZINTERSTORE</a> command does this.</li>
+<li>Add 1 to the counter with INCR, and read the new value.</li>
+<li>Add the identifier to the timeout ZSET, with the current time as its score.</li>
+<li>Add the identifier to the owner ZSET, with the counter value as its score.</li>
+<li>Check the identifier's rank in the owner ZSET. If the rank is below the limit, the caller has a slot.</li>
+<li>If not, remove the identifier from both ZSETs.</li>
+</ol>
+
+<p>The book's figure shows the owner ZSET and the counter.</p>
+<figure class="book-fig" id="fig-6-7"><div class="fig-frame"><img src="assets/figures/fig-6-7.png" alt="Two boxes. The top box, semaphore:remote:owner, is a zset with four identifiers and counter scores 7350, 7353, 7354 and 7361. The bottom box, semaphore:remote:counter, is a string holding 7361." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-7</span><b>Fair semaphore owner ZSET.</b> The owner scores are counter values. The counter string holds the last number handed out.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the top box. Its title is <code>semaphore:remote:owner</code>, and its type is zset.</li>
+<li>Each row has an identifier on the left and a counter value as its score on the right.</li>
+<li>The scores rise from 7350 at the top to 7361 at the bottom. Lower scores got their counter number first.</li>
+<li>The bottom box is the counter, a string. It holds 7361, the last number given out.</li>
+<li>The newest owner row also has 7361, so it matches the counter box.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">What does the acquire_fair_semaphore() code look like?</h3>
+<p>The book's fair acquire function is shown next. It has the same shape as the basic version, with the counter and the owner ZSET added.</p>
+<p class="listing-cap"><b>Listing 6.14</b> The acquire_fair_semaphore() function</p>
+<pre><code class="lang-python">def acquire_fair_semaphore(conn, semname, limit, timeout=10):
+    identifier = str(uuid.uuid4())
+    czset = semname + ':owner'
+    ctr = semname + ':counter'
+
+    now = time.time()
+    pipeline = conn.pipeline(True)
+    pipeline.zremrangebyscore(semname, '-inf', now - timeout)
+    pipeline.zinterstore(czset, {czset: 1, semname: 0})
+
+    pipeline.incr(ctr)
+    counter = pipeline.execute()[-1]
+
+    pipeline.zadd(semname, identifier, now)
+    pipeline.zadd(czset, identifier, counter)
+
+    pipeline.zrank(czset, identifier)
+    if pipeline.execute()[-1] &lt; limit:
+        return identifier
+
+    pipeline.zrem(semname, identifier)
+    pipeline.zrem(czset, identifier)
+    pipeline.execute()
+    return None</code></pre>
+<p>What each line does:</p>
+<ul>
+<li><code>identifier = str(uuid.uuid4())</code> makes the random identifier, as in the basic version.</li>
+<li><code>czset = semname + ':owner'</code> builds the owner ZSET name. <code>ctr = semname + ':counter'</code> builds the counter name.</li>
+<li><code>now = time.time()</code> reads the current time for the timeout ZSET.</li>
+<li><code>pipeline.zremrangebyscore(semname, '-inf', now - timeout)</code> removes timed-out entries from the timeout ZSET. The side note says: "Time out old entries."</li>
+<li><code>pipeline.zinterstore(czset, {czset: 1, semname: 0})</code> saves the owner ZSET over itself. The weights are 1 for the owner scores and 0 for the timeout scores. Only owner entries that are still in the timeout ZSET stay. The book calls this the WEIGHTS argument.</li>
+<li><code>pipeline.incr(ctr)</code> adds 1 to the counter. <code>counter = pipeline.execute()[-1]</code> runs the batch and keeps the last result. That result is the new counter value. The side note says: "Get the counter."</li>
+<li>The two zadd lines add the identifier to the timeout ZSET, with the current time, and to the owner ZSET, with the counter value.</li>
+<li><code>pipeline.zrank(czset, identifier)</code> and the if line check the rank in the owner ZSET. If the rank is below the limit, the function returns the identifier. The side notes say: "Check the rank to determine if we got the semaphore" and "We got the semaphore."</li>
+<li>The last four lines remove the identifier from both ZSETs and return None. The side note says: "We didn't get the semaphore; clean out the bad data."</li>
+</ul>
+<div class="io"><div><b>Input</b>The connection, the semaphore name, a limit such as 5, and a timeout (10 seconds by default).</div><div><b>Output</b>An identifier string if the caller gets a slot. None if the semaphore is busy.</div></div>
+
+<div class="block warn" data-label="Fair semaphores on 32-bit platforms"><p id="c-counter-overflow-32bit" data-def="A 32-bit counter overflow happens when a counter on a 32-bit Redis platform goes past its signed integer limit of 2^31 - 1.">On 32-bit Redis platforms, which store numbers in 32 bits, integer counters stop at 2<sup>31</sup> - 1. That is the standard signed integer limit, for whole numbers that can be negative or positive. For example, the book says an overflow could occur on a heavily used semaphore about once every 2 hours in the worst case.</p>
+<p>The simplest fix is to use a 64-bit platform for any machine that uses a counter-based ID.</p></div>
+
+<h3 class="q" data-step="example">Example: how does process 8372 get a slot?</h3>
+<div class="example book" data-title="Process 8372 asks for a slot"><p>Process 8372 calls the acquire function at time 1326437039.100. The limit is 5, and four holders already have slots.</p>
+<p>The book's figure shows each call in order. The counter goes up to 7362, and the new identifier joins both ZSETs. Its rank is 4, which is below 5, so the process gets a slot.</p></div>
+<figure class="book-fig" id="fig-6-8"><div class="fig-frame"><img src="assets/figures/fig-6-8.png" alt="Three stacked parts. At the top, the counter changes from 7361 to 7362. In the middle, semaphore:remote gets a new row with time 1326437039.100. At the bottom, the owner ZSET gets the same identifier with score 7362, and the rank shown is 4." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 6-8</span><b>Call sequence for acquire_fair_semaphore().</b> The figure follows one request through the counter, the timeout ZSET and the owner ZSET. The last step checks the rank.</figcaption>
+<div class="fig-notes"><ol>
+<li>The grey note at the top says nothing has timed out. So the cleanup calls do nothing.</li>
+<li>The counter box at the top shows 7361 crossed out. The incr(ctr) call makes it 7362.</li>
+<li>The middle box, semaphore:remote, gets a new row. Its time is 1326437039.100, from zadd(semname, identifier, now).</li>
+<li>The bottom box, the owner ZSET, gets the same identifier with score 7362, from zadd(czset, identifier, counter).</li>
+<li>The number 4 at the bottom is the rank from zrank(czset, identifier). Rank 4 is below the limit of 5, so a slot is free.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How do we release a fair semaphore?</h3>
+<p>Releasing is almost as easy as before. The caller removes its identifier from both the timeout ZSET and the owner ZSET. The book's release function is shown next.</p>
+<p class="listing-cap"><b>Listing 6.15</b> The release_fair_semaphore() function</p>
+<pre><code class="lang-python">def release_fair_semaphore(conn, semname, identifier):
+    pipeline = conn.pipeline(True)
+    pipeline.zrem(semname, identifier)
+    pipeline.zrem(semname + ':owner', identifier)
+    return pipeline.execute()[0]</code></pre>
+<ul>
+<li><code>def release_fair_semaphore(conn, semname, identifier):</code> takes the same three values as the acquire function.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a transaction batch, as before.</li>
+<li><code>pipeline.zrem(semname, identifier)</code> removes the identifier from the timeout ZSET.</li>
+<li><code>pipeline.zrem(semname + ':owner', identifier)</code> removes it from the owner ZSET.</li>
+<li><code>return pipeline.execute()[0]</code> returns the result of the first zrem. The side note says: "Returns True if the semaphore was properly released, False if it had timed out." As in listing 6.13, the value is 1 or 0.</li>
+</ul>
+<div class="block warn" data-label="Why remove from both ZSETs?"><p>Removing the identifier from the timeout ZSET only is simpler. It is rarely wrong, but it can still go wrong.</p>
+<p>Another client may be partway through its acquire. It could then miss a slot it should get. So the release removes the identifier from both ZSETs.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of fair semaphores?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The counter sets the order, so clock differences matter much less.</li>
+<li>It works when clocks differ by about 1 or 2 seconds.</li>
+<li>It keeps the timeouts and cleanup of the basic version.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It needs more steps, a second ZSET, and a counter key.</li>
+<li>It makes several round trips, each one a request and a reply. A race condition is still possible, as the last subsection shows.</li>
+<li>On 32-bit Redis platforms the counter can overflow.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the fair semaphore?</h3>
+<p>The clock-based semaphore is simpler, but it is unfair when clocks differ. The fair semaphore fixes that with extra steps. The next subsections describe a stricter version that uses a lock.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Clock-based semaphore</td><td>One ZSET. The order depends on each host's clock.</td><td>Clocks agree closely, and occasional extra holders are acceptable.</td></tr>
+<tr class="this"><td>Fair semaphore</td><td>Adds an owner ZSET and a counter. The order comes from the counter.</td><td>Clocks may differ by 1 or 2 seconds, and occasional extra holders are acceptable.</td></tr>
+</tbody></table>
+<h2 id="refreshing-semaphores">Refreshing semaphores</h2>
+<div class="tldr"><p>A holder can refresh its slot, so the timeout does not remove it. A refresh sets a new timestamp in the timeout ZSET. If the slot has already timed out, the holder loses it.</p></div>
+
+<h3 id="c-refresh-semaphore" class="q" data-step="what" data-def="Refreshing a semaphore updates the holder's timestamp, so its slot does not time out while the holder still uses it.">What does it mean to refresh a semaphore?</h3>
+<p>A <dfn>refresh</dfn> tells Redis that a holder is still active. The holder updates its timestamp in the timeout ZSET.</p>
+<p>Without a refresh, the slot times out after the timeout value. The default timeout is 10 seconds.</p>
+
+<h3 class="q" data-step="why">Why do we need to refresh?</h3>
+<p>Some holders need a slot for much longer than 10 seconds. The book's example is a stream from the marketplace API.</p>
+<div class="example book" data-title="Streams from the marketplace API"><p>The marketplace API was being completed. Users wanted a stream of all item listings as they happen. They also wanted a stream of all purchases.</p>
+<p>The semaphore supports only a 10-second timeout. That timeout mainly guards against bugs and lost holders on the company's side. Stream users stay connected much longer than 10 seconds.</p>
+<p>So the semaphore needs a refresh method, so that it does not time out while a stream is open.</p></div>
+
+<h3 class="q" data-step="how">How does a refresh decide whether the holder still has its slot?</h3>
+<p>The refresh works because the timeout ZSET is separate from the owner ZSET. The refresh can update a timestamp quickly, with one ZADD command.</p>
+<p>ZADD adds a member, or changes its score if the member already exists. The result tells the refresh which case happened.</p>
+<ol class="steps">
+<li>The holder runs ZADD on the timeout ZSET, with the current time as the score.</li>
+<li>If the identifier is still there, ZADD only changes its score. It returns 0. The holder keeps its slot.</li>
+<li>If the identifier had timed out and been removed, ZADD adds it again as a new member. It returns 1.</li>
+<li>In that case, the function releases the slot and returns False. The holder has lost its slot.</li>
+</ol>
+
+<figure class="diagram" id="dg-refresh-decision">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="One refresh call splits into two results. If the holder still has its slot, ZADD returns 0 and the function returns True. If the slot timed out, ZADD returns 1, the holder releases the slot, and the function returns False.">
+  <rect class="b1" x="200" y="18" width="320" height="64" rx="10"/>
+  <use href="#ic-sync" class="ic i1" x="216" y="34" width="32" height="32"/>
+  <text class="t-b" x="262" y="48">Refresh call</text>
+  <text class="t-sm t-mute" x="262" y="68">ZADD on the timeout ZSET</text>
+  <path class="ln arr" d="M360 82 V 104 H 185 V 128"/>
+  <path class="ln arr" d="M360 104 H 535 V 128"/>
+  <rect class="b2" x="40" y="128" width="290" height="100" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="56" y="146" width="30" height="30"/>
+  <text class="t-b" x="100" y="160">Still holding the slot</text>
+  <text class="t-sm" x="100" y="182">ZADD updates the score</text>
+  <text class="t-sm" x="100" y="202">ZADD returns 0</text>
+  <path class="ln2 arr2" d="M185 228 V 252"/>
+  <rect class="b2" x="40" y="252" width="290" height="58" rx="10"/>
+  <text class="t-b" x="100" y="276">Return True</text>
+  <text class="t-sm t-mute" x="100" y="296">the holder keeps the slot</text>
+  <rect class="b5" x="390" y="128" width="290" height="100" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="406" y="146" width="30" height="30"/>
+  <text class="t-b" x="450" y="160">Slot already timed out</text>
+  <text class="t-sm" x="450" y="182">ZADD adds it again</text>
+  <text class="t-sm" x="450" y="202">ZADD returns 1</text>
+  <path class="ln5 arr5" d="M535 228 V 252"/>
+  <rect class="b5" x="390" y="252" width="290" height="58" rx="10"/>
+  <text class="t-b" x="450" y="276">Release, return False</text>
+  <text class="t-sm t-mute" x="450" y="296">the holder lost the slot</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two results of one refresh.</b> ZADD returns 0 when the holder still has its slot. It returns 1 when the slot had already timed out and been removed.</figcaption>
+<div class="legend"><span><i class="l2"></i>Still holds the slot</span><span><i class="l5"></i>Slot lost</span></div>
+</figure>
+
+<div class="block note" data-label="Note on timed-out slots"><p>A slot that timed out but was not yet removed still gets its score updated. So the holder keeps it. Every acquire removes timed-out entries first, so the outcome stays consistent.</p></div>
+
+<h3 class="q" data-step="example">What does the refresh function look like in code?</h3>
+<p>The book's refresh function is shown next. Its return value tells the caller whether it still has the slot.</p>
+<p class="listing-cap"><b>Listing 6.16</b> The refresh_fair_semaphore() function</p>
+<pre><code class="lang-python">def refresh_fair_semaphore(conn, semname, identifier):
+    if conn.zadd(semname, identifier, time.time()):
+        release_fair_semaphore(conn, semname, identifier)
+        return False
+    return True</code></pre>
+<ul>
+<li><code>def refresh_fair_semaphore(conn, semname, identifier):</code> takes the connection, the ZSET name, and the holder's identifier.</li>
+<li><code>if conn.zadd(semname, identifier, time.time()):</code> sets the identifier's score to the current time. The side note says: "Update our semaphore." ZADD returns 1 when it added a new member. A 1 means the slot had been removed, so the if block runs.</li>
+<li><code>release_fair_semaphore(conn, semname, identifier)</code> removes the identifier from both ZSETs. The side note says: "We lost our semaphore; report back."</li>
+<li><code>return False</code> tells the caller that it has lost the slot.</li>
+<li><code>return True</code> means the holder still has the slot. The side note says: "We still have our semaphore."</li>
+</ul>
+<div class="io"><div><b>Input</b>The ZSET name and the identifier that the acquire call returned.</div><div><b>Output</b>True if the holder still has its slot. False if it lost the slot.</div></div>
+<div class="block warn" data-label="Refresh often enough"><p>The book warns that a refreshed semaphore needs care. The holder must refresh often enough, or it loses the semaphore.</p></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to refreshing?</h3>
+<p>Refreshing is the book's method. A longer timeout is another option, because the timeout is a function argument. This option is general reasoning, not from the book.</p>
+<p>A longer timeout gives more time between refreshes. It also keeps a crashed holder's slot for longer.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Refresh the timestamp</td><td>The holder updates its score in the timeout ZSET with ZADD.</td><td>The work runs longer than the timeout, such as a stream.</td></tr>
+<tr><td>Longer timeout (not from the book)</td><td>The caller passes a bigger timeout to the acquire function.</td><td>Holders work in short bursts, and a crashed slot can stay busy longer.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of refreshing?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A holder can keep its slot for as long as it needs.</li>
+<li>A refresh is one quick ZADD command.</li>
+<li>A holder that lost its slot learns about it at the refresh.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The holder must refresh often enough, or it loses the slot.</li>
+<li>A holder learns that it lost the slot only when it refreshes.</li>
+</ul></div></div>
+
+<h2 id="preventing-race-conditions">Preventing race conditions</h2>
+<div class="tldr"><p>The fair semaphore can still let two clients take the last slot. A race condition lets their steps overlap in the wrong order. A short lock around each call prevents the race.</p></div>
+
+<h3 class="q" data-step="what">What is the race condition here?</h3>
+<p>A <a data-ref="race-condition">race condition</a> happens when two clients run their steps in an order that breaks the rules. The result then depends on timing.</p>
+<p>The acquire call uses several batches of commands. Each batch is one round trip: one request to Redis and one reply. Other clients can run commands between those batches.</p>
+
+<h3 class="q" data-step="problem">How can two clients take the last slot?</h3>
+<p>Suppose the limit is 5, and four holders already have slots. Clients A and B both want the fifth slot. The diagram below follows their steps.</p>
+<p>A runs INCR first, so its counter is lower. B runs INCR second, so its counter is higher.</p>
+<p>B then adds its identifier and checks its rank. The rank is 4, which is below 5, so B thinks it has the slot.</p>
+<p>Then A adds its identifier and checks its rank. A sorts before B, so A also gets rank 4. B moves to rank 5, but it already said yes, so A has stolen the slot.</p>
+
+<figure class="diagram seq" id="dg-seq-semaphore-race" data-seq-why="Two clients interleave their commands, and the order of those commands decides the result. A diagram of the order shows the race best.">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Sequence: client A runs INCR first, client B runs INCR second, then B adds and checks rank 4, then A adds and checks rank 4. Six holders then share a limit of five.">
+  <rect class="b1" x="40" y="18" width="150" height="56" rx="10"/><use href="#ic-gear" class="ic i1" x="54" y="32" width="28" height="28"/><text class="t-b" x="94" y="52">Client A</text>
+  <rect class="b2" x="285" y="18" width="150" height="56" rx="10"/><use href="#ic-database" class="ic i2" x="299" y="32" width="28" height="28"/><text class="t-b" x="339" y="52">Redis</text>
+  <rect class="b1" x="530" y="18" width="150" height="56" rx="10"/><use href="#ic-gear" class="ic i1" x="544" y="32" width="28" height="28"/><text class="t-b" x="584" y="52">Client B</text>
+  <path class="life" d="M115 74 V 352"/><path class="life" d="M360 74 V 352"/><path class="life" d="M605 74 V 352"/>
+  <text class="mid t-sm" x="235" y="110">INCR counter: lower number</text>
+  <path class="ln1 arr1" d="M115 120 H 352"/>
+  <circle class="step" cx="84" cy="120" r="11"/><text class="step-t" x="84" y="124">1</text>
+  <text class="mid t-sm" x="487" y="152">INCR counter: higher number</text>
+  <path class="ln1 arr1" d="M605 162 H 368"/>
+  <circle class="step" cx="626" cy="162" r="11"/><text class="step-t" x="626" y="166">2</text>
+  <text class="mid t-sm" x="487" y="194">ZADD, then ZRANK: rank 4</text>
+  <path class="ln1 arr1" d="M605 204 H 368"/>
+  <circle class="step" cx="626" cy="204" r="11"/><text class="step-t" x="626" y="208">3</text>
+  <text class="mid t-sm" x="487" y="236">B gets a slot</text>
+  <path class="ln2 dash arr2" d="M368 246 H 602"/>
+  <text class="mid t-sm" x="235" y="278">ZADD, then ZRANK: rank 4</text>
+  <path class="ln1 arr1" d="M115 288 H 352"/>
+  <circle class="step" cx="84" cy="288" r="11"/><text class="step-t" x="84" y="292">4</text>
+  <text class="mid t-sm" x="235" y="320">A gets a slot</text>
+  <path class="ln2 dash arr2" d="M352 330 H 122"/>
+  <rect class="b5" x="190" y="358" width="340" height="50" rx="10"/>
+  <use href="#ic-warning" class="ic i5" x="206" y="366" width="28" height="28"/>
+  <text class="t-b" x="246" y="382">6 holders, limit of 5</text>
+  <text class="t-sm" x="246" y="400">B now at rank 5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The race for the last slot.</b> A has the lower counter, so A sorts ahead of B. B checked its rank too early. A's entry pushes B to rank 5, and six holders now share a limit of five.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Got a slot</span><span><i class="l5"></i>Over the limit</span></div>
+</figure>
+
+<p>The book notes that the counter makes this race less likely. Clocks no longer matter for the order. But several round trips still leave room for the race.</p>
+<div class="block warn" data-label="Book inconsistency"><p>The book says B learns of the theft when it tries to release or renew. The code does not show that. A release or refresh by B still finds B's identifier, so both calls succeed.</p></div>
+
+<h3 class="q" data-step="why">Why do we still need a lock?</h3>
+<p>The counter removes the clock from the race. The race is still possible, because the steps run in several round trips.</p>
+<p>A lock makes other clients wait while one client runs its steps. That blocks the bad order of steps. The book reuses the lock from section 6.2 for this.</p>
+
+<h3 id="c-semaphore-with-lock" class="q" data-step="how"data-def="A strict semaphore with a lock takes a short lock before the fair code runs, so clients that use it cannot race each other.">How does a lock fix the race?</h3>
+<p>The fix reuses the <a data-ref="distributed-lock">distributed lock</a> from section 6.2. The caller first tries to get the lock for the semaphore.</p>
+<p>If it gets the lock, it runs the normal fair steps. If it does not, the semaphore attempt fails too.</p>
+<p>For example, if the lock stays busy for 0.01 seconds, the call returns None.</p>
+<ol class="steps">
+<li>Try to get the lock, waiting up to 0.01 seconds.</li>
+<li>If the lock is not got, return None. The semaphore attempt fails.</li>
+<li>If the lock is got, run the fair acquire steps while holding it.</li>
+<li>Release the lock in a finally block. A finally block runs even if an error happens.</li>
+</ol>
+
+<figure class="diagram html-dg" id="dg-lock-wrap"><div class="flow"><div class="node n1">Try the lock<small>wait up to 0.01 s</small></div><div class="arrow">→</div><div class="node n2">Got the lock?<small>no: return None</small></div><div class="arrow">→</div><div class="node n3">Run fair steps<small>acquire_fair_semaphore()</small></div><div class="arrow">→</div><div class="node n4">Release the lock<small>finally block, always</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The lock wraps the fair steps.</b> The lock is held only while the fair code runs. The lock is released even after an error.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">What does the lock wrapper look like in code?</h3>
+<p>The book's wrapper function is shown next. It calls the fair acquire function inside a lock.</p>
+<p class="listing-cap"><b>Listing 6.17</b> The acquire_semaphore_with_lock() function</p>
+<pre><code class="lang-python">def acquire_semaphore_with_lock(conn, semname, limit, timeout=10):
+    identifier = acquire_lock(conn, semname, acquire_timeout=.01)
+    if identifier:
+        try:
+            return acquire_fair_semaphore(conn, semname, limit, timeout)
+        finally:
+            release_lock(conn, semname, identifier)</code></pre>
+<ul>
+<li><code>def acquire_semaphore_with_lock(conn, semname, limit, timeout=10):</code> takes the same values as the fair acquire function.</li>
+<li><code>identifier = acquire_lock(conn, semname, acquire_timeout=.01)</code> tries to get the lock. It waits up to 0.01 seconds, which is 10 milliseconds.</li>
+<li><code>if identifier:</code> checks whether the lock was got. If it was not, the check fails, and the function ends with None.</li>
+<li><code>try:</code> starts a block that runs the fair acquire code.</li>
+<li><code>return acquire_fair_semaphore(conn, semname, limit, timeout)</code> runs the fair acquire while the lock is held. Its result goes back to the caller.</li>
+<li><code>finally:</code> starts a part that runs every time, even after the return.</li>
+<li><code>release_lock(conn, semname, identifier)</code> releases the lock with the identifier that got it.</li>
+</ul>
+<div class="io"><div><b>Input</b>The connection, the semaphore name, a limit such as 5, and a timeout (10 seconds by default).</div><div><b>Output</b>An identifier string if the caller gets a slot. None if the lock or the semaphore is busy.</div></div>
+<div class="block warn" data-label="Book inconsistency"><p>Listing 6.17 calls <code>acquire_lock()</code>, the version from section 6.2.3. That version has no lock timeout. The text says to reuse the lock with timeouts from section 6.2.5, which is <code>acquire_lock_with_timeout()</code>.</p><p>The timeout matters because a crashed holder would otherwise keep the lock forever. Section 6.2.5 gives that reason.</p></div>
+
+<div class="example book" data-title="Other uses of semaphores"><p>The book names three more uses. A semaphore can limit how many API calls run at once.</p>
+<p>It can also limit database queries. This cuts query times and helps prevent <a data-ref="dogpiling">dogpiling</a>, where slow transactions overlap. The book links this to dogpiling in section 6.2.4.</p>
+<p>The third use is downloading web pages. A robots.txt file is a plain text file on a website. It sets rules for automatic clients.</p>
+<p>The robots.txt file may allow only three requests at a time. A semaphore keeps the downloader within that limit.</p></div>
+
+<h3 class="q" data-step="alternatives">What are the trade-offs between the three semaphores?</h3>
+<p>After all this work, the final answer needs a lock. The book notes that Redis often has several ways to solve one problem. Each way has trade-offs.</p>
+<p>The book suggests the strictest version. A simpler version may save time, but it can use too many resources.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Clock-based semaphore</td><td>Uses the system clock. It can go over the limit.</td><td>You trust the clocks, never refresh, and accept occasional extra holders.</td></tr>
+<tr><td>Fair semaphore</td><td>Uses a counter and an owner ZSET. It can still go over the limit at times.</td><td>Clocks may differ by 1 or 2 seconds, and occasional extra holders are acceptable.</td></tr>
+<tr class="this"><td>Semaphore with a lock</td><td>Takes a lock first, so the limit holds every time.</td><td>The limit must hold every single time.</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the locked semaphore?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It is correct every time, so the limit always holds.</li>
+<li>It reuses the lock from section 6.2, so no new design is needed.</li>
+<li>It keeps the fair order and the refresh method.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The lock adds more commands and a short wait.</li>
+<li>If the lock stays busy for 0.01 seconds, the call fails, even when a slot is free.</li>
+<li>It has the most code to read and maintain.</li>
+<li>The lock needs its own timeout rules, from section 6.2.5.</li>
+</ul></div></div>
+
+<div class="takeaways"><ul>
+<li>A counting semaphore limits how many clients can use a resource at once.</li>
+<li>A basic semaphore stores each holder in a sorted set, with a timestamp as the score.</li>
+<li>Clock differences between hosts make the basic semaphore unfair.</li>
+<li>A fair semaphore adds a counter and an owner ZSET, so the counter sets the order.</li>
+<li>A holder refreshes its timestamp to keep its slot longer than the timeout.</li>
+<li>Two clients can race for the last slot, so the strict version takes a lock first.</li>
+<li>Pick the version that matches how strict your limit must be.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="counting-semaphore">Counting semaphore</a> · <a data-ref="fair-semaphore">Fair semaphore</a> · <a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="lock-timeout-expire">Lock timeouts</a> · <a data-ref="sorted-set-zadd">Sorted sets (ZSET)</a> · <a data-ref="sorted-set-rank-score">ZRANK</a> · <a data-ref="sorted-set-remove-range">ZREMRANGEBYSCORE</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="incr-command">INCR</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="race-condition">Race condition</a> · <a data-ref="dogpiling">Dogpiling</a></p></div>

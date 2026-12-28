@@ -1,0 +1,56 @@
+257Rewriting locks and semaphores with Lua
+acquired = False
+end = time.time() + acquire_timeout
+while time.time() < end and not acquired:
+acquired = acquire_lock_with_timeout_lua(
+conn, [lockname], [lock_timeout, identifier]) == 'OK'
+time.sleep(.001 * (not acquired))
+return acquired and identifier
+acquire_lock_with_timeout_lua = script_load('''
+if redis.call('exists', KEYS[1]) == 0 then
+return redis.call('setex', KEYS[1], unpack(ARGV))
+end
+''')
+There aren’t any significant changes in the code, except that we change the com-
+mands we use so that if a lock is acquired, it always has a timeout. Let’s also go ahead
+and rewrite the release lock code to use Lua.
+ Previously, we watched the lock key, and then verified that the lock still had the
+same value. If it had the same value, we removed the lock; otherwise we’d say that the
+lock was lost. Our Lua version of release_lock() is shown next.
+def release_lock(conn, lockname, identifier):
+lockname = 'lock:' + lockname
+return release_lock_lua(conn, [lockname], [identifier])
+release_lock_lua = script_load('''
+if redis.call('get', KEYS[1]) == ARGV[1] then
+return redis.call('del', KEYS[1]) or true
+end
+''')
+Unlike acquiring the lock, releasing the lock became shorter as we no longer needed
+to perform all of the typical WATCH/MULTI/EXEC steps.
+ Reducing the code is great, but we haven’t gotten far if we haven’t actually improved
+the performance of the lock itself. We’ve added some instrumentation to the locking
+code along with some benchmarking code that executes 1, 2, 5, and 10 parallel processes
+to acquire and release locks repeatedly. We count the number of attempts to acquire the
+lock and how many times the lock was acquired over 10 seconds, with both our original
+and Lua-based acquire and release lock functions. Table 11.2 shows the number of calls
+that were performed and succeeded.
+Listing 11.6 A rewritten release_lock() that uses Lua
+Table 11.2 Performance of our original lock against a Lua-based lock over 10 seconds
+Benchmark configuration Tries in 10 seconds Acquires in 10 seconds
+Original lock, 1 client 31,359 31,359
+Original lock, 2 clients 30,085 22,507
+Actually acquire the lock,
+checking to verify that the Lua
+call completed successfully.
+If the lock doesn’t 
+already exist, again 
+remembering that tables 
+use 1-based indexing.
+Set the key with the provided
+expiration and identifier.
+Call the Lua function 
+that releases the lock.
+Make sure that the 
+lock matches.
+Delete the lock and ensure
+that we return true.

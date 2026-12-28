@@ -1,0 +1,461 @@
+<h1>Service discovery and configuration</h1>
+<p class="lead">Applications need to know where their servers and settings are. This section stores that configuration in Redis, instead of in files on each machine. Applications then read the settings from one place.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is service discovery, and why store configuration in Redis?</li>
+<li>How does a maintenance flag work with a one-second check?</li>
+<li>How do set_config() and get_config() store and read settings?</li>
+<li>Why run one Redis server for each part of an application?</li>
+<li>How does the redis_connection() decorator open connections for us?</li>
+</ul></div>
+
+<h2 id="service-discovery-and-configuration">Keeping configuration in Redis</h2>
+<div class="tldr"><p>Service discovery means an application can find the servers and settings it needs. Redis can hold that configuration, so servers do not need new files pushed to them.</p></div>
+
+<h3 class="q" data-step="what" id="c-service-discovery-config" data-def="Service discovery through Redis config means applications read the addresses and settings they need from Redis, not from local files.">What is service discovery through Redis config?</h3>
+<p>Service discovery is how an application finds the servers and services it needs. Here, Redis stores that information.</p>
+<p>For example, a web server can read the address of its statistics server from a key in Redis.</p>
+<p>The book describes the goal this way. Applications can almost configure themselves, because they read their settings from Redis.</p>
+
+<h3 class="q" data-step="why">Why does configuration become hard to manage?</h3>
+<p>Configuration tells an application where to connect. Most systems keep it in files on disk.</p>
+<p>When a machine breaks or a connection fails, the team may need to update many files. Those files can sit in several places.</p>
+
+<h3 class="q" data-step="how">How does moving configuration to Redis help?</h3>
+<ol class="steps">
+<li>Store each setting as a key in Redis.</li>
+<li>Each application reads the setting from Redis when it needs it.</li>
+<li>When a setting changes, update the key once.</li>
+<li>No tool needs to push files or reload the servers.</li>
+</ol>
+
+<figure class="diagram" id="dg-config-before-after">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Before: an admin pushes a config file to web servers that must reload. After: an admin sets one Redis key, and the web servers read it.">
+  <rect class="zone" x="20" y="20" width="680" height="140" rx="10"/>
+  <text class="t-b" x="36" y="46">Before: files on each server</text>
+  <use href="#ic-user" class="ic i7" x="34" y="60" width="40" height="40"/>
+  <text class="mid t-sm" x="54" y="118">Admin</text>
+  <path class="ln arr" d="M84 80 H 426"/>
+  <text class="mid t-sm" x="255" y="70">push files</text>
+  <rect class="b3" x="430" y="50" width="260" height="95" rx="10"/>
+  <use href="#ic-server" class="ic i3" x="462" y="62" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="542" y="62" width="36" height="36"/>
+  <use href="#ic-server" class="ic i3" x="622" y="62" width="36" height="36"/>
+  <text class="mid t-sm" x="480" y="118">web 1</text><text class="mid t-sm" x="560" y="118">web 2</text><text class="mid t-sm" x="640" y="118">web 3</text>
+  <text class="mid t-sm t-mute" x="560" y="138">each reloads its file</text>
+  <rect class="zone" x="20" y="190" width="680" height="130" rx="10"/>
+  <text class="t-b" x="36" y="216">After: one key in Redis</text>
+  <use href="#ic-user" class="ic i7" x="34" y="230" width="40" height="40"/>
+  <text class="mid t-sm" x="54" y="288">Admin</text>
+  <path class="ln arr" d="M84 250 H 196"/>
+  <text class="mid t-sm" x="140" y="240">set one key</text>
+  <rect class="b2" x="200" y="222" width="130" height="92" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="251" y="228" width="28" height="28"/>
+  <text class="mid t-b" x="265" y="276">Redis key</text><text class="mid t-sm t-mute" x="265" y="296">one setting</text>
+  <path class="ln arr" d="M334 268 H 426"/>
+  <text class="mid t-sm" x="380" y="258">read</text>
+  <rect class="b2" x="430" y="222" width="260" height="92" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="462" y="232" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="542" y="232" width="36" height="36"/>
+  <use href="#ic-server" class="ic i2" x="622" y="232" width="36" height="36"/>
+  <text class="mid t-sm" x="480" y="290">web 1</text><text class="mid t-sm" x="560" y="290">web 2</text><text class="mid t-sm" x="640" y="290">web 3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Files versus one Redis key.</b> In the top row, every server needs a new file. In the bottom row, the servers read one shared key.</figcaption>
+<div class="legend"><span><i class="l3"></i>Files and reloads (before)</span><span><i class="l2"></i>Redis (after)</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a system that grows</h3>
+<div class="example book" data-title="When configuration gets out of hand"><div class="example-head"><span class="src-badge book">From the book</span>When configuration gets out of hand</div><div class="example-body">
+<p>As your use of Redis and other services grows, keeping configuration information can get out of hand.</p>
+<p>It is not a big deal when you have one Redis server, one database server, and one web server. But the work grows in these cases:</p>
+<ul>
+<li>When you have a Redis master with a few slaves.</li>
+<li>When you have different Redis servers for different applications.</li>
+<li>When you have even master and slave database servers.</li>
+</ul>
+<p>In each case, keeping all of that configuration can be a pain.</p>
+</div></div>
+<p>A master is the main server that accepts changes. A slave is a copy that follows the master. The book uses these older words.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of Redis configuration?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A setting changes in one place. No files need pushing to each server.</li>
+<li>Servers read the new value, so no tool needs to make them reload.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each application must reach the Redis server that holds the settings.</li>
+<li>One change can affect many servers at once, so a wrong value spreads just as fast.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives?</h3>
+<p>The book contrasts files with Redis. Pick the approach that fits how many servers you run and how often settings change.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Configuration in Redis (this section)</td><td>Settings are keys in Redis. Applications read them, and no files are pushed.</td><td>Many services need the same settings, and the settings change often.</td></tr>
+<tr><td>Configuration files on disk</td><td>Each machine keeps files. A change means pushing files and often reloading or restarting the servers.</td><td>The setup is small, such as one Redis, one database and one web server.</td></tr>
+</tbody></table>
+
+<h2 id="using-redis-to-store-configuration-information">Using Redis to store configuration information</h2>
+<div class="tldr"><p>A maintenance flag is one Redis key. Web servers read it, and they check Redis at most once per second.</p></div>
+
+<h3 class="q" data-step="what" id="c-is-under-maintenance" data-def="The maintenance flag is the Redis key is-under-maintenance, which marks the site as under maintenance when it holds a value.">What is the maintenance flag?</h3>
+<p>The simplest shared setting is a flag. It tells the web servers whether the site is under maintenance.</p>
+<p>When the flag is on, the web servers skip database requests. They show a message instead: <code>Sorry, we're under maintenance; try again later</code>.</p>
+<p>When the flag is off, the web servers handle requests as normal.</p>
+
+<h3 class="q" data-step="why">Why not update files on every server?</h3>
+<p>To change one flag with files, you must push new files to every web server. The book notes that servers may also need a reload or a restart.</p>
+<p>With the flag in Redis, one key change reaches all the web servers. For example, one change can switch every web server to the maintenance message.</p>
+<p>The web servers do not need new files.</p>
+
+<h3 class="q" data-step="how">How does is_under_maintenance() work?</h3>
+<p>The web servers call this function through a middleware layer or plugin, like the caching one in <a data-ref="web-page-cache">chapter 2</a>. If the function returns True, the server shows the maintenance page.</p>
+<p>The function does not read Redis on every call. The book notes that people love to press Refresh on a maintenance page. The time check keeps the load on Redis low.</p>
+<ol class="steps">
+<li>Check whether at least 1 second has passed since the last check.</li>
+<li>If so, record the time of this check.</li>
+<li>Read the maintenance key, and store True or False.</li>
+<li>Return the saved answer.</li>
+</ol>
+<p>If less than 1 second has passed, the function skips steps 2 and 3. It returns the saved answer.</p>
+
+<figure class="diagram" id="dg-maintenance-timeline">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A timeline of four visitor requests in two seconds. Requests at 0.0 and 1.1 seconds read Redis. Requests at 0.5 and 1.6 seconds use the saved answer.">
+  <path class="ln arr" d="M40 110 H 700"/>
+  <path class="ln" d="M80 104 V 116"/><path class="ln" d="M380 104 V 116"/><path class="ln" d="M680 104 V 116"/>
+  <text class="mid t-sm" x="80" y="136">0 s</text><text class="mid t-sm" x="380" y="136">1 s</text><text class="mid t-sm" x="680" y="136">2 s</text>
+  <path class="life" d="M80 124 V 170"/><path class="life" d="M230 124 V 170"/><path class="life" d="M410 124 V 170"/><path class="life" d="M560 124 V 170"/>
+  <text class="mid t-sm" x="80" y="84">0.0 s</text><text class="mid t-sm" x="230" y="84">0.5 s</text><text class="mid t-sm" x="410" y="84">1.1 s</text><text class="mid t-sm" x="560" y="84">1.6 s</text>
+  <circle class="step" cx="80" cy="110" r="12"/><text class="step-t" x="80" y="114">1</text>
+  <circle class="step" cx="230" cy="110" r="12"/><text class="step-t" x="230" y="114">2</text>
+  <circle class="step" cx="410" cy="110" r="12"/><text class="step-t" x="410" y="114">3</text>
+  <circle class="step" cx="560" cy="110" r="12"/><text class="step-t" x="560" y="114">4</text>
+  <rect class="b2" x="20" y="170" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="80" y="195">reads Redis</text><text class="mid t-sm t-mute" x="80" y="215">first check</text>
+  <rect class="b7" x="170" y="170" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="230" y="195">saved answer</text><text class="mid t-sm t-mute" x="230" y="215">no read</text>
+  <rect class="b2" x="350" y="170" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="410" y="195">reads Redis</text><text class="mid t-sm t-mute" x="410" y="215">1 s has passed</text>
+  <rect class="b7" x="500" y="170" width="120" height="60" rx="10"/>
+  <text class="mid t-b" x="560" y="195">saved answer</text><text class="mid t-sm t-mute" x="560" y="215">no read</text>
+  <rect class="zone" x="80" y="244" width="300" height="30" rx="8"/><text class="mid t-sm" x="230" y="264">0 to 1 s: one Redis read</text>
+  <rect class="zone" x="380" y="244" width="300" height="30" rx="8"/><text class="mid t-sm" x="530" y="264">1 to 2 s: one Redis read</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Four requests in two seconds.</b> Only two requests read Redis. The other two use the answer saved by the last check.</figcaption>
+<div class="legend"><span><i class="l2"></i>Reads Redis</span><span><i class="l7"></i>Uses saved answer</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 5.13</b> The is_under_maintenance() function</p>
+<pre><code class="lang-python">LAST_CHECKED = None
+IS_UNDER_MAINTENANCE = False
+
+def is_under_maintenance(conn):
+    global LAST_CHECKED, IS_UNDER_MAINTENANCE
+
+    if LAST_CHECKED &lt; time.time() - 1:
+        LAST_CHECKED = time.time()
+        IS_UNDER_MAINTENANCE = bool(
+            conn.get('is-under-maintenance'))
+
+    return IS_UNDER_MAINTENANCE</code></pre>
+<ol class="steps">
+<li><code>LAST_CHECKED = None</code> and <code>IS_UNDER_MAINTENANCE = False</code> are two global variables. The first stores the time of the last check. The second stores the last answer.</li>
+<li><code>def is_under_maintenance(conn):</code> takes a Redis connection.</li>
+<li><code>global LAST_CHECKED, IS_UNDER_MAINTENANCE</code> lets the function change the two global variables. The margin note says this is so the function can write to them later.</li>
+<li><code>if LAST_CHECKED &lt; time.time() - 1:</code> asks whether at least 1 second has passed since the last check.</li>
+<li><code>LAST_CHECKED = time.time()</code> records the time of this check. The margin note says this updates the last checked time.</li>
+<li><code>IS_UNDER_MAINTENANCE = bool(conn.get('is-under-maintenance'))</code> reads the key. <code>bool()</code> turns the value into True or False. The margin note says this finds out whether the system is under maintenance.</li>
+<li><code>return IS_UNDER_MAINTENANCE</code> returns the saved answer. The margin note says this returns whether the system is under maintenance.</li>
+</ol>
+<div class="block note" data-label="Note on the book's wording"><p>The book says that any value stored in the key means True. The code uses <code>bool()</code> on the value that <code>get()</code> returns.</p><p>An empty stored value gives False, because an empty value is false in Python. The book does not mention this case.</p></div>
+<div class="block note" data-label="Not from the book: Python 3 and None"><p>In Python 3, comparing None with a number raises a TypeError. The first call would fail on the line that compares <code>LAST_CHECKED</code>.</p><p>Starting <code>LAST_CHECKED</code> at 0 avoids the error. The book's listing is kept unchanged.</p></div>
+
+<h3 class="q" data-step="example">Example: turning maintenance on and off (illustrative)</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>An admin sets the key with <code>conn.set('is-under-maintenance', 'yes')</code>. The next check that runs reads a value, so the function returns True.</p>
+<p>Deleting the key with <code>conn.delete('is-under-maintenance')</code> turns maintenance off. The next check that runs finds no value, so the function returns False.</p>
+</div></div>
+
+<h3 class="q" data-step="example">Example: a busy site (illustrative)</h3>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Suppose 500 web servers each receive 100 requests per second. The numbers are made up.</p>
+<p>Without the wait, each request reads Redis. That is 50,000 reads per second.</p>
+<p>With the 1-second check, each server reads Redis at most once per second. That is at most 500 reads per second.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the one-second check?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The book says one function can affect thousands of web servers within 1 second.</li>
+<li>No configuration files need pushing, and no servers need a reload.</li>
+<li>The one-second check keeps the load on Redis low under heavy traffic.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A change can take up to 1 second to reach each web server.</li>
+<li>A shorter wait gives faster changes, but Redis gets more reads.</li>
+<li>A mistake spreads as fast as a correct change, because every server reads the same key.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the one-second check?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>One-second check (this section)</td><td>Each server reads Redis at most once per second.</td><td>Traffic is heavy, and Redis load must stay low.</td></tr>
+<tr><td>Shorter wait, or no wait</td><td>Each server reads Redis more often, so changes appear sooner. The book says the wait can be reduced or removed.</td><td>Fast changes matter more than the extra load on Redis.</td></tr>
+<tr><td>Configuration file on each server</td><td>Files are pushed to each server. Servers may need a reload or a restart.</td><td>The setup is small, such as one web server.</td></tr>
+</tbody></table>
+
+<p>The book calls the maintenance flag a toy example. It still shows the power of keeping configuration in one shared place.</p>
+<h2 id="one-redis-server-per-application-component">One Redis server per application component</h2>
+<div class="tldr"><p>Run one Redis server for each part of the application. One known server then holds a directory of the settings for every part.</p></div>
+
+<h3 class="q" data-step="what" id="c-one-redis-per-component" data-def="One Redis server per application component means each part of an application, such as logging or caching, uses its own Redis server.">What does one Redis server per component mean?</h3>
+<p>The book recommends one Redis server for every separate part of the application. For example, one for logging, one for statistics, one for caching and one for cookies.</p>
+<p>You can run several Redis servers on one machine. Each one needs its own port. You can also use separate databases inside one Redis server.</p>
+
+<h3 class="q" data-step="why">Why split the data into parts?</h3>
+<p>Most applications outgrow their first Redis server. They may need more space for caching, or more room for logs.</p>
+<p>Some applications also use the more advanced services described in later chapters. Then they need even more servers.</p>
+<p>Keeping each part's data in its own key space makes a later move to larger servers somewhat simpler. But more servers mean more configuration to manage.</p>
+
+<h3 class="q" data-step="how">How does one server act as a directory?</h3>
+<p>The book uses one known Redis server as a directory. The directory tells applications how to connect to the other servers.</p>
+<p>When the configuration changes, applications connect to the correct servers. The book notes the same method works for non-Redis servers and services.</p>
+<ol class="steps">
+<li>Name each configuration key <code>config:type:component</code>. For a Redis server, the type is <code>redis</code>.</li>
+<li><code>set_config()</code> saves one component's settings as JSON text in its key.</li>
+<li><code>get_config()</code> reads that key and returns the settings. It keeps a short local copy.</li>
+<li>An application reads the key for its component, then connects to that server.</li>
+</ol>
+
+<figure class="diagram" id="dg-config-directory">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="One known Redis server holds config keys. Each key points to the server for one component: logs, statistics, caching and cookies.">
+  <rect class="b2" x="190" y="24" width="340" height="140" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="206" y="38" width="30" height="30"/>
+  <text class="t-b" x="248" y="58">Known directory server</text>
+  <text class="t-sm t-mute" x="248" y="76">keys hold JSON settings</text>
+  <text class="t-mono" x="214" y="104">config:redis:logs</text>
+  <text class="t-mono" x="214" y="122">config:redis:statistics</text>
+  <text class="t-mono" x="214" y="140">config:redis:&lt;component&gt;</text>
+  <path class="ln" d="M360 164 V 196"/>
+  <path class="ln" d="M95 196 H 625"/>
+  <path class="ln arr" d="M95 196 V 226"/>
+  <path class="ln arr" d="M272 196 V 226"/>
+  <path class="ln arr" d="M448 196 V 226"/>
+  <path class="ln arr" d="M625 196 V 226"/>
+  <rect class="b1" x="20" y="226" width="150" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="81" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="95" y="284">Logs</text><text class="mid t-sm t-mute" x="95" y="304">Redis server</text>
+  <rect class="b1" x="197" y="226" width="150" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="258" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="272" y="284">Statistics</text><text class="mid t-sm t-mute" x="272" y="304">Redis server</text>
+  <rect class="b1" x="373" y="226" width="150" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="434" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="448" y="284">Caching</text><text class="mid t-sm t-mute" x="448" y="304">Redis server</text>
+  <rect class="b1" x="550" y="226" width="150" height="100" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="611" y="234" width="28" height="28"/>
+  <text class="mid t-b" x="625" y="284">Cookies</text><text class="mid t-sm t-mute" x="625" y="304">Redis server</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One directory, many servers.</b> The directory holds one key for each component. The key names follow the pattern config:redis:component.</figcaption>
+<div class="legend"><span><i class="l2"></i>Directory with config keys</span><span><i class="l1"></i>Component servers</span></div>
+</figure>
+
+<h3 class="q" data-step="how" id="c-get-config-set-config" data-def="Config storage means set_config() writes settings as JSON text, and get_config() reads them and keeps a short local copy.">How do set_config() and get_config() store and read settings?</h3>
+<p>set_config() writes the settings for one component. get_config() reads them back and keeps a local copy for a short time.</p>
+<p>The local copy can last 1 second, 10 seconds, or 0 seconds, depending on the need. The book shows the code for storing settings first.</p>
+<p class="listing-cap"><b>Listing 5.14</b> The set_config() function</p>
+<pre><code class="lang-python">def set_config(conn, type, component, config):
+    conn.set(
+        'config:%s:%s'%(type, component),
+        json.dumps(config))</code></pre>
+<ol class="steps">
+<li><code>def set_config(conn, type, component, config):</code> takes the connection to the config server, a service type such as <code>redis</code>, a component name and the settings.</li>
+<li><code>conn.set(</code> starts a SET command on the config server.</li>
+<li><code>'config:%s:%s'%(type, component),</code> builds the key name. Each <code>%s</code> is filled in with a value. For <code>redis</code> and <code>statistics</code>, the key is <code>config:redis:statistics</code>.</li>
+<li><code>json.dumps(config))</code> turns the settings into JSON text. Redis stores that text as a STRING value.</li>
+</ol>
+<div class="io"><div><b>Input</b><code>set_config(conn, 'redis', 'statistics', config)</code> with a dictionary of settings. The values here are illustrative.</div><div><b>Output (illustrative)</b>The key <code>config:redis:statistics</code> holds the text <code>{"host": "127.0.0.1", "port": 6379}</code>.</div></div>
+
+<p>The book notes that set_config() can store any JSON-encodable settings. With a slight change in meaning, get_config() could replace is_under_maintenance(). get_config() also keeps a local cache.</p>
+<p class="listing-cap"><b>Listing 5.15</b> The get_config() function</p>
+<pre><code class="lang-python">CONFIGS = {}
+CHECKED = {}
+
+def get_config(conn, type, component, wait=1):
+    key = 'config:%s:%s'%(type, component)
+
+    if CHECKED.get(key) &lt; time.time() - wait:
+        CHECKED[key] = time.time()
+        config = json.loads(conn.get(key) or '{}')
+        config = dict((str(k), config[k]) for k in config)
+        old_config = CONFIGS.get(key)
+
+        if config != old_config:
+            CONFIGS[key] = config
+
+    return CONFIGS.get(key)</code></pre>
+<ol class="steps">
+<li><code>CONFIGS = {}</code> and <code>CHECKED = {}</code> are two dictionaries. <code>CONFIGS</code> keeps the last settings for each key. <code>CHECKED</code> keeps the time of the last check for each key.</li>
+<li><code>def get_config(conn, type, component, wait=1):</code> takes the same arguments as set_config(), plus <code>wait</code>. The <code>wait</code> value is the number of seconds the local copy may last. It defaults to 1.</li>
+<li><code>key = 'config:%s:%s'%(type, component)</code> builds the same key name that set_config() used.</li>
+<li><code>if CHECKED.get(key) &lt; time.time() - wait:</code> asks whether the last check is older than <code>wait</code> seconds. The margin note says this checks whether the configuration should be updated.</li>
+<li><code>CHECKED[key] = time.time()</code> records the time of this check. The margin note says this updates the last time the code checked.</li>
+<li><code>config = json.loads(conn.get(key) or '{}')</code> reads the key and turns the JSON text into a dictionary. If the key is missing, it uses an empty dictionary. The margin note says this fetches the configuration.</li>
+<li><code>config = dict((str(k), config[k]) for k in config)</code> makes every key a plain string. The margin note says this converts keyword names to strings.</li>
+<li><code>old_config = CONFIGS.get(key)</code> gets the settings saved on the last change.</li>
+<li><code>if config != old_config:</code> and <code>CONFIGS[key] = config</code> store the new settings only when they differ. The margin notes say "if the configurations are different" and "update the configuration."</li>
+<li><code>return CONFIGS.get(key)</code> returns the saved settings, old or new.</li>
+</ol>
+<div class="block note" data-label="Not from the book: Python 3 and None"><p>In Python 3, the first call compares None with a number, which raises a TypeError. The book's code works in Python 2.</p><p>Using <code>CHECKED.get(key, 0)</code> avoids the error for a new key. The book's listing is kept unchanged.</p></div>
+<div class="block note" data-label="Effect of the wait value"><p>With <code>wait</code> set to 0, the check runs on almost every call. Then the settings come from Redis almost every time.</p><p>With the default of 1, each process reads a given key at most about once per second.</p></div>
+<h3 class="q" data-step="example">Example: finding the statistics server</h3>
+<div class="example book" data-title="The statistics server key"><div class="example-head"><span class="src-badge book">From the book</span>The statistics server key</div><div class="example-body">
+<p>For example, if we wanted to fetch connection information for the Redis server that holds statistics, we'd fetch the key <code>config:redis:statistics</code>.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of separate servers?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each part of the application has its own data and its own server.</li>
+<li>Separate key spaces make the move to more or larger servers somewhat simpler.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>More servers and databases mean more configuration to manage. The book calls this a chore.</li>
+<li>Every application must reach the directory server to find the others.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to one server per component?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>One Redis server for everything</td><td>All the data shares one server, so there is one place to manage.</td><td>The data is small, and one server has room for it.</td></tr>
+<tr><td>Several Redis databases on one server</td><td>Keys split by database number on one server. The book notes this reduces administration load.</td><td>You want fewer servers to manage.</td></tr>
+<tr><td>Several Redis servers on one machine</td><td>Each server runs on its own port.</td><td>You want separate servers, but you have one machine.</td></tr>
+<tr class="this"><td>One Redis server per component (this section)</td><td>Each part has its own server. A directory server tells applications where each one is.</td><td>You expect each part to grow on its own. The book recommends this.</td></tr>
+</tbody></table>
+
+<h2 id="automatic-redis-connection-management">Automatic Redis connection management</h2>
+<div class="tldr"><p>The redis_connection() decorator opens the right Redis connection for a function. The caller no longer needs to pass a connection.</p></div>
+
+<h3 class="q" data-step="what" id="c-redis-connection-decorator" data-def="redis_connection() is a decorator that connects to a named Redis component and passes that connection to the function it wraps.">What is the redis_connection() decorator?</h3>
+<p>A decorator is a function that receives another function. It can then change how that function behaves. Some decorators validate arguments, and some register callbacks.</p>
+<p>In Python, the @ line above a function applies a decorator to it. This decorator manages connections. It takes a component name, such as <code>'logs'</code>.</p>
+
+<h3 class="q" data-step="why">Why do we need a decorator for connections?</h3>
+<p>The book says that manually creating and passing connections to Redis can be tough. Each function needs a connection as its first argument.</p>
+<p>The caller would also fetch the configuration, connect to Redis and deal with the connection when done. The decorator does this work in one place.</p>
+<p>The decorator connects to every Redis server except the configuration server. The book says the caller then no longer needs to pass a connection.</p>
+
+<h3 class="q" data-step="how">How does the decorator open the connection?</h3>
+<p>The decorator works in layers. Each layer returns a function for the next layer to use.</p>
+<ol class="steps">
+<li><code>redis_connection('logs')</code> builds the key <code>config:redis:logs</code> and keeps it for later calls.</li>
+<li><code>wrapper(function)</code> receives the function to wrap. It copies the name and documentation of that function onto <code>call</code>.</li>
+<li>When the function is called, <code>call()</code> reads the last saved settings.</li>
+<li><code>call()</code> fetches the current settings with <code>get_config()</code>.</li>
+<li>It makes the keys plain text, then compares the new settings with the old ones.</li>
+<li>If they differ, it creates a new <code>redis.Redis</code> connection and stores it.</li>
+<li>It calls the original function with the connection first, then the other arguments.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-decorator-call" data-seq-why="The order matters. Settings are read before the function runs, and a new connection is made only when the settings changed.">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Sequence: the caller calls the wrapper. The wrapper reads settings from the config server, makes a connection if the settings changed, and then the wrapped function writes to the logs Redis server.">
+  <path class="life" d="M100 102 V 420"/><path class="life" d="M270 102 V 420"/><path class="life" d="M440 102 V 420"/><path class="life" d="M610 102 V 420"/>
+  <rect class="b1" x="30" y="12" width="140" height="90" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="86" y="20" width="28" height="28"/>
+  <text class="mid t-b" x="100" y="68">Caller</text><text class="mid t-sm t-mute" x="100" y="88">app code</text>
+  <rect class="b4" x="200" y="12" width="140" height="90" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="256" y="20" width="28" height="28"/>
+  <text class="mid t-b" x="270" y="68">Wrapper</text><text class="mid t-sm t-mute" x="270" y="88">decorator</text>
+  <rect class="b2" x="370" y="12" width="140" height="90" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="426" y="20" width="28" height="28"/>
+  <text class="mid t-b" x="440" y="68">Config server</text><text class="mid t-mono" x="440" y="88">config:redis:logs</text>
+  <rect class="b2" x="540" y="12" width="140" height="90" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="596" y="20" width="28" height="28"/>
+  <text class="mid t-b" x="610" y="68">Logs Redis</text><text class="mid t-sm t-mute" x="610" y="88">recent logs</text>
+  <path class="ln arr" d="M104 150 H 266"/>
+  <text class="mid t-sm" x="185" y="142">call log_recent(...)</text>
+  <path class="ln arr" d="M274 200 H 436"/>
+  <text class="mid t-sm" x="355" y="192">reads if wait passed</text>
+  <path class="ln dash arr" d="M436 240 H 274"/>
+  <text class="mid t-sm" x="355" y="232">settings as JSON</text>
+  <path class="ln arr" d="M270 275 H 300 V 297 H 274"/>
+  <text class="t-sm" x="310" y="287">connect if changed</text>
+  <path class="ln arr" d="M274 335 H 606"/>
+  <text class="mid t-sm" x="523" y="327">writes the log</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence diagram</span><b>One decorated call, in order.</b> The wrapper reads the settings if the wait time has passed. It makes a connection only when the settings changed. Then the function writes to the logs server.</figcaption>
+<div class="legend"><span><i class="l1"></i>App code</span><span><i class="l4"></i>Decorator wrapper</span><span><i class="l2"></i>Redis</span></div>
+</figure>
+
+<p>The decorator stores connections in a dictionary, so later calls reuse them. This matches the idea of <a data-ref="connection-reuse">reusing connections</a>.</p>
+
+<p>The book says the nested functions can be confusing at first. <code>redis_connection()</code> takes the component name and returns a wrapper.</p>
+<p>The wrapper takes the function to wrap and returns a caller. That caller gets the configuration, connects to Redis and calls the wrapped function.</p>
+<p class="listing-cap"><b>Listing 5.16</b> The redis_connection() function/decorator</p>
+<pre><code class="lang-python">REDIS_CONNECTIONS = {}
+
+def redis_connection(component, wait=1):
+    key = 'config:redis:' + component
+    def wrapper(function):
+        @functools.wraps(function)
+        def call(*args, **kwargs):
+            old_config = CONFIGS.get(key, object())
+            _config = get_config(
+                config_connection, 'redis', component, wait)
+
+            config = {}
+            for k, v in _config.iteritems():
+                config[k.encode('utf-8')] = v
+
+            if config != old_config:
+                REDIS_CONNECTIONS[key] = redis.Redis(**config)
+
+            return function(
+                REDIS_CONNECTIONS.get(key), *args, **kwargs)
+        return call
+    return wrapper</code></pre>
+<ol class="steps">
+<li><code>REDIS_CONNECTIONS = {}</code> is a dictionary. It keeps one Redis connection for each component key.</li>
+<li><code>def redis_connection(component, wait=1):</code> takes the component name, such as <code>'logs'</code>. The margin note says the name is passed to the decorator.</li>
+<li><code>key = 'config:redis:' + component</code> builds the key once. The margin note says the key is cached, because it is used on every call.</li>
+<li><code>def wrapper(function):</code> takes the function to wrap. The margin note says the wrapper wraps another function.</li>
+<li><code>@functools.wraps(function)</code> copies details of the original function onto the new function. The margin note says this copies metadata.</li>
+<li><code>def call(*args, **kwargs):</code> is the new function that replaces the original. <code>*args</code> collects any positional arguments, and <code>**kwargs</code> collects any named arguments.</li>
+<li><code>old_config = CONFIGS.get(key, object())</code> gets the last saved settings. <code>object()</code> is a placeholder used when no settings exist yet.</li>
+<li><code>_config = get_config(config_connection, 'redis', component, wait)</code> reads the current settings. The margin note says this gets the new configuration.</li>
+<li>The loop <code>config = {}</code> and <code>for k, v in _config.iteritems():</code> copies each setting. Each key is encoded as UTF-8 bytes. The margin note says this makes the settings usable for a connection.</li>
+<li><code>if config != old_config:</code> and <code>REDIS_CONNECTIONS[key] = redis.Redis(**config)</code> create a new connection only when the settings changed.</li>
+<li><code>return function(REDIS_CONNECTIONS.get(key), *args, **kwargs)</code> calls the original function. It passes the connection first, then the other arguments the caller gave.</li>
+<li><code>return call</code> gives back the fully wrapped function.</li>
+<li><code>return wrapper</code> gives back the wrapper, which the decorator then applies.</li>
+</ol>
+<div class="block note" data-label="Book note: config_connection"><p>The listing uses <code>config_connection</code>, but the book does not define it. The code assumes it is a connection to the config server.</p><p>The book does not show how to create that connection.</p></div>
+<div class="block note" data-label="Not from the book: Python 3 and Python 2"><p>The listing uses <code>iteritems()</code> and <code>.encode('utf-8')</code>. These belong to Python 2. In Python 3, the dictionary method is <code>items()</code>.</p><p>In Python 3, also drop <code>.encode('utf-8')</code>. The bytes keys cannot be passed to <code>redis.Redis(**config)</code>, which needs string keys. The bytes keys also make every comparison with <code>old_config</code> differ, so a new connection is made each call.</p><p>The book's listings are kept unchanged.</p></div>
+<div class="block note" data-label="Combining *args and **kwargs"><p>The book notes that this code combines two forms of argument passing. <code>*args</code> captures all positional arguments, and <code>**kwargs</code> captures all named arguments. The wrapper then passes them on to the function.</p><p>The book points to the Python language tutorial at <code>http://mng.bz/KM5x</code> for more detail.</p></div>
+<div class="block note" data-label="Decorators"><p>The book uses the @ syntax to apply a decorator. The decorator changes the function before the original is returned, or returns something else.</p><p>The book points to PEP 318 for the details. PEP 318 is the Python Enhancement Proposal about decorators, at <code>http://www.python.org/dev/peps/pep-0318/</code>.</p></div>
+
+<h3 class="q" data-step="example">Example: the decorated log_recent() function</h3>
+<p>The book applies the decorator to <a data-ref="recent-logs">log_recent()</a> from section 5.1.1. The result is listing 5.17.</p>
+<p class="listing-cap"><b>Listing 5.17</b> The decorated log_recent() function</p>
+<pre><code class="lang-python">@redis_connection('logs')
+def log_recent(conn, app, message):
+    'the old log_recent() code'
+
+log_recent('main', 'User 235 logged in')</code></pre>
+<ol class="steps">
+<li><code>@redis_connection('logs')</code> applies the decorator, using the component name <code>'logs'</code>. The margin note says the decorator is very easy to use.</li>
+<li><code>def log_recent(conn, app, message):</code> keeps its original definition. The margin note says the function definition does not change.</li>
+<li><code>'the old log_recent() code'</code> is a placeholder for the function body. The book uses it to stand in for the old code.</li>
+<li><code>log_recent('main', 'User 235 logged in')</code> calls the function without a connection. The margin note says the caller no longer needs to pass the log server connection.</li>
+</ol>
+<div class="io"><div><b>Input</b><code>log_recent('main', 'User 235 logged in')</code></div><div><b>Output</b>The book does not show a printed output. The log entry is written with the logs connection.</div></div>
+<p>The caller passes no connection. The decorator fetches the logs connection and adds it as the first argument.</p>
+<p>The book notes that the decorator removes a handful of lines from almost every function that uses Redis.</p>
+
+<div class="block note" data-label="Exercise from the book"><p>Try adding this decorator to the <a data-ref="access-time-context-manager">access_time()</a> context manager from section 5.2.3. Then the caller does not need to pass a connection.</p><p>The book says you can reuse this decorator with all the other examples in the book.</p></div>
+
+<p>The chapter 5 summary is on the <a href="chapter-05.html">chapter overview page</a>. Chapter 6 uses these ideas to build larger pieces of an application.</p>
+
+<div class="takeaways"><ul>
+<li>The maintenance flag is one Redis key. Web servers check it at most once per second.</li>
+<li>set_config() saves settings as JSON under keys named config:type:component.</li>
+<li>get_config() reads the settings and keeps a local copy for the wait time.</li>
+<li>One Redis server per component keeps each part's data separate, which simplifies later moves.</li>
+<li>A known directory server tells applications where each component's server is.</li>
+<li>redis_connection() reads the settings, makes a connection only when they change, and passes the connection to the function.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="service-discovery-config">Service discovery through Redis config</a> · <a data-ref="is-under-maintenance">Maintenance flag</a> · <a data-ref="get-config-set-config">Config storage</a> · <a data-ref="one-redis-per-component">One Redis server per component</a> · <a data-ref="redis-connection-decorator">redis_connection() decorator</a> · <a data-ref="string-get-set-del">STRING commands</a> · <a data-ref="json-encoded-rows">JSON encoded rows</a> · <a data-ref="connection-reuse">Connection reuse</a> · <a data-ref="recent-logs">Recent logs</a></p></div>

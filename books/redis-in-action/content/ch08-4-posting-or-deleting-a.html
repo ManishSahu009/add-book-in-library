@@ -1,0 +1,403 @@
+<h1>Posting or deleting a status update</h1>
+<p class="lead">A user posts a status message, and it must reach the home timelines of their followers. This section covers how posting works, how a status reaches followers in batches, and how a status is deleted.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How does posting a status update save the message?</li>
+<li>Why does the post call update only the first 1,000 followers?</li>
+<li>How does status fan-out copy a status ID into follower timelines?</li>
+<li>What does deleting a status update remove?</li>
+<li>Why can a deleted status ID stay in some home timelines?</li>
+</ul></div>
+
+<h2 id="posting-or-deleting-a-status-update">Posting a status update</h2>
+<div class="tldr"><p>Posting saves the status and adds its ID, a number that names it, to the poster’s <a data-ref="profile-timeline">profile timeline</a>. Then it copies the ID to followers. The call copies it to at most 1,000 followers, and tasks handle the rest later.</p></div>
+
+<h3 id="c-post-status" class="q" data-step="what" data-def="Posting a status update creates the status message, adds its ID to the poster’s profile timeline, and sends the ID to the followers’ home timelines.">What is posting a status update?</h3>
+<p>Posting status messages is one of the most basic actions on a site like Twitter. People post to share ideas, and others read to follow what is happening.</p>
+<p><dfn>Posting a status update</dfn> means a user shares a new message. Redis saves the message as a status HASH. A HASH is a Redis type that stores named fields and values under one key.</p>
+<p>The <a data-ref="status-message">status HASH</a> stores the message, the posted time, the status ID, the user ID (uid) and the login name. The book builds it in <a href="ch08-1-users-and-statuses.html#status-messages">section 8.1.2</a>.</p>
+<p>That section did not yet show how the status reaches anyone’s timeline. This section does.</p>
+<div class="example illustrative" data-title="Posting status 5001 for user 17"><p>For example, user 17 posts a message. Redis gives it the status ID 5001. The HASH is saved under the key status:5001.</p></div>
+
+<h3 class="q" data-step="why">Why does posting need more than one write?</h3>
+<p>Every follower needs the new status ID in their <a data-ref="home-timeline">home timeline</a>. This is the list of recent statuses that a user sees. For a few followers, this takes little time.</p>
+<p>The book says a user with up to about 1,000 followers can be updated at once. A user with 1 million, or even 25 million, followers would wait longer than is reasonable.</p>
+<p>So the book uses two steps. The first step updates the first 1,000 followers during the call. The second step starts a <a data-ref="delayed-task-queue">deferred task</a>, which is work that runs later in the background.</p>
+<p>The second step uses the task API that the book built in section 6.4.</p>
+<p>The book says the first step covers at least 99.9% of users who post. Only the top 0.1% of users need the second step.</p>
+<p>That is roughly 100,000 to 250,000 users with more than 1,000 followers, which is about 0.1% of the active users.</p>
+
+<h3 class="q" data-step="how">How does posting work, step by step?</h3>
+<p>Posting uses two functions. The first is post_status(). The second is syndicate_status(), which copies the ID to followers.</p>
+<p>Both functions write to a <a data-ref="sorted-set-zadd">sorted set (ZSET)</a>. A ZSET is a Redis type that keeps members in score order.</p>
+<ol class="steps">
+<li><code>post_status()</code> calls <code>create_status()</code> (from Listing 8.2) to save the status. If that fails, it returns <code>None</code>.</li>
+<li>It reads the posted time from the status HASH. If the time is missing, it returns <code>None</code>.</li>
+<li>It adds the status ID to the poster’s profile timeline. The key is <code>profile:UID</code>, where UID is the poster’s user ID.</li>
+<li>It calls <code>syndicate_status()</code> to copy the ID to the followers.</li>
+<li>It returns the status ID.</li>
+</ol>
+
+<figure class="diagram" id="dg-post-data">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="One post writes three kinds of Redis data: a status HASH, the poster's profile ZSET, and one home ZSET for each follower.">
+  <rect class="b0" x="250" y="12" width="220" height="58" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="266" y="24" width="34" height="34"/>
+  <text class="t-b" x="312" y="38">Poster</text><text class="t-sm t-mute" x="312" y="56">user ID: uid</text>
+  <path class="ln arr" d="M250 41 H 120 V 114"/>
+  <circle class="step" cx="180" cy="26" r="11"/><text class="step-t" x="180" y="30">1</text>
+  <rect class="b1" x="20" y="116" width="200" height="190" rx="10"/>
+  <use href="#ic-hash" class="ic i1" x="34" y="130" width="28" height="28"/>
+  <text class="t-b" x="72" y="148">status:ID</text><text class="t-sm t-mute" x="72" y="166">one HASH per status</text>
+  <text class="t-mono t-sm" x="36" y="200">message</text>
+  <text class="t-mono t-sm" x="36" y="222">posted</text>
+  <text class="t-mono t-sm" x="36" y="244">id, uid</text>
+  <text class="t-mono t-sm" x="36" y="266">login</text>
+  <path class="ln arr" d="M220 205 H 258"/>
+  <circle class="step" cx="239" cy="186" r="11"/><text class="step-t" x="239" y="190">2</text>
+  <rect class="b2" x="260" y="116" width="200" height="190" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="274" y="130" width="28" height="28"/>
+  <text class="t-b" x="312" y="148">profile:UID</text><text class="t-sm t-mute" x="312" y="166">ZSET of posts</text>
+  <text class="t-sm" x="276" y="200">member: status ID</text>
+  <text class="t-sm" x="276" y="222">score: posted time</text>
+  <text class="t-sm t-mute" x="276" y="256">one entry per post</text>
+  <path class="ln arr" d="M460 205 H 498"/>
+  <circle class="step" cx="479" cy="186" r="11"/><text class="step-t" x="479" y="190">3</text>
+  <rect class="b4" x="500" y="116" width="200" height="190" rx="10"/>
+  <use href="#ic-stream" class="ic i4" x="514" y="130" width="28" height="28"/>
+  <text class="t-b" x="552" y="148">home:FOLLOWER</text><text class="t-sm t-mute" x="552" y="166">ZSET per follower</text>
+  <text class="t-sm" x="516" y="200">same member and score</text>
+  <text class="t-sm" x="516" y="222">copied to each home</text>
+  <text class="t-sm t-mute" x="516" y="256">one copy per follower</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Data changed by one post.</b> Three kinds of Redis data change. The status HASH is created first. Then the ID goes into the poster’s profile and into each follower’s home timeline.</figcaption>
+<div class="legend"><span><i class="l1"></i>Created now</span><span><i class="l2"></i>Poster’s profile</span><span><i class="l4"></i>Copied to followers</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 8.6</b> Update a user’s profile timeline</p>
+<pre><code class="lang-python">def post_status(conn, uid, message, **data):
+    id = create_status(conn, uid, message, **data)
+    if not id:
+        return None
+
+    posted = conn.hget('status:%s'%id, 'posted')
+    if not posted:
+        return None
+
+    post = {str(id): float(posted)}
+    conn.zadd('profile:%s'%uid, **post)
+
+    syndicate_status(conn, uid, post)
+    return id
+</code></pre>
+
+<p>Here is what each line does:</p>
+<ol class="steps">
+<li><code>def post_status(conn, uid, message, **data):</code> starts the function. The <code>**data</code> part collects extra named values for the status.</li>
+<li><code>id = create_status(conn, uid, message, **data)</code> creates the status. Side note: “Create a status message using the earlier function.”</li>
+<li><code>if not id: return None</code> stops the function when creation failed. Side note: “If the creation failed, return.”</li>
+<li><code>posted = conn.hget('status:%s'%id, 'posted')</code> reads the posted time. Side note: “Get the time that the message was posted.”</li>
+<li><code>if not posted: return None</code> stops the function when the status cannot be found. Side note: “If the post wasn’t found, return.”</li>
+<li><code>post = {str(id): float(posted)}</code> builds a dictionary with one item. The key is the status ID as text. The value is the posted time as a number.</li>
+<li><code>conn.zadd('profile:%s'%uid, **post)</code> adds the status to the profile timeline. The ID is the member and the time is the score. Side note: “Add the status message to the user’s profile timeline.”</li>
+<li><code>syndicate_status(conn, uid, post)</code> sends the status to the followers. Side note: “Actually push the status message out to the followers of the user.”</li>
+<li><code>return id</code> returns the new status ID.</li>
+</ol>
+<div class="io"><div><b>Input</b>A user ID (uid), a message and any extra status fields.</div><div><b>Expected output (from the code)</b>The new status ID. The function returns None if a step fails.</div></div>
+<div class="block note" data-label="Not from the book"><p>The <code>**post</code> keyword form is the book’s style. Newer redis-py versions, from 3.0 on, expect a dictionary, such as <code>conn.zadd(key, {member: score})</code>.</p></div>
+
+<p>The book splits posting into two parts. The first part creates the status and adds it to the poster’s profile timeline. The second part adds the status to the followers’ home timelines.</p>
+<p>The sequence below shows these calls in time order. Steps 7 and 8 happen later, after the post call has returned.</p>
+
+<figure class="diagram seq" id="dg-seq-post-batches" data-seq-why="The post call returns before the later batches run. Only the order of the steps shows that timing.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence: the poster sends a post. The app creates the status in Redis, adds the ID to the profile, updates the first 1,000 followers, queues the rest and returns. Later, a worker takes the queued task and updates the next batch.">
+  <rect class="b1" x="25" y="10" width="150" height="62" rx="10"/><use href="#ic-user" class="ic i1" x="86" y="16" width="28" height="28"/><text class="mid t-b" x="100" y="64">Poster</text>
+  <rect class="b1" x="205" y="10" width="150" height="62" rx="10"/><use href="#ic-code" class="ic i1" x="266" y="16" width="28" height="28"/><text class="mid t-b" x="280" y="64">post_status()</text>
+  <rect class="b2" x="385" y="10" width="150" height="62" rx="10"/><use href="#ic-database" class="ic i2" x="446" y="16" width="28" height="28"/><text class="mid t-b" x="460" y="64">Redis</text>
+  <rect class="b4" x="565" y="10" width="150" height="62" rx="10"/><use href="#ic-gear" class="ic i4" x="626" y="16" width="28" height="28"/><text class="mid t-b" x="640" y="64">Worker</text>
+  <path class="life" d="M100 72 V 452"/><path class="life" d="M280 72 V 452"/><path class="life" d="M460 72 V 452"/><path class="life" d="M640 72 V 452"/>
+  <path class="ln1 arr1" d="M100 112 H 280"/><text class="mid t-sm" x="190" y="104">post a message</text>
+  <circle class="step" cx="40" cy="112" r="11"/><text class="step-t" x="40" y="116">1</text>
+  <path class="ln1 arr1" d="M280 154 H 460"/><text class="mid t-sm" x="370" y="146">create status HASH</text>
+  <circle class="step" cx="40" cy="154" r="11"/><text class="step-t" x="40" y="158">2</text>
+  <path class="ln1 arr1" d="M280 196 H 460"/><text class="mid t-sm" x="370" y="188">ZADD profile:UID</text>
+  <circle class="step" cx="40" cy="196" r="11"/><text class="step-t" x="40" y="200">3</text>
+  <path class="ln1 arr1" d="M280 238 H 460"/><text class="mid t-sm" x="370" y="230">first 1,000 followers</text>
+  <circle class="step" cx="40" cy="238" r="11"/><text class="step-t" x="40" y="242">4</text>
+  <path class="ln1 arr1" d="M280 280 H 460"/><text class="mid t-sm" x="370" y="272">queue later batch</text>
+  <circle class="step" cx="40" cy="280" r="11"/><text class="step-t" x="40" y="284">5</text>
+  <path class="ln2 dash arr2" d="M280 316 H 100"/><text class="mid t-sm" x="190" y="308">return status ID</text>
+  <circle class="step" cx="40" cy="316" r="11"/><text class="step-t" x="40" y="320">6</text>
+  <path class="ln dash" d="M25 344 H 695"/><text class="mid t-sm t-mute" x="360" y="364">later, in the background</text>
+  <path class="ln3 arr3" d="M640 394 H 460"/><text class="mid t-sm" x="550" y="386">take next task</text>
+  <circle class="step" cx="40" cy="394" r="11"/><text class="step-t" x="40" y="398">7</text>
+  <path class="ln3 arr3" d="M640 434 H 460"/><text class="mid t-sm" x="550" y="426">update next batch</text>
+  <circle class="step" cx="40" cy="434" r="11"/><text class="step-t" x="40" y="438">8</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One post, then later batches.</b> The post call returns after it queues the rest. A worker runs the queued batches later, in the background.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply</span><span><i class="l3"></i>Later, in the background</span></div>
+</figure>
+
+<h3 id="c-status-fanout" class="q" data-step="what" data-def="Status fan-out is copying a new status ID into the home timeline of every follower of the user who posted it.">What is status fan-out?</h3>
+<p><dfn>Status fan-out</dfn> spreads one status to many places. Here, one status ID is copied into the home timeline of each follower.</p>
+<p>For example, if user 17 has followers 21, 22 and 23, status 5001 goes to home:21, home:22 and home:23. This example is illustrative.</p>
+
+<h3 class="q" data-step="how">How does syndicate_status() copy the ID?</h3>
+<p>The function works in batches. Each pass reads up to 1,000 followers from the <a data-ref="follow-lists">followers ZSET</a>, named followers:UID. It then copies the status into each follower’s home timeline.</p>
+<p>Each pass starts from a score. The score is the time when a follower started following the user.</p>
+<ol class="steps">
+<li>It reads up to 1,000 followers whose score is at or after <code>start</code>.</li>
+<li>It creates a pipeline with <code>pipeline(False)</code>. This batch is not wrapped in a transaction (see <a data-ref="non-transactional-pipeline">non-transactional pipeline</a>).</li>
+<li>For each follower, it adds the status to <code>home:FOLLOWER</code>.</li>
+<li>It trims each home timeline, so only the newest <code>HOME_TIMELINE_SIZE</code> entries stay. The book sets this to 1000 in the previous section.</li>
+<li>It runs all the queued commands with <code>execute()</code>.</li>
+<li>If the batch was full (1,000 followers), it schedules the same function for the next batch.</li>
+</ol>
+
+<p class="listing-cap"><b>Listing 8.7</b> Update a user’s followers’ home timelines</p>
+<pre><code class="lang-python">POSTS_PER_PASS = 1000
+def syndicate_status(conn, uid, post, start=0):
+    followers = conn.zrangebyscore('followers:%s'%uid, start, 'inf',
+        start=0, num=POSTS_PER_PASS, withscores=True)
+
+    pipeline = conn.pipeline(False)
+    for follower, start in followers:
+        pipeline.zadd('home:%s'%follower, **post)
+        pipeline.zremrangebyrank(
+            'home:%s'%follower, 0, -HOME_TIMELINE_SIZE-1)
+    pipeline.execute()
+
+    if len(followers) &gt;= POSTS_PER_PASS:
+        execute_later(conn, 'default', 'syndicate_status',
+            [conn, uid, post, start])
+</code></pre>
+
+<p>Here is what each line does:</p>
+<ol class="steps">
+<li><code>POSTS_PER_PASS = 1000</code> sets the batch size. Side note: “Only send to 1000 users per pass.”</li>
+<li><code>def syndicate_status(conn, uid, post, start=0):</code> starts the function. The <code>start</code> value is a score. Its default, 0, means the first pass accepts every score.</li>
+<li><code>followers = conn.zrangebyscore('followers:%s'%uid, start, 'inf', ...)</code> reads one batch. It takes followers with a score from <code>start</code> up to infinity. The keyword <code>start=0</code> is a list offset, not a score. <code>num=POSTS_PER_PASS</code> limits the batch to 1,000. <code>withscores=True</code> also returns each score. Side note: “Fetch the next group of 1000 followers, starting at the last person to be updated last time.”</li>
+<li><code>pipeline = conn.pipeline(False)</code> creates a pipeline that is not a transaction.</li>
+<li><code>for follower, start in followers:</code> loops over each follower and score pair. After the loop, <code>start</code> holds the last score. Side note: “Iterating through the followers results will update the ‘start’ variable, which we can later pass on to subsequent syndicate_status() calls.”</li>
+<li><code>pipeline.zadd('home:%s'%follower, **post)</code> adds the status to one follower’s home timeline.</li>
+<li><code>pipeline.zremrangebyrank('home:%s'%follower, 0, -HOME_TIMELINE_SIZE-1)</code> removes the oldest entries. Only the newest <code>HOME_TIMELINE_SIZE</code> entries stay. Side note for line 6: “Add the status to the home timelines of all of the fetched followers.” Side note for line 7: “Trim the home timelines so they don’t get too big.”</li>
+<li><code>pipeline.execute()</code> sends the queued commands to Redis.</li>
+<li><code>if len(followers) &gt;= POSTS_PER_PASS:</code> checks whether this batch was full.</li>
+<li><code>execute_later(conn, 'default', 'syndicate_status', [conn, uid, post, start])</code> queues the next pass as a <a data-ref="delayed-task-queue">delayed task</a>. The list holds the arguments, including the new start score. Side note: “If at least 1000 followers had received an update, execute the remaining updates in a task.”</li>
+</ol>
+<div class="io"><div><b>Input</b>A user ID (uid), the post dictionary from Listing 8.6, and start (default 0).</div><div><b>Expected output (from the code)</b>No return value. The function updates home timelines and may queue one more pass.</div></div>
+<div class="block note" data-label="Book note: name"><p>The name POSTS_PER_PASS counts followers, not posts. The book’s side note says “1000 users per pass.”</p></div>
+<div class="block note" data-label="Not from the book"><p>The range includes followers whose score equals start. So the last follower of one pass is read again in the next pass. Adding the same ID again changes nothing.</p></div>
+
+<h3 class="q" data-step="example">Example: how is a user with 2,500 followers handled?</h3>
+<div class="example illustrative" data-title="A user with 2,500 followers"><p>User 17 has 2,500 followers and posts status 5001. The call updates the first 1,000 home timelines. It then queues a task for the next batch.</p><p>That task updates the next 1,000 and queues one more task. The last task updates the remaining followers.</p></div>
+
+<figure class="diagram" id="dg-fanout-batches">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Illustrative example with 2,500 followers. The first 1,000 are updated during the call. The next 1,000 are updated by task 1. The remaining followers, about 500, are updated by task 2.">
+  <text class="t-b" x="40" y="34">Example: 2,500 followers</text>
+  <rect class="b2" x="40" y="50" width="220" height="110" rx="10"/>
+  <use href="#ic-users" class="ic i2" x="56" y="64" width="30" height="30"/>
+  <text class="t-b" x="56" y="128">First 1,000 followers</text><text class="t-sm t-mute" x="56" y="148">updated in the call</text>
+  <circle class="step" cx="248" cy="62" r="11"/><text class="step-t" x="248" y="66">1</text>
+  <rect class="b3" x="290" y="50" width="220" height="110" rx="10"/>
+  <use href="#ic-clock" class="ic i3" x="306" y="64" width="30" height="30"/>
+  <text class="t-b" x="306" y="128">Next 1,000 followers</text><text class="t-sm t-mute" x="306" y="148">updated by task 1</text>
+  <circle class="step" cx="498" cy="62" r="11"/><text class="step-t" x="498" y="66">2</text>
+  <rect class="b3" x="540" y="50" width="140" height="110" rx="10"/>
+  <use href="#ic-clock" class="ic i3" x="556" y="64" width="30" height="30"/>
+  <text class="t-b" x="556" y="128">Remaining</text><text class="t-sm t-mute" x="556" y="148">updated by task 2</text>
+  <circle class="step" cx="668" cy="62" r="11"/><text class="step-t" x="668" y="66">3</text>
+  <text class="mid t-sm" x="150" y="190">During the call: 1,000</text>
+  <text class="mid t-sm" x="400" y="190">Task 1: 1,000</text>
+  <text class="mid t-sm" x="610" y="190">Task 2: about 500</text>
+  <path class="ln arr" d="M40 226 H 690"/>
+  <text class="t-sm t-mute" x="40" y="250">now: post call</text>
+  <text class="end t-sm t-mute" x="690" y="250">later</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Batches of 1,000 followers.</b> Illustrative numbers for 2,500 followers. The call updates the first batch. Tasks update the rest, up to 1,000 per task.</figcaption>
+<div class="legend"><span><i class="l2"></i>During the call</span><span><i class="l3"></i>Later, in tasks</span></div>
+</figure>
+
+<div class="block note" data-label="Exercise from the book"><p>In the last section, the book suggested an exercise to build named lists of users. Can you extend the syndicate_message() function to also update the list timelines?</p></div>
+<div class="block note" data-label="Book note: function name"><p>The exercise names syndicate_message(). Listing 8.7 defines syndicate_status(). This page uses the listing name.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this posting method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The post call returns quickly. It updates at most 1,000 home timelines before it returns.</li>
+<li>The book says at least 99.9% of posting users need only the first step.</li>
+<li>It uses simple Redis parts: HASH, ZSET, pipelines and deferred tasks.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every post writes once for each follower. The write work grows with the follower count.</li>
+<li>Users with more than 1,000 followers see the status later, after the tasks run.</li>
+<li>If the tasks run slowly, some followers see the status much later.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this posting method?</h3>
+<p>Writing to each follower at post time is called fan-out on write. Building timelines when a user reads them is called fan-out on read.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Two steps: first 1,000 now, rest in tasks (this book)</td><td>The call updates up to 1,000 followers. Tasks update the rest.</td><td>Most users have few followers, but some have very many.</td></tr>
+<tr><td>Update all followers in the call</td><td>Every home timeline is written before the call returns.</td><td>The user has up to about 1,000 followers.</td></tr>
+<tr><td>Fan-out on read (general knowledge, not from the book)</td><td>Nothing is copied at post time. Each home timeline is built when it is read.</td><td>Follower counts are very large, and building timelines on read is acceptable.</td></tr>
+</tbody></table>
+
+<h2 id="deleting-a-status-update">Deleting a status update</h2>
+<div class="tldr"><p>Deleting removes the status HASH and the ID from the poster’s own timelines. Copies in the followers’ home timelines stay behind. Reads skip them, because their status HASH is gone.</p></div>
+
+<h3 id="c-delete-status" class="q" data-step="what" data-def="Deleting a status update removes its status HASH, lowers the poster’s post count, and removes the ID from the poster’s own profile and home timelines.">What is deleting a status update?</h3>
+<p><dfn>Deleting a status update</dfn> removes one status from the system. The status HASH is deleted, and the poster’s post count goes down by one.</p>
+<p>The ID is also removed from the poster’s profile and home timelines. Copies in the followers’ home timelines are not removed. These leftover IDs are called zombie IDs, because no status is behind them.</p>
+<div class="example illustrative" data-title="Deleting status 5001 for user 17"><p>For example, user 17 deletes status 5001. Redis deletes status:5001, and ID 5001 leaves profile:17 and home:17.</p><p>A follower’s copy in home:21 stays until it is cleaned.</p></div>
+
+<h3 class="q" data-step="why">Why is deleting simpler than posting?</h3>
+<p>Suppose a user posts a status they regret. The book says deleting a status is pretty easy.</p>
+<p>When a timeline is read, the code removes empty results. The Python <code>filter()</code> function does this. It keeps only the items that pass a test.</p>
+<p>Because of this filter, a delete only needs to remove the HASH and update the post count. The other removals are extra, but they keep the poster’s timelines clean.</p>
+<div class="block note" data-label="Book note: the delete steps"><p>The text first says that only the HASH and the post count change. The listing also removes the ID from two timelines. The book later says that removal is not technically needed.</p></div>
+<div class="block note" data-label="Book note: function name"><p>The text calls the read function get_messages(). Listing 8.3 defines it as get_status_messages(). The book uses both names for the same function.</p></div>
+
+<h3 class="q" data-step="how">How does delete_status() work?</h3>
+<ol class="steps">
+<li>It takes a lock on the key <code>status:ID</code>. It waits up to 1 second for the lock.</li>
+<li>If it does not get the lock, it returns None.</li>
+<li>It checks that the poster’s uid matches the uid stored in the status HASH.</li>
+<li>It queues the delete commands in one transaction, with <code>pipeline(True)</code> (see <a data-ref="multi-exec">MULTI/EXEC transactions</a>).</li>
+<li>It removes the HASH, removes the ID from the poster’s two timelines, and lowers the post count.</li>
+<li>It releases the lock and returns True.</li>
+</ol>
+
+<p class="listing-cap"><b>Listing 8.8</b> A function to delete a previously posted status message</p>
+<pre><code class="lang-python">def delete_status(conn, uid, status_id):
+    key = 'status:%s'%status_id
+    lock = acquire_lock_with_timeout(conn, key, 1)
+    if not lock:
+        return None
+
+    if conn.hget(key, 'uid') != str(uid):
+        return None
+
+    pipeline = conn.pipeline(True)
+    pipeline.delete(key)
+    pipeline.zrem('profile:%s'%uid, status_id)
+    pipeline.zrem('home:%s'%uid, status_id)
+    pipeline.hincrby('user:%s'%uid, 'posts', -1)
+    pipeline.execute()
+
+    release_lock(conn, key, lock)
+    return True
+</code></pre>
+
+<p>Here is what each line does:</p>
+<ol class="steps">
+<li><code>def delete_status(conn, uid, status_id):</code> starts the function. It needs the poster’s user ID and the status ID.</li>
+<li><code>key = 'status:%s'%status_id</code> builds the key name of the status HASH.</li>
+<li><code>lock = acquire_lock_with_timeout(conn, key, 1)</code> tries to take a <a data-ref="distributed-lock">lock</a> on the key. A lock stops other clients from changing the same data. The helper is from Listing 6.11. Its <code>lock_timeout</code> defaults to 10 seconds. Side note: “Acquire a lock around the status object to ensure that no one else is trying to delete it when we are.”</li>
+<li><code>if not lock: return None</code> stops the function when no lock was taken. Side note: “If we didn’t get the lock, return.”</li>
+<li><code>if conn.hget(key, 'uid') != str(uid): return None</code> stops the function when the user is not the owner. Side note: “If the user doesn’t match the user stored in the status message, return.”</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a transaction. The queued commands run together, between MULTI and EXEC.</li>
+<li><code>pipeline.delete(key)</code> deletes the status HASH. Side note: “Delete the status message.”</li>
+<li><code>pipeline.zrem('profile:%s'%uid, status_id)</code> removes the ID from the poster’s profile timeline. Side note: “Remove the status message id from the user’s profile timeline.”</li>
+<li><code>pipeline.zrem('home:%s'%uid, status_id)</code> removes the ID from the poster’s own home timeline. Side note: “Remove the status message ID from the user’s home timeline.”</li>
+<li><code>pipeline.hincrby('user:%s'%uid, 'posts', -1)</code> lowers the post count by one. Side note: “Reduce the number of posted messages in the user information HASH.”</li>
+<li><code>pipeline.execute()</code> runs the queued commands.</li>
+<li><code>release_lock(conn, key, lock)</code> frees the lock, so other clients can use the key.</li>
+<li><code>return True</code> reports that the delete worked.</li>
+</ol>
+<div class="io"><div><b>Input</b>The poster’s user ID (uid) and the status ID, such as 5001 in the example above.</div><div><b>Expected output (from the code)</b>True after a delete. None if the lock is missing or the user does not match.</div></div>
+<div class="block note" data-label="Not from the book"><p>The user-mismatch check returns before <code>release_lock()</code> runs. The lock then stays until its timeout ends, which is 10 seconds by default.</p></div>
+
+<figure class="diagram" id="dg-delete-effect">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Effects of deleting status 5001. The status HASH is deleted. The ID is removed from the poster's profile and home timelines, and the post count goes down. The ID stays in a follower's home timeline.">
+  <text class="t-b t-mute" x="20" y="28">Redis key</text><text class="t-b t-mute" x="390" y="28">Effect of the delete</text>
+  <rect class="b0" x="20" y="44" width="310" height="56" rx="10"/>
+  <use href="#ic-hash" class="ic i1" x="34" y="55" width="30" height="30"/>
+  <text class="t-b" x="76" y="66">status:5001</text><text class="t-sm t-mute" x="76" y="84">HASH with the message</text>
+  <path class="ln arr" d="M330 72 H 388"/>
+  <rect class="b5" x="390" y="44" width="310" height="56" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="404" y="55" width="30" height="30"/>
+  <text class="t-b" x="446" y="66">Deleted</text><text class="t-sm" x="446" y="84">the HASH is removed</text>
+  <rect class="b0" x="20" y="116" width="310" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="34" y="127" width="30" height="30"/>
+  <text class="t-b" x="76" y="138">profile:17</text><text class="t-sm t-mute" x="76" y="156">poster’s profile timeline</text>
+  <path class="ln arr" d="M330 144 H 388"/>
+  <rect class="b2" x="390" y="116" width="310" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="404" y="127" width="30" height="30"/>
+  <text class="t-b" x="446" y="138">ID 5001 removed</text><text class="t-sm" x="446" y="156">from the profile timeline</text>
+  <rect class="b0" x="20" y="188" width="310" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="34" y="199" width="30" height="30"/>
+  <text class="t-b" x="76" y="210">home:17</text><text class="t-sm t-mute" x="76" y="228">poster’s own home timeline</text>
+  <path class="ln arr" d="M330 216 H 388"/>
+  <rect class="b2" x="390" y="188" width="310" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="404" y="199" width="30" height="30"/>
+  <text class="t-b" x="446" y="210">ID 5001 removed</text><text class="t-sm" x="446" y="228">from the poster’s home timeline</text>
+  <rect class="b0" x="20" y="260" width="310" height="56" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="34" y="271" width="30" height="30"/>
+  <text class="t-b" x="76" y="282">user:17</text><text class="t-sm t-mute" x="76" y="300">HASH with the post count</text>
+  <path class="ln arr" d="M330 288 H 388"/>
+  <rect class="b2" x="390" y="260" width="310" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="404" y="271" width="30" height="30"/>
+  <text class="t-b" x="446" y="282">Post count goes down</text><text class="t-sm" x="446" y="300">by one</text>
+  <rect class="b0" x="20" y="332" width="310" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i3" x="34" y="343" width="30" height="30"/>
+  <text class="t-b" x="76" y="354">home:21</text><text class="t-sm t-mute" x="76" y="372">a follower’s home timeline</text>
+  <path class="ln arr" d="M330 360 H 388"/>
+  <rect class="b3" x="390" y="332" width="310" height="56" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="404" y="343" width="30" height="30"/>
+  <text class="t-b" x="446" y="354">ID 5001 stays</text><text class="t-sm" x="446" y="372">a zombie ID, skipped when read</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>What one delete changes.</b> The poster’s own data is cleaned. A follower’s home timeline keeps the old ID, because the delete does not visit followers.</figcaption>
+<div class="legend"><span><i class="l5"></i>Deleted</span><span><i class="l2"></i>Removed or updated</span><span><i class="l3"></i>Left behind</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: what does a follower see after a delete?</h3>
+<div class="example illustrative" data-title="A zombie ID in a follower’s home timeline"><p>User 17 deletes status 5001. Follower 21 still has ID 5001 in home:21. When home:21 is read, Redis finds no HASH for 5001.</p><p>The read code gets an empty result for that ID. The filter() call removes it, so the status does not show.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this delete method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The delete changes only four keys: the HASH, two timelines and the user HASH.</li>
+<li>It does not write to each follower’s timeline, so it stays quick for users with many followers.</li>
+<li>Readers do not see the deleted status, because empty results are removed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Zombie IDs stay in followers’ home timelines and use up timeline slots until they are cleaned.</li>
+<li>A timeline page can show fewer statuses than requested, because empty results are removed.</li>
+<li>Full cleanup needs extra work later, such as the exercise below.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this delete method?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Filter on read (this book)</td><td>The delete touches only the poster’s data. Reads skip the zombie IDs.</td><td>Deletes are rare, and the skipped IDs cost little.</td></tr>
+<tr><td>Remove from every follower now (general knowledge, not from the book)</td><td>The delete also removes the ID from each follower’s home timeline.</td><td>The poster has few followers, so the extra writes are small.</td></tr>
+<tr><td>Clean up later in a task (the book’s exercise)</td><td>A background task removes the zombie IDs from follower timelines.</td><td>Deletes are frequent, and timelines must stay clean.</td></tr>
+</tbody></table>
+
+<div class="block note" data-label="Exercise from the book"><p>As statuses are deleted, zombie IDs stay in every follower’s home timeline. Can you remove them?</p><p>Hint: think about how the status was sent to followers in the first place. Bonus: also handle lists.</p></div>
+
+<div class="block note" data-label="Ideas for more features"><p>Posting and deleting cover the main user actions. The book lists more features that could round out a Twitter-like site:</p><ul>
+<li>Private users, along with the ability to request to follow someone</li>
+<li>Favorites (keeping in mind the privacy of a tweet)</li>
+<li>Direct messaging between users</li>
+<li>Replying to messages, resulting in conversation flow</li>
+<li>Reposting or retweeting of messages</li>
+<li>The ability to @mention users or #tag ideas</li>
+<li>Keeping a record of who @mentions someone</li>
+<li>Spam and abuse reporting and controls</li>
+</ul><p>Some social networks also offer these ideas:</p><ul>
+<li>Liking or +1 voting on status messages</li>
+<li>Moving status messages around the timeline depending on “importance”</li>
+<li>Direct messaging between a prespecified group of people (like in section 6.5.2)</li>
+<li>Groups where users can post to and/or follow a group timeline (public groups, private groups, or even announcement-style groups)</li>
+</ul></div>
+
+<p>The core functions are now complete. The next section builds the <a data-ref="streaming-api">streaming API</a>, which sends events to other services.</p>
+
+<div class="takeaways"><ul>
+<li>Posting saves the status HASH, then adds its ID to the poster’s profile timeline.</li>
+<li>The post call copies the ID to at most 1,000 followers.</li>
+<li>Status fan-out copies the ID to each follower’s home timeline, in batches of 1,000.</li>
+<li>Deferred tasks update the remaining followers later.</li>
+<li>According to the book, only the top 0.1% of users need the later tasks.</li>
+<li>Deleting removes the status HASH and the ID from the poster’s own timelines.</li>
+<li>Copies in followers’ home timelines stay behind as zombie IDs.</li>
+<li>Reads skip zombie IDs, because their status HASH is gone.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="post-status">Post status update</a> · <a data-ref="status-fanout">Status fan-out to follower timelines</a> · <a data-ref="delete-status">Delete status update</a> · <a data-ref="status-message">Status message HASH</a> · <a data-ref="home-timeline">Home timeline</a> · <a data-ref="profile-timeline">Profile timeline</a> · <a data-ref="follow-lists">Followers and following ZSETs</a> · <a data-ref="delayed-task-queue">Delayed task queue</a> · <a data-ref="distributed-lock">Distributed lock</a> · <a data-ref="multi-exec">MULTI/EXEC transactions</a></p></div>

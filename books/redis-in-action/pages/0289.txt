@@ -1,0 +1,65 @@
+263Doing away with WATCH/MULTI/EXEC
+try:
+while time.time() < end:
+try:
+pipe.watch(buyer)
+pipe.zscore("market:", item)
+pipe.hget(buyer, 'funds')
+price, funds = pipe.execute()
+if price is None or price > funds:
+pipe.unwatch()
+return None
+pipe.hincrby(seller, int(price))
+pipe.hincrby(buyerid, int(-price))
+pipe.sadd(inventory, itemid)
+pipe.zrem("market:", item)
+pipe.execute()
+return True
+except redis.exceptions.WatchError:
+pass
+finally:
+release_lock(conn, 'market:', locked)
+Despite using a lock, we still needed to watch the buyer’s user information HASH to
+ensure that enough money was available at the time of purchase. And because of that,
+we have the worst of both worlds: chunks of code to handle locking, and other chunks
+of code to handle the potential WATCH errors. Of all of the solutions we’ve seen so far,
+this one is a prime candidate for rewriting in Lua.
+ When rewriting this function in Lua, we can do away with the locking, the WATCH/
+MULTI/EXEC transactions, and even timeouts. Our code becomes straightforward and
+simple: make sure the item is available, make sure the buyer has enough money, trans-
+fer the item to the buyer, and transfer the buyer’s money to the seller. The following
+listing shows the rewritten item-purchasing function.
+def purchase_item(conn, buyerid, itemid, sellerid):
+buyer = "users:%s" % buyerid
+seller = "users:%s" % sellerid
+item = "%s.%s"%(itemid, sellerid)
+inventory = "inventory:%s" % buyerid
+return purchase_item_lua(conn,
+['market:', buyer, seller, inventory], [item, itemid])
+purchase_item_lua = script_load('''
+local price = tonumber(redis.call('zscore', KEYS[1], ARGV[1]))
+local funds = tonumber(redis.call('hget', KEYS[2], 'funds'))
+if price and funds and funds >= price then
+redis.call('hincrby', KEYS[3], 'funds', price)
+redis.call('hincrby', KEYS[2], 'funds', -price)
+redis.call('sadd', KEYS[4], ARGV[2])
+redis.call('zrem', KEYS[1], ARGV[1])
+Listing 11.13 The purchase item function rewritten with Lua
+Check for a sold item 
+or insufficient funds.
+Transfer funds from the buyer 
+to the seller, and transfer the 
+item to the buyer.
+Release the lock.
+Prepare all of the 
+keys and arguments 
+for the Lua script.
+Get the item
+price and the
+buyer’s
+available funds.
+If the item is still 
+available and the 
+buyer has enough 
+money, transfer 
+the item.

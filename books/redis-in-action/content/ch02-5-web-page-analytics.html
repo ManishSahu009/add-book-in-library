@@ -1,0 +1,183 @@
+<h1>Web page analytics</h1>
+<p class="lead">This section counts how often each page is viewed. Redis caches only the most viewed pages, because memory is limited. The counts live in one sorted set, which is trimmed and rescaled on a timer.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is the global view-count ZSET, and why do its scores count down?</li>
+<li>How does one page view update the counts?</li>
+<li>How does score rescaling keep the top list fresh?</li>
+<li>How does can_cache() use the ranks to decide what to cache?</li>
+<li>What are the trade-offs of this design?</li>
+</ul></div>
+
+<h2 id="web-page-analytics">Web page analytics</h2>
+<div class="tldr"><p>Web page analytics ranks pages by how often people view them. Redis keeps the counts in one ZSET. Only the top 10,000 pages are then cached, which saves memory.</p></div>
+
+<h3 class="q" data-step="what" id="c-view-count-zset" data-def="The global view-count ZSET, named viewed:, stores each item with a negative view count as its score, so the most viewed item has the lowest score and rank 0.">What is the global view-count ZSET?</h3>
+<p>A ZSET is a sorted set, as defined in the previous section. Each member has a score, and Redis keeps the members in score order.</p>
+<p>The <dfn>global view-count ZSET</dfn> has the key name <code>viewed:</code>. It holds one member for each item. Each score starts at 0 and drops by 1 for every view.</p>
+<p>This is the negative score trick. Redis lists the lowest score first. So the most viewed item has the lowest score, and it sits at rank 0.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Three items with different view counts</div><div class="example-body"><p>Item A has 12 views, item B has 7 views, and item C has 2 views. Their scores are -12, -7 and -2. Item A has the lowest score, so it is rank 0.</p><div class="io"><div><b>Input</b>Three items with 12, 7 and 2 views.</div><div><b>Expected output</b>Rank 0 is item A, rank 1 is item B and rank 2 is item C.</div></div></div></div>
+
+<figure class="diagram" id="dg-viewed-ranks">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three bars ranked from top to bottom. Item A has 12 views and score -12 at rank 0. Item B has 7 views and score -7 at rank 1. Item C has 2 views and score -2 at rank 2.">
+  <text class="t-b" x="30" y="36">viewed: ZSET (illustrative values)</text>
+  <rect class="b0" x="30" y="56" width="96" height="44" rx="8"/>
+  <text class="mid t-b" x="78" y="83">rank 0</text>
+  <text class="t-b" x="144" y="83">item A</text>
+  <rect class="b1" x="210" y="64" width="240" height="28" rx="6"/>
+  <text class="t-sm" x="462" y="83">12 views, score -12</text>
+  <rect class="b0" x="30" y="116" width="96" height="44" rx="8"/>
+  <text class="mid t-b" x="78" y="143">rank 1</text>
+  <text class="t-b" x="144" y="143">item B</text>
+  <rect class="b1" x="210" y="124" width="140" height="28" rx="6"/>
+  <text class="t-sm" x="362" y="143">7 views, score -7</text>
+  <rect class="b0" x="30" y="176" width="96" height="44" rx="8"/>
+  <text class="mid t-b" x="78" y="203">rank 2</text>
+  <text class="t-b" x="144" y="203">item C</text>
+  <rect class="b1" x="210" y="184" width="40" height="28" rx="6"/>
+  <text class="t-sm" x="262" y="203">2 views, score -2</text>
+  <text class="t-sm t-mute" x="30" y="262">Lowest score = rank 0 = most viewed</text>
+  <text class="t-sm t-mute" x="30" y="282">Each view subtracts 1 from the score</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Lowest score is rank 0.</b> Bar length shows the view count. The numbers are illustrative, not from the book.</figcaption>
+</figure>
+
+<h3 class="q" data-step="why">Why count views instead of using the page list?</h3>
+<p>The row cache reduces database load. The book then asks whether caching only some pages could also cut memory use.</p>
+<p>As people visit and use a site, we can learn valuable information. For example, we can look at the pages that get the most views.</p>
+<p>It can then change how those pages are formatted, which colors they use, and which other links they show. Each change can make the experience better or worse. It can also change buying behavior.</p>
+<p>Sections 2.1 and 2.2 tracked items that users viewed or put in carts. Section 2.3 cached whole pages to speed up loading.</p>
+<p>Fake Web Retailer cached all 100,000 product pages. The team then ran out of memory. They found the cache could reasonably hold about 10,000 pages.</p>
+<p>Section 2.1 already keeps a reference to every item that a user visits. Calculating counts from that list could take a long time to produce good numbers.</p>
+<p>So the book changes update_token() from listing 2.2 by adding one line. Listing 2.9 shows the result. Each view then updates a count that is ready to use.</p>
+
+<h3 class="q" data-step="how">How does one page view update the counts?</h3>
+<p>The function update_token() records each visit. Its if item: block already appears in listing 2.2 in section 2.1. Listing 2.9 adds one new line to that block.</p>
+<p class="listing-cap"><b>Listing 2.9</b> The updated update_token() function</p>
+<pre><code class="lang-python">def update_token(conn, token, user, item=None):
+    timestamp = time.time()
+    conn.hset('login:', token, user)
+    conn.zadd('recent:', token, timestamp)
+    if item:
+        conn.zadd('viewed:' + token, item, timestamp)
+        conn.zremrangebyrank('viewed:' + token, 0, -26)
+        conn.zincrby('viewed:', item, -1)</code></pre>
+<ul>
+<li><code>def update_token(conn, token, user, item=None):</code> takes the connection, the token and the user. The <code>item</code> is optional. Its default value, <code>None</code>, means no item was viewed.</li>
+<li><code>timestamp = time.time()</code> gets the current time in seconds.</li>
+<li><code>conn.hset('login:', token, user)</code> and <code>conn.zadd('recent:', token, timestamp)</code> are the lines from listing 2.2. They record the login and the visit.</li>
+<li><code>if item:</code> runs the next three lines only when an item is passed in.</li>
+<li><code>conn.zadd('viewed:' + token, item, timestamp)</code> adds the item to this user’s own viewed: list, with the current time as its score.</li>
+<li><code>conn.zremrangebyrank('viewed:' + token, 0, -26)</code> keeps only the newest 25 items in that list. Rank 0 is the oldest item. The value -26 is the 26th item from the newest end.</li>
+<li><code>conn.zincrby('viewed:', item, -1)</code> is the new line. It adds -1 to the item’s score in the global viewed: ZSET. That is one more view. The side note says: “The line we need to add to update_token().”</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection, a token, a user and an optional item.</div><div><b>Output</b>Nothing is returned. Redis is updated. The book gives no sample output.</div></div>
+<div class="block note" data-label="Not from the book: newer redis-py argument order"><p>The book’s zadd and zincrby calls use an older argument order. Newer redis-py versions use <code>conn.zadd('viewed:' + token, {item: timestamp})</code> and <code>conn.zincrby('viewed:', -1, item)</code>.</p></div>
+<p>With this in place, every item view lowers that item’s score by 1. Items with more views sit at lower ranks. Over time, some items are seen many times and others rarely.</p>
+
+<h3 class="q" data-step="how" id="c-score-rescaling" data-def="Score rescaling uses ZINTERSTORE to multiply every score by 0.5 and to trim items outside the top 20,000, so new popular items can rise.">How does the list stay fresh over time?</h3>
+<p>We only want to cache commonly seen items. But we also need to find new items that are becoming popular.</p>
+<p>So every 5 minutes, the list is trimmed and rescaled. The book keeps only the top 20,000 items.</p>
+<p>Removing items from a ZSET was covered in section 2.1. Rescaling is new.</p>
+<p>The rescale uses <code>ZINTERSTORE</code>, a Redis command. It combines one or more ZSETs and multiplies every score by a number. Each input ZSET can use a different number.</p>
+<p>Halving every score keeps the order the same. It makes the gaps between items smaller, so new items can catch up.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One rescale of the three items</div><div class="example-body"><p>Item A goes from -12 to -6 after one rescale. Item B goes from -7 to -3.5, and item C goes from -2 to -1. The order of A, B and C stays the same.</p></div></div>
+<p class="listing-cap"><b>Listing 2.10</b> The rescale_viewed() daemon function</p>
+<pre><code class="lang-python">def rescale_viewed(conn):
+    while not QUIT:
+        conn.zremrangebyrank('viewed:', 20000, -1)
+        conn.zinterstore('viewed:', {'viewed:': .5})
+        time.sleep(300)</code></pre>
+<ul>
+<li><code>def rescale_viewed(conn):</code> defines the daemon. It takes the Redis connection.</li>
+<li><code>while not QUIT:</code> repeats until the QUIT flag is set. These pages do not show where QUIT is set.</li>
+<li><code>conn.zremrangebyrank('viewed:', 20000, -1)</code> removes every item from rank 20,000 to the last rank. The side note says: “Remove any item not in the top 20,000 viewed items.”</li>
+<li><code>conn.zinterstore('viewed:', {'viewed:': .5})</code> multiplies every score in viewed: by 0.5, then saves the result in viewed:. The side note says: “Rescale all counts to be 1/2 of what they were before.”</li>
+<li><code>time.sleep(300)</code> waits 300 seconds, which is 5 minutes. The side note says: “Do it again in 5 minutes.”</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection. The loop reads and writes the viewed: ZSET.</div><div><b>Output</b>Nothing is returned. The book gives no sample output. The figure below shows the numbers.</div></div>
+
+<figure class="diagram" id="dg-rescale">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Before and after rescaling. Before: item A -12, item B -7, item C -2. After: item A -6, item B -3.5, item C -1. The step multiplies each score by 0.5.">
+  <text class="mid t-b" x="160" y="40">Before</text>
+  <text class="mid t-b" x="560" y="40">After</text>
+  <rect class="b1" x="40" y="60" width="240" height="44" rx="8"/>
+  <text class="t-b" x="58" y="87">item A</text><text class="end" x="264" y="87">score -12</text>
+  <rect class="b1" x="40" y="116" width="240" height="44" rx="8"/>
+  <text class="t-b" x="58" y="143">item B</text><text class="end" x="264" y="143">score -7</text>
+  <rect class="b1" x="40" y="172" width="240" height="44" rx="8"/>
+  <text class="t-b" x="58" y="199">item C</text><text class="end" x="264" y="199">score -2</text>
+  <path class="ln1 arr1" d="M292 138 H 428"/>
+  <text class="mid t-b" x="360" y="128">step 2: × 0.5</text>
+  <text class="mid t-sm t-mute" x="360" y="160">every 5 minutes</text>
+  <rect class="b2" x="440" y="60" width="240" height="44" rx="8"/>
+  <text class="t-b" x="458" y="87">item A</text><text class="end" x="664" y="87">score -6</text>
+  <rect class="b2" x="440" y="116" width="240" height="44" rx="8"/>
+  <text class="t-b" x="458" y="143">item B</text><text class="end" x="664" y="143">score -3.5</text>
+  <rect class="b2" x="440" y="172" width="240" height="44" rx="8"/>
+  <text class="t-b" x="458" y="199">item C</text><text class="end" x="664" y="199">score -1</text>
+  <rect class="b0" x="40" y="246" width="640" height="36" rx="8"/>
+  <text class="mid t-sm" x="360" y="269">Step 1: keep top 20,000 items (none removed here)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One rescale, step by step.</b> Step 1 trims the list to 20,000 items. Step 2 halves each score. The three items here are illustrative.</figcaption>
+<div class="legend"><span><i class="l1"></i>Before</span><span><i class="l2"></i>After</span></div>
+</figure>
+<div class="block warn" data-label="Typo in the book"><p>On printed page 35, the book says the counts are rescaled to be “half has much as they were before”. It should read “half as much as”.</p></div>
+
+<h3 class="q" data-step="how">How does can_cache() use the ranks?</h3>
+<p>With counting and rescaling in place, the list of top items stays current. The book then updates can_cache() to use these ranks. A page may be cached only when its item is in the top 10,000.</p>
+<p class="listing-cap"><b>Listing 2.11</b> The can_cache() function</p>
+<pre><code class="lang-python">def can_cache(conn, request):
+    item_id = extract_item_id(request)
+    if not item_id or is_dynamic(request):
+        return False
+    rank = conn.zrank('viewed:', item_id)
+    return rank is not None and rank &lt; 10000</code></pre>
+<ul>
+<li><code>def can_cache(conn, request):</code> defines the check. It takes the connection and the request.</li>
+<li><code>item_id = extract_item_id(request)</code> gets the item ID from the request, if there is one. The side note says: “Get the item ID for the page, if any.” The book does not show extract_item_id.</li>
+<li><code>if not item_id or is_dynamic(request):</code> returns False when there is no item ID, or when the page is dynamic. The side note says: “Check whether the page can be statically cached and whether this is an item page.”</li>
+<li><code>return False</code> means the page is not cached.</li>
+<li><code>rank = conn.zrank('viewed:', item_id)</code> gets the item’s rank. Rank 0 is the most viewed. The side note says: “Get the rank of the item.” If the item is not in viewed:, the rank is None.</li>
+<li><code>return rank is not None and rank &lt; 10000</code> returns True only when the item has a rank below 10,000. The side note says: “Return whether the item has a high enough view count to be cached.”</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection and a request for a page.</div><div><b>Output</b>True or False. The book gives no sample output. Worked from the code: rank 9,999 gives True, rank 10,000 gives False, and a missing item gives False.</div></div>
+
+<figure class="diagram html-dg" id="dg-can-cache-flow"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-user"/></svg>Page request<small>from a shopper</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Item ID found, page not dynamic?<small>extract_item_id, is_dynamic</small></div><div class="arrow">yes</div><div class="node n3"><svg class="ni"><use href="#ic-chart"/></svg>Rank below 10,000?<small>zrank on viewed:</small></div><div class="arrow">yes</div><div class="node n4"><svg class="ni"><use href="#ic-cache"/></svg>Cache the page<small>return True</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The can_cache() decision.</b> Each test must pass. If any test fails, the page is built fresh and is not cached.</figcaption></figure>
+
+<h3 class="q" data-step="example">Example: which pages get cached?</h3>
+<div class="example book"><div class="example-head"><span class="src-badge book">Book example</span>Fake Web Retailer’s product pages</div><div class="example-body"><p>The team cached all 100,000 product pages and ran out of memory. The cache can reasonably hold about 10,000 pages. So only the top 10,000 viewed product pages are cached now.</p></div></div>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Two items, two outcomes</div><div class="example-body"><p>Suppose item A is rank 0, and item Z is rank 15,000. Item A’s page can be cached. Item Z’s page is built fresh on each request.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Counts update as views happen, so no long calculation is needed.</li>
+<li>Only the most viewed pages use cache memory. The book says about 10,000 pages fit.</li>
+<li>Rescaling fades old views, so new popular items can rise.</li>
+<li>The list stays a fixed size, because items outside the top 20,000 are removed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Old views fade only once every 5 minutes.</li><li>The rescale daemon must run all the time.</li>
+<li>Pages outside the top 10,000 are built fresh on each request.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<p>The view-count design fits a rolling top list with a fixed memory limit.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Global view-count ZSET with rescaling</td><td>Counts each view as it happens. Every 5 minutes, the list is trimmed and halved.</td><td>You need a rolling top list with a fixed memory limit.</td></tr>
+<tr><td>Calculate counts from the visit history</td><td>Counts come from the list of visits kept in section 2.1.</td><td>Exact numbers matter more than speed, and you can wait for the result.</td></tr>
+<tr><td>Cache every page</td><td>Every product page is stored, with no ranking.</td><td>Memory is large enough for all pages. The book’s team ran out.</td></tr>
+<tr><td>Store pages in less space</td><td>Compress pages, use edge side includes (a way to remove parts of a page), or remove extra whitespace from templates.</td><td>You need to store more pages in the same memory.</td></tr>
+</tbody></table>
+<p>The book says each of these techniques, and more, can reduce memory use. Storing more pages helps performance as the site grows.</p>
+
+<div class="takeaways"><ul>
+<li>The viewed: ZSET counts views. Each view lowers the item’s score by 1.</li>
+<li>The most viewed item has the lowest score, so it has rank 0.</li>
+<li>Every 5 minutes, the list keeps the top 20,000 items and halves all scores.</li>
+<li>Halving keeps the order and shrinks the gaps, so new items can rise.</li>
+<li>can_cache() allows caching only for items ranked below 10,000.</li>
+<li>Each user session keeps its own viewed: list of its newest 25 items.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="view-count-zset">Global view-count ZSET</a> · <a data-ref="score-rescaling">Score rescaling</a> · <a data-ref="web-page-cache">Web page caching</a> · <a data-ref="update-token-function">update_token() function</a> · <a data-ref="recently-viewed-zset">Recently viewed items ZSET</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="sorted-set-rank-score">ZRANK and ZSCORE</a> · <a data-ref="sorted-set-remove-range">ZREMRANGEBYRANK</a> · <a data-ref="zset-aggregate-weights">AGGREGATE and WEIGHTS</a> · <a data-ref="fake-web-retailer">Fake Web Retailer</a></p></div>

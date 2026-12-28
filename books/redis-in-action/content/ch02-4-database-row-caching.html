@@ -1,0 +1,320 @@
+<h1>Database row caching</h1>
+<p class="lead">This section stores copies of single database rows in Redis. It helps when a whole page cannot be cached, such as a daily deal page. A background daemon keeps these copies up to date on a schedule.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is database row caching, and why does <a data-ref="fake-web-retailer">Fake Web Retailer</a> need it?</li>
+<li>How is a database row stored in Redis as JSON text?</li>
+<li>How do the schedule: and delay: sorted sets decide when to refresh a row?</li>
+<li>How does the cache_rows() daemon keep the rows up to date?</li>
+<li>Why does Redis not allow nested structures, and what can you use instead?</li>
+</ul></div>
+
+<h2 id="database-row-caching">Database row caching</h2>
+<div class="tldr"><p>Database row caching keeps copies of chosen rows in Redis. A background daemon refreshes each copy on its own schedule. The database then receives fewer reads.</p></div>
+
+<h3 class="q" data-step="what" id="c-database-row-cache" data-def="Database row caching stores copies of single database rows in Redis, so the web app can read them without querying the database each time.">What is database row caching?</h3>
+<p>A <dfn>cache</dfn> is a fast copy of data. Redis works well as a cache because it keeps its data in memory.</p>
+<p><dfn>Database row caching</dfn> keeps a copy of one database row in Redis. The web app reads the copy instead of asking the database.</p>
+<p>A relational database stores data in tables. A row is one record in a table, such as one item for sale.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One item row, one cached copy</div><div class="example-body"><p>An item row holds the item’s name, its quantity and a description. Redis keeps one copy of that row. Each page that needs the item reads the copy.</p></div></div>
+
+<p>The figure shows the parts. The web app reads the copies in Redis. A daemon (explained below) keeps the copies fresh from the database.</p>
+<figure class="diagram arch" id="dg-arch-row-cache">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Architecture: a shopper asks the web app for a page. The web app reads row copies from Redis. The cache_rows daemon reads rows from the database and writes JSON copies into Redis and reads the schedule from Redis.">
+  <rect class="b1" x="20" y="30" width="160" height="110" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="72" y="40" width="56" height="56"/>
+  <text class="mid t-b" x="100" y="118">Shopper</text><text class="mid t-sm t-mute" x="100" y="134">asks for a page</text>
+  <rect class="b1" x="260" y="30" width="200" height="110" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="332" y="40" width="56" height="56"/>
+  <text class="mid t-b" x="360" y="118">Web app</text><text class="mid t-sm t-mute" x="360" y="134">reads cached rows</text>
+  <rect class="b2" x="540" y="30" width="160" height="110" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="592" y="40" width="56" height="56"/>
+  <text class="mid t-b" x="620" y="118">Redis</text><text class="mid t-sm t-mute" x="620" y="134">holds row copies</text>
+  <path class="ln1 arr1" d="M180 85 H 256"/><text class="mid t-sm" x="218" y="78">request</text>
+  <path class="ln2 arr2" d="M460 85 H 536"/><text class="mid t-sm" x="498" y="78">read copy</text>
+  <rect class="b7" x="20" y="220" width="160" height="110" rx="10"/>
+  <use href="#ic-database" class="ic i7" x="76" y="230" width="48" height="48"/>
+  <text class="mid t-b" x="100" y="298">Database</text><text class="mid t-sm t-mute" x="100" y="316">source of the rows</text>
+  <rect class="b4" x="260" y="220" width="220" height="110" rx="10"/>
+  <use href="#ic-sync" class="ic i4" x="346" y="228" width="48" height="48"/>
+  <text class="mid t-b" x="370" y="298">cache_rows() daemon</text><text class="mid t-sm t-mute" x="370" y="316">runs all the time</text>
+  <path class="ln arr" d="M184 275 H 256"/><text class="mid t-sm" x="220" y="268">read row</text>
+  <path class="ln2 arr2" d="M480 300 H 610 V 142"/><text class="mid t-sm" x="545" y="322">writes JSON copy</text>
+  <path class="ln4 arr4" d="M552 142 V 262 H 484"/><text class="end t-sm" x="544" y="196">reads schedule:</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Where the row cache sits.</b> The web app reads copies from Redis. The daemon reads the database and writes fresh JSON copies into Redis.</figcaption>
+<div class="legend"><span><i class="l1"></i>Shopper and web app</span><span><i class="l2"></i>Redis copies</span><span><i class="l4"></i>Daemon</span><span><i class="l7"></i>Database</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why cache rows when page caching is not enough?</h3>
+<p>So far, the chapter moved login sessions and shopping carts into Redis. It also cached whole pages. This reduced the load on the relational database and lowered costs.</p>
+<p>Page caching can also reduce the number of servers needed for the same load. The book says research has shown that shorter page-load waits make users want to use a site more, and they rate it better.</p>
+<p>Section 2.3 cached whole pages with the cache_request() function, which is built as <dfn>middleware</dfn>. Middleware, also called a plugin, is a layer. It runs on each web request, before or after the page is built.</p>
+<p>The function checks each request first. If the request cannot be cached, it builds the page and returns it.</p>
+<p>If a saved copy exists, it returns that copy. Otherwise, it builds the page, saves it for up to 5 minutes, and returns it.</p>
+<p>The full code, with a line-by-line explanation, is in <a href="ch02-3-web-page-caching.html">Listing 2.6</a> on the Web page caching page.</p>
+<p>Page caching removes the need to rebuild a page for 5 minutes. It helps most for the 95% of content that can be cached and is loaded often.</p>
+<p>The book estimates the wait for a data-heavy page. It may drop from about 20–50 ms to one round trip to Redis. A round trip is one request and its reply.</p>
+<p>The book says a round trip takes under 1 ms on a local connection. Between computers close together in the same data center, it takes under 5 ms. For pages that used to read the database, this can also cut database load.</p>
+<p>Pages that change often still need faster loading. The book asks whether Redis can help them too. It can, and row caching is the next step.</p>
+
+<h3 class="q" data-step="problem">What problem does a daily deal create?</h3>
+<p>Fake Web Retailer starts a promotion. Its goal is to clear older inventory and bring people back to spend money.</p>
+<p>It sells some older items as daily deals until they run out.</p>
+<p>A deal page shows how many items remain. If the whole page were cached, a visitor could see an old count.</p>
+<p>Reading the item row from the database on every view could overload the database. The company would then need to scale its databases up again, which raises costs.</p>
+<p>Most product pages load only one or two rows. Those rows are the logged-in user’s information and the item itself.</p>
+<p>With generated pages, the user row can load through an AJAX call. AJAX (Asynchronous JavaScript and XML) loads data in the background, so the page can keep using the cache.</p>
+<p>Some pages cannot be cached as a whole, such as customer account pages and a user’s past orders. For these pages, caching single rows still helps.</p>
+
+<h3 class="q" data-step="how" id="c-json-encoded-rows" data-def="A JSON-encoded row is one database row turned into JSON text and saved as a plain Redis STRING value.">How is a row stored in Redis?</h3>
+<p>Each row becomes a dictionary. A dictionary is a set of named keys, and each key has a value. Column names become the dictionary keys, and row values become the dictionary values.</p>
+<p><dfn>JSON (JavaScript Object Notation)</dfn> is a simple text format for named values. The dictionary is turned into JSON text, and Redis stores that text as one plain STRING value.</p>
+<figure class="book-fig" id="fig-2-1"><div class="fig-frame"><img src="assets/figures/fig-2-1.png" alt="One cached row. The key inv:273 and the type string sit above a box. The box holds JSON text with qty 629, name GTab 7inch and a description." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 2-1</span><b>A cached database row for an item to be sold online.</b> The key is inv:273. Its type is string, and its value is JSON text.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the label <b>Key</b> at the top left. It points to the key name, <code>inv:273</code>.</li>
+<li>Find the label <b>Type</b> at the top right. It says <code>string</code>, so the whole row is one value.</li>
+<li>The box holds the value. It is JSON text with <code>qty</code>, <code>name</code> and <code>description</code>.</li>
+<li>The label <b>Value</b> at the bottom points up to that box.</li>
+</ol></div></figure>
+<p>The JSON text inside the figure, shown as code:</p>
+<pre><code class="lang-json">{"qty":629, "name": "GTab 7inch", "description": "..."}</code></pre>
+<ul>
+<li><code>qty</code> is 629.</li>
+<li><code>name</code> is “GTab 7inch”.</li>
+<li><code>description</code> is shown as “...” in the figure, so the book does not show the full text.</li>
+</ul>
+<p>The key follows the pattern <code>inv:</code> followed by the row ID. The book gives no sample input or output for this value.</p>
+<div class="block note" data-label="Sidebar from the book: JSON instead of other formats"><p>The authors chose JSON over XML, Google’s protocol buffers, Thrift, BSON, MessagePack and other formats. They call this choice subjective. They use JSON because it is easy for people to read, and fairly concise.</p><p>Encoding means turning data into text. Decoding means turning text back into data. Fast JSON libraries for both exist in every language with a Redis client, as far as the authors know.</p><p>Other formats are fine. If your situation needs one, or you prefer one, use it.</p></div>
+
+<h3 class="q" data-step="how" id="c-schedule-and-delay-zsets" data-def="The schedule: ZSET stores the time each row should be copied next, and the delay: ZSET stores the seconds to wait between copies.">How does the cache know when to refresh a row?</h3>
+<p>The cache uses two sorted sets. Redis calls a sorted set a ZSET. Each member of a ZSET has a score, and Redis keeps the members in score order.</p>
+<ul class="points">
+<li><b>schedule: ZSET</b>Each member is a row ID, which names one database row. Each score is a timestamp, the time when the row should be copied to Redis next.</li>
+<li><b>delay: ZSET</b>Each member is the same row ID. Each score is the number of seconds to wait between cache updates.</li>
+</ul>
+
+<figure class="diagram" id="dg-schedule-zsets">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two cards. The schedule: sorted set holds row 273 with the time of its next copy. The delay: sorted set holds row 273 with the seconds to wait.">
+  <rect class="b1" x="30" y="30" width="300" height="200" rx="12"/>
+  <use href="#ic-clock" class="ic i1" x="50" y="46" width="30" height="30"/>
+  <text class="t-b" x="92" y="66">schedule: ZSET</text>
+  <text class="t-sm t-mute" x="92" y="84">score = time of next copy</text>
+  <text class="t-sm t-mute" x="60" y="112">member</text><text class="t-sm t-mute" x="200" y="112">score</text>
+  <rect class="b0" x="50" y="122" width="260" height="44" rx="8"/>
+  <text class="t-mono" x="62" y="149">273</text><text class="t-sm" x="200" y="149">next copy time</text>
+  <text class="mid t-sm t-mute" x="180" y="200">lowest score is due first</text>
+  <rect class="b3" x="390" y="30" width="300" height="200" rx="12"/>
+  <use href="#ic-sync" class="ic i3" x="410" y="46" width="30" height="30"/>
+  <text class="t-b" x="452" y="66">delay: ZSET</text>
+  <text class="t-sm t-mute" x="452" y="84">score = seconds to wait</text>
+  <text class="t-sm t-mute" x="420" y="112">member</text><text class="t-sm t-mute" x="560" y="112">score</text>
+  <rect class="b0" x="410" y="122" width="260" height="44" rx="8"/>
+  <text class="t-mono" x="422" y="149">273</text><text class="t-sm" x="560" y="149">seconds to wait</text>
+  <text class="mid t-sm t-mute" x="540" y="200">example score: 60 seconds</text>
+  <text class="mid t-sm t-mute" x="360" y="262">Both sets use the same row ID</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two sorted sets for one row.</b> The schedule: set says when to copy the row next. The delay: set says how long to wait between copies. Row 273 and the 60 seconds are illustrative values.</figcaption>
+<div class="legend"><span><i class="l1"></i>schedule: ZSET (when to copy)</span><span><i class="l3"></i>delay: ZSET (how often)</span></div>
+</figure>
+
+<p>Adding a row takes two steps. First, the function sets the row’s delay. Then it adds the row to the schedule with the current time.</p>
+<p>The daemon needs the delay. If the delay is missing, the daemon removes the scheduled row.</p>
+<p>To stop caching a row, set its delay to 0 or less. The daemon then removes the row from the cache.</p>
+<p class="listing-cap"><b>Listing 2.7</b> The schedule_row_cache() function</p>
+<pre><code class="lang-python">def schedule_row_cache(conn, row_id, delay):
+    conn.zadd('delay:', row_id, delay)
+    conn.zadd('schedule:', row_id, time.time())</code></pre>
+<ul>
+<li><code>def schedule_row_cache(conn, row_id, delay):</code> defines the function. It takes a Redis connection, a row ID and a delay in seconds.</li>
+<li><code>conn.zadd('delay:', row_id, delay)</code> stores the delay in the delay: ZSET. The side note says: “Set the delay for the item first.”</li>
+<li><code>conn.zadd('schedule:', row_id, time.time())</code> adds the row to the schedule: ZSET. The score is the current time, so the row is due now. The side note says: “Schedule the item to be cached now.”</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection, a row ID as a string, and a delay in seconds.</div><div><b>Output</b>Nothing is returned. Redis is updated. The book gives no sample output.</div></div>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Scheduling row 273 with a 60-second delay</div><div class="example-body"><p>Calling <code>schedule_row_cache(conn, '273', 60)</code> sets row 273 to a 60-second delay. The row is due now. While the daemon runs, it copies row 273, then waits 60 seconds.</p></div></div>
+<div class="block note" data-label="Not from the book: newer redis-py argument order"><p>The book’s calls use an older argument order. Newer redis-py versions take a dictionary of member and score: <code>conn.zadd('delay:', {row_id: delay})</code>.</p><p>The book’s listings are kept as printed in this section.</p></div>
+
+<h3 class="q" data-step="how" id="c-cache-rows-daemon" data-def="The cache_rows() daemon is a loop that runs all the time and refreshes due rows, while schedule_row_cache() sets when each row is due.">How does the caching daemon refresh rows?</h3>
+<p>A <dfn>daemon</dfn> is a program that runs in the background all the time. The book’s daemon is the cache_rows() function. It loops until a QUIT flag is set.</p>
+<p>The book’s daemon updates specific rows on a variable schedule. The book calls the pair of functions an autocaching mechanism. Together with schedule_row_cache(), it forms a repeating, automatic cache refresh.</p>
+<p>Each pass through the loop checks the schedule: ZSET for the next row that is due. The loop then refreshes that row, or stops caching it.</p>
+<p>The figure shows one pass of the loop. The numbered steps below follow the same order.</p>
+
+<figure class="diagram" id="dg-daemon-loop">
+<svg class="dg" viewBox="0 0 720 620" role="img" aria-label="Flowchart of one pass of the cache_rows daemon. Read the first item in schedule. If it is not due, wait 50 ms and repeat. Read its delay. If the delay is 0 or less, stop caching it. Otherwise read the row from the database, set its next time, save the JSON copy, and repeat.">
+  <rect class="b2" x="220" y="20" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="45" r="12"/><text class="step-t" x="242" y="49">1</text>
+  <text class="t-b" x="262" y="50">Read first item in schedule:</text>
+  <rect class="b0" x="560" y="100" width="140" height="56" rx="10"/>
+  <text class="mid t-b" x="630" y="124">Wait 50 ms</text><text class="mid t-sm" x="630" y="142">then try again</text>
+  <path class="ln arr" d="M630 100 V 45 H 522"/>
+  <rect class="b3" x="220" y="100" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="125" r="12"/><text class="step-t" x="242" y="129">2</text>
+  <text class="t-b" x="262" y="121">Is an item due now?</text>
+  <text class="t-sm" x="262" y="140">no item, or score in the future</text>
+  <path class="ln arr" d="M520 125 H 556"/><text class="mid t-sm" x="538" y="117">no</text>
+  <path class="ln arr" d="M370 150 V 178"/><text class="t-sm" x="384" y="168">yes</text>
+  <rect class="b2" x="220" y="180" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="205" r="12"/><text class="step-t" x="242" y="209">3</text>
+  <text class="t-b" x="262" y="210">Read its delay from delay:</text>
+  <path class="ln arr" d="M370 230 V 258"/>
+  <rect class="b3" x="220" y="260" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="285" r="12"/><text class="step-t" x="242" y="289">4</text>
+  <text class="t-b" x="262" y="290">Is the delay 0 or less?</text>
+  <path class="ln arr" d="M220 285 H 186"/><text class="mid t-sm" x="203" y="278">yes</text>
+  <rect class="b5" x="20" y="236" width="164" height="100" rx="10"/>
+  <text class="mid t-b" x="102" y="262">Stop caching</text>
+  <text class="mid t-sm" x="102" y="282">Remove from delay:</text>
+  <text class="mid t-sm" x="102" y="300">and schedule:</text>
+  <text class="mid t-sm" x="102" y="318">Delete inv:ID</text>
+  <path class="ln arr" d="M102 236 V 45 H 218"/>
+  <text class="t-sm" x="112" y="150">back to step 1</text>
+  <path class="ln arr" d="M370 310 V 338"/><text class="t-sm" x="384" y="328">no</text>
+  <rect class="b6" x="220" y="340" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="365" r="12"/><text class="step-t" x="242" y="369">5</text>
+  <text class="t-b" x="262" y="370">Read row from database</text>
+  <use href="#ic-database" class="ic i6" x="468" y="349" width="32" height="32"/>
+  <path class="ln arr" d="M370 390 V 408"/>
+  <rect class="b2" x="220" y="410" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="435" r="12"/><text class="step-t" x="242" y="439">6</text>
+  <text class="t-b" x="262" y="440">Set schedule: to now + delay</text>
+  <path class="ln arr" d="M370 460 V 478"/>
+  <rect class="b2" x="220" y="480" width="300" height="50" rx="10"/>
+  <circle class="step" cx="242" cy="505" r="12"/><text class="step-t" x="242" y="509">7</text>
+  <text class="t-b" x="262" y="510">Save JSON copy in inv:ID</text>
+  <path class="ln arr" d="M370 530 V 558"/>
+  <rect class="b0" x="220" y="560" width="300" height="40" rx="20"/>
+  <text class="mid" x="370" y="585">Repeat from step 1</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One pass of the caching daemon.</b> The loop repeats from step 1. It waits 50 ms when no row is due. It stops a row when its delay is 0 or less.</figcaption>
+<div class="legend"><span><i class="l2"></i>Redis read or write</span><span><i class="l3"></i>Decision</span><span><i class="l6"></i>Database read</span><span><i class="l5"></i>Stop and delete</span></div>
+</figure>
+
+<ol class="steps">
+<li><b>Read the first item.</b> Get the first member of schedule: and its score.</li>
+<li><b>Is it due?</b> If there is no item, or its score is in the future, wait 50 ms. Then go back to step 1.</li>
+<li><b>Read the delay.</b> Get the row’s score in delay:.</li>
+<li><b>Is the delay 0 or less?</b> If yes, remove the row from delay: and schedule:. Delete its inv: key. Then go back to step 1.</li>
+<li><b>Read the row.</b> Get the row from the database.</li>
+<li><b>Set the next time.</b> Set the row’s score in schedule: to now plus the delay.</li>
+<li><b>Save the copy.</b> Store the row as JSON in its inv: key. Then go back to step 1.</li>
+</ol>
+<p class="listing-cap"><b>Listing 2.8</b> The cache_rows() daemon function</p>
+<pre><code class="lang-python">def cache_rows(conn):
+    while not QUIT:
+        next = conn.zrange('schedule:', 0, 0, withscores=True)
+        now = time.time()
+        if not next or next[0][1] &gt; now:
+            time.sleep(.05)
+            continue
+
+        row_id = next[0][0]
+        delay = conn.zscore('delay:', row_id)
+        if delay &lt;= 0:
+            conn.zrem('delay:', row_id)
+            conn.zrem('schedule:', row_id)
+            conn.delete('inv:' + row_id)
+            continue
+
+        row = Inventory.get(row_id)
+        conn.zadd('schedule:', row_id, now + delay)
+        conn.set('inv:' + row_id, json.dumps(row.to_dict()))</code></pre>
+<ul>
+<li><code>def cache_rows(conn):</code> defines the daemon. It takes only the Redis connection.</li>
+<li><code>while not QUIT:</code> repeats until the QUIT flag is set. These pages do not show where QUIT is set.</li>
+<li><code>next = conn.zrange('schedule:', 0, 0, withscores=True)</code> reads the first member of schedule: with its score. The result has zero or one (member, score) pairs. The side note says it finds the next row that should be cached, with its timestamp.</li>
+<li><code>now = time.time()</code> gets the current time in seconds.</li>
+<li><code>if not next or next[0][1] &gt; now:</code> checks whether there is no item, or whether its time is still in the future.</li>
+<li><code>time.sleep(.05)</code> waits 50 milliseconds. The side note says: “No rows can be cached now, so wait 50 milliseconds and try again.” Then <code>continue</code> starts the loop again.</li>
+<li><code>row_id = next[0][0]</code> takes the row ID from the first pair.</li>
+<li><code>delay = conn.zscore('delay:', row_id)</code> reads the row’s delay. The side note says: “Get the delay before the next schedule.”</li>
+<li><code>if delay &lt;= 0:</code> checks for a stop request. The three lines inside remove the row from delay: and schedule:, and delete its inv: key. Then <code>continue</code> starts the loop again. The side note says: “The item shouldn’t be cached anymore; remove it from the cache.”</li>
+<li><code>row = Inventory.get(row_id)</code> reads the database row. The side note says: “Get the database row.”</li>
+<li><code>conn.zadd('schedule:', row_id, now + delay)</code> sets the next time to copy the row. The side note says: “Update the schedule and set the cache value.”</li>
+<li><code>conn.set('inv:' + row_id, json.dumps(row.to_dict()))</code> turns the row into a dictionary, then into JSON text. It saves that text under the key inv: followed by the row ID.</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection. The loop reads the schedule: and delay: sorted sets.</div><div><b>Output</b>No return value. The inv: keys are updated. The book gives no sample output.</div></div>
+<div class="block warn" data-label="Notes on this listing"><ul>
+<li>The text lists the schedule update before the database read. The listing reads the row first. The numbered steps above follow the listing.</li>
+<li>The book does not define <code>Inventory</code> or <code>QUIT</code> on these pages.</li>
+<li>The book says a missing delay removes the scheduled item. This works in Python 2, where None compares lower than 0.</li>
+</ul></div>
+<div class="block note" data-label="Not from the book: Python 3 comparison"><p>In Python 3, <code>None &lt;= 0</code> raises a TypeError. The zscore call returns None for a row with no delay: entry. So the check must handle None first.</p></div>
+<p>How often a row refreshes depends on the data. For a daily deal with many buyers, the book suggests every few seconds. If the data rarely changes, or back-ordered items are acceptable, once a minute may be enough.</p>
+<p>The book says both choices are possible with this simple method.</p>
+<p>The book then asks whether caching only some pages could also reduce memory use. The next section answers that question.</p>
+
+<h3 class="q" data-step="example">Example: a daily deal item in the cache</h3>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A daily deal item, step by step</div><div class="example-body"><p>This walk-through follows the book’s daily deal idea. The row ID 273 is only an example.</p><ol>
+<li>Someone calls <code>schedule_row_cache()</code> for the item, with a delay. For a busy deal, the book suggests a delay of a few seconds.</li>
+<li>The daemon reads the item row from the database. It saves the JSON in <code>inv:273</code>.</li>
+<li>Buyers reduce the count. The daemon copies the new count again after each delay.</li>
+<li>To stop caching, set the delay to 0 or less. The daemon removes the row from the cache.</li>
+</ol></div></div>
+
+<h3 class="q" id="c-no-nested-structures" data-def="Redis does not allow nested structures, so a HASH value cannot be a ZSET or LIST. Use key names or JSON text instead.">Can Redis store a ZSET or LIST inside a HASH?</h3>
+<p><dfn>Nested structures</dfn> means one data structure inside another. Redis does not allow them. The book says this keeps command syntax simple.</p>
+<p>Users of other non-relational databases, which do not use fixed tables, may expect nesting. New Redis users often expect a HASH to hold a ZSET or LIST as a value. In concept, that is fine.</p>
+<p>The problem appears with a question such as: “How do I increment a value in a HASH that’s nested five levels deep?”</p>
+<p>Redis offers two ways around this.</p>
+<ul class="points">
+<li><b>Use key names</b>Give each level its own key. The book’s example uses a HASH and a ZSET.</li>
+<li><b>Use JSON or another serialization library</b>Serialization turns data into text or bytes. Lua scripting, covered in chapter 11, can change JSON and MessagePack (a compact binary format) data on the server.</li>
+</ul>
+<div class="example book"><div class="example-head"><span class="src-badge book">Book example</span>Key names instead of nesting</div><div class="example-body"><p><code>user:123</code> could be a HASH. <code>user:123:posts</code> could be a ZSET of recent posts from that user.</p></div></div>
+
+<figure class="diagram" id="dg-nested-keys">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A HASH cannot hold a ZSET as a value. Two keys work instead: user:123 is a HASH, and user:123:posts is a ZSET of recent posts.">
+  <rect class="b5" x="40" y="16" width="640" height="62" rx="10"/>
+  <use href="#ic-cross" class="ic i5" x="60" y="30" width="36" height="36"/>
+  <text class="t-b" x="112" y="44">Not allowed: a HASH value that is a ZSET</text>
+  <text class="t-sm" x="112" y="64">Redis does not store nested structures</text>
+  <text class="mid t-b" x="360" y="112">Use key names instead</text>
+  <rect class="b1" x="60" y="124" width="260" height="106" rx="10"/>
+  <use href="#ic-hash" class="ic i1" x="80" y="138" width="36" height="36"/>
+  <text class="t-mono" x="128" y="160">user:123</text>
+  <text class="t-sm" x="128" y="180">type: HASH</text>
+  <text class="t-sm" x="128" y="200">field and value pairs</text>
+  <rect class="b2" x="400" y="124" width="260" height="106" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="420" y="138" width="36" height="36"/>
+  <text class="t-mono" x="468" y="160">user:123:posts</text>
+  <text class="t-sm" x="468" y="180">type: ZSET</text>
+  <text class="t-sm" x="468" y="200">recent posts by that user</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Key names replace nesting.</b> The red box is not allowed. The blue HASH key and the green ZSET key are the book’s workaround.</figcaption>
+<div class="legend"><span><i class="l5"></i>Not allowed</span><span><i class="l1"></i>HASH key</span><span><i class="l2"></i>ZSET key</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of database row caching?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The database receives fewer reads, so it may not need to scale up.</li>
+<li>Pages that cannot be cached as a whole can still read cached rows.</li>
+<li>Each row can refresh at its own rate, set by its delay.</li>
+<li>A row stops being cached when its delay is set to 0 or less.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A cached copy can be out of date until its next refresh.</li>
+<li>The daemon must run all the time, so someone must watch it.</li>
+<li>Rows are stored as JSON text, so the app must decode them first.</li>
+<li>Each cached row uses Redis memory.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to database row caching?</h3>
+<p>Row caching fits when a few rows are read often, and the whole page cannot be cached.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Database row caching</td><td>Copies of chosen rows stay in Redis and refresh on a schedule.</td><td>A few rows are read often, and the whole page cannot be cached.</td></tr>
+<tr><td><a data-ref="web-page-cache">Web page caching</a></td><td>The whole generated page is stored for up to 5 minutes.</td><td>The whole page is read often, and a few minutes of age is fine.</td></tr>
+<tr><td>Read the database on every request</td><td>No copy is kept. Each request asks the database.</td><td>The data changes on every request, or the load is low.</td></tr>
+<tr><td>Load a row on its first request (Not from the book)</td><td>A row is copied to Redis only after someone asks for it.</td><td>You cannot predict which rows will be read often.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Database row caching keeps copies of single rows in Redis. It helps when whole pages cannot be cached.</li>
+<li>Each row is stored as JSON text in one key, such as inv:273.</li>
+<li>The schedule: ZSET holds the next copy time. The delay: ZSET holds the wait between copies.</li>
+<li>The cache_rows() daemon reads the next due row, reads the database and saves a fresh copy.</li>
+<li>Set a row’s delay to 0 or less to stop caching it.</li>
+<li>Redis does not allow nested structures. Use key names, such as user:123:posts, or JSON text instead.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="database-row-cache">Database row caching</a> · <a data-ref="json-encoded-rows">JSON-encoded rows</a> · <a data-ref="schedule-and-delay-zsets">schedule: and delay: ZSETs</a> · <a data-ref="cache-rows-daemon">cache_rows() daemon</a> · <a data-ref="no-nested-structures">No nested structures</a> · <a data-ref="web-page-cache">Web page caching</a> · <a data-ref="fake-web-retailer">Fake Web Retailer</a> · <a data-ref="sorted-set-zadd">Sorted set commands</a> · <a data-ref="five-data-types">The five data types</a> · <a data-ref="lua-scripting">Lua scripting</a></p></div>

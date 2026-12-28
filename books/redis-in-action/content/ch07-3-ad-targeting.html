@@ -1,0 +1,889 @@
+<h1>Ad targeting</h1>
+<p class="lead">Ad targeting chooses the best ad for each page view. This section builds an ad engine with Redis SETs and sorted sets (ZSETs). It shows how ads get a value, how they are stored, how one is chosen and how the engine learns.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How can we give every ad one value, so we can compare them?</li>
+<li>How is each ad stored so the engine can find it?</li>
+<li>How does the engine pick one ad for a viewer?</li>
+<li>How do words on the page change an ad’s score?</li>
+<li>How does the engine learn from views, clicks and actions?</li>
+</ul></div>
+
+<h2 id="ad-targeting">Ad targeting</h2>
+<div class="tldr"><p>Ad targeting picks the ad that will earn the most money for one page view. This section builds that engine with Redis SETs and ZSETs.</p></div>
+
+<h3 class="q" data-step="what">What is ad targeting?</h3>
+<p>Many websites show ads as text snippets, images or videos. Ads pay website owners for their service. The service can be search results, travel information or word definitions.</p>
+<p>Ad targeting means choosing the right ad for each viewer and each page. The goal is to show the ad that earns the most money.</p>
+
+<h3 class="q" data-step="why">Why build the engine with Redis?</h3>
+<p>Many ad-targeting engines are custom programs. Teams often write them in C++, Java or C#.</p>
+<p>The book says that building an engine with Redis is one of the quickest ways to start an ad network. This section does not simplify anything. It builds an almost-complete ad-serving platform.</p>
+<p>The author ran similar software in production for several months. The only major missing parts are the web server, the ads and the traffic.</p>
+
+<h3 class="q" data-step="how">How does the engine work?</h3>
+<p>The engine stores ads in SETs and ZSETs. A SET holds a group of unique members. A ZSET holds members, and each member has a score that sets its order.</p>
+<p>The engine works in three phases:</p>
+<ol class="steps">
+<li><b>Index the ads.</b> Save each ad, its locations, its words and its value.</li>
+<li><b>Target an ad.</b> Find the ads for the viewer’s location. Add bonuses for matching words. Return the best ad.</li>
+<li><b>Learn from behavior.</b> Count views, clicks and actions. Update the value of each ad and each word.</li>
+</ol>
+
+<figure class="diagram" id="dg-ad-engine-phases">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three phases of the ad engine: index the ads, target an ad, and learn from behavior. A dashed loop arrow shows that learning changes later targeting.">
+  <rect class="b2" x="30" y="50" width="190" height="150" rx="12"/>
+  <circle class="step" cx="50" cy="70" r="11"/><text class="step-t" x="50" y="74">1</text>
+  <use href="#ic-table" class="ic i2" x="105" y="64" width="40" height="40"/>
+  <text class="mid t-b" x="125" y="128">Index the ads</text>
+  <text class="mid t-sm t-mute" x="125" y="148">save each ad</text>
+  <text class="mid t-sm t-mute" x="125" y="166">locations, words, value</text>
+  <rect class="b1" x="265" y="50" width="190" height="150" rx="12"/>
+  <circle class="step" cx="285" cy="70" r="11"/><text class="step-t" x="285" y="74">2</text>
+  <use href="#ic-search" class="ic i1" x="340" y="64" width="40" height="40"/>
+  <text class="mid t-b" x="360" y="128">Target an ad</text>
+  <text class="mid t-sm t-mute" x="360" y="148">match the location</text>
+  <text class="mid t-sm t-mute" x="360" y="166">add word bonuses</text>
+  <text class="mid t-sm t-mute" x="360" y="184">return the top eCPM</text>
+  <rect class="b4" x="500" y="50" width="190" height="150" rx="12"/>
+  <circle class="step" cx="520" cy="70" r="11"/><text class="step-t" x="520" y="74">3</text>
+  <use href="#ic-sync" class="ic i4" x="575" y="64" width="40" height="40"/>
+  <text class="mid t-b" x="595" y="128">Learn from behavior</text>
+  <text class="mid t-sm t-mute" x="595" y="148">count views and clicks</text>
+  <text class="mid t-sm t-mute" x="595" y="166">update eCPM and bonuses</text>
+  <path class="ln arr" d="M220 125 H 263"/>
+  <path class="ln arr" d="M455 125 H 498"/>
+  <path class="ln dash arr" d="M595 200 V 240 H 360 V 202"/>
+  <text class="mid t-sm t-mute" x="478" y="262">later requests use the new values</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three phases of the engine.</b> Indexing stores each ad. Targeting picks one ad per request. Learning updates the numbers that the next request uses.</figcaption>
+<div class="legend"><span><i class="l2"></i>Index: stored data</span><span><i class="l1"></i>Targeting: a request</span><span><i class="l4"></i>Learning: updates</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What happens for one viewer?</h3>
+<div class="example illustrative" data-title="A viewer in Ohio reads about running shoes"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A viewer in Ohio reads about running shoes</div><div class="example-body">
+<p>A viewer in Ohio reads a page about running shoes. The page asks the engine for an ad.</p>
+<p>The engine finds the ads for Ohio first. It then adds bonuses for ads whose words match the page. It returns the ad with the highest total value.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The book says Redis is one of the quickest ways to start an ad network.</li>
+<li>Matching uses SET unions and intersections, which Redis already provides.</li>
+<li>The engine learns from real views and clicks, so its choices can improve.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The bonus math is not mathematically rigorous. The book says so openly.</li>
+<li>Some methods are simple on purpose. The book lists better methods as ideas to try.</li>
+<li>The web server, the ads and the traffic are not included. You must build them.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<p>Redis is one option. A custom engine written in a general-purpose language is another. The table compares the two.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Redis SETs and sorted sets (this section)</td><td>The ads, words and scores live in Redis data types.</td><td>You need an ad network running quickly.</td></tr>
+<tr><td>Custom engine in C++, Java or C#</td><td>A program written from scratch. The book says these are common.</td><td>Your team prefers one of these languages and a custom program.</td></tr>
+</tbody></table>
+<p>The book presents Redis as the quicker path to a working ad network.</p>
+
+<h2 id="whats-an-ad-server">What’s an ad server?</h2>
+<div class="tldr"><p>An ad server is a remote program. It returns one ad when a web page asks for one. It uses facts about the viewer and the page.</p></div>
+<!-- steps-skip: proscons,alternatives: the book names two places that can call the ad server but gives no pros, cons or options to compare -->
+
+<h3 class="q" data-step="what">What is an ad server?</h3>
+<p>An ad server is a small but sophisticated piece of technology. It runs on a remote machine, away from the viewer.</p>
+<p>When a page shows an ad, the web server or the viewer’s browser asks the ad server for it. The ad server returns the ad that can earn the most money through clicks, views or actions.</p>
+
+<div class="block note" data-label="Ads with budgets"><ul>
+<li>In a typical ad platform, each ad has a budget to spend over time.</li>
+<li>This section does not build budgets or accounting. Both must be built separately.</li>
+<li>Budgets should spread out over time. The author found that adding part of the budget each hour works well.</li>
+<li>Different ads should get their hourly part at different times in the hour.</li>
+</ul></div>
+
+<h3 class="q" data-step="why">What information does the ad server need?</h3>
+<p>To choose an ad, the server needs targeting parameters. These are facts about the viewer and the page.</p>
+<p>The book names these common parameters:</p>
+<ul class="points">
+<li><b>Location</b>At least the viewer’s IP (internet protocol) address. Sometimes GPS (global positioning system) data from a phone or computer.</li>
+<li><b>Device</b>The OS (operating system) and the web browser the viewer uses.</li>
+<li><b>Page content</b>The content of the page the viewer is reading.</li>
+<li><b>Recent pages</b>Maybe the last few pages the viewer visited on the site.</li>
+</ul>
+<p>This section uses only location and page content. Other parameters can be added later.</p>
+
+<figure class="diagram" id="dg-ad-server-inputs">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Four inputs go to an ad server, which returns one ad. Viewer location and page content are used in this section. Device and recent pages are not used yet.">
+  <rect class="b2" x="20" y="20" width="250" height="52" rx="10"/>
+  <use href="#ic-globe" class="ic i2" x="32" y="30" width="32" height="32"/>
+  <text class="t-b" x="76" y="42">Viewer location</text><text class="t-sm t-mute" x="76" y="60">IP address, or GPS</text>
+  <rect class="b7" x="20" y="100" width="250" height="52" rx="10"/>
+  <use href="#ic-laptop" class="ic i7" x="32" y="110" width="32" height="32"/>
+  <text class="t-b" x="76" y="122">Device</text><text class="t-sm t-mute" x="76" y="140">operating system, browser</text>
+  <rect class="b2" x="20" y="180" width="250" height="52" rx="10"/>
+  <use href="#ic-file" class="ic i2" x="32" y="190" width="32" height="32"/>
+  <text class="t-b" x="76" y="202">Page content</text><text class="t-sm t-mute" x="76" y="220">words on the page</text>
+  <rect class="b7" x="20" y="260" width="250" height="52" rx="10"/>
+  <use href="#ic-clock" class="ic i7" x="32" y="270" width="32" height="32"/>
+  <text class="t-b" x="76" y="282">Recent pages</text><text class="t-sm t-mute" x="76" y="300">last few pages visited</text>
+  <path class="ln arr" d="M270 46 H 338"/>
+  <path class="ln arr" d="M270 126 H 338"/>
+  <path class="ln arr" d="M270 206 H 338"/>
+  <path class="ln arr" d="M270 286 H 338"/>
+  <rect class="b1" x="340" y="30" width="170" height="272" rx="12"/>
+  <use href="#ic-server" class="ic i1" x="407" y="50" width="36" height="36"/>
+  <text class="mid t-b" x="425" y="112">Ad server</text>
+  <text class="mid t-sm t-mute" x="425" y="132">scores each</text>
+  <text class="mid t-sm t-mute" x="425" y="150">matching ad</text>
+  <path class="ln arr" d="M510 166 H 546"/>
+  <rect class="b2" x="548" y="136" width="152" height="60" rx="10"/>
+  <use href="#ic-image" class="ic i2" x="562" y="146" width="30" height="30"/>
+  <text class="t-b" x="604" y="164">One ad</text><text class="t-sm t-mute" x="604" y="182">shown on page</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Inputs to the ad server.</b> The server reads facts about the viewer and the page. This section uses only location and page content.</figcaption>
+<div class="legend"><span><i class="l2"></i>Used in this section</span><span><i class="l7"></i>Not used in this section</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does one ad request flow?</h3>
+<p>An ad request has several steps. The diagram below shows the order of the messages.</p>
+<ol class="steps">
+<li>The viewer’s browser asks the ad server for an ad. The request holds the location and the page words.</li>
+<li>The ad server reads the ad data in Redis. This is the targeting step.</li>
+<li>The ad server returns a target ID and the chosen ad. The target ID tracks this one ad request.</li>
+<li>The viewer clicks the ad. The browser sends the click to the ad server.</li>
+<li>The ad server records the click in Redis. Then it sends the viewer to the final destination.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-ad-request-seq" data-seq-why="The messages happen in a fixed order: request, targeting, reply, click, update and redirect. The order shows when Redis is read and when it is written.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Sequence of one ad request. The viewer browser asks the ad server for an ad. The ad server reads ads and bonuses from Redis, returns the target ID and ad, receives the click, writes the click to Redis, and redirects the viewer.">
+  <rect class="b1" x="50" y="20" width="160" height="56" rx="10"/>
+  <use href="#ic-browser" class="ic i1" x="62" y="30" width="32" height="32"/>
+  <text class="t-b" x="102" y="46">Viewer</text><text class="t-sm t-mute" x="102" y="64">browser</text>
+  <rect class="b4" x="280" y="20" width="160" height="56" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="292" y="30" width="32" height="32"/>
+  <text class="t-b" x="332" y="46">Ad server</text><text class="t-sm t-mute" x="332" y="64">targeting code</text>
+  <rect class="b2" x="510" y="20" width="160" height="56" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="522" y="30" width="32" height="32"/>
+  <text class="t-b" x="562" y="46">Redis</text><text class="t-sm t-mute" x="562" y="64">ads and scores</text>
+  <path class="ln dash" d="M130 80 V 440"/>
+  <path class="ln dash" d="M360 80 V 440"/>
+  <path class="ln dash" d="M590 80 V 440"/>
+  <circle class="step" cx="28" cy="120" r="11"/><text class="step-t" x="28" y="124">1</text>
+  <path class="ln1 arr1" d="M134 120 H 356"/>
+  <text class="mid t-sm" x="245" y="112">Request an ad</text>
+  <circle class="step" cx="28" cy="170" r="11"/><text class="step-t" x="28" y="174">2</text>
+  <path class="ln1 arr1" d="M364 170 H 586"/>
+  <text class="mid t-sm" x="475" y="162">Read ads and bonuses</text>
+  <circle class="step" cx="28" cy="220" r="11"/><text class="step-t" x="28" y="224">3</text>
+  <path class="ln2 dash arr2" d="M586 220 H 364"/>
+  <text class="mid t-sm" x="475" y="212">Return scores</text>
+  <circle class="step" cx="28" cy="270" r="11"/><text class="step-t" x="28" y="274">4</text>
+  <path class="ln2 dash arr2" d="M356 270 H 134"/>
+  <text class="mid t-sm" x="245" y="262">Send target ID and ad</text>
+  <circle class="step" cx="28" cy="320" r="11"/><text class="step-t" x="28" y="324">5</text>
+  <path class="ln1 arr1" d="M130 320 H 356"/>
+  <text class="mid t-sm" x="245" y="312">Click the ad</text>
+  <circle class="step" cx="28" cy="370" r="11"/><text class="step-t" x="28" y="374">6</text>
+  <path class="ln3 arr3" d="M364 370 H 586"/>
+  <text class="mid t-sm" x="475" y="362">Record click, update eCPMs</text>
+  <circle class="step" cx="28" cy="420" r="11"/><text class="step-t" x="28" y="424">7</text>
+  <path class="ln2 dash arr2" d="M356 420 H 134"/>
+  <text class="mid t-sm" x="245" y="412">Redirect to advertiser</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One ad request, from request to redirect.</b> Steps 2 and 6 touch Redis. Step 6 is the learning update that later requests use.</figcaption>
+<div class="legend"><span><i class="l1"></i>Viewer</span><span><i class="l4"></i>Ad server</span><span><i class="l2"></i>Redis data</span><span><i class="l3"></i>Learning write</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the ad server receive?</h3>
+<div class="example illustrative" data-title="A viewer in Texas reading about hiking boots"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A viewer in Texas reading about hiking boots</div><div class="example-body">
+<p>A viewer in Texas reads an article about hiking boots. The page sends the location and the page words to the ad server.</p>
+<div class="io"><div><b>Input</b>Location: Texas. Page words: hiking, boots, trail.</div><div><b>Expected output</b>After learning, a Texas ad with matching words can rank above a Texas ad with none.</div></div>
+</div></div>
+
+<h2 id="indexing-ads">Indexing ads</h2>
+<div class="tldr"><p>Indexing saves each ad so the engine can find it later. Each ad gets an eCPM, a value per 1,000 views. The ad also gets Redis keys for its locations and words.</p></div>
+
+<h3 class="q" data-step="why">Why do we need one value for every ad?</h3>
+<p>Ads are paid in different ways. Some are paid per view, some per click and some per action.</p>
+<p>The engine must compare all ads on one scale. So the first step is to measure the value of each ad in the same way.</p>
+
+<h3 class="q" data-step="what">What does it mean to index an ad?</h3>
+<p>Indexing an ad is much like indexing other content. The main difference is the result. The engine returns one ad, not a list of search results.</p>
+<p>Ads often have required targeting parameters, such as location, age or gender. This section uses location and content only.</p>
+<p>Targeting by age, gender or recent behavior should work in a similar way. The index and targeting steps follow the same idea.</p>
+<p>The engine uses <a data-ref="inverted-index">inverted indexes</a> made of SETs and ZSETs. These hold ad IDs (identifiers) instead of document IDs.</p>
+<div class="block note" data-label="Keep the indexes apart"><p>The book assumes that you split your services across machines or databases, as chapter 4 advises. The ad index then does not overlap with your other content indexes.</p></div>
+
+<h3 class="q" data-step="what" id="c-ad-pricing-models" data-def="Ad pricing models are the three ways an advertiser pays: cost per thousand views (CPM), cost per click (CPC) and cost per action (CPA).">What are the three ad pricing models?</h3>
+<p>Three major types of ads appear on web pages. Each type has its own way to pay.</p>
+<ul class="points">
+<li><b>Cost per view (CPM)</b>CPM stands for cost per mille, which means per thousand. The ad is paid a fixed rate per 1,000 views of the ad.</li>
+<li><b>Cost per click (CPC)</b>The ad is paid a fixed rate for each click on the ad.</li>
+<li><b>Cost per action (CPA)</b>Also called cost per acquisition. The ad is paid a rate that can vary. The rate depends on actions taken on the advertiser’s site.</li>
+</ul>
+<div class="example illustrative" data-title="One ad of each type"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One ad of each type</div><div class="example-body">
+<p>A CPM ad pays $3 for every 1,000 views. A CPC ad pays $.25 for each click. A CPA ad pays $3 for each action on the advertiser’s site.</p>
+</div></div>
+<p>The next step puts all three types on one scale.</p>
+
+<h3 class="q" data-step="what" id="c-ad-targeting-ecpm" data-def="Estimated cost per thousand views (eCPM) is the value of an ad for every 1,000 views. It lets ads of different types be compared.">What is eCPM?</h3>
+<p>To compare ads, we convert each one to a value per 1,000 views. This value is the estimated CPM, or eCPM. The “e” stands for estimated.</p>
+<p>CPM ads state their value per 1,000 views already. So their eCPM equals their CPM. CPC and CPA ads need a calculation first.</p>
+
+<figure class="diagram" id="dg-ecpm-types">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="Three ad types, CPM, CPC and CPA, each with a formula. All three give an eCPM, the value per 1,000 views.">
+  <rect class="b1" x="20" y="20" width="200" height="150" rx="10"/>
+  <use href="#ic-image" class="ic i1" x="36" y="34" width="30" height="30"/>
+  <text class="t-b" x="76" y="50">CPM</text><text class="t-sm t-mute" x="76" y="68">cost per mille</text>
+  <text class="t-mono t-sm" x="36" y="104">eCPM = CPM</text><text class="t-sm t-mute" x="36" y="122">no calculation needed</text>
+  <text class="t-sm t-mute" x="36" y="152">per 1,000 views</text>
+  <rect class="b1" x="260" y="20" width="200" height="150" rx="10"/>
+  <use href="#ic-browser" class="ic i1" x="276" y="34" width="30" height="30"/>
+  <text class="t-b" x="316" y="50">CPC</text><text class="t-sm t-mute" x="316" y="68">cost per click</text>
+  <text class="t-mono t-sm" x="276" y="104">eCPM = CPC × CTR</text><text class="t-mono t-sm" x="276" y="122">× 1000</text>
+  <text class="t-sm t-mute" x="276" y="152">per 1,000 views</text>
+  <rect class="b1" x="500" y="20" width="200" height="150" rx="10"/>
+  <use href="#ic-check" class="ic i1" x="516" y="34" width="30" height="30"/>
+  <text class="t-b" x="556" y="50">CPA</text><text class="t-sm t-mute" x="556" y="68">cost per action</text>
+  <text class="t-mono t-sm" x="516" y="104">eCPM = CTR × action</text><text class="t-mono t-sm" x="516" y="122">rate × value × 1000</text>
+  <text class="t-sm t-mute" x="516" y="152">per 1,000 views</text>
+  <path class="ln arr" d="M120 170 V 200"/>
+  <path class="ln arr" d="M360 170 V 200"/>
+  <path class="ln arr" d="M600 170 V 200"/>
+  <rect class="b2" x="20" y="200" width="680" height="50" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="36" y="209" width="32" height="32"/>
+  <text class="t-b" x="80" y="230">eCPM: the value per 1,000 views</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three ad types, one value.</b> Each type becomes an eCPM. CPM needs no calculation. CPC and CPA need a formula that uses the click-through rate.</figcaption>
+<div class="legend"><span><i class="l1"></i>Ad type</span><span><i class="l2"></i>Result: eCPM</span></div>
+</figure>
+
+<h3 class="q" data-step="what" id="c-click-through-rate" data-def="Click-through rate (CTR) is the number of clicks an ad gets divided by the number of views it gets.">What is click-through rate (CTR)?</h3>
+<p>Click-through rate (CTR) is the number of clicks an ad gets, divided by the number of views it gets. It is the share of views that become clicks.</p>
+<p>The book uses a CTR of .2%, or .002. For example, 2 clicks for every 1,000 views gives a CTR of .002.</p>
+
+<h3 class="q" data-step="how">How do we calculate the eCPM of a CPC ad?</h3>
+<ol class="steps">
+<li>Start with the cost per click. The book uses $.25.</li>
+<li>Multiply it by the CTR of the ad.</li>
+<li>Multiply the result by 1,000. The answer is the eCPM.</li>
+</ol>
+<div class="example book" data-title="A CPC ad worked out"><div class="example-head"><span class="src-badge book">Book example</span>A CPC ad worked out</div><div class="example-body"><p>If our ad gets .2% CTR, or .002, then our calculation looks something like this: .25 x .002 x 1000 = $.50 eCPM.</p></div></div>
+
+<figure class="diagram html-dg" id="dg-cpc-ecpm-flow"><div class="flow"><div class="node n1">Cost per click<small>$.25</small></div><div class="arrow">×</div><div class="node n2">Click-through rate<small>.002</small></div><div class="arrow">×</div><div class="node n3">Factor<small>1,000</small></div><div class="arrow">=</div><div class="node n4">eCPM<small>$.50</small></div></div><figcaption><span class="fig-tag new">New diagram</span><b>The CPC calculation as a flow.</b> The same numbers as the book example, in one row.</figcaption></figure>
+
+<h3 class="q" data-step="how">How do we calculate the eCPM of a CPA ad?</h3>
+<p>A CPA ad needs three values. They are the CTR, the action rate and the value of one action. The action rate is the chance that a viewer acts on the advertiser’s page.</p>
+<ol class="steps">
+<li>Start with the CTR of the ad. The book uses .2%, or .002.</li>
+<li>Multiply it by the action rate. The book uses 10%, or .1.</li>
+<li>Multiply it by the value of the action. The book uses $3.</li>
+<li>Multiply it by 1,000. The answer is the eCPM.</li>
+</ol>
+<div class="example book" data-title="A CPA ad worked out"><div class="example-head"><span class="src-badge book">Book example</span>A CPA ad worked out</div><div class="example-body"><p>If our CPA is $3, our calculation would look like this: .002 x .1 x 3 x 1000 = $.60 eCPM.</p></div></div>
+
+<div class="block note" data-label="Estimates and statistics"><p>The book admits that estimating an expectation may seem strange. Ad targeting still depends on statistics of one kind or another.</p><p>This is a case where the basic methods go a long way.</p></div>
+
+<h3 class="q" data-step="how">How do helper functions calculate the eCPM?</h3>
+<p>Two helper functions calculate the eCPM of CPC and CPA ads. They use raw counts, not the CTR. The counts stay in the accounting system.</p>
+
+<p class="listing-cap"><b>Listing 7.9</b> Helper functions for turning information about CPC and CPA ads into eCPM</p>
+<pre><code class="lang-python">def cpc_to_ecpm(views, clicks, cpc):
+    return 1000. * cpc * clicks / views
+
+def cpa_to_ecpm(views, actions, cpa):
+    return 1000. * cpa * actions / views</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def cpc_to_ecpm(views, clicks, cpc):</code> defines a function. It takes the views, the clicks and the cost per click.</li>
+<li><code>return 1000. * cpc * clicks / views</code> multiplies the cost per click by the clicks. It divides by the views and scales the result to 1,000 views.</li>
+<li><code>def cpa_to_ecpm(views, actions, cpa):</code> does the same job for CPA ads. It uses the actions and the cost per action.</li>
+<li><code>return 1000. * cpa * actions / views</code> returns the eCPM of a CPA ad in the same way.</li>
+</ol>
+<div class="block note" data-label="Side note in the book"><p>“Because click-through rate is clicks/views, and action rate is actions/clicks, when we multiply them together we get actions/views.”</p></div>
+<div class="io"><div><b>Input</b>Illustrative: views = 1000, clicks = 2, cpc = .25 (2 clicks is a CTR of .002 on 1,000 views).</div><div><b>Expected output</b>.5, which is the book’s $.50 eCPM.</div></div>
+<p>The helpers take clicks, views and actions directly. This keeps the values in the accounting system. The eCPM is worked out only when it is needed.</p>
+<p>For most ads, actions are much rarer than clicks. But the value of one action is usually much larger than the value of one click.</p>
+
+<h3 class="q" data-step="how">How is an ad put into the index?</h3>
+<p>Each ad has targeting needs. Location is required, at the city, state or country level. Words that match the page are optional, and each match adds a bonus.</p>
+<p>An ad whose copy matches the page looks like the page. Such an ad is more likely to be clicked than one that does not match.</p>
+<p>Targeting reads only the location SETs. So an ad outside the viewer’s locations is never returned. Matching words only raise an ad’s eCPM, which can change which ad wins.</p>
+
+<h3 class="q" data-step="what" id="c-location-targeting" data-def="Location targeting uses one SET for each location. An ad that targets a location is added as a member of that location’s SET.">What is location targeting?</h3>
+<p>Location is the required part of the match. The engine uses a city, a state or a country. One ad can target several locations at the same time.</p>
+<p>Location gives no bonus. Its job is to decide which ads are allowed at all. The SET for each location holds the IDs of its ads.</p>
+<div class="example illustrative" data-title="One ad, two states"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One ad, two states</div><div class="example-body">
+<p>An ad targets Ohio and Texas. Its ID is 1001.</p>
+<p>The ID goes into the SET named idx:req:Ohio and into idx:req:Texas. A viewer from Ohio then matches that ad.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does index_ad() store an ad?</h3>
+<p>The function <code>index_ad()</code> stores one ad. It uses the same search ideas as <a href="ch07-1-searching-in-redis.html">section 7.1</a> and <a href="ch07-2-sorted-indexes.html">section 7.2</a>. It adds three things: several locations, a dictionary of averages and a SET of terms.</p>
+<p>The dictionary keeps the average clicks or actions per 1,000 views on the network. It gives a fair first estimate for a new ad.</p>
+<p>Word bonuses start empty. The engine does not yet know how much each word adds to the value of an ad. Learning fills in the bonuses later.</p>
+
+<figure class="diagram" id="dg-ad-index-keys">
+<svg class="dg" viewBox="0 0 720 350" role="img" aria-label="Six Redis keys written when an ad is indexed: location SETs, word ZSETs, a type HASH, an eCPM ZSET, a base value ZSET and a terms SET. The ad ID links them all.">
+  <rect class="b2" x="20" y="20" width="320" height="64" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="34" y="36" width="32" height="32"/>
+  <text class="t-b t-mono" x="78" y="46">idx:req:&lt;location&gt;</text><text class="t-sm t-mute" x="78" y="66">SET: ad IDs for each location</text>
+  <rect class="b4" x="20" y="110" width="320" height="64" rx="10"/>
+  <use href="#ic-chart" class="ic i4" x="34" y="126" width="32" height="32"/>
+  <text class="t-b t-mono" x="78" y="136">idx:&lt;word&gt;</text><text class="t-sm t-mute" x="78" y="156">ZSET: ad IDs, score 0</text>
+  <rect class="b6" x="20" y="200" width="320" height="64" rx="10"/>
+  <use href="#ic-hash" class="ic i6" x="34" y="216" width="32" height="32"/>
+  <text class="t-b t-mono" x="78" y="226">type:</text><text class="t-sm t-mute" x="78" y="246">HASH: ad ID to ad type</text>
+  <rect class="b4" x="380" y="20" width="320" height="64" rx="10"/>
+  <use href="#ic-chart" class="ic i4" x="394" y="36" width="32" height="32"/>
+  <text class="t-b t-mono" x="438" y="46">idx:ad:value:</text><text class="t-sm t-mute" x="438" y="66">ZSET: ad ID to eCPM</text>
+  <rect class="b4" x="380" y="110" width="320" height="64" rx="10"/>
+  <use href="#ic-chart" class="ic i4" x="394" y="126" width="32" height="32"/>
+  <text class="t-b t-mono" x="438" y="136">ad:base_value:</text><text class="t-sm t-mute" x="438" y="156">ZSET: ad ID to value</text>
+  <rect class="b2" x="380" y="200" width="320" height="64" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="394" y="216" width="32" height="32"/>
+  <text class="t-b t-mono" x="438" y="226">terms:&lt;ad ID&gt;</text><text class="t-sm t-mute" x="438" y="246">SET: all words in the ad</text>
+  <rect class="b0" x="20" y="290" width="680" height="44" rx="10"/>
+  <use href="#ic-key" class="ic i7" x="36" y="296" width="32" height="32"/>
+  <text class="t-b" x="80" y="317">The ad ID links every key.</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Keys written when an ad is indexed.</b> Each key holds one kind of Redis data. The ad ID is the member that links them all.</figcaption>
+<div class="legend"><span><i class="l2"></i>SET</span><span><i class="l4"></i>ZSET</span><span><i class="l6"></i>HASH</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 7.10</b> A method for indexing an ad that’s targeted on location and ad content</p>
+<pre><code class="lang-python">TO_ECPM = {
+    'cpc': cpc_to_ecpm,
+    'cpa': cpa_to_ecpm,
+    'cpm': lambda *args:args[-1],
+}
+
+def index_ad(conn, id, locations, content, type, value):
+    pipeline = conn.pipeline(True)
+
+    for location in locations:
+        pipeline.sadd('idx:req:'+location, id)
+
+    words = tokenize(content)
+    for word in tokenize(content):
+        pipeline.zadd('idx:' + word, id, 0)
+
+    rvalue = TO_ECPM[type](
+        1000, AVERAGE_PER_1K.get(type, 1), value)
+    pipeline.hset('type:', id, type)
+    pipeline.zadd('idx:ad:value:', id, rvalue)
+    pipeline.zadd('ad:base_value:', id, value)
+    pipeline.sadd('terms:' + id, *list(words))
+    pipeline.execute()</code></pre>
+<p>Explanation, line by line:</p>
+<ul>
+<li><b>TO_ECPM</b> is a dictionary. It maps each ad type to the function that calculates its eCPM. For CPM ads, the lambda returns the last input, which is the value.</li>
+<li><b>def index_ad(conn, id, locations, content, type, value):</b> defines the function. It takes the connection, the ad ID, the locations, the ad text, the ad type and the value.</li>
+<li><b>pipeline = conn.pipeline(True)</b> groups the commands into one batch. The batch needs one round trip. A round trip is one message to Redis and one reply back.</li>
+<li><b>for location in locations:</b> adds the ad ID to the SET of each location. One ad can have many locations.</li>
+<li><b>words = tokenize(content)</b> splits the ad text into words. The next loop calls tokenize again on the same text.</li>
+<li><b>pipeline.zadd('idx:' + word, id, 0)</b> adds the ad ID to the ZSET of each word, with score 0. Score 0 means no bonus yet.</li>
+<li><b>rvalue = TO_ECPM[type](...)</b> calculates the eCPM. The inputs are 1000 views, the average clicks or actions per 1,000 views, and the value. With the default average of 1, the result equals the value.</li>
+<li><b>pipeline.hset('type:', id, type)</b> stores the ad type in the HASH named type:.</li>
+<li><b>pipeline.zadd('idx:ad:value:', id, rvalue)</b> stores the eCPM as the score of the ad.</li>
+<li><b>pipeline.zadd('ad:base_value:', id, value)</b> stores the original value of the ad.</li>
+<li><b>pipeline.sadd('terms:' + id, *list(words))</b> stores all the words of the ad in a SET. The star unpacks the list into single members. Learning uses this SET later.</li>
+<li><b>pipeline.execute()</b> sends all the queued commands at once.</li>
+</ul>
+<div class="io"><div><b>Input</b>An ad with an ID, locations, content, a type and a value, for example a CPC ad.</div><div><b>Expected output</b>None is returned. The function writes the keys listed above.</div></div>
+<div class="block note" data-label="Not from the book"><p>Newer redis-py versions (3.0 and later) take a dictionary for zadd, such as conn.zadd(key, {member: score}). The book lists the member before the score. Check your client version before you copy these calls.</p></div>
+
+<h3 class="q" data-step="example">Example: indexing one CPC ad</h3>
+<div class="example illustrative" data-title="One CPC ad for Ohio"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One CPC ad for Ohio</div><div class="example-body">
+<p>An ad with ID '1001' targets Ohio. Its content is “running shoes”. It is a CPC ad worth $.25.</p>
+<p>No averages exist yet, so the default of 1 is used.</p>
+<div class="io"><div><b>Input</b>index_ad(conn, '1001', ['Ohio'], 'running shoes', 'cpc', .25)</div><div><b>Expected output</b>idx:req:Ohio holds '1001'. idx:running and idx:shoes hold '1001' with score 0. type: holds '1001' as cpc. idx:ad:value: and ad:base_value: hold '1001' with score .25. terms:1001 holds running and shoes.</div></div>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of indexing this way?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It reuses the search ideas from sections 7.1 and 7.2, with SETs and ZSETs.</li>
+<li>The eCPM sits in a ZSET, so ads can be ranked by value.</li>
+<li>One pipeline sends all the writes in a single round trip.</li>
+<li>The average dictionary gives new CPC and CPA ads an estimate before any click.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>A new CPC or CPA ad has only an estimated eCPM until clicks arrive.</li>
+<li>Word bonuses are not added at indexing time. Content matching does not help until learning starts.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these pricing models?</h3>
+<p>The engine values every ad as an eCPM. The table shows the other ways an ad can be paid.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>eCPM for every ad</td><td>Each ad type is converted to a value per 1,000 views.</td><td>You need to rank ads of different types together.</td></tr>
+<tr><td>Cost per view (CPM)</td><td>Paid per 1,000 views. Its eCPM is its CPM, so no formula is needed.</td><td>The advertiser pays for views.</td></tr>
+<tr><td>Cost per click (CPC)</td><td>Paid per click. eCPM = CPC × CTR × 1000.</td><td>The advertiser pays for each click.</td></tr>
+<tr><td>Cost per action (CPA)</td><td>Paid per action. eCPM = CTR × action rate × value × 1000.</td><td>The advertiser pays for each action on its site.</td></tr>
+</tbody></table>
+
+<h2 id="targeting-ads">Targeting ads</h2>
+<div class="tldr"><p>Targeting finds the ads for the viewer’s location. It then adds bonuses for matching words, and returns the ad with the highest eCPM.</p></div>
+
+<h3 class="q" data-step="what">What does targeting do?</h3>
+<p>When a request arrives, the engine looks for the highest-eCPM ad that matches the viewer’s location. It also looks at the page content.</p>
+<p>Words in the page that match an ad can add a bonus to that ad’s eCPM. CPC and CPA ads can then be shown more often.</p>
+<p>At first the engine has no bonus data. It learns the bonuses as ads are shown.</p>
+
+<h3 class="q" data-step="how">How does targeting work, step by step?</h3>
+<ol class="steps">
+<li>Union the location SETs for the viewer’s city, state and country. This gives the matched ads.</li>
+<li>Work out the base eCPM of the matched ads. This eCPM has no bonuses.</li>
+<li>Split the page content into words.</li>
+<li>Find the bonus for each matching word. Combine the bonuses into one total for each ad.</li>
+<li>Pick the ad with the highest eCPM. Record the result for learning, then return the ad.</li>
+</ol>
+<p>The engine also creates a target ID. The target ID identifies this one targeting run, so clicks can be tracked later.</p>
+<p>This first version hides the details of matching and bonuses. That keeps the general flow easy to follow. The next parts explain those details.</p>
+
+<p class="listing-cap"><b>Listing 7.11</b> Ad targeting by location and page content bonuses</p>
+<pre><code class="lang-python">def target_ads(conn, locations, content):
+    pipeline = conn.pipeline(True)
+    matched_ads, base_ecpm = match_location(pipeline, locations)
+    words, targeted_ads = finish_scoring(
+        pipeline, matched_ads, base_ecpm, content)
+
+    pipeline.incr('ads:served:')
+    pipeline.zrevrange('idx:' + targeted_ads, 0, 0)
+    target_id, targeted_ad = pipeline.execute()[-2:]
+
+    if not targeted_ad:
+        return None, None
+
+    ad_id = targeted_ad[0]
+    record_targeting_result(conn, target_id, ad_id, words)
+
+    return target_id, ad_id</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def target_ads(conn, locations, content):</code> takes the connection, the viewer’s locations and the page content.</li>
+<li><code>pipeline = conn.pipeline(True)</code> groups the commands. Redis then gets them in one batch.</li>
+<li><code>matched_ads, base_ecpm = match_location(pipeline, locations)</code> finds the ads for the location, and their base eCPMs. Side note: “Find all ads that fit the location targeting parameter, and their eCPMs.”</li>
+<li><code>words, targeted_ads = finish_scoring(...)</code> adds the content bonuses. It returns the words and the key of the scored ads. Side note: “Finish any bonus scoring based on matching the content.”</li>
+<li><code>pipeline.incr('ads:served:')</code> adds one to the count of ads served.</li>
+<li><code>pipeline.zrevrange('idx:' + targeted_ads, 0, 0)</code> reads the one member with the highest score. Side note: “Fetch the top-eCPM ad ID.”</li>
+<li><code>target_id, targeted_ad = pipeline.execute()[-2:]</code> runs all the queued commands. It keeps the last two results. Side note: “Get an ID that can be used for reporting and recording of this particular ad target.”</li>
+<li><code>if not targeted_ad: return None, None</code> stops when no ad matched the location. Side note: “If there were no ads that matched the location targeting, return nothing.”</li>
+<li><code>ad_id = targeted_ad[0]</code> takes the ID of the top ad.</li>
+<li><code>record_targeting_result(...)</code> saves the result for learning. Side note: “Record the results of our targeting efforts as part of our learning process.”</li>
+<li><code>return target_id, ad_id</code> returns both IDs to the caller. Side note: “Return the target ID and the ad ID to the caller.”</li>
+</ol>
+<p>The caller uses both IDs to build the ad response. That response includes the ad copy, the formatted result and the reply to the page or client that asked for it.</p>
+
+<p>The next helper finds the ads for the viewer’s location. Its name is match_location(). It also calculates the base eCPM of those ads.</p>
+<p class="listing-cap"><b>Listing 7.12</b> A helper function for targeting ads based on location</p>
+<pre><code class="lang-python">def match_location(pipe, locations):
+    required = ['req:' + loc for loc in locations]
+    matched_ads = union(pipe, required, ttl=300, _execute=False)
+    return matched_ads, zintersect(pipe,
+        {matched_ads: 0, 'ad:value:': 1}, _execute=False)</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def match_location(pipe, locations):</code> takes a pipeline and the viewer’s locations.</li>
+<li><code>required = ['req:' + loc for loc in locations]</code> builds one key name for each location. The helpers in section 7.2 add the <code>idx:</code> prefix. So <code>req:Ohio</code> means the SET <code>idx:req:Ohio</code> from listing 7.10.</li>
+<li><code>matched_ads = union(pipe, required, ttl=300, _execute=False)</code> joins the location SETs into one temporary SET. The temporary SET has a time to live (TTL) of 300 seconds.</li>
+<li><code>return matched_ads, zintersect(...)</code> returns the matched SET. It also returns a ZSET with the base eCPM of each matched ad. The matched SET has weight 0, so only the eCPM counts. Side note: the function returns the matched SET ID and the ID of the base eCPM ZSET.</li>
+</ol>
+<p>Both helpers pass <code>_execute=False</code>. This delays the Redis call until later. The book does this to cut down on round trips between the client and Redis.</p>
+
+<h3 class="q" data-step="what" id="c-content-targeting-bonus" data-def="A content-match bonus is extra eCPM that an ad gets when one of its words also appears on the page.">What is a content-match bonus?</h3>
+<p>A content-match bonus is the extra eCPM an ad gets when a page word matches one of its words. The bonus is stored for each word.</p>
+<p>Each word has a ZSET, such as <code>idx:shoes</code>. Its members are ad IDs, and its scores are the bonuses.</p>
+<p>Listing 7.10 first sets every score to 0. Learning replaces the zeros with real bonuses.</p>
+<p>Listing 7.16 sets each bonus to the word’s eCPM minus the ad’s eCPM.</p>
+<div class="example illustrative" data-title="One word bonus"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One word bonus</div><div class="example-body">
+<p>Ad 1001 has a bonus of .10 for the word shoes. The ad has a base eCPM of .50. On a page with the word shoes, its eCPM becomes .60.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why not add all the bonuses?</h3>
+<p>A page can contain several words that match one ad. Adding all of their bonuses gives a total that is probably too high.</p>
+<p>What the book wants is a weighted average of the eCPMs. Each word’s weight is the number of times it matched the page. Redis cannot do this here, because ZSETs cannot be divided by each other.</p>
+<p>The geometric and arithmetic averages would be reasonable estimates too. But neither one can be calculated when the number of matching words varies.</p>
+
+<h3 class="q" data-step="what" id="c-min-max-bonus-average" data-def="Averaging bonuses with MIN and MAX means taking the smallest and the largest word bonus for an ad, then averaging the two.">What is averaging bonuses with MIN and MAX?</h3>
+<p>The book’s best estimate uses the smallest and the largest bonus of an ad. It averages those two values, and uses the result as the bonus for all matching words.</p>
+<p>Redis finds the MIN and MAX bonuses with ZUNIONSTORE and the MIN and MAX aggregates. It then averages them with ZUNIONSTORE, using the SUM aggregate and a weight of .5 for each.</p>
+<div class="example illustrative" data-title="Two matching words"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Two matching words</div><div class="example-body">
+<p>Ad 1001 has a base eCPM of .50. Two words match the page, with bonuses of .10 and .30. The smallest bonus is .10 and the largest is .30.</p>
+<p>The total is .50 + (.5 × .10) + (.5 × .30) = .70. If only one word matches, the smallest and largest bonus are the same. The ad then gets that full bonus.</p>
+</div></div>
+
+<div class="block note" data-label="Not mathematically rigorous"><p>The book says that averaging the maximum and minimum bonuses is not rigorous. The true expected eCPM is different from this result.</p>
+<p>The weighted average of the words lies between the minimum and the maximum. So this method gives a reasonable answer with little work.</p>
+<p>The book chose it because it is easy to write, learn and improve. Better methods exist, and the book suggests them later.</p></div>
+
+<h3 class="q" data-step="what" id="c-intersect-then-union" data-def="Intersect before union means each word bonus is first intersected with the matched ads, and only then combined. It examines less data than combining all bonuses first.">What is intersect before union?</h3>
+<p>The code intersects each word bonus with the matched ads. Then it unions the results. The book says this order performs better for most ad-targeting calls.</p>
+<p>The other order also works. A ZUNIONSTORE over all the bonus ZSETs comes first, followed by one ZINTERSTORE. But that order examines much more data.</p>
+<p>Figure 7.5 shows the union-then-intersect order. Nearly all the data in the relevant word bonus ZSETs is examined. Figure 7.6 shows the intersect-then-union order, which examines far less data for the same result.</p>
+
+<figure class="book-fig" id="fig-7-5"><div class="fig-frame"><img src="assets/figures/fig-7-5.png" alt="Two steps. Step 1 is a large box with four bars labelled Word bonuses A to D, all grey. An arrow leads to Step 2, a box with a strip and two grey pills, which feeds one small grey pill at the bottom." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-5</span>The data examined during a union-then-intersect calculation of ad-targeting bonuses. It includes all ads in the word bonus ZSETs, even ads that do not meet the location matching requirements.</figcaption>
+<div class="fig-notes"><ol>
+<li>The grey pill key at the top means “data examined”.</li>
+<li>Step 1, on the left, says to union all the word bonus ZSETs.</li>
+<li>The four long bars on the right are word bonuses A, B, C and D. Each bar is all of the data in one ZSET.</li>
+<li>Step 2, below the arrow, intersects that result with the location-matched ads.</li>
+<li>The single pill at the bottom is the final result, after the intersection.</li>
+</ol></div></figure>
+
+<figure class="book-fig" id="fig-7-6"><div class="fig-frame"><img src="assets/figures/fig-7-6.png" alt="Four stacked boxes labelled Word bonuses A to D. Each box has a strip with a grey pill on it and a second grey pill below. A row of four pills joins into one strip, which leads to one pill at the bottom." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-6</span>The data examined during an intersect-then-union calculation of ad-targeting bonuses. It includes only the ads that previously matched, which cuts down the data that Redis processes.</figcaption>
+<div class="fig-notes"><ol>
+<li>Step 1, on the left, intersects the location-matched ads with each word bonus ZSET, one at a time.</li>
+<li>Each of the four boxes on the right is one word bonus. Each box shows two grey pills, which stand for ads that matched.</li>
+<li>Step 2 says to union the results. The row of four pills is the union of the four small results.</li>
+<li>The arrow leads to the single pill at the bottom, which is the final result.</li>
+</ol></div></figure>
+
+<div class="example illustrative" data-title="Why the order matters"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Why the order matters</div><div class="example-body">
+<p>Suppose each word bonus ZSET holds 1,000 ads. Suppose only 5 ads match the location.</p>
+<p>Union first reads all 4,000 entries of the four ZSETs. Intersect first works mainly with the 5 matching ads for each word.</p>
+</div></div>
+
+<p class="listing-cap"><b>Listing 7.13</b> Calculating the eCPM of ads including content match bonuses</p>
+<pre><code class="lang-python">def finish_scoring(pipe, matched, base, content):
+    bonus_ecpm = {}
+    words = tokenize(content)
+    for word in words:
+        word_bonus = zintersect(
+            pipe, {matched: 0, word: 1}, _execute=False)
+        bonus_ecpm[word_bonus] = 1
+
+    if bonus_ecpm:
+        minimum = zunion(
+            pipe, bonus_ecpm, aggregate='MIN', _execute=False)
+        maximum = zunion(
+            pipe, bonus_ecpm, aggregate='MAX', _execute=False)
+        return words, zunion(
+            pipe, {base:1, minimum:.5, maximum:.5}, _execute=False)
+    return words, base</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def finish_scoring(pipe, matched, base, content):</code> takes the pipeline, the matched ads, the base eCPM ZSET and the page content.</li>
+<li><code>bonus_ecpm = {}</code> starts an empty dictionary. It will hold one bonus key for each word.</li>
+<li><code>words = tokenize(content)</code> splits the page content into words. Side note: “Tokenize the content for matching against ads.” Section 7.1 explains <a data-ref="tokenization">tokenization</a>.</li>
+<li><code>for word in words:</code> loops over each word on the page.</li>
+<li><code>word_bonus = zintersect(...)</code> intersects the matched ads with the bonus ZSET of the word. Side note: “Find the ads that are location targeted that also have one of the words in the content.”</li>
+<li><code>bonus_ecpm[word_bonus] = 1</code> stores the result key in the dictionary. The value 1 is the weight of that bonus ZSET in the ZUNIONSTORE calls below.</li>
+<li><code>if bonus_ecpm:</code> runs the bonus steps only when at least one word has a bonus ZSET.</li>
+<li><code>minimum = zunion(..., aggregate='MIN', ...)</code> finds the smallest bonus of each ad. Side note: “Find the minimum and maximum eCPM bonuses for each ad.”</li>
+<li><code>maximum = zunion(..., aggregate='MAX', ...)</code> finds the largest bonus of each ad.</li>
+<li><code>return words, zunion(pipe, {base:1, minimum:.5, maximum:.5}, ...)</code> adds the base, half of the minimum and half of the maximum. Side note: “Compute the total of the base, plus half of the minimum eCPM bonus, plus half of the maximum eCPM bonus.”</li>
+<li><code>return words, base</code> runs when the page has no words to match. It returns only the known eCPM. Side note: “If there were no words in the content to match against, return just the known eCPM.”</li>
+</ol>
+<p>Like before, <code>_execute=False</code> delays the commands. The ZINTERSTORE and ZUNIONSTORE calls run later, after <code>target_ads()</code> receives the result.</p>
+
+<div class="block note" data-label="Exercise from the book: No matching content"><p>In listings 7.11 and 7.13, the code does not handle an ad with zero matched words. Its eCPM then becomes the average eCPM of all calls that returned that ad.</p>
+<p>That can show an ad that should not be shown. Can you change finish_scoring() to handle ads that match no content?</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this bonus method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The book says the method is easy to write, learn and improve.</li>
+<li>The result lies between the smallest and largest bonus, so it is a reasonable answer.</li>
+<li>The intersect-first order examines less data for most calls.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It is not mathematically rigorous. The book says so openly.</li>
+<li>Adding all the bonuses gives a total that is probably too high.</li>
+<li>An ad with no matching words needs extra handling, as the exercise shows.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to averaging with MIN and MAX?</h3>
+<p>The book compares several ways to combine the word bonuses. Each one changes the answer and the cost.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Average of MIN and MAX bonuses (this section)</td><td>Uses the smallest and largest bonus, then averages them.</td><td>You need a simple method that works with ZSET commands.</td></tr>
+<tr><td>Add all the bonuses</td><td>Sums every matching word bonus. The total is probably too high.</td><td>Rarely. The book says the total is probably not close to reality.</td></tr>
+<tr><td>Weighted average</td><td>Weights each word by its match count. Redis cannot divide one ZSET by another.</td><td>The math is done outside Redis, where division is possible.</td></tr>
+<tr><td>Geometric or arithmetic average</td><td>Uses every bonus in one formula.</td><td>The number of matching words is fixed. The book says the count varies here.</td></tr>
+</tbody></table>
+
+<h2 id="learning-from-user-behavior">Learning from user behavior</h2>
+<div class="tldr"><p>The engine learns from every view, click and action. Each one updates the eCPM of the ad and the bonus of each matching word.</p></div>
+
+<h3 class="q" data-step="what" id="c-ad-behavior-learning" data-def="Learning from user behavior means counting views, clicks and actions. The counts update each ad’s eCPM and each word’s bonus.">What is learning from user behavior?</h3>
+<p>As ads are shown, the engine can learn what makes a viewer click. It keeps counts of views, clicks and actions for each ad and each word.</p>
+<p>The counts update the eCPM of each ad. They also update the bonus of each word. Later targeting then uses the new bonuses.</p>
+<p>The engine does not need to be perfect. It needs to work “pretty well” with simple, straightforward methods.</p>
+<div class="example book" data-title="Why match words on the page?"><div class="example-head"><span class="src-badge book">Book example</span>Children’s toys and a sports car</div><div class="example-body"><p>Ad placement is all about context. If a web page has content related to the safety of children’s toys, showing an ad for a sports car probably won’t do well.</p></div></div>
+
+<h3 class="q" data-step="how">How does the engine learn, step by step?</h3>
+<ol class="steps">
+<li><b>Record each view.</b> Save the matched words and count the views of the ad and its words. Listing 7.14 does this.</li>
+<li><b>Record each click or action.</b> Count the click for the ad and each matched word. Listing 7.15 does this.</li>
+<li><b>Update the eCPMs.</b> Work out the ad’s eCPM and each word’s bonus. Write the bonuses back. Listing 7.16 does this.</li>
+</ol>
+
+<h3 class="q" data-step="how">How are views recorded?</h3>
+<p>The first learning step records the result of each targeting call. It keeps three kinds of information:</p>
+<ul>
+<li>Which words were targeted with the given ad.</li>
+<li>The total number of times that a given ad has been targeted.</li>
+<li>The total number of times that a word in the ad was part of the bonus calculation.</li>
+</ul>
+<p>The matched words go into a SET that lasts 15 minutes. The view counts go into one ZSET for each ad. The empty member counts all the views of the ad.</p>
+
+<p class="listing-cap"><b>Listing 7.14</b> A method for recording the result after we’ve targeted an ad</p>
+<pre><code class="lang-python">def record_targeting_result(conn, target_id, ad_id, words):
+    pipeline = conn.pipeline(True)
+
+    terms = conn.smembers('terms:' + ad_id)
+    matched = list(words &amp; terms)
+    if matched:
+        matched_key = 'terms:matched:%s' % target_id
+        pipeline.sadd(matched_key, *matched)
+        pipeline.expire(matched_key, 900)
+
+    type = conn.hget('type:', ad_id)
+    pipeline.incr('type:%s:views:' % type)
+    for word in matched:
+        pipeline.zincrby('views:%s' % ad_id, word)
+    pipeline.zincrby('views:%s' % ad_id, '')
+
+    if not pipeline.execute()[-1] % 100:
+        update_cpms(conn, ad_id)</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def record_targeting_result(conn, target_id, ad_id, words):</code> takes the target ID, the ad ID and the words from targeting.</li>
+<li><code>pipeline = conn.pipeline(True)</code> groups the writes so they need one round trip.</li>
+<li><code>terms = conn.smembers('terms:' + ad_id)</code> reads all the words that can be targeted for the ad. Listing 7.10 wrote this SET.</li>
+<li><code>matched = list(words &amp; terms)</code> finds the words that are in both the page and the ad. The <code>&amp;</code> sign means “in both”. Side note: “Find the words in the content that matched with the words in the ad.”</li>
+<li><code>if matched:</code> runs the next lines only when at least one word matched.</li>
+<li><code>matched_key = 'terms:matched:%s' % target_id</code> makes the key for this one targeting run. Side note: “If any words in the ad matched the content, record that information and keep it for 15 minutes.”</li>
+<li><code>pipeline.sadd(matched_key, *matched)</code> stores the matched words in a SET.</li>
+<li><code>pipeline.expire(matched_key, 900)</code> deletes the SET after 900 seconds, which is 15 minutes.</li>
+<li><code>type = conn.hget('type:', ad_id)</code> reads the ad type, such as cpc, cpa or cpm.</li>
+<li><code>pipeline.incr('type:%s:views:' % type)</code> adds one to the view count for this ad type. Side note: “Keep a per-type count of the number of views that each ad received.”</li>
+<li><code>for word in matched:</code> loops over the matched words.</li>
+<li><code>pipeline.zincrby('views:%s' % ad_id, word)</code> adds one to the view count of the word for this ad.</li>
+<li><code>pipeline.zincrby('views:%s' % ad_id, '')</code> adds one to the view count of the whole ad. Side note: “Record view information for each word in the ad, as well as the ad itself.”</li>
+<li><code>if not pipeline.execute()[-1] % 100:</code> sends the writes. The last result is the new view count of the ad. The check passes on every 100th view.</li>
+<li><code>update_cpms(conn, ad_id)</code> updates the eCPMs. Side note: “Every 100th time that the ad was shown, update the ad’s eCPM.”</li>
+</ol>
+<div class="example illustrative" data-title="One view of ad 1001"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One view of ad 1001</div><div class="example-body">
+<p>Ad 1001 is shown to a viewer. The page words are “running” and “shoes”, and both are in the ad. Then the views of the ad, running and shoes each go up by 1.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How are clicks and actions recorded?</h3>
+<p>Views are half of the CTR data. The other half is the clicks. For a CPA ad, the other half is the actions.</p>
+<p>The eCPM formula needs both halves: value × (clicks or actions) ÷ views. Without clicks, the top part of the formula is 0.</p>
+<p>When a viewer clicks, the engine records the click before it redirects the viewer. For a CPA ad, the matched words stay saved for up to 15 minutes after a click.</p>
+
+<p class="listing-cap"><b>Listing 7.15</b> A method for recording clicks on an ad</p>
+<pre><code class="lang-python">def record_click(conn, target_id, ad_id, action=False):
+    pipeline = conn.pipeline(True)
+    click_key = 'clicks:%s'%ad_id
+
+    match_key = 'terms:matched:%s'%target_id
+
+    type = conn.hget('type:', ad_id)
+    if type == 'cpa':
+        pipeline.expire(match_key, 900)
+        if action:
+            click_key = 'actions:%s' % ad_id
+
+    if action and type == 'cpa':
+        pipeline.incr('type:cpa:actions:' % type)
+        pipeline.incr('type:%s:clicks:' % type)
+
+    matched = list(conn.smembers(match_key))
+    matched.append('')
+    for word in matched:
+        pipeline.zincrby(click_key, word)
+    pipeline.execute()
+
+    update_cpms(conn, ad_id)</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def record_click(conn, target_id, ad_id, action=False):</code> takes the target ID and the ad ID. Set <code>action</code> to True for a CPA action.</li>
+<li><code>pipeline = conn.pipeline(True)</code> groups the writes.</li>
+<li><code>click_key = 'clicks:%s'%ad_id</code> is the key for the clicks of the ad.</li>
+<li><code>match_key = 'terms:matched:%s'%target_id</code> is the key of the words matched in this targeting run.</li>
+<li><code>type = conn.hget('type:', ad_id)</code> reads the ad type.</li>
+<li><code>if type == 'cpa':</code> handles CPA ads only. Side note: “If the ad was a CPA ad, refresh the expiration time of the matched terms if it’s still available.”</li>
+<li><code>pipeline.expire(match_key, 900)</code> gives the matched words another 900 seconds.</li>
+<li><code>if action: click_key = 'actions:%s' % ad_id</code> counts actions, not clicks, when an action happened. Side note: “Record actions instead of clicks.”</li>
+<li><code>if action and type == 'cpa':</code> checks for a CPA action.</li>
+<li><code>pipeline.incr('type:cpa:actions:' % type)</code> is meant to count CPA actions for the type. Side note: “Keep a global count of clicks/actions for ads based on the ad type.” The book error below explains a problem with this line.</li>
+<li><code>pipeline.incr('type:%s:clicks:' % type)</code> counts the clicks for the type. It is indented under the <code>if</code> line, as printed. Side note: the same note as above. The book error below explains the effect.</li>
+<li><code>matched = list(conn.smembers(match_key))</code> reads the matched words.</li>
+<li><code>matched.append('')</code> adds the empty member, which counts the whole ad.</li>
+<li><code>for word in matched:</code> loops over the matched words and the empty member.</li>
+<li><code>pipeline.zincrby(click_key, word)</code> adds one click (or action) for each word. Side note: “Record clicks (or actions) for the ad and for all words that had been targeted in the ad.”</li>
+<li><code>pipeline.execute()</code> sends the writes.</li>
+<li><code>update_cpms(conn, ad_id)</code> updates the eCPMs. Side note: “Update the eCPM for all words that were seen in the ad.”</li>
+</ol>
+<p>The book calls <code>update_cpms()</code> after every click or action. It says clicks and actions happen roughly once every 100 to 2,000 views, or less often. So each one matters.</p>
+
+<div class="block warn" data-label="Book errors in listing 7.15 and 7.16"><ul>
+<li>The format string <code>'type:cpa:actions:' % type</code> has no <code>%s</code>. As printed, Python raises a TypeError. The key should be <code>'type:%s:actions:'</code>.</li>
+<li>As printed, both counter lines sit under the <code>if action and type == 'cpa':</code> line. So the clicks counter would run only for CPA actions, not for ordinary clicks. Check the indentation before you copy the code.</li>
+<li>Key names do not match. record_click writes <code>type:cpc:clicks:</code> with a final colon. update_cpms reads <code>type:cpc:clicks</code> without the colon. So the per-type click total is never read back. The same mismatch applies to actions.</li>
+</ul></div>
+
+<div class="block note" data-label="Exercise from the book: Changing the way we count clicks and actions"><p>Listing 7.15 adds 1 to every word that was targeted in a clicked ad. Can you think of a different number that makes more sense?</p>
+<p>Hint: the number could depend on the count of matched words. Can you change finish_scoring() and record_click() to use it?</p></div>
+
+<h3 class="q" data-step="how">How are eCPMs updated?</h3>
+<p><code>update_cpms()</code> updates three things. It updates the global click or action rate of each ad type.</p>
+<p>It also updates the eCPM of each ad and the bonus eCPM of each word.</p>
+<ol class="steps">
+<li>Read the ad type, its base value and its words.</li>
+<li>Work out the average clicks or actions per 1,000 views for the ad type.</li>
+<li>Work out the eCPM of the ad from its own views and clicks. If it has no clicks yet, keep the old eCPM.</li>
+<li>For each word, work out the word’s eCPM and bonus. Write each bonus into the word’s ZSET.</li>
+</ol>
+
+<p class="listing-cap"><b>Listing 7.16</b> A method for updating eCPMs and per-word eCPM bonuses for ads</p>
+<pre><code class="lang-python">def update_cpms(conn, ad_id):
+    pipeline = conn.pipeline(True)
+    pipeline.hget('type:', ad_id)
+    pipeline.zscore('ad:base_value:', ad_id)
+    pipeline.smembers('terms:' + ad_id)
+    type, base_value, words = pipeline.execute()
+
+    which = 'clicks'
+    if type == 'cpa':
+        which = 'actions'
+
+    pipeline.get('type:%s:views:' % type)
+    pipeline.get('type:%s:%s' % (type, which))
+    type_views, type_clicks = pipeline.execute()
+    AVERAGE_PER_1K[type] = (
+        1000. * int(type_clicks or '1') / int(type_views or '1'))
+
+    if type == 'cpm':
+        return
+
+    view_key = 'views:%s' % ad_id
+    click_key = '%s:%s' % (which, ad_id)
+    to_ecpm = TO_ECPM[type]
+
+    pipeline.zscore(view_key, '')
+    pipeline.zscore(click_key, '')
+    ad_views, ad_clicks = pipeline.execute()
+    if (ad_clicks or 0) &lt; 1:
+        ad_ecpm = conn.zscore('idx:ad:value:', ad_id)
+    else:
+        ad_ecpm = to_ecpm(ad_views or 1, ad_clicks or 0, base_value)
+        pipeline.zadd('idx:ad:value:', ad_id, ad_ecpm)
+
+    for word in words:
+        pipeline.zscore(view_key, word)
+        pipeline.zscore(click_key, word)
+        views, clicks = pipeline.execute()[-2:]
+
+        if (clicks or 0) &lt; 1:
+            continue
+
+        word_ecpm = to_ecpm(views or 1, clicks or 0, base_value)
+        bonus = word_ecpm - ad_ecpm
+        pipeline.zadd('idx:' + word, ad_id, bonus)
+    pipeline.execute()</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def update_cpms(conn, ad_id):</code> takes the ad ID.</li>
+<li><code>pipeline.hget('type:', ad_id)</code>, <code>pipeline.zscore('ad:base_value:', ad_id)</code> and <code>pipeline.smembers('terms:' + ad_id)</code> queue three reads. They read the type, the base value and the words of the ad. Side note: “Fetch the type and value of the ad, as well as all of the words in the ad.”</li>
+<li><code>type, base_value, words = pipeline.execute()</code> sends the reads and unpacks the results.</li>
+<li><code>which = 'clicks'</code> and the <code>if</code> after it choose the count to use. CPA ads use actions. Side note: “Determine whether the eCPM of the ad should be based on clicks or actions.”</li>
+<li>The two <code>pipeline.get()</code> calls read the views and clicks, or actions, of the whole ad type. Side note: “Fetch the current number of views and clicks/actions for the given ad type.”</li>
+<li><code>AVERAGE_PER_1K[type] = (...)</code> stores the average clicks per 1,000 views for the type. Side note: “Write back to our global dictionary the click-through rate or action rate for the ad.”</li>
+<li><code>if type == 'cpm': return</code> stops for CPM ads, because their eCPM is already known. Side note: “If we’re processing a CPM ad, then we don’t update any of the eCPMs; they’re already updated.”</li>
+<li><code>view_key</code> and <code>click_key</code> are the key names for the ad’s views and clicks, or actions.</li>
+<li><code>to_ecpm = TO_ECPM[type]</code> picks the eCPM function for this ad type.</li>
+<li>The two <code>zscore()</code> calls read the ad’s totals. Side note: “Fetch the per-ad view and click/action scores.”</li>
+<li><code>if (ad_clicks or 0) &lt; 1:</code> checks whether the ad has any clicks. If not, it keeps the old eCPM from <code>idx:ad:value:</code>. Side note: “Use the existing eCPM if the ad hasn’t received any clicks yet.”</li>
+<li><code>else:</code> calculates the new eCPM of the ad and writes it. Side note: “Calculate the ad’s eCPM and update the ad’s value.”</li>
+<li><code>for word in words:</code> loops over the words of the ad.</li>
+<li>The two <code>zscore()</code> calls read the word’s views and clicks. Side note: “Fetch the view and click/action scores for the word.”</li>
+<li><code>if (clicks or 0) &lt; 1: continue</code> skips a word with no clicks. Side note: “Don’t update eCPMs when the ad hasn’t received any clicks.”</li>
+<li><code>word_ecpm = to_ecpm(...)</code> calculates the eCPM of the word. Side note: “Calculate the word’s eCPM.”</li>
+<li><code>bonus = word_ecpm - ad_ecpm</code> is the word’s bonus. It is the word’s eCPM minus the ad’s eCPM. Side note: “Calculate the word’s bonus.”</li>
+<li><code>pipeline.zadd('idx:' + word, ad_id, bonus)</code> writes the bonus into the word’s ZSET. Side note: “Write the word’s bonus back to the per-word, per-ad ZSET.”</li>
+<li><code>pipeline.execute()</code> sends the last queued writes.</li>
+</ol>
+<div class="block note" data-label="Exercise from the book: Optimizing eCPM calculations"><p>Listing 7.16 makes round trips to Redis. The book says it makes the number of words plus three round trips.</p>
+<p>Most ads have few words, so this is usually small. Can you change update_cpms() so it makes only three round trips in total?</p></div>
+
+<h3 class="q" data-step="example">What do the counts and bonuses look like?</h3>
+<div class="example illustrative" data-title="Counts and bonuses for ad 1001"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Counts and bonuses for ad 1001</div><div class="example-body">
+<p>The book gives no numbers here. Ad 1001 is a CPC ad with a base value of $.25. The table uses made-up counts, and it applies the formulas from listing 7.16.</p>
+</div></div>
+<table>
+<caption>Illustrative numbers for ad 1001 (not from the book). eCPM = 1000 × .25 × clicks ÷ views.</caption>
+<thead><tr><th>Member</th><th>Views</th><th>Clicks</th><th>CTR</th><th>eCPM</th><th>Bonus</th></tr></thead>
+<tbody>
+<tr><td>Empty member (whole ad)</td><td>500</td><td>10</td><td>2%</td><td>5.00</td><td>not used</td></tr>
+<tr><td>running</td><td>200</td><td>6</td><td>3%</td><td>7.50</td><td>2.50 (7.50 − 5.00)</td></tr>
+<tr><td>shoes</td><td>100</td><td>2</td><td>2%</td><td>5.00</td><td>0.00 (5.00 − 5.00)</td></tr>
+</tbody>
+</table>
+
+<figure class="diagram" id="dg-learning-keys">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Counts for ad 1001 are kept in two ZSETs, views and clicks. Each word bonus ZSET, idx:running and idx:shoes, gets the bonus for ad 1001. A temporary SET of matched words expires after 900 seconds.">
+  <text class="t-b" x="20" y="24">Counts from views and clicks</text>
+  <text class="t-b" x="420" y="24">Bonuses for each word</text>
+  <rect class="b1" x="20" y="36" width="280" height="118" rx="10"/>
+  <use href="#ic-chart" class="ic i1" x="34" y="48" width="28" height="28"/>
+  <text class="t-b t-mono" x="72" y="68">views:1001</text>
+  <text class="t-sm" x="72" y="92">empty member: 500 all views</text>
+  <text class="t-sm" x="72" y="112">running: 200 views</text>
+  <text class="t-sm" x="72" y="132">shoes: 100 views</text>
+  <rect class="b1" x="20" y="174" width="280" height="118" rx="10"/>
+  <use href="#ic-chart" class="ic i1" x="34" y="186" width="28" height="28"/>
+  <text class="t-b t-mono" x="72" y="206">clicks:1001</text>
+  <text class="t-sm" x="72" y="230">empty member: 10 all clicks</text>
+  <text class="t-sm" x="72" y="250">running: 6 clicks</text>
+  <text class="t-sm" x="72" y="270">shoes: 2 clicks</text>
+  <path class="ln arr" d="M302 96 H 418"/>
+  <text class="mid t-sm t-mute" x="360" y="88">bonus</text>
+  <path class="ln arr" d="M302 230 H 418"/>
+  <text class="mid t-sm t-mute" x="360" y="222">bonus</text>
+  <rect class="b2" x="420" y="36" width="280" height="118" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="434" y="48" width="28" height="28"/>
+  <text class="t-b t-mono" x="472" y="68">idx:running</text>
+  <text class="t-sm" x="472" y="92">1001 → bonus 2.50</text>
+  <text class="t-sm t-mute" x="472" y="112">ZSET: ad ID to bonus</text>
+  <rect class="b2" x="420" y="174" width="280" height="118" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="434" y="186" width="28" height="28"/>
+  <text class="t-b t-mono" x="472" y="206">idx:shoes</text>
+  <text class="t-sm" x="472" y="230">1001 → bonus 0.00</text>
+  <text class="t-sm t-mute" x="472" y="250">ZSET: ad ID to bonus</text>
+  <rect class="b4" x="20" y="312" width="680" height="60" rx="10"/>
+  <use href="#ic-clock" class="ic i4" x="34" y="324" width="32" height="32"/>
+  <text class="t-b t-mono" x="80" y="338">terms:matched:&lt;target ID&gt;</text>
+  <text class="t-sm" x="80" y="358">SET of matched words, deleted after 900 seconds</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Keys that learning writes.</b> The numbers are illustrative. Counts go in the two ZSETs on the left. Each bonus is the word’s eCPM minus the ad’s eCPM, and it goes into the word’s ZSET on the right.</figcaption>
+<div class="legend"><span><i class="l1"></i>Counts (ZSETs)</span><span><i class="l2"></i>Bonuses (ZSETs)</span><span><i class="l4"></i>Temporary SET</span></div>
+</figure>
+
+<h3 class="q">What can make the engine better?</h3>
+<p>The book lists more ideas for improving the engine. Each one is a starting point for building with Redis.</p>
+<ul class="points">
+<li><b>Degrade old counts</b>Over time, the clicks and views of each ad settle around a stable ratio. Later clicks and views change that ratio very little. Click and view rates still change with time of day and day of week. Reduce old counts on a regular basis, as <a data-ref="score-rescaling">section 2.5 does with rescale_viewed()</a>. The same idea applies to the global expected CTRs.</li>
+<li><b>Keep time slices</b>Keep counts for the last day, the last week and other time slices. Weigh the slices by their age. Can you think of a way to learn the best weights?</li>
+<li><b>Use second-price auctions</b>The book says the big ad networks use second-price auctions. The advertiser pays a rate based on the second-highest value ad, not a fixed rate.</li>
+<li><b>Rotate the top slot</b>Some high-value ads hold the top slot for a long time, so new ads are never seen. Fetch the top 100 ads. Choose among them by eCPM 10% to 50% of the time, depending on how much you want to learn.</li>
+<li><b>Mix in the type average</b>When an ad is new, little is known about its eCPM. Mix the average CTR of its ad type with the ad’s own CTR. Use an inverse linear or inverse sigmoid rule until the ad has 2,000 to 5,000 views.</li>
+<li><b>Boost new ads</b>Ads that are still reaching 2,000 to 5,000 views can get an artificial CTR or eCPM boost. This brings enough traffic to learn their real eCPMs.</li>
+<li><b>Use stronger statistics</b>The learning method is similar to Bayesian statistics. Real Bayesian statistics, neural networks, association rule learning or clustering may give more rigorous results.</li>
+<li><b>Record in the background</b>Recording views, clicks and actions can take time. Run these writes as an external task after the call returns, as <a data-ref="task-queue">section 6.4 describes</a>.</li>
+</ul>
+<p>With the learning steps complete, the engine can learn over time and adapt the ads it returns. Many more changes are possible, and the list above shows some of them.</p>
+<p>The book says this design is an initial pass. It can get you started with building an ad-targeting platform. Next, <a href="ch07-4-job-search.html">section 7.4</a> uses search tools to find jobs for candidates.</p>
+
+<div class="takeaways"><ul>
+<li>Ad targeting picks the highest-eCPM ad for the viewer’s location, then adds word bonuses.</li>
+<li>Every ad type becomes an eCPM, which is a value per 1,000 views.</li>
+<li>CPC eCPM = CPC × CTR × 1,000. CPA eCPM = CTR × action rate × value × 1,000.</li>
+<li>Location SETs decide which ads are allowed. Word bonuses are optional and learned over time.</li>
+<li>Averaging the MIN and MAX bonuses is simple but not mathematically rigorous.</li>
+<li>Intersecting before the union examines less data than the reverse order.</li>
+<li>Views, clicks and actions update each ad’s eCPM and each word’s bonus.</li>
+<li>Listings 7.15 and 7.16 contain book errors. Check them before you copy the code.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="ad-pricing-models">Ad pricing models</a> · <a data-ref="ad-targeting-ecpm">eCPM</a> · <a data-ref="click-through-rate">Click-through rate</a> · <a data-ref="location-targeting">Location targeting</a> · <a data-ref="content-targeting-bonus">Content-match bonus</a> · <a data-ref="min-max-bonus-average">Averaging bonuses with MIN and MAX</a> · <a data-ref="intersect-then-union">Intersect before union</a> · <a data-ref="ad-behavior-learning">Learning from user behavior</a> · <a data-ref="inverted-index">Inverted index</a> · <a data-ref="tokenization">Tokenization</a> · <a data-ref="search-set-operations">Search with SET operations</a> · <a data-ref="temporary-result-set">Temporary result SET</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="zunionstore-command">ZUNIONSTORE</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="task-queue">Task queue</a></p></div>

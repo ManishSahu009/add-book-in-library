@@ -1,0 +1,431 @@
+<h1>Adding functionality without writing C</h1>
+<p class="lead">Redis can run short Lua programs inside the server. This section shows how to load those programs from Python. It also rewrites one status message function in Lua, and it explains the rules that keep scripts safe.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do you load a Lua script into Redis?</li>
+<li>What do EVAL, EVALSHA and SCRIPT LOAD do?</li>
+<li>What are KEYS and ARGV in a Lua script?</li>
+<li>How does Redis change the values that a script returns?</li>
+<li>Why does a Lua script run without interruption?</li>
+<li>How does a status message function look in Lua?</li>
+</ul></div>
+
+<h2 id="loading-lua-scripts-into-redis">Loading Lua scripts into Redis</h2>
+<div class="tldr"><p>Redis can run short Lua programs, where Lua is a small programming language. SCRIPT LOAD stores a script and returns its SHA1 hash (Secure Hash Algorithm 1). Later calls run the script with EVALSHA and that hash.</p></div>
+
+<p>Before Redis 2.6, if you wanted a feature that Redis did not have, you had two choices. You could write client code that runs in your application. Or you could edit the C source code of Redis itself.</p>
+<p>An unsupported scripting branch of Redis 2.4 also existed.</p>
+<p>C is the language that Redis is written in. Editing it is not too hard.</p>
+<p>But running your own Redis build in a business can be difficult, and managers may not agree. Lua scripting gives a third choice.</p>
+<p>This section shows how to run Lua inside the Redis server. Lua scripts avoid some common problems that slow development or reduce speed. The first step is to load the code into Redis.</p>
+
+<h3 class="q" data-step="what" id="c-lua-scripting" data-def="Lua scripting in Redis means sending a short Lua program to the Redis server, where it runs next to the data.">What is Lua scripting in Redis?</h3>
+<p><dfn>Lua</dfn> is a small programming language. <dfn>Lua scripting</dfn> lets a client send a short Lua program to the Redis server. The program then runs inside the server, next to the data.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>A script could read a user’s login name, add a status message and count the post. The client sends one call. Redis runs all of these steps inside the server.</p>
+</div></div>
+
+<h3 class="q" data-step="why">Why do we need a script loader?</h3>
+<p>Some older Python Redis libraries, which are still used, cannot load or run Lua scripts directly. They were made for Redis 2.6. The book therefore builds a small loader that works with plain connection calls.</p>
+<p>The loader follows the style of the Python Redis code of the time. It uses only a plain connection, so no extra scripting object is needed.</p>
+<p>The loader works with any connection. This helps when the data is split across several servers, which is called <a data-ref="client-side-sharding">sharding</a>.</p>
+
+<h3 class="q" data-step="how">How does the script loader work?</h3>
+<p id="c-lua-script-eval" data-def="EVAL runs a Lua script sent as text, EVALSHA runs a script already stored by its SHA1 hash, and SCRIPT LOAD stores a script and returns its hash.">Three Redis commands handle scripts. <dfn>SCRIPT LOAD</dfn> stores a script and returns its SHA1 hash.</p>
+<p>The hash is a code made from the script text, so the same text always gives the same hash. Not from the book: a SHA1 hash is 40 characters long.</p>
+<p><dfn>EVALSHA</dfn> runs a stored script by its hash. <dfn>EVAL</dfn> sends the full script text and runs it. Redis also keeps the script from an EVAL call, so later EVALSHA calls can use it.</p>
+<ol class="steps">
+<li>Call <code>script_load()</code> once with the Lua text. It returns a function named <code>call</code>.</li>
+<li>The first call sends <code>SCRIPT LOAD</code>. The returned hash is saved in the <code>sha</code> list.</li>
+<li>Later calls send <code>EVALSHA</code> with that hash, the keys and the arguments.</li>
+<li>If Redis replies that the script is missing, the loader sends <code>EVAL</code> with the full text.</li>
+</ol>
+<figure class="diagram" id="dg-loader-flow">
+<svg class="dg" viewBox="0 0 720 440" role="img" aria-label="Flow of the script loader: check the saved hash, load the script if needed, run it by hash, and send the full text if Redis says it is missing.">
+  <rect class="b1" x="40" y="30" width="300" height="60" rx="10"/><use href="#ic-code" class="ic i1" x="54" y="44" width="32" height="32"/>
+  <text class="t-b" x="100" y="56">1. Call the loader</text><text class="t-sm t-mute" x="100" y="76">keys, args and a connection</text>
+  <path class="ln arr" d="M190 90 V 118"/>
+  <rect class="b3" x="40" y="118" width="300" height="60" rx="10"/><use href="#ic-hash" class="ic i3" x="54" y="132" width="32" height="32"/>
+  <text class="t-b" x="100" y="144">2. Hash saved yet?</text><text class="t-sm t-mute" x="100" y="164">is the SHA1 hash stored?</text>
+  <text class="t-sm t-b" x="200" y="200">No</text>
+  <path class="ln arr" d="M190 178 V 206"/>
+  <rect class="b4" x="40" y="206" width="300" height="60" rx="10"/><use href="#ic-cache" class="ic i4" x="54" y="220" width="32" height="32"/>
+  <text class="t-b" x="100" y="232">3. SCRIPT LOAD</text><text class="t-sm t-mute" x="100" y="252">stores the text, returns the hash</text>
+  <text class="t-sm t-b" x="430" y="138">Yes</text>
+  <path class="ln arr" d="M340 146 H 540 V 206"/>
+  <path class="ln arr" d="M340 236 H 400"/>
+  <rect class="b2" x="400" y="206" width="280" height="60" rx="10"/><use href="#ic-gear" class="ic i2" x="414" y="220" width="32" height="32"/>
+  <text class="t-b" x="458" y="232">4. EVALSHA runs script</text><text class="t-sm t-mute" x="458" y="252">uses the saved hash</text>
+  <path class="ln arr" d="M540 266 V 292"/>
+  <rect class="b5" x="400" y="292" width="280" height="60" rx="10"/><use href="#ic-warning" class="ic i5" x="414" y="306" width="32" height="32"/>
+  <text class="t-b" x="458" y="318">5. Script missing?</text><text class="t-sm t-mute" x="458" y="338">Redis replies NOSCRIPT</text>
+  <text class="t-sm t-b" x="366" y="312">Yes</text>
+  <path class="ln arr" d="M400 322 H 340"/>
+  <rect class="b3" x="40" y="292" width="300" height="60" rx="10"/><use href="#ic-cache" class="ic i3" x="54" y="306" width="32" height="32"/>
+  <text class="t-b" x="100" y="318">6. EVAL sends the full text</text><text class="t-sm t-mute" x="100" y="338">Redis caches the script again</text>
+  <text class="t-sm t-b" x="552" y="368">No</text>
+  <path class="ln arr" d="M540 352 V 376"/>
+  <path class="ln arr" d="M190 352 V 398 H 396"/>
+  <rect class="b2" x="400" y="376" width="280" height="44" rx="10"/><use href="#ic-check" class="ic i2" x="414" y="384" width="28" height="28"/>
+  <text class="t-b" x="456" y="403">Return the result to Python</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How the loader decides what to send.</b> The loader loads the script only once. If Redis lost the script, the loader sends the full text with EVAL, and Redis caches it again.</figcaption>
+<div class="legend"><span><i class="l1"></i>Start</span><span><i class="l4"></i>Redis command</span><span><i class="l2"></i>Success path</span><span><i class="l3"></i>Check or fallback</span><span><i class="l5"></i>Missing script</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 11.1</b> A function that loads scripts to be called later</p>
+<pre><code class="lang-python">def script_load(script):
+    sha = [None]
+    def call(conn, keys=[], args=[], force_eval=False):
+        if not force_eval:
+            if not sha[0]:
+                sha[0] = conn.execute_command(
+                    "SCRIPT", "LOAD", script, parse="LOAD")
+
+            try:
+                return conn.execute_command(
+                    "EVALSHA", sha[0], len(keys), *(keys+args))
+
+            except redis.exceptions.ResponseError as msg:
+                if not msg.args[0].startswith("NOSCRIPT"):
+                    raise
+
+        return conn.execute_command(
+            "EVAL", script, len(keys), *(keys+args))
+
+    return call</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def script_load(script):</code> takes the Lua text as a string.</li>
+<li><code>sha = [None]</code> keeps the SHA1 hash once it is known. It is a list, so the <code>call()</code> function can change it later.</li>
+<li><code>def call(conn, keys=[], args=[], force_eval=False):</code> is the function you call to run the script. It takes a connection, a list of keys, a list of arguments and a flag that forces a direct EVAL.</li>
+<li><code>if not force_eval:</code> runs the cache logic only when the flag is off.</li>
+<li><code>if not sha[0]:</code> sends SCRIPT LOAD only when no hash is saved yet.</li>
+<li><code>sha[0] = conn.execute_command("SCRIPT", "LOAD", script, parse="LOAD")</code> loads the script and saves the hash that Redis returns.</li>
+<li><code>return conn.execute_command("EVALSHA", sha[0], len(keys), *(keys+args))</code> runs the script by its hash. <code>len(keys)</code> tells Redis how many key names follow.</li>
+<li><code>except redis.exceptions.ResponseError as msg:</code> catches an error that Redis sends back.</li>
+<li><code>if not msg.args[0].startswith("NOSCRIPT"): raise</code> sends any other error back to the caller. NOSCRIPT is the error Redis sends when it does not have the script.</li>
+<li><code>return conn.execute_command("EVAL", script, len(keys), *(keys+args))</code> sends the full text. Redis runs it and caches it again.</li>
+<li><code>return call</code> gives the function back. Most code keeps this function and calls it many times.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing. The console example below shows a real call.</p>
+<p>The book’s side notes say that the hash is kept in a list, so it can change later. They also say that a missing script is sent again with EVAL.</p>
+<p>A script can be missing in three cases. The server may have restarted, or someone may have run SCRIPT FLUSH to clear the cache.</p>
+<p>The third case is when the code uses connections to two different Redis servers at different times.</p>
+<p>The <code>force_eval</code> flag sends EVAL directly, without trying EVALSHA. The book says this helps when a script runs inside a transaction or another pipelined sequence.</p>
+
+<h3 class="q" data-step="how" id="c-lua-keys-and-args" data-def="KEYS is the list of key names that a script reads or writes. ARGV is the list of other values the script needs.">What are KEYS and ARGV in a Lua script?</h3>
+<p>A Lua script receives two lists after the hash or the script text. The first list is <dfn>KEYS</dfn>. It holds the names of every key that the script reads or writes.</p>
+<p>The second list is <dfn>ARGV</dfn>. It holds other data for the Lua code, such as a message or a time. ARGV does not have this limit.</p>
+<p>The reason for the rule is sharding. Keys listed in KEYS let other layers check that all keys are on one shard. The book says Redis Cluster will check KEYS before a script runs.</p>
+<p>If a script uses a key that is on another server, Redis Cluster returns an error.</p>
+<figure class="diagram" id="dg-keys-args">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="Two lists for a script call. KEYS holds key names such as user:17 and status:id:. ARGV holds the values such as message, posted and uid.">
+  <rect class="zone" x="20" y="20" width="330" height="240" rx="12"/>
+  <use href="#ic-key" class="ic i1" x="40" y="38" width="40" height="40"/>
+  <text class="t-b" x="94" y="56">KEYS</text><text class="t-sm t-mute" x="94" y="76">key names the script uses</text>
+  <rect class="b1" x="60" y="104" width="270" height="40" rx="8"/><text class="mid t-mono" x="195" y="129">user:17</text>
+  <rect class="b1" x="60" y="160" width="270" height="40" rx="8"/><text class="mid t-mono" x="195" y="185">status:id:</text>
+  <rect class="zone" x="370" y="20" width="330" height="240" rx="12"/>
+  <use href="#ic-dataset" class="ic i2" x="390" y="38" width="40" height="40"/>
+  <text class="t-b" x="444" y="56">ARGV</text><text class="t-sm t-mute" x="444" y="76">values the script needs</text>
+  <rect class="b2" x="410" y="104" width="270" height="40" rx="8"/><text class="mid t-mono" x="545" y="129">message, text</text>
+  <rect class="b2" x="410" y="160" width="270" height="40" rx="8"/><text class="mid t-mono" x="545" y="185">posted, time</text>
+  <rect class="b2" x="410" y="216" width="270" height="28" rx="8"/><text class="mid t-sm" x="545" y="235">uid, user ID</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>KEYS and ARGV in one call.</b> KEYS names the data the script touches. ARGV carries the values. The key names are illustrative, based on the status message call.</figcaption>
+<div class="legend"><span><i class="l1"></i>KEYS</span><span><i class="l2"></i>ARGV</span></div>
+</figure>
+
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>A call for user 17 might pass <code>user:17</code> and <code>status:id:</code> in KEYS. It might pass the message text and the post time in ARGV. The script then knows which keys it will change.</p>
+</div></div>
+<p>Redis Cluster is a Redis mode that spreads data over many servers. It was not yet released when the book was written. Not from the book: it arrived in Redis 3.0, and scripts should still list every key in KEYS.</p>
+
+<h3 class="q" data-step="example">What does a first script look like in the console?</h3>
+<div class="example book"><div class="example-head">Book example: a script that returns 1</div><div class="example-body">
+<p>The book loads a one-line script and calls it from the Python console. The first call loads the script. Then it runs the script and returns the value.</p>
+<pre><code class="lang-python">&gt;&gt;&gt; ret_1 = script_load("return 1")
+&gt;&gt;&gt; ret_1(conn)
+1L</code></pre>
+<div class="io"><div><b>Input</b>The Lua script <code>return 1</code> and a Redis connection named <code>conn</code>.</div><div><b>Expected output</b><code>1L</code>, which means the number 1.</div></div>
+</div></div>
+<ul>
+<li><code>ret_1 = script_load("return 1")</code> stores the script and gives back the function as <code>ret_1</code>.</li>
+<li><code>ret_1(conn)</code> sends SCRIPT LOAD the first time, then runs the script with EVALSHA.</li>
+<li><code>1L</code> is the value 1. The L is a Python 2 mark for a long integer. Not from the book.</li>
+</ul>
+<p>Not from the book: in Python 3, the same call prints <code>1</code> without the L.</p>
+
+<h3 class="q" data-step="how" id="c-lua-return-conversion" data-def="When a script returns a value, Redis changes some Lua types before the Python client receives them.">Which Lua values change when Python receives them?</h3>
+<p>Lua cannot pass every kind of value out of a script. Redis changes some values on the way out. Table 11.1 shows each change.</p>
+<p class="listing-cap"><b>Table 11.1</b> Values returned from Lua and what they’re translated into</p>
+<table><thead><tr><th>Lua value</th><th>What happens during conversion to Python</th></tr></thead><tbody>
+<tr><td><code>true</code></td><td>Turns into 1</td></tr>
+<tr><td><code>false</code></td><td>Turns into None</td></tr>
+<tr><td><code>nil</code></td><td>Doesn’t turn into anything, and stops remaining values in a table from being returned</td></tr>
+<tr><td>1.5 (or any other float)</td><td>Fractional part is discarded, turning it into an integer</td></tr>
+<tr><td>1e30 (or any other large float)</td><td>Is turned into the minimum integer for your version of Python</td></tr>
+<tr><td>"strings"</td><td>Unchanged</td></tr>
+<tr><td>1 (or any other integer +/-2<sup>53</sup>-1)</td><td>Integer is returned unchanged</td></tr>
+</tbody></table>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>A script that ends with <code>return 1.5</code> gives Python the integer 1. For example, the 0.5 part is cut off, and nothing is rounded up.</p>
+</div></div>
+<p>Not from the book: in Lua, only nil and false count as false. Other values, including 0 and an empty string, count as true.</p>
+<p>Because of these changes, the book advises returning strings when possible. Parse the strings in Python. The book’s examples return only Booleans, strings, integers and Lua tables, and a Lua table becomes a Python list.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this loader?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>EVALSHA sends a short hash instead of the whole script text.</li>
+<li>After the first load, each call needs only one request.</li>
+<li>The loader works with any connection, which helps with sharding.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The script cache can be lost, for example after a restart or SCRIPT FLUSH. The loader must then send the full text again.</li>
+<li>The programmer must put every key in KEYS. Nothing in this loader checks that.</li>
+<li>Some older Python libraries cannot run scripts, so this extra code is needed.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this loader?</h3>
+<p>The loader is one way to use scripts. Other ways also work, and each suits a different case.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Script loader (SCRIPT LOAD and EVALSHA)</td><td>Sends the text once, then only the hash.</td><td>Your library cannot run scripts, or you want one wrapper for all scripts.</td></tr>
+<tr><td>EVAL with the full text each time</td><td>Sends the whole script on every call. Redis still caches it.</td><td>The script is short, or it runs only once.</td></tr>
+<tr><td>Library script helper (not from the book)</td><td>Current redis-py versions include register_script(), a similar helper.</td><td>Your library version has this helper.</td></tr>
+</tbody></table>
+<p>Since Redis 2.6 was released, Lua support in client libraries should keep getting better. The book says a similar script loader is in the redis-py source code and on the Python Package Index. It still uses its own loader, because that loader is flexible with sharded network connections.</p>
+
+<h2 id="creating-a-new-status-message">Creating a new status message</h2>
+<div class="tldr"><p>The status message function can run as one Lua script instead of two groups of Python commands. A round trip is one request from the client and one reply from Redis. The Lua version needs only one round trip.</p></div>
+
+<p>As we build Lua scripts for a set of operations, it helps to start small. This example posts a <a data-ref="status-message">status message</a>, which is a Redis HASH that stores one post.</p>
+
+<h3 class="q" data-step="what">What does the status message function do?</h3>
+<p>The original Python function comes from chapter 8. It uses <a data-ref="pipelines">pipelines</a>, which send several commands together in one batch. It does four jobs in order.</p>
+<ol class="steps">
+<li>It reads the user’s login name from the user’s HASH.</li>
+<li>It increments a counter to get a new status ID.</li>
+<li>It saves the message data in a new HASH for that status.</li>
+<li>It increments the post count in the user’s HASH.</li>
+</ol>
+<p class="listing-cap"><b>Listing 11.2</b> Our function from listing 8.2 that creates a status message HASH</p>
+<pre><code class="lang-python">def create_status(conn, uid, message, **data):
+    pipeline = conn.pipeline(True)
+    pipeline.hget('user:%s' % uid, 'login')
+    pipeline.incr('status:id:')
+    login, id = pipeline.execute()
+
+    if not login:
+        return None
+
+    data.update({
+        'message': message,
+        'posted': time.time(),
+        'id': id,
+        'uid': uid,
+        'login': login,
+    })
+    pipeline.hmset('status:%s' % id, data)
+    pipeline.hincrby('user:%s' % uid, 'posts')
+    pipeline.execute()
+    return id</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def create_status(conn, uid, message, **data):</code> starts the function. It takes a connection, a user ID, the message text and extra fields.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a batch of commands that are sent together.</li>
+<li><code>pipeline.hget('user:%s' % uid, 'login')</code> queues a read of the user’s login name. The side note says: get the login name from the user ID.</li>
+<li><code>pipeline.incr('status:id:')</code> queues an increment of the counter. The side note says: create a new ID for the status message.</li>
+<li><code>login, id = pipeline.execute()</code> sends both commands and reads both replies.</li>
+<li><code>if not login:</code> stops when the user does not exist. The side note says: verify that we have a proper user account.</li>
+<li><code>data.update({...})</code> adds the message, time, ID, user ID and login to the data. The side note says: prepare and set the data.</li>
+<li><code>pipeline.hmset('status:%s' % id, data)</code> saves the data in a new HASH for the status.</li>
+<li><code>pipeline.hincrby('user:%s' % uid, 'posts')</code> adds 1 to the user’s post count. The side note says: record that a post was made.</li>
+<li><code>pipeline.execute()</code> sends the last two commands. <code>return id</code> returns the new status ID.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output for this listing.</p>
+
+<h3 class="q" data-step="why">Why do fewer round trips matter?</h3>
+<p>A round trip is one request from the client and one reply from Redis. Each round trip adds latency, which means waiting time.</p>
+<p>The Python version makes two round trips. The book says two round trips cost about twice the latency of one. Fewer round trips means less waiting and fewer web servers, so the whole system runs faster.</p>
+<p>The first call still loads the script, so it needs an extra trip. Later calls need only one.</p>
+<p>The same idea can cut round trips in other examples. Many round trips can also cause WATCH, MULTI and EXEC contention (clients getting in each other's way).</p>
+<figure class="diagram seq" id="dg-seq-status-trips" data-seq-why="The point is the number of trips over time. A timeline shows two trips before and one trip after.">
+<svg class="dg" viewBox="0 0 720 470" role="img" aria-label="Two timelines. Before: the client sends two pipelines and gets two replies. After: the client sends one EVALSHA call and gets one reply.">
+  <text class="t-b" x="20" y="24">Before: two round trips with pipelines</text>
+  <rect class="b1" x="60" y="40" width="160" height="50" rx="10"/><use href="#ic-laptop" class="ic i1" x="72" y="49" width="32" height="32"/><text class="t-b" x="112" y="71">Your code</text>
+  <rect class="b2" x="500" y="40" width="160" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="512" y="49" width="32" height="32"/><text class="t-b" x="552" y="71">Redis server</text>
+  <path class="life" d="M140 90 V 232"/><path class="life" d="M580 90 V 232"/>
+  <circle class="step" cx="30" cy="118" r="11"/><text class="step-t" x="30" y="122">1</text>
+  <path class="ln1 arr1" d="M140 118 H 572"/><text class="mid t-sm" x="356" y="110">pipeline 1: HGET login, INCR id</text>
+  <path class="ln arr" d="M572 152 H 148"/><text class="mid t-sm t-mute" x="360" y="144">login name and new ID</text>
+  <circle class="step" cx="30" cy="186" r="11"/><text class="step-t" x="30" y="190">2</text>
+  <path class="ln1 arr1" d="M140 186 H 572"/><text class="mid t-sm" x="356" y="178">pipeline 2: HMSET, HINCRBY</text>
+  <path class="ln arr" d="M572 220 H 148"/><text class="mid t-sm t-mute" x="360" y="212">results from pipeline 2</text>
+  <path class="ln dash" d="M20 252 H 700"/>
+  <text class="t-b" x="20" y="284">After: one round trip with a Lua script</text>
+  <rect class="b1" x="60" y="296" width="160" height="50" rx="10"/><use href="#ic-laptop" class="ic i1" x="72" y="305" width="32" height="32"/><text class="t-b" x="112" y="327">Your code</text>
+  <rect class="b2" x="500" y="296" width="160" height="50" rx="10"/><use href="#ic-server" class="ic i2" x="512" y="305" width="32" height="32"/><text class="t-b" x="552" y="327">Redis server</text>
+  <path class="life" d="M140 346 V 440"/><path class="life" d="M580 346 V 440"/>
+  <circle class="step" cx="30" cy="384" r="11"/><text class="step-t" x="30" y="388">1</text>
+  <path class="ln1 arr1" d="M140 384 H 572"/><text class="mid t-sm" x="356" y="376">EVALSHA runs the status script</text>
+  <circle class="step" cx="30" cy="424" r="11"/><text class="step-t" x="30" y="428">2</text>
+  <path class="ln arr" d="M572 424 H 148"/><text class="mid t-sm t-mute" x="360" y="416">new status ID</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two round trips, then one.</b> The top timeline shows the Python version with two pipelines. The bottom timeline shows one EVALSHA call, which needs one round trip.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l7"></i>Reply</span><span><i class="l2"></i>Redis server</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the Lua version post a status message?</h3>
+<p>The Python wrapper keeps the same API as Listing 11.2. It packs the extra fields into a list. Then it calls the Lua script with two key names and that list.</p>
+<p><code>redis.call()</code> is the Lua function that runs a Redis command from inside the script. The script uses it for every read and write.</p>
+<figure class="diagram" id="dg-status-data">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three Redis objects and one Lua script. The user HASH, the status:id: counter and the new status HASH. Numbers 1 to 4 show the reads and writes.">
+  <rect class="b2" x="20" y="30" width="210" height="130" rx="10"/><use href="#ic-user" class="ic i2" x="34" y="42" width="28" height="28"/>
+  <text class="t-b" x="72" y="62">user:&lt;uid&gt;</text><text class="t-sm t-mute" x="72" y="80">HASH for one user</text>
+  <text class="t-mono" x="40" y="116">login</text><text class="t-mono" x="40" y="138">posts</text>
+  <rect class="b2" x="255" y="30" width="210" height="130" rx="10"/><use href="#ic-sync" class="ic i2" x="269" y="42" width="28" height="28"/>
+  <text class="t-b" x="307" y="62">status:id:</text><text class="t-sm t-mute" x="307" y="80">counter for post IDs</text>
+  <text class="t-sm" x="275" y="116">INCR adds 1</text><text class="t-sm" x="275" y="138">and gives the new ID</text>
+  <rect class="b2" x="490" y="30" width="210" height="130" rx="10"/><use href="#ic-hash" class="ic i2" x="504" y="42" width="28" height="28"/>
+  <text class="t-b" x="542" y="62">status:&lt;id&gt;</text><text class="t-sm t-mute" x="542" y="80">HASH for one post</text>
+  <text class="t-mono" x="510" y="116">login, id, uid</text><text class="t-mono" x="510" y="138">message, posted</text>
+  <rect class="b1" x="20" y="212" width="680" height="60" rx="10"/><use href="#ic-code" class="ic i1" x="36" y="224" width="36" height="36"/>
+  <text class="t-b" x="86" y="242">Lua script</text><text class="t-sm t-mute" x="86" y="260">all four steps run in one call</text>
+  <path class="ln arr" d="M110 160 V 212"/>
+  <path class="ln arr" d="M170 212 V 160"/>
+  <path class="ln arr" d="M362 160 V 212"/>
+  <path class="ln arr" d="M600 212 V 160"/>
+  <circle class="step" cx="124" cy="186" r="11"/><text class="step-t" x="124" y="190">1</text>
+  <circle class="step" cx="184" cy="186" r="11"/><text class="step-t" x="184" y="190">4</text>
+  <circle class="step" cx="376" cy="186" r="11"/><text class="step-t" x="376" y="190">2</text>
+  <circle class="step" cx="614" cy="186" r="11"/><text class="step-t" x="614" y="190">3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The Redis data one status post touches.</b> Step 1 reads the login from the user HASH. Step 2 gets a new ID from the counter. Step 3 writes the status HASH. Step 4 adds 1 to the post count.</figcaption>
+<div class="legend"><span><i class="l1"></i>Lua script</span><span><i class="l2"></i>Redis data</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the Lua version look like in code?</h3>
+<p>The book's full Lua version is below. The Python wrapper and the Lua script are in one listing.</p>
+<p class="listing-cap"><b>Listing 11.3</b> Creating a status message with Lua</p>
+<pre><code class="lang-python">def create_status(conn, uid, message, **data):
+    args = [
+        'message', message,
+        'posted', time.time(),
+        'uid', uid,
+    ]
+    for key, value in data.iteritems():
+        args.append(key)
+        args.append(value)
+
+    return create_status_lua(
+        conn, ['user:%s' % uid, 'status:id:'], args)
+
+create_status_lua = script_load('''
+local login = redis.call('hget', KEYS[1], 'login')
+if not login then
+    return false
+end
+local id = redis.call('incr', KEYS[2])
+local key = string.format('status:%s', id)
+
+redis.call('hmset', key,
+    'login', login,
+    'id', id,
+    unpack(ARGV))
+redis.call('hincrby', KEYS[1], 'posts', 1)
+
+return id
+''')</code></pre>
+<p><b>Line by line.</b></p>
+<ul>
+<li><code>def create_status(conn, uid, message, **data):</code> keeps the same arguments as Listing 11.2. The side note says: take all of the arguments as before.</li>
+<li><code>args = [...]</code> lists the fixed fields: the message, the post time and the user ID. The side note says: prepare the attributes to set.</li>
+<li><code>for key, value in data.iteritems():</code> adds each extra field as a name and a value. Not from the book: <code>iteritems()</code> exists only in Python 2. Python 3 uses <code>data.items()</code>.</li>
+<li><code>return create_status_lua(conn, ['user:%s' % uid, 'status:id:'], args)</code> calls the script. The two key names go in KEYS, and the list goes in ARGV.</li>
+<li><code>create_status_lua = script_load('''</code> wraps the Lua text in the loader from Listing 11.1.</li>
+<li><code>local login = redis.call('hget', KEYS[1], 'login')</code> reads the login name from the user HASH. <code>KEYS[1]</code> is the first key. Lua tables start at index 1, not 0 as in Python.</li>
+<li><code>if not login then return false end</code> stops when no login is found. In Python, the <code>false</code> becomes None, as Table 11.1 shows.</li>
+<li><code>local id = redis.call('incr', KEYS[2])</code> gets a new ID from the counter.</li>
+<li><code>local key = string.format('status:%s', id)</code> builds the name of the new status HASH, such as <code>status:&lt;id&gt;</code>.</li>
+<li><code>redis.call('hmset', key, 'login', login, 'id', id, unpack(ARGV))</code> saves the status fields. <code>unpack(ARGV)</code> spreads the ARGV list into field and value pairs.</li>
+<li><code>redis.call('hincrby', KEYS[1], 'posts', 1)</code> adds 1 to the user’s post count.</li>
+<li><code>return id</code> returns the new status ID.</li>
+</ul>
+<p><b>Input and output:</b> the book gives no sample input or output. From Table 11.1, the result is the new ID as an integer, or None when the user has no login.</p>
+
+<h4 class="q">Why does the script write a key that is not in KEYS?</h4>
+<p>The new key, <code>status:&lt;id&gt;</code>, is not in the KEYS list. The script writes it anyway, because the ID is only known inside Lua.</p>
+<p>The book did this on purpose, to show that you may need this kind of step. But it makes the script incompatible with Redis Cluster. Whether it stays correct on other sharded setups depends on your sharding method.</p>
+
+<h4 class="q">Why keep a Python wrapper around the script?</h4>
+<p>The Python function keeps the old API, so the rest of the code does not change. The native Lua API, with KEYS and ARGV, can be difficult to call in many places.</p>
+<p>The book therefore keeps this two-part pattern for the rest of the chapter. Each script gets a Python function that wraps it.</p>
+
+<h3 class="q" data-step="how" id="c-script-atomicity" data-def="Script atomicity means that no other command runs while a Lua script runs, and SCRIPT KILL can stop a slow script only before it writes.">Does a Lua script run in one piece?</h3>
+<p>Yes. Redis treats one EVAL or EVALSHA call as one command. No other read or write command runs until the script ends. This is called <dfn>atomicity</dfn>, which means a step cannot be split.</p>
+<p>Single Redis commands are already atomic. With MULTI and EXEC, you can stop other commands from running while you run several commands. A script counts as one very complicated command.</p>
+<div class="example illustrative"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Two clients post at the same moment. Redis runs the first script to the end. The second client’s command starts only after the first script ends.</p>
+</div></div>
+
+<h4 class="q">What if a script runs too long?</h4>
+<p>Lua is a general-purpose language, so a script can contain a loop that never ends. Such a loop would block all other clients. Redis offers two ways to stop such a script, depending on whether it wrote data.</p>
+<ul class="points">
+<li><b>Read-only script</b>If the script only read data, run <code>SCRIPT KILL</code> once it passes the <code>lua-time-limit</code> setting in the configuration file.</li>
+<li><b>Script that wrote data</b>Killing it can leave Redis in an inconsistent state. The only way out is <code>SHUTDOWN NOSAVE</code>. It loses any changes since the last snapshot (a saved copy on disk). It also loses changes made after the last group of commands was written to the append-only file (AOF).</li>
+</ul>
+<p>Not from the book: newer Redis versions call the <code>lua-time-limit</code> setting <code>busy-reply-threshold</code>. The book adds one rule: always test Lua scripts before you run them in production.</p>
+<figure class="diagram" id="dg-stop-script">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Decision flow. A script runs too long. If it has not written data, SCRIPT KILL can stop it. If it has written data, only SHUTDOWN NOSAVE works, and it loses unsaved changes.">
+  <rect class="b1" x="230" y="20" width="260" height="60" rx="10"/><use href="#ic-clock" class="ic i1" x="244" y="34" width="32" height="32"/>
+  <text class="t-b" x="290" y="50">Script runs too long</text><text class="t-sm t-mute" x="290" y="68">over lua-time-limit</text>
+  <path class="ln arr" d="M360 80 V 120"/>
+  <rect class="b3" x="230" y="120" width="260" height="60" rx="10"/><use href="#ic-search" class="ic i3" x="244" y="134" width="32" height="32"/>
+  <text class="t-b" x="290" y="150">Has it written data?</text><text class="t-sm t-mute" x="290" y="168">any write call so far</text>
+  <text class="t-sm t-b" x="190" y="144">No</text>
+  <path class="ln arr" d="M230 150 H 170 V 240"/>
+  <text class="t-sm t-b" x="510" y="144">Yes</text>
+  <path class="ln arr" d="M490 150 H 550 V 240"/>
+  <rect class="b2" x="20" y="240" width="300" height="80" rx="10"/><use href="#ic-check" class="ic i2" x="34" y="256" width="32" height="32"/>
+  <text class="t-b" x="80" y="272">SCRIPT KILL</text><text class="t-sm t-mute" x="80" y="292">the script had only read data</text><text class="t-sm t-mute" x="80" y="310">it can be stopped</text>
+  <rect class="b5" x="400" y="240" width="300" height="80" rx="10"/><use href="#ic-crash" class="ic i5" x="414" y="256" width="32" height="32"/>
+  <text class="t-b" x="460" y="272">SHUTDOWN NOSAVE</text><text class="t-sm t-mute" x="460" y="292">Redis stops and</text><text class="t-sm t-mute" x="460" y="310">unsaved changes are lost</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Choosing how to stop a script.</b> Only a read-only script can be stopped with SCRIPT KILL. After a write, the book allows only SHUTDOWN NOSAVE, which loses unsaved changes.</figcaption>
+<div class="legend"><span><i class="l1"></i>Script state</span><span><i class="l3"></i>Decision</span><span><i class="l2"></i>Can be stopped</span><span><i class="l5"></i>Data loss</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the Lua status message?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One round trip replaces two, so the post has less waiting.</li>
+<li>All four steps run together, with no other command in between.</li>
+<li>The Python wrapper keeps the old API, so callers do not change.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The logic now lives in Lua, a second language to learn and test.</li>
+<li>The new status key is not in KEYS, which blocks Redis Cluster.</li>
+<li>A slow script blocks other clients until it ends, so scripts must be short.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to the Lua status message?</h3>
+<p>Lua fits when the keys are known before the call. Other tools fit the other cases.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Lua script (this version)</td><td>One round trip. All steps run inside Redis without interruption.</td><td>The keys are known in advance, and the steps must run together.</td></tr>
+<tr><td>Two Python pipelines (Listing 11.2)</td><td>Two round trips. The logic stays in Python.</td><td>Extra round trips are fine, or Lua is not available.</td></tr>
+<tr><td><a data-ref="watch-multi-exec">WATCH, MULTI and EXEC</a></td><td>Retries if another client changes a watched key.</td><td>The keys are not known before the call. The book says to use these, or locks, in that case.</td></tr>
+</tbody></table>
+
+<p>As our use of Redis grew, we switched to locks and semaphores. They reduce contention, which means many clients competing for the same keys. The next section rewrites our locks and semaphores in Lua.</p>
+
+<div class="takeaways"><ul>
+<li>Lua scripts run inside Redis, so one call can do several steps.</li>
+<li>SCRIPT LOAD stores a script and returns its SHA1 hash. EVALSHA runs the stored script by that hash.</li>
+<li>If Redis has lost a script, the NOSCRIPT error tells the loader to send the full text with EVAL.</li>
+<li>KEYS names the keys a script touches. ARGV carries the other values.</li>
+<li>Some Lua values change on the way to Python, such as false (None) and 1.5 (1).</li>
+<li>A script runs without other commands in between, so its steps are atomic.</li>
+<li>SCRIPT KILL can stop only a script that has not written. Otherwise, only SHUTDOWN NOSAVE works, and it loses unsaved changes.</li>
+<li>Putting the status post in one script cuts two round trips to one.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="lua-scripting">Lua scripting in Redis</a> · <a data-ref="lua-script-eval">EVAL, EVALSHA and SCRIPT LOAD</a> · <a data-ref="lua-keys-and-args">KEYS and ARGV</a> · <a data-ref="lua-return-conversion">Lua-to-Python return conversion</a> · <a data-ref="script-atomicity">Script atomicity and SCRIPT KILL</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="status-message">Status message HASH</a></p></div>
+<p>Next section: <a href="ch11-2-rewriting-locks-and-semaphores.html">Rewriting locks and semaphores with Lua</a>.</p>

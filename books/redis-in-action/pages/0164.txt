@@ -1,0 +1,58 @@
+138 CHAPTER 6 Application components in Redis
+its while loop, it could check that list for any outstanding items that need to
+be executed. 
+■ Normally when we talk about times, we usually start talking about ZSETs. What if,
+for any item we wanted to execute in the future, we added it to a ZSET instead of
+a LIST, with its score being the time when we want it to execute? We then have a
+process that checks for items that should be executed now, and if there are any,
+the process removes it from the ZSET, adding it to the proper LIST queue. 
+We can’t wait/re-enqueue items as described in the first, because that’ll waste the
+worker process’s time. We also can’t create a local waiting list as described in the sec-
+ond option, because if the worker process crashes for an unrelated reason, we lose any
+pending work items it knew about. We’ll instead use a secondary ZSET as described in
+the third option, because it’s simple, straightforward, and we can use a lock from sec-
+tion 6.2 to ensure that the move is safe.
+ Each delayed item in the ZSET queue will be a JSON-encoded list of four items: a
+unique identifier, the queue where the item should be inserted, the name of the call-
+back to call, and the arguments to pass to the callback. We include the unique identifier
+in order to differentiate all calls easily, and to allow us to add possible reporting features
+later if we so choose. The score of the item will be the time when the item should be exe-
+cuted. If the item can be executed immediately, we’ll insert the item into the list queue
+instead. For our unique identifier, we’ll again use a 128-bit randomly generated UUID.
+The code to create an (optionally) delayed task can be seen next.
+def execute_later(conn, queue, name, args, delay=0):
+identifier = str(uuid.uuid4())
+item = json.dumps([identifier, queue, name, args])
+if delay > 0:
+conn.zadd('delayed:', item, time.time() + delay)
+else:
+conn.rpush('queue:' + queue, item)
+return identifier
+When the queue item is to be executed without delay, we continue to use the old list-
+based queue. But if we need to delay the item, we add the item to the delayed ZSET. An
+example of the delayed queue emails to be sent can be seen in figure 6.10. 
+ Unfortunately, there isn’t a con-
+venient method in Redis to block on
+ZSETs until a score is lower than the
+current Unix timestamp, so we need
+to manually poll. Because delayed
+items are only going into a single
+queue, we can just fetch the first item
+with the score. If there’s no item, or
+Listing 6.22 The execute_later() function
+Generate a unique identifier.
+Prepare the
+item for the
+queue.
+Delay the item.
+Execute the item 
+immediately.Return the identifier.
+delayed:
+1331850212.365
+1332282209.459
+'["886148f7-...", "medium",
+"send_sold_email", [...]]'
+'["6c66e812-...", "medium",
+"send_sold_email", [...]]'
+zset
+Figure 6.10 A delayed task queue using a ZSET

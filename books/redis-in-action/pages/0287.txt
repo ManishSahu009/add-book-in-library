@@ -1,0 +1,68 @@
+261Doing away with WATCH/MULTI/EXEC
+pipeline.zrem(zset_name, start, end)
+pipeline.zrange(zset_name, sindex, erange)
+items = pipeline.execute()[-1]
+break
+except redis.exceptions.WatchError:        
+continue
+return [item for item in items if '{' not in item]
+If few autocomplete operations are being performed at one time, this shouldn’t cause
+many retries. But regardless of retries, we still have a lot of code related to handling
+hopefully rare retries—roughly 40%, depending on how we count lines. Let’s get rid
+of all of that retry code, and move the core functionality of this function into a Lua
+script. The result of this change is shown in the next listing.
+def autocomplete_on_prefix(conn, guild, prefix):
+start, end = find_prefix_range(prefix)
+identifier = str(uuid.uuid4())
+items = autocomplete_on_prefix_lua(conn,
+['members:' + guild],
+[start+identifier, end+identifier])
+return [item for item in items if '{' not in item]
+autocomplete_on_prefix_lua = script_load('''
+redis.call('zadd', KEYS[1], 0, ARGV[1], 0, ARGV[2])
+local sindex = redis.call('zrank', KEYS[1], ARGV[1])
+local eindex = redis.call('zrank', KEYS[1], ARGV[2])
+eindex = math.min(sindex + 9, eindex - 2)
+redis.call('zrem', KEYS[1], unpack(ARGV))
+return redis.call('zrange', KEYS[1], sindex, eindex)
+''')
+The body of the Lua script should be somewhat familiar; it’s a direct translation of the
+chapter 6 code. Not only is the resulting code significantly shorter, it also executes
+much faster. Using a similar benchmarking method to what we used in chapter 6, we
+ran 1, 2, 5, and 10 concurrent processes that performed autocomplete requests
+against the same guild as fast as possible. To keep our chart simple, we only calculated
+attempts to autocomplete and successful autocompletes, over the course of 10 sec-
+onds. Table 11.3 shows the results of this test.
+ Looking at our table, when executing the older autocomplete function that uses
+WATCH/MULTI/EXEC transactions, the probability of finishing a transaction is reduced
+as we add more clients, and the total attempts over 10 seconds hit a peak limit. On the
+other hand, our Lua autocomplete can attempt and finish far more times every sec-
+ond, primarily due to the reduced overhead of fewer network round trips, as well as
+Listing 11.11 Autocomplete on prefix using Redis scripting
+Get the values 
+inside our range, 
+and clean up.
+Retry if someone modified 
+our autocomplete ZSET.
+Remove start/end entries 
+if an autocomplete was 
+in progress.
+Get the range
+and identifier.
+Fetch the data 
+from Redis with 
+the Lua script.
+Filter out any
+items that we
+don’t want.
+Find the endpoint
+positions in the ZSET.
+Add our place-
+holder endpoints 
+to the ZSET.
+Calculate the proper 
+range of values to fetch.
+Remove the
+placeholder
+endpoints. Fetch and return
+our results.

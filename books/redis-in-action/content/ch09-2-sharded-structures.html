@@ -1,0 +1,516 @@
+<h1>Sharded structures</h1>
+<p class="lead">Sharding splits one large data structure into several smaller ones. This section shows how to shard HASHes and SETs in Redis. The small pieces can keep the compact forms from the previous section, so they use less memory.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What does sharding mean, and why does it save memory?</li>
+<li>How does the shard_key() function choose a shard?</li>
+<li>How do you store and read values in a sharded HASH?</li>
+<li>How do sharded SETs count unique visitors?</li>
+<li>Why must the shard sizes stay the same?</li>
+</ul></div>
+<div class="block note" data-label="How to read the code"><p>The code is Python, and it uses redis-py, a Python library for talking to Redis. The book uses <code>...</code> to mark code it leaves out. Notes labelled "Not from the book" were added for newer versions.</p></div>
+
+<h2 id="sharded-structures">Sharded structures</h2>
+<div class="tldr"><p>Sharding splits one big structure into many small pieces. Each piece has its own key, so each piece stays small and compact.</p></div>
+
+<h3 class="q" data-step="what">What is sharding?</h3>
+<p>Sharding is a well-known technique. Many databases use it to handle more data and more work.</p>
+<p>Sharding takes your data and splits it into smaller pieces. It uses simple rules to decide which piece gets which data. Then it sends each piece to its own place.</p>
+<p>Redis has five data types. A STRING holds one value. A LIST keeps items in order.</p>
+<p>A HASH stores key and value pairs. A SET stores unique items. A sorted set, or ZSET, keeps items in order of a score.</p>
+<p>Chapter 1 also mentions <a data-ref="client-side-sharding">client-side sharding</a>. The book's footnote says sharding can split data by key IDs, or by a key's hash.</p>
+
+<h3 class="q" data-step="why">Why do we shard Redis structures?</h3>
+<p>Section 9.1 showed that <a data-ref="short-structures">short structures</a> use less memory. But a big HASH or SET cannot stay small. Sharding cuts a big structure into small pieces, so each piece can stay compact.</p>
+<p>Compact means the data takes less memory. This lets us keep the <a data-ref="ziplist-encoding">ziplist</a> and <a data-ref="intset-encoding">intset</a> forms, which are compact ways to store small structures.</p>
+
+<h3 class="q" data-step="how">How does sharding name the keys?</h3>
+<p>The book's rule is simple. Instead of storing value X in key Y, store X in the key <code>Y:&lt;shardid&gt;</code>.</p>
+<p>The shard ID is a number. It says which piece holds the value.</p>
+<figure class="diagram" id="dg-shard-split">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="One big structure goes through a shard rule. The rule splits it into several small shard keys, Y:0 to Y:3.">
+  <rect class="b1" x="230" y="14" width="260" height="66" rx="10"/>
+  <use href="#ic-dataset" class="ic i1" x="246" y="28" width="38" height="38"/>
+  <text class="t-b" x="296" y="42">One big structure</text><text class="t-sm t-mute" x="296" y="62">one key, many entries</text>
+  <path class="ln arr" d="M360 80 V 110"/>
+  <rect class="b4" x="200" y="110" width="320" height="62" rx="10"/>
+  <use href="#ic-shard" class="ic i4" x="216" y="122" width="38" height="38"/>
+  <text class="t-b" x="268" y="136">Shard rule</text><text class="t-sm t-mute" x="268" y="156">picks a shard ID for each entry</text>
+  <path class="ln arr" d="M360 172 V 196 H 100 V 226"/>
+  <path class="ln arr" d="M360 196 H 260 V 226"/>
+  <path class="ln arr" d="M360 196 H 460 V 226"/>
+  <path class="ln arr" d="M360 196 H 620 V 226"/>
+  <rect class="b2" x="35" y="226" width="130" height="64" rx="10"/><text class="mid t-b" x="100" y="252">Y:0</text><text class="mid t-sm t-mute" x="100" y="272">small piece</text>
+  <rect class="b2" x="195" y="226" width="130" height="64" rx="10"/><text class="mid t-b" x="260" y="252">Y:1</text><text class="mid t-sm t-mute" x="260" y="272">small piece</text>
+  <rect class="b2" x="395" y="226" width="130" height="64" rx="10"/><text class="mid t-b" x="460" y="252">Y:2</text><text class="mid t-sm t-mute" x="460" y="272">small piece</text>
+  <rect class="b2" x="555" y="226" width="130" height="64" rx="10"/><text class="mid t-b" x="620" y="252">Y:3</text><text class="mid t-sm t-mute" x="620" y="272">small piece</text>
+  <text class="mid t-sm t-mute" x="360" y="316">and more shard keys</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One key becomes many shard keys.</b> A rule picks the shard ID for each entry. The entry is then stored under a key such as Y:1.</figcaption>
+<div class="legend"><span><i class="l1"></i>Big structure</span><span><i class="l4"></i>Rule</span><span><i class="l2"></i>Shard keys</span></div>
+</figure>
+<ol class="steps">
+<li>Choose the base key, such as Y.</li>
+<li>Use a rule to find the shard ID for the value.</li>
+<li>Store the value in the key <code>Y:&lt;shardid&gt;</code>.</li>
+<li>To read the value, repeat the same rule and read from that key.</li>
+</ol>
+<p>The rule must give the same answer each time. Otherwise, a read would look in the wrong piece.</p>
+
+<h4 class="q">Which Redis structures can be sharded?</h4>
+<p>The book supports only some of each structure's commands. Supporting every command would be overwhelming, in computing work and in code size.</p>
+<p>Even so, sharded structures can cut memory for existing problems. They can also solve new problems more efficiently.</p>
+<p>The table below summarizes the book's text. The book does not print this table.</p>
+<table><thead><tr><th>Structure</th><th>Can it be sharded?</th><th>What the book says</th></tr></thead><tbody>
+<tr><td>HASH</td><td>Yes</td><td>Essentially all operations can be supported with a moderate amount of work.</td></tr>
+<tr><td>SET</td><td>Yes</td><td>Essentially all operations can be supported with a moderate amount of work.</td></tr>
+<tr><td>LIST</td><td>Hard without Lua scripting</td><td>The book omits it. Chapter 11 builds a sharded LIST with Lua scripts.</td></tr>
+<tr><td>Sorted set (ZSET)</td><td>Not useful</td><td>Commands such as ZRANGE and ZCOUNT must read all the shards.</td></tr>
+</tbody></table>
+
+<div class="block note" data-label="Sharding LISTs"><p>Sharding LISTs without Lua scripting is difficult. Lua is a small scripting language that Redis can run. Chapter 11 builds a sharded LIST that supports blocking and nonblocking pushes and pops at both ends.</p><p>A <a data-ref="blocking-list-pop">blocking pop</a> waits for an item if the LIST is empty. A nonblocking pop returns at once.</p></div>
+
+<div class="block warn" data-label="Sharding ZSETs"><p>Commands such as ZRANGE, ZRANGEBYSCORE, ZRANK, ZCOUNT, ZREMRANGE and ZREMRANGEBYSCORE need every shard. This breaks the speed people expect from a ZSET, so the book omits it.</p><p>Book note: the text says ZREMRANGE. Redis has no command with that exact name. The book probably means ZREMRANGEBYRANK.</p></div>
+
+<p>If you query only the top or bottom X items of a large ZSET, keep extra ZSETs for them. Update them with ZADD and ZREMRANGEBYRANK, as the book did in chapters 2 and 4 to 8.</p>
+<p>A sharded ZSET can lower the time one command takes on large search indexes. But finding the highest or lowest items may take many pairs of ZUNIONSTORE and ZREMRANGEBYRANK commands.</p>
+
+<div class="example illustrative" data-title="A sharded key for a shopping cart"><div class="example-head">Example (illustrative)</div><div class="example-body"><p>Suppose the base key is <code>cart</code> and the shard ID is 3. The value is stored in the key <code>cart:3</code>.</p><p>Another value with shard ID 7 goes to <code>cart:7</code>. Each key holds only a small part of the whole data.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharding?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each piece is small, so the compact forms still apply.</li>
+<li>Memory use can fall a lot, as the HASH and SET sections show.</li>
+<li>Most HASH and SET commands still work, with moderate effort.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Only a subset of each structure's commands is supported.</li>
+<li>Sorted set commands must read every shard, so they break the expected speed.</li>
+<li>LISTs are hard to shard without Lua scripting.</li>
+<li>Changing the sizes moves data, so the data must be resharded.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharding a structure?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Keep one big structure</td><td>All data sits under one key. The book's single HASH takes about 44 MB.</td><td>The structure stays small, so no sharding is needed.</td></tr>
+<tr class="this"><td>Sharded structures (this topic)</td><td>Data is split over many small keys. Only some commands are supported.</td><td>The structure is large, and you need HASH or SET commands.</td></tr>
+<tr><td>Sharded LIST with Lua</td><td>Chapter 11 builds a sharded LIST with <a data-ref="lua-scripting">Lua scripting</a>.</td><td>You need a sharded LIST, and Lua scripts are allowed.</td></tr>
+<tr><td>Top or bottom ZSET</td><td>An extra sorted set keeps only the top or bottom scores.</td><td>You only query the top or bottom X items.</td></tr>
+</tbody></table>
+<p>Shard a structure when it grows too large. Keep it whole while it stays small.</p>
+
+<h2 id="hashes">HASHes</h2>
+<div class="tldr"><p>A sharded HASH spreads its entries over several small HASH keys. A rule uses each entry key to pick the shard, so the same key always goes to the same shard.</p></div>
+
+<h3 id="c-sharded-hash" class="q" data-step="what" data-def="A sharded HASH splits one big HASH into several small HASH keys, and a rule picks the shard for each entry key.">What is a sharded HASH?</h3>
+<p>A HASH stores many key and value pairs under one Redis key. A sharded HASH stores those pairs in several HASH keys instead.</p>
+<p>For example, the book's city HASH had more than 370,000 entries. Sharding turns it into many smaller HASHes, one for each shard ID.</p>
+<p>The book shards the HASH first, and then the SET.</p>
+
+<h3 class="q" data-step="why">Why do we shard a HASH?</h3>
+<p>Section 5.3 built an <a data-ref="ip-to-city-lookup">IP-to-city lookup</a>, which maps an Internet Protocol (IP) address to a city. One HASH held the city details. It had more than 370,000 entries in the August 2012 version of the database.</p>
+<p>On a 64-bit machine, that single HASH takes roughly 44 megabytes (MB). One megabyte is about one million bytes.</p>
+<p>After sharding, the sharded HASHes together use roughly 12 MB. The book calls this a 70% reduction. It says this would let us store 3.5 times as much data as before.</p>
+<figure class="diagram" id="dg-hash-memory">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Bar comparison. One single HASH takes about 44 MB. Sharded HASHes take about 12 MB.">
+  <use href="#ic-memory" class="ic i7" x="40" y="14" width="36" height="36"/>
+  <text class="t-b" x="88" y="30">Memory used</text><text class="t-sm t-mute" x="88" y="46">book's figures, 64-bit machine</text>
+  <text class="t-b" x="40" y="96">One single HASH</text>
+  <rect class="b7" x="40" y="106" width="440" height="36" rx="6"/>
+  <text class="t-b" x="492" y="130">about 44 MB</text>
+  <text class="t-b" x="40" y="186">Sharded HASHes</text>
+  <rect class="b2" x="40" y="196" width="120" height="36" rx="6"/>
+  <text class="t-b" x="172" y="220">about 12 MB</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Memory for the city HASH.</b> The bars use the book's numbers, drawn to the same scale. The sharded version is roughly a quarter of the single HASH.</figcaption>
+<div class="legend"><span><i class="l7"></i>Single HASH</span><span><i class="l2"></i>Sharded HASHes</span></div>
+</figure>
+<p>The book sets two options so that the sharded HASHes stay in the compact form.</p>
+<pre><code class="lang-text">hash-max-ziplist-entries 1024
+hash-max-ziplist-value 256</code></pre>
+<ol class="steps">
+<li><b>hash-max-ziplist-entries 1024</b> sets the most entries a compact HASH can hold.</li>
+<li><b>hash-max-ziplist-value 256</b> sets the largest value the compact form allows.</li>
+</ol>
+<p>The book says the longest city and country name is a bit over 150 characters. A limit of 256 covers it. For numeric keys, each shard holds at most 1,024 consecutive IDs.</p>
+
+<h3 class="q" data-step="how">How does shard_key() choose a shard?</h3>
+<p>The <code>shard_key()</code> function takes four inputs. They are the base name, the entry key, the expected total, and the shard size.</p>
+<p>It returns the full key name for the shard. The picture shows the two paths the function can take.</p>
+<p>To shard a HASH, we first split its keys into parts. A hash function turns each key into a number. The shard count depends on how many keys fit in a shard, and how many keys you need.</p>
+<figure class="diagram" id="dg-shard-key-route">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="An entry key goes to a whole-number test. Numbers use integer division. Other keys use a CRC32 checksum. Both paths give a shard ID, which makes the shard key.">
+  <rect class="b1" x="250" y="14" width="220" height="60" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="266" y="28" width="32" height="32"/>
+  <text class="t-b" x="308" y="40">Entry key</text><text class="t-sm t-mute" x="308" y="58">number or name</text>
+  <path class="ln arr" d="M360 74 V 100"/>
+  <rect class="b0" x="230" y="100" width="260" height="56" rx="10"/>
+  <text class="mid t-b" x="360" y="133">Is the key a whole number?</text>
+  <path class="ln arr" d="M300 156 V 180 H 160 V 200"/>
+  <path class="ln arr" d="M420 156 V 180 H 560 V 200"/>
+  <text class="t-sm t-mute" x="222" y="174">yes</text>
+  <text class="t-sm t-mute" x="484" y="174">no</text>
+  <rect class="b4" x="35" y="200" width="250" height="90" rx="10"/>
+  <text class="mid t-b" x="160" y="226">Numbers: integer division</text>
+  <text class="mid t-mono" x="160" y="252">shard = key // shard_size</text>
+  <text class="mid t-sm t-mute" x="160" y="274">keeps neighbours together</text>
+  <rect class="b4" x="435" y="200" width="250" height="90" rx="10"/>
+  <text class="mid t-b" x="560" y="226">Other keys: checksum</text>
+  <text class="mid t-mono" x="560" y="252">shard = crc32(key) % shards</text>
+  <text class="mid t-sm t-mute" x="560" y="274">shards from total and size</text>
+  <path class="ln arr" d="M160 290 V 322 H 250"/>
+  <path class="ln arr" d="M560 290 V 322 H 470"/>
+  <rect class="b2" x="250" y="296" width="220" height="52" rx="10"/>
+  <text class="mid t-b" x="360" y="316">Shard key</text>
+  <text class="mid t-mono" x="360" y="336">cityid2city::4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two paths to a shard key.</b> Whole-number keys use integer division, so near keys share a shard. Other keys use a CRC32 checksum. The key shown is an example from the listing below.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input</span><span><i class="l4"></i>Rule</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h4 class="q">Why do numeric keys use integer division?</h4>
+<p>The book assumes numeric keys are more or less sequential and tightly packed. So numerically close keys should share a shard.</p>
+<p>Integer division keeps only the whole part of a result. For example, 5000 divided by 1024 is about 4.88, so integer division gives 4.</p>
+
+<h4 class="q">Why does the code use CRC32 for other keys?</h4>
+<p>CRC32 means cyclic redundancy check with 32 bits. It makes a checksum, which is a short number made from the data. CRC32 returns a simple integer with no extra work.</p>
+<p>It is faster to calculate than MD5 (Message-Digest 5) or SHA1 (Secure Hash Algorithm 1). The book says it works well enough for most situations.</p>
+
+<p class="listing-cap"><b>Listing 9.7</b> A function to calculate a shard key from a base key and a secondary entry key</p>
+<pre><code class="lang-python">def shard_key(base, key, total_elements, shard_size):
+    if isinstance(key, (int, long)) or key.isdigit():
+        shard_id = int(str(key), 10) // shard_size
+    else:
+        shards = 2 * total_elements // shard_size
+        shard_id = binascii.crc32(key) % shards
+    return "%s:%s"%(base, shard_id)</code></pre>
+<p>The book gives no printed output for this listing. Here is one illustrative call that shows the result.</p>
+<ol class="steps">
+<li><b>def shard_key(base, key, total_elements, shard_size):</b> starts the function. The four inputs are the base name, the entry key, the expected total, and the shard size.</li>
+<li><b>if isinstance(key, (int, long)) or key.isdigit():</b> checks whether the key is a whole number or a string of digits. Those keys take the numeric path.</li>
+<li><b>shard_id = int(str(key), 10) // shard_size</b> reads the key as a base 10 number, then divides by the shard size. Base 10 means a key such as 010 becomes 10, not 8.</li>
+<li><b>else:</b> covers all other keys.</li>
+<li><b>shards = 2 * total_elements // shard_size</b> works out how many shards to use. It uses the expected total and the shard size.</li>
+<li><b>shard_id = binascii.crc32(key) % shards</b> makes a CRC32 number from the key. The remainder after dividing by the shard count is the shard ID.</li>
+<li><b>return "%s:%s"%(base, shard_id)</b> joins the base name and the shard ID with a colon.</li>
+</ol>
+<div class="example illustrative" data-title="Which shard holds city 5000?"><div class="example-head">Example (illustrative)</div><div class="example-body"><p>The call below uses a whole-number key, 5000, and a shard size of 1024.</p><div class="io"><div><b>Input</b>shard_key('cityid2city:', 5000, 320000, 1024)</div><div><b>Output</b>'cityid2city::4', because 5000 // 1024 is 4.</div></div></div></div>
+
+<div class="block note" data-label="Not from the book"><p>Python 3 has no <code>long</code> type. So the test <code>isinstance(key, (int, long))</code> fails there. Use <code>int</code> instead.</p><p>Also, <code>binascii.crc32()</code> needs bytes in Python 3. Pass <code>key.encode()</code> instead of the plain text key. The Redis commands in these listings, such as HSET, HGET, SADD, SETNX and INCR, still exist.</p></div>
+
+<h4 class="q">Why must total_elements and shard_size stay the same?</h4>
+<p>The number of shards depends on both values. If you change either value, the shard for a key can change too. Then a read looks in the wrong shard.</p>
+<p>So, when possible, do not change these values. If you must change them, move your data from the old shards to the new shards. This is called <dfn>resharding</dfn>.</p>
+
+<p>The book then wraps the shard key in two functions. They work like HSET and HGET on a normal HASH.</p>
+<p class="listing-cap"><b>Listing 9.8</b> Sharded HSET and HGET functions</p>
+<pre><code class="lang-python">def shard_hset(conn, base, key, value, total_elements, shard_size):
+    shard = shard_key(base, key, total_elements, shard_size)
+    return conn.hset(shard, key, value)
+
+def shard_hget(conn, base, key, total_elements, shard_size):
+    shard = shard_key(base, key, total_elements, shard_size)
+    return conn.hget(shard, key)</code></pre>
+<p>The book gives no printed output for these functions. They find the right shard, then set or get the value.</p>
+<ol class="steps">
+<li><b>def shard_hset(conn, base, key, value, total_elements, shard_size):</b> takes the connection, base name, entry key, value, and sizing values.</li>
+<li><b>shard = shard_key(base, key, total_elements, shard_size)</b> finds the key of the shard that stores this entry.</li>
+<li><b>return conn.hset(shard, key, value)</b> writes the value into that shard. The entry key becomes the field name inside the HASH.</li>
+<li><b>def shard_hget(conn, base, key, total_elements, shard_size):</b> takes the same inputs, except the value.</li>
+<li><b>shard = shard_key(...)</b> calculates the same shard again. Reads and writes must use the same sizes.</li>
+<li><b>return conn.hget(shard, key)</b> reads the field from that shard.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does the book's city lookup look like when sharded?</h3>
+<p>The IP-to-city lookup used one HASH before. The book changes one call in each of two functions. The next listing shows only the changed parts.</p>
+<p class="listing-cap"><b>Listing 9.9</b> Sharded IP lookup functions</p>
+<pre><code class="lang-python">TOTAL_SIZE = 320000
+SHARD_SIZE = 1024
+
+def import_cities_to_redis(conn, filename):
+    for row in csv.reader(open(filename)):
+        ...
+        shard_hset(conn, 'cityid2city:', city_id,
+            json.dumps([city, region, country]),
+            TOTAL_SIZE, SHARD_SIZE)
+
+def find_city_by_ip(conn, ip_address):
+    ...
+    data = shard_hget(conn, 'cityid2city:', city_id,
+        TOTAL_SIZE, SHARD_SIZE)
+    return json.loads(data)</code></pre>
+<p>The book gives no printed output for this listing. Its side notes explain why the constants are global and why TOTAL_SIZE is unused.</p>
+<ol class="steps">
+<li><b>TOTAL_SIZE = 320000</b> sets the expected total. The side note says these constants keep every call on the same values.</li>
+<li><b>SHARD_SIZE = 1024</b> sets the number of IDs in each shard.</li>
+<li><b>def import_cities_to_redis(conn, filename):</b> loads the city rows from a file.</li>
+<li><b>for row in csv.reader(open(filename)):</b> reads each row of a comma-separated values (CSV) file.</li>
+<li><b>...</b> marks code the book leaves out, such as the code that reads the row fields.</li>
+<li><b>shard_hset(conn, 'cityid2city:', city_id, ...)</b> stores the city under the city ID. The value is <code>json.dumps([city, region, country])</code>, a JavaScript Object Notation (JSON) text.</li>
+<li><b>TOTAL_SIZE, SHARD_SIZE)</b> are passed on. The side note says TOTAL_SIZE is unused, because the city IDs are numeric.</li>
+<li><b>def find_city_by_ip(conn, ip_address):</b> finds a city for an IP address. The code that finds <code>city_id</code> is left out.</li>
+<li><b>data = shard_hget(...)</b> reads the stored JSON text with the same constants.</li>
+<li><b>return json.loads(data)</b> turns the text back into the list of city, region and country.</li>
+</ol>
+<div class="block warn" data-label="Book note: TOTAL_SIZE"><p>The text says the city HASH had more than 370,000 entries. But the listing sets TOTAL_SIZE to 320000.</p><p>TOTAL_SIZE does not affect numeric keys. For other keys, a smaller total gives fewer shards, so each shard holds more entries.</p></div>
+
+<div class="example book" data-title="Sharding the city HASH"><div class="example-head"><span class="src-badge book">From the book</span>Sharding the city HASH</div><div class="example-body">
+<p>The single HASH of all cities takes roughly 44 MB on a 64-bit machine. The sharded HASHes together take roughly 12 MB.</p>
+<p>The book reports a 70% reduction in data size. It says this would let us store 3.5 times as much data as before.</p>
+<p>Book note: the numbers are rounded. 12 MB is about 73% less than 44 MB, and about 3.7 times smaller.</p>
+</div></div>
+
+<div class="block tip" data-label="Book note: strings in HASHes"><p>If you store many short strings or numbers under keys such as <code>namespace:id</code>, consider sharded HASHes. The book says this can give a significant memory reduction in some cases.</p></div>
+
+<div class="block note" data-label="Exercise from the book"><p>As you saw, getting and setting values in a sharded HASH is easy. Can you add support for sharded HDEL, HINCRBY and HINCRBYFLOAT operations?</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharded HASHes?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Memory use falls a lot. The book's city HASH drops from about 44 MB to about 12 MB.</li>
+<li>Each shard can stay within the compact-form limits.</li>
+<li>The get and set functions look like HSET and HGET, so the code stays simple.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Only the set and get functions are shown. Other HASH commands are left as an exercise.</li>
+<li>Every call must calculate the shard first. The shard rule must never change.</li>
+<li>Changing the sizes means moving data to new shards, which takes work.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a sharded HASH?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>One single HASH</td><td>All entries sit under one key. The book's single HASH takes about 44 MB.</td><td>The HASH is small, so memory is not a concern.</td></tr>
+<tr class="this"><td>Sharded HASH (this topic)</td><td>Entries spread over many small HASH keys. The book's version takes about 12 MB.</td><td>The HASH is large, and you mainly need set and get.</td></tr>
+<tr><td>One STRING per value</td><td>Each value gets its own key, such as <code>namespace:id</code>. The book says sharded HASHes can save memory for short strings like these.</td><td>You need a separate key for each value.</td></tr>
+<tr><td>Sharded STRINGs with packed bits</td><td>Short, fixed-size data for sequential IDs is packed into bits. The book covers this in section 9.3, as <a data-ref="packing-bits-and-bytes">packing bits and bytes</a>.</td><td>Each value is short and fixed in size, and the IDs run in order.</td></tr>
+</tbody></table>
+
+<h2 id="sets">SETs</h2>
+<div class="tldr"><p>Sharded SETs can count unique visitors with little memory. Each visitor gets a short number, and that number goes into one shard of today's SET.</p></div>
+
+<h3 id="c-unique-visitor-count" class="q" data-step="what" data-def="A unique visitor count is the number of different visitors to a website in a time period, where each visitor counts only once.">What is a unique visitor count?</h3>
+<p>A unique visitor count tells how many different visitors came to a website in a time period. The book uses one day.</p>
+<p>A visitor who comes back many times still counts once. The book notes that map-reduce is one common way to count them. It mentioned map-reduce in chapters 1 and 6.</p>
+<div class="example illustrative" data-title="One visitor, three visits"><div class="example-head">Example (illustrative)</div><div class="example-body"><p>A visitor opens a site three times on one day. The count for that day goes up by one, not by three.</p><p>The same visitor returns the next day. The next day's count goes up by one.</p></div></div>
+<p>The count can stay live. It goes up as visitors arrive during the day, so nobody waits until the end of the day.</p>
+
+<h3 class="q" data-step="why">Why not keep one big SET?</h3>
+<p>One method uses a single SET with every visitor ID. But a single SET storing many unique visitors would be very large.</p>
+<p>The book adds 1 million unique visitors to the sharded code. Redis uses about 9.5 MB. Without sharding, the same data takes 56 MB, as 56-bit integer IDs in one SET.</p>
+<p>That is an 83% reduction. The book says this would let us store 5.75 times as much data on the same hardware.</p>
+<p>Book note: the numbers are rounded. 9.5 MB is about 5.9 times smaller than 56 MB, not 5.75.</p>
+<figure class="diagram" id="dg-set-memory">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Bar comparison for 1 million visitors. One single SET of 56-bit IDs takes about 56 MB. Sharded SETs take about 9.5 MB.">
+  <use href="#ic-memory" class="ic i7" x="40" y="14" width="36" height="36"/>
+  <text class="t-b" x="88" y="30">Memory for 1 million visitors</text><text class="t-sm t-mute" x="88" y="46">book's figures</text>
+  <text class="t-b" x="40" y="96">One single SET of 56-bit IDs</text>
+  <rect class="b7" x="40" y="106" width="392" height="36" rx="6"/>
+  <text class="t-b" x="444" y="130">about 56 MB</text>
+  <text class="t-b" x="40" y="186">Sharded SETs</text>
+  <rect class="b2" x="40" y="196" width="67" height="36" rx="6"/>
+  <text class="t-b" x="119" y="220">about 9.5 MB</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Memory for 1 million visitors.</b> The bars use the book's numbers, drawn to one scale. The sharded version is about one-sixth of the single SET.</figcaption>
+<div class="legend"><span><i class="l7"></i>One single SET</span><span><i class="l2"></i>Sharded SETs</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do we turn a visitor into a short ID?</h3>
+<p>Each visitor has a UUID, which means universally unique identifier. A UUID is a random ID. The book uses the same kind of UUID as the login session cookies in <a href="ch02-1-login-and-cookie-caching.html">chapter 2</a>.</p>
+<p>A UUID is a 128-bit number, written with dashes. Written as text, it takes 36 characters. Stored as a number, it takes about 16 bytes.</p>
+<p>The book shortens the ID to save space. Here are the steps.</p>
+<ol class="steps">
+<li>Take the visitor's UUID from the session cookie.</li>
+<li>Remove the dashes. Keep the first 15 hexadecimal digits. Hexadecimal digits are base 16 digits, from 0 to 9 and a to f.</li>
+<li>Read those 15 digits as one number. This is the short visitor ID.</li>
+<li>Add the short ID to a shard of today's unique visitor SET.</li>
+<li>If the ID is new, add 1 to today's count.</li>
+</ol>
+<p>Stored as one number, the short ID takes about 8 bytes per visitor. This also lets the <a data-ref="intset-encoding">intset encoding</a> work. An intset is a compact form for small SETs of whole numbers.</p>
+<p>Why 56 bits and not 64? The book's footnote says Redis uses intsets only for signed 64-bit integers. Turning a 64-bit unsigned number into a signed one is extra work, which is usually not worth it.</p>
+<p>If you need the extra precision, the book suggests Python's struct module. Its Q and q format codes handle these values.</p>
+<figure class="diagram" id="dg-visitor-count-flow">
+<svg class="dg" viewBox="0 0 720 410" role="img" aria-label="Count flow. A visitor UUID becomes a short number. The number is added to a shard SET. If the ID is new, the day's count goes up by one. If not, the count stays the same.">
+  <rect class="b1" x="250" y="14" width="220" height="60" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="266" y="28" width="32" height="32"/>
+  <text class="t-b" x="308" y="40">Visitor UUID</text><text class="t-sm t-mute" x="308" y="58">from the login cookie</text>
+  <path class="ln arr" d="M360 74 V 96"/>
+  <rect class="b4" x="200" y="96" width="320" height="58" rx="10"/>
+  <use href="#ic-token" class="ic i4" x="216" y="108" width="32" height="32"/>
+  <text class="t-b" x="262" y="120">Keep first 15 hex digits</text><text class="t-sm t-mute" x="262" y="140">one short number per visitor</text>
+  <path class="ln arr" d="M360 154 V 176"/>
+  <rect class="b4" x="200" y="176" width="320" height="58" rx="10"/>
+  <use href="#ic-shard" class="ic i4" x="216" y="188" width="32" height="32"/>
+  <text class="t-b" x="262" y="200">SADD into today's shard</text><text class="t-sm t-mute" x="262" y="220">key unique:DATE, shard set by ID</text>
+  <path class="ln arr" d="M360 234 V 256"/>
+  <rect class="b0" x="230" y="256" width="260" height="46" rx="10"/>
+  <text class="mid t-b" x="360" y="284">Was the ID new?</text>
+  <path class="ln arr" d="M300 302 V 322 H 170 V 338"/>
+  <path class="ln arr" d="M420 302 V 322 H 550 V 338"/>
+  <text class="t-sm t-mute" x="226" y="316">yes</text>
+  <text class="t-sm t-mute" x="484" y="316">no</text>
+  <rect class="b2" x="40" y="338" width="260" height="60" rx="10"/>
+  <use href="#ic-chart" class="ic i2" x="56" y="352" width="32" height="32"/>
+  <text class="t-b" x="100" y="368">Add 1 to the count</text><text class="t-sm t-mute" x="100" y="386">INCR on today's key</text>
+  <rect class="b7" x="420" y="338" width="260" height="60" rx="10"/>
+  <text class="mid t-b" x="550" y="368">Count stays the same</text><text class="mid t-sm t-mute" x="550" y="386">the ID was already there</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How one visit is counted.</b> The short ID goes into one shard of today's SET. The day's count goes up only when the ID is new.</figcaption>
+<div class="legend"><span><i class="l1"></i>Visitor</span><span><i class="l4"></i>Calculation</span><span><i class="l2"></i>Count goes up</span><span><i class="l7"></i>Count unchanged</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why is a short ID enough?</h3>
+<p>Two random IDs can match by chance. This is called a birthday collision. The name comes from the birthday problem, which asks how many people you need before two share a birthday.</p>
+<p>The book asks the chance that two random 128-bit IDs match in their first 56 bits. It says this can be calculated exactly. Its answers for one day are in this table.</p>
+<table><thead><tr><th>Unique visitors in one day</th><th>What the book says</th></tr></thead><tbody>
+<tr><td>Fewer than 250 million</td><td>At most a 1% chance of a single match.</td></tr>
+<tr><td>250 million every day</td><td>About once every 100 days, about 1 person is not counted.</td></tr>
+<tr><td>Fewer than 25 million</td><td>About 2,739 years before the site misses counting a single user.</td></tr>
+</tbody></table>
+<p>A collision means two visitors share one short ID. Then the count is one too low.</p>
+<div class="block warn" data-label="Book note: check these numbers"><p>This site did a quick check. It is not from the book. The usual birthday estimate for 56-bit IDs gives about a 0.4% daily chance of a match at 25 million visitors.</p><p>It gives about 35% for 250 million visitors. With 60 bits, from 15 hex digits, the chances are about 0.03% and 2.7%. Neither set matches the book's figures.</p></div>
+
+<h3 class="q" data-step="how">How does a sharded SADD work?</h3>
+<p>The sharded SADD function adds one member to one shard SET. It uses the same shard rule as the HASH code.</p>
+<p class="listing-cap"><b>Listing 9.10</b> A sharded SADD function we'll use as part of a unique visitor counter</p>
+<pre><code class="lang-python">def shard_sadd(conn, base, member, total_elements, shard_size):
+    shard = shard_key(base,
+        'x'+str(member), total_elements, shard_size)
+    return conn.sadd(shard, member)</code></pre>
+<p>The book gives no printed output for this listing.</p>
+<ol class="steps">
+<li><b>def shard_sadd(conn, base, member, total_elements, shard_size):</b> takes the connection, base name, member (the short ID), and sizing values.</li>
+<li><b>shard = shard_key(base,</b> starts the call to the shard rule. The call continues on the next line.</li>
+<li><b>'x'+str(member), total_elements, shard_size)</b> turns the member into a string and adds an x in front. The book's side note says to do this, because the member is not a sequential ID.</li>
+<li><b>return conn.sadd(shard, member)</b> adds the member to the shard SET. SADD returns 1 when the member is new, and 0 when it was already there.</li>
+</ol>
+<p>The x matters. Without it, a number such as 1234 would look sequential. The rule would then use integer division, not CRC32.</p>
+
+<h3 class="q" data-step="how">How does count_visit() count a visitor?</h3>
+<p>The count_visit() function runs for each visit. It builds the short ID. It adds the ID to today's shard, and it adds one to the count when the ID is new.</p>
+<p class="listing-cap"><b>Listing 9.11</b> A function to keep track of the unique visitor count on a daily basis</p>
+<pre><code class="lang-python">SHARD_SIZE = 512
+
+def count_visit(conn, session_id):
+    today = date.today()
+    key = 'unique:%s'%today.isoformat()
+    expected = get_expected(conn, key, today)
+
+    id = int(session_id.replace('-', '')[:15], 16)
+    if shard_sadd(conn, key, id, expected, SHARD_SIZE):
+        conn.incr(key)</code></pre>
+<p>The book gives no printed output for this listing. Its side notes explain the shard size and the short ID.</p>
+<ol class="steps">
+<li><b>SHARD_SIZE = 512</b> sets the shard size. The side note says 512 is a typical size for the intset encoding of SETs.</li>
+<li><b>def count_visit(conn, session_id):</b> takes the Redis connection and the visitor's session UUID.</li>
+<li><b>today = date.today()</b> gets today's date.</li>
+<li><b>key = 'unique:%s'%today.isoformat()</b> builds the key name, such as <code>unique:2026-12-28</code>. The date is in year-month-day form.</li>
+<li><b>expected = get_expected(conn, key, today)</b> gets the expected visitor count for today. Listing 9.12 explains this function.</li>
+<li><b>id = int(session_id.replace('-', '')[:15], 16)</b> removes the dashes, keeps the first 15 characters, and reads them as a hexadecimal number. The side note calls this the 56-bit ID.</li>
+<li><b>if shard_sadd(conn, key, id, expected, SHARD_SIZE):</b> adds the ID to the sharded SET. The test is true only when SADD says the ID is new.</li>
+<li><b>conn.incr(key)</b> adds 1 to today's count. This runs only for a new ID.</li>
+</ol>
+<div class="block warn" data-label="Book note: 56 bits or 15 digits?"><p>The text says the ID uses 56 bits. But the code keeps 15 hexadecimal digits. Each hex digit holds 4 bits, so 15 digits hold 60 bits.</p><p>The text and the code do not agree. The book's collision numbers use 56 bits.</p></div>
+
+<h3 class="q" data-step="how">How is the expected size set for each day?</h3>
+<p>Visits change over time. The same number of shards every day would not grow with the site. It would also not shrink when the site has far fewer than a million visitors a day.</p>
+<p>So the code estimates each day's expected size from yesterday's count.</p>
+<p>The estimate assumes today gets at least 50% more visitors than yesterday. It rounds that result up to the next power of 2. The book calculates the value once for each day.</p>
+<p class="listing-cap"><b>Listing 9.12</b> Calculate today's expected unique visitor count based on yesterday's count</p>
+<pre><code class="lang-python">DAILY_EXPECTED = 1000000
+EXPECTED = {}
+
+def get_expected(conn, key, today):
+    if key in EXPECTED:
+        return EXPECTED[key]
+
+    exkey = key + ':expected'
+    expected = conn.get(exkey)
+
+    if not expected:
+        yesterday = (today - timedelta(days=1)).isoformat()
+        expected = conn.get('unique:%s'%yesterday)
+        expected = int(expected or DAILY_EXPECTED)
+        expected = 2**int(math.ceil(math.log(expected*1.5, 2)))
+        if not conn.setnx(exkey, expected):
+            expected = conn.get(exkey)
+
+    EXPECTED[key] = int(expected)
+    return EXPECTED[key]</code></pre>
+<p>The book gives no printed output for this listing. Its side notes say the starting value may be a little high. They also say the program keeps a local copy of calculated counts.</p>
+<ol class="steps">
+<li><b>DAILY_EXPECTED = 1000000</b> is the starting value, which may be a little high.</li>
+<li><b>EXPECTED = {}</b> is a local copy of the calculated values. It lives in this program's memory.</li>
+<li><b>def get_expected(conn, key, today):</b> takes the connection, today's key, and today's date.</li>
+<li><b>if key in EXPECTED: return EXPECTED[key]</b> returns the saved value if this program already calculated it.</li>
+<li><b>exkey = key + ':expected'</b> builds the Redis key that stores the expected size for today.</li>
+<li><b>expected = conn.get(exkey)</b> reads that key. Another program may already have stored a value.</li>
+<li><b>if not expected:</b> runs the calculation only when no value is stored.</li>
+<li><b>yesterday = (today - timedelta(days=1)).isoformat()</b> builds yesterday's date in the same key form.</li>
+<li><b>expected = conn.get('unique:%s'%yesterday)</b> reads yesterday's count.</li>
+<li><b>expected = int(expected or DAILY_EXPECTED)</b> uses yesterday's count. If there is none, it uses the starting value of 1,000,000.</li>
+<li><b>expected = 2**int(math.ceil(math.log(expected*1.5, 2)))</b> multiplies by 1.5. It takes the base 2 logarithm, rounds up, and raises 2 to that power.</li>
+<li><b>if not conn.setnx(exkey, expected):</b> saves the value only if the key is new. SETNX returns 0 when the key already exists.</li>
+<li><b>expected = conn.get(exkey)</b> reads the value that another program stored first.</li>
+<li><b>EXPECTED[key] = int(expected)</b> keeps the local copy.</li>
+<li><b>return EXPECTED[key]</b> returns the expected visitor count for today.</li>
+</ol>
+<div class="block warn" data-label="Book note: even power of 2"><p>A side note says "round up to the next even power of 2". The code gives the next power of 2, such as 2,097,152, which is 2 to the 21st power.</p><p>The word "even" does not match the code. The code is the better guide.</p></div>
+
+<h3 class="q" data-step="example">What is the expected size for a new day?</h3>
+<div class="example book" data-title="Test with 1 million unique visitors"><div class="example-head"><span class="src-badge book">From the book</span>Test with 1 million unique visitors</div><div class="example-body">
+<p>The book adds 1 million unique visitors to this code. Redis uses about 9.5 MB for the sharded SETs.</p>
+<p>Without sharding, the same data takes 56 MB as 56-bit integer IDs in a single SET.</p>
+</div></div>
+<div class="example illustrative" data-title="Expected size after 1,000,000 visitors"><div class="example-head">Example (illustrative)</div><div class="example-body">
+<p>Yesterday had 1,000,000 unique visitors. The code multiplies this by 1.5, which gives 1,500,000.</p>
+<p>The base 2 logarithm of 1,500,000 is about 20.52. Rounding up gives 21, so the expected size is 2 to the 21st power, or 2,097,152.</p>
+<p>With SHARD_SIZE 512, today's SET uses 2 * 2,097,152 // 512 shards. That is 8,192 shards.</p>
+</div></div>
+<figure class="diagram html-dg" id="dg-expected-size"><div class="flow">
+<div class="node n1">Yesterday's count<small>1,000,000 in the example</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Times 1.5<small>1,500,000</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Next power of 2<small>2,097,152</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Today's expected size<small>8,192 shards at size 512</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Illustrative sizing, not from the book.</b> The book's starting value is 1,000,000. Each step matches the lines of listing 9.12.</figcaption>
+</figure>
+
+<div class="block note" data-label="Exercise from the book"><p>For this example, we only needed a single SET command to find the unique visitor count for a day. Can you add sharded SREM and SISMEMBER calls?</p><p>Bonus points: two sharded SETs with the same expected total and shard size have the same number of shards. Identical IDs then land in the same shard IDs. Can you add sharded versions of SINTERSTORE, SUNIONSTORE and SDIFFSTORE?</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharded SETs for counting?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Memory falls a lot. The book's test uses about 9.5 MB, instead of 56 MB, for 1 million visitors.</li>
+<li>Short IDs let the shards use the intset encoding, which is compact.</li>
+<li>Each visit costs one SADD. It costs one INCR too, when the ID is new.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Two visitors can share one short ID. Then they count as one.</li>
+<li>Each day needs an extra expected-size key, and the code must set it.</li>
+<li>Only SADD is shown. SREM and SISMEMBER are left as exercises.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharded SETs for counting?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>One SET of full UUIDs</td><td>Each member is the full 128-bit UUID. The book says this loses the intset encoding.</td><td>You need every bit of each visitor's UUID.</td></tr>
+<tr><td>One SET of 56-bit IDs</td><td>The shorter integer IDs sit in one big SET. The book's test uses about 56 MB for 1 million visitors.</td><td>The number of visitors is small, so one SET stays small.</td></tr>
+<tr class="this"><td>Sharded SETs of short IDs (this topic)</td><td>Shards keep each SET small and compact. The book's test uses about 9.5 MB for 1 million visitors.</td><td>You count many visitors and need low memory.</td></tr>
+<tr><td>Bitmaps</td><td>A bitmap is a string used as a row of bits, one bit for each ID. It fits numeric IDs with a low maximum. See <a data-ref="bit-operations">bit commands</a> and <a data-ref="packing-bits-and-bytes">packing bits and bytes</a>.</td><td>The visitor IDs are numbers, and the largest ID is low.</td></tr>
+</tbody></table>
+<div class="block note" data-label="Other methods from the book"><p>The book points to a Python library for unique visitor counts and other analytics based on bitmaps. It is at <a href="https://github.com/Doist/bitmapist">https://github.com/Doist/bitmapist</a>.</p></div>
+<p>In short, shard a SET when one SET would grow too large. Keep one SET while it stays small.</p>
+
+<div class="takeaways"><ul>
+<li>Sharding stores each piece under its own key, such as <code>Y:&lt;shardid&gt;</code>.</li>
+<li>Each small piece can keep the compact forms from section 9.1.</li>
+<li>Only some commands work on sharded structures. Sorted sets are the hardest, and LISTs need Lua scripts.</li>
+<li><code>shard_key()</code> uses integer division for whole-number keys and a CRC32 checksum for other keys.</li>
+<li>According to the book, the city HASH drops from about 44 MB to about 12 MB when sharded.</li>
+<li>Changing <code>total_elements</code> or <code>shard_size</code> moves data, so the data must be resharded.</li>
+<li>Sharded SETs count unique visitors with a short ID: the first 15 hexadecimal digits of the UUID.</li>
+<li>The count goes up only when SADD says the visitor's ID is new.</li>
+<li>For 1 million visitors, the book reports about 9.5 MB sharded and 56 MB unsharded.</li>
+<li>Check the book's collision numbers before you rely on them. The notes above explain why.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="short-structures">Short structures</a> · <a data-ref="ziplist-encoding">Ziplist encoding</a> · <a data-ref="intset-encoding">Intset encoding</a> · <a data-ref="sharded-hash">Sharded HASH</a> · <a data-ref="unique-visitor-count">Unique visitor count</a> · <a data-ref="client-side-sharding">Client-side sharding</a> · <a data-ref="hash-hset-hget">HASH commands</a> · <a data-ref="set-sadd-srem">SET commands</a> · <a data-ref="incr-command">INCR</a> · <a data-ref="packing-bits-and-bytes">Packing bits and bytes</a> · <a data-ref="sharded-list">Sharded LIST</a> · <a data-ref="lua-scripting">Lua scripting</a> · <a data-ref="sharded-redis-routing">Sharded Redis routing</a></p></div>

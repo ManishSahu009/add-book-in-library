@@ -1,0 +1,816 @@
+<h1>Streaming API</h1>
+<p class="lead">A streaming API sends events to a client over a long time. This section builds the back end of one, similar to Twitter's streaming API. It covers the events, the HTTP server and the filters.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What kind of events does the streaming API send?</li>
+<li>How does one HTTP reply carry many messages?</li>
+<li>How do filters choose the messages that each client sees?</li>
+<li>What do the sample, track, follow and location filters match?</li>
+<li>What do Listings 8.9 to 8.20 do, line by line?</li>
+</ul></div>
+
+<h2 id="why-a-streaming-api">Why a streaming API is different</h2>
+<div class="tldr"><p>A streaming API sends events as they happen, over a long time. Normal web functions finish quickly, but a streaming request stays open.</p></div>
+
+<h3 class="q" data-step="what" id="c-streaming-api" data-def="A streaming API sends a continuous stream of events to a client over a long time, as they happen.">What is a streaming API?</h3>
+<p>A streaming API is a way for other programs to receive events from a social network. The client keeps the connection open and receives the events one by one.</p>
+<p>The book builds a streaming API like the one Twitter offers. Twitter gives third parties real-time events, so they can build their own analyses.</p>
+<div class="example book" data-title="What the site owners want to learn"><p>The book says the team may want to know how many posts are made every hour. It may also want the most-talked-about topics, or who is mentioned all the time.</p></div>
+
+<h3 class="q" data-step="why">Why not just make calls or record data inside the functions?</h3>
+<p>The book names three ways to learn what happens on the network.</p>
+<ul class="points">
+<li><b>Make calls</b>Ask the system to gather the information when it is needed.</li>
+<li><b>Record inside the functions</b>Each function also writes down what it does.</li>
+<li><b>Broadcast events</b>Each function sends a simple event. Listeners receive and analyze the events. This section builds this third way.</li>
+</ul>
+<p>The functions built earlier finish quickly. A streaming API request is different. It returns data over a longer period of time.</p>
+
+<figure class="diagram" id="dg-normal-vs-streaming">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two lanes. Top lane: a client sends one request and the server returns one full reply. Bottom lane: a client sends one request and the server keeps sending messages over time.">
+  <rect class="zone" x="20" y="16" width="680" height="134" rx="12"/>
+  <text class="t-b" x="36" y="42">Normal request</text><text class="t-sm t-mute" x="36" y="60">One full reply, then the request ends</text>
+  <rect class="b1" x="40" y="84" width="150" height="54" rx="10"/><use href="#ic-laptop" class="ic i1" x="52" y="96" width="28" height="28"/><text class="t-b" x="92" y="117">Client</text>
+  <rect class="b7" x="530" y="84" width="150" height="54" rx="10"/><use href="#ic-server" class="ic i7" x="542" y="96" width="28" height="28"/><text class="t-b" x="582" y="117">Server</text>
+  <path class="ln1 arr1" d="M190 100 H 524"/><text class="mid t-sm" x="357" y="94">request</text>
+  <path class="ln2 arr2" d="M524 126 H 196"/><text class="mid t-sm" x="357" y="144">full reply, sent at once</text>
+  <rect class="zone" x="20" y="170" width="680" height="140" rx="12"/>
+  <text class="t-b" x="36" y="196">Streaming request</text><text class="t-sm t-mute" x="36" y="214">Messages arrive over a long time</text>
+  <rect class="b1" x="40" y="236" width="150" height="54" rx="10"/><use href="#ic-laptop" class="ic i1" x="52" y="248" width="28" height="28"/><text class="t-b" x="92" y="269">Client</text>
+  <rect class="b7" x="530" y="236" width="150" height="54" rx="10"/><use href="#ic-server" class="ic i7" x="542" y="248" width="28" height="28"/><text class="t-b" x="582" y="269">Server</text>
+  <path class="ln1 arr1" d="M190 252 H 524"/><text class="mid t-sm" x="357" y="246">request</text>
+  <path class="ln6 dash arr6" d="M524 272 H 196"/><text class="mid t-sm" x="357" y="266">message</text>
+  <path class="ln6 dash arr6" d="M524 296 H 196"/><text class="mid t-sm" x="357" y="290">more messages, as they happen</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two kinds of request.</b> A normal request ends after one full reply. A streaming request stays open, and messages keep arriving.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request from the client</span><span><i class="l2"></i>Full reply</span><span><i class="l6"></i>Messages over time</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do the pieces work together?</h3>
+<p>The design can be summed up in five steps. This summary is ours, not a list from the book. The steps run in this order each time a user posts or deletes a status message.</p>
+<ol class="steps">
+<li>A user posts or deletes a status message. The posting or deleting function runs.</li>
+<li>The function publishes an event to a channel. A channel is a named place where messages travel.</li>
+<li>Each filter listens to that channel. Each filter checks each event.</li>
+<li>A matching event goes to the web server.</li>
+<li>The web server sends the event to the client as one chunk of data.</li>
+</ol>
+
+<figure class="diagram" id="dg-stream-pipeline">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="Four boxes in a row: posting code, Redis channel, filters, and web server. Numbered arrows show an event moving from left to right.">
+  <rect class="b1" x="26" y="50" width="140" height="110" rx="10"/><use href="#ic-code" class="ic i1" x="56" y="62" width="28" height="28"/><text class="mid t-b" x="96" y="112">Posting code</text><text class="mid t-sm t-mute" x="96" y="132">sends an event</text>
+  <rect class="b6" x="202" y="50" width="140" height="110" rx="10"/><use href="#ic-stream" class="ic i6" x="232" y="62" width="28" height="28"/><text class="mid t-b" x="272" y="112">Redis channel</text><text class="mid t-sm t-mute" x="272" y="132">streaming:status:</text>
+  <rect class="b4" x="378" y="50" width="140" height="110" rx="10"/><use href="#ic-filter" class="ic i4" x="408" y="62" width="28" height="28"/><text class="mid t-b" x="448" y="112">Filters</text><text class="mid t-sm t-mute" x="448" y="132">check each event</text>
+  <rect class="b7" x="554" y="50" width="140" height="110" rx="10"/><use href="#ic-server" class="ic i7" x="584" y="62" width="28" height="28"/><text class="mid t-b" x="624" y="112">Web server</text><text class="mid t-sm t-mute" x="624" y="132">sends to client</text>
+  <path class="ln arr" d="M166 105 H 198"/><path class="ln arr" d="M342 105 H 374"/><path class="ln arr" d="M518 105 H 550"/>
+  <circle class="step" cx="36" cy="44" r="11"/><text class="step-t" x="36" y="48">1</text>
+  <circle class="step" cx="212" cy="44" r="11"/><text class="step-t" x="212" y="48">2</text>
+  <circle class="step" cx="388" cy="44" r="11"/><text class="step-t" x="388" y="48">3</text>
+  <circle class="step" cx="564" cy="44" r="11"/><text class="step-t" x="564" y="48">4</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The path of one event.</b> The posting code publishes the event once. The filters read it from the channel. Matching events reach the client.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application code</span><span><i class="l6"></i>Redis channel</span><span><i class="l4"></i>Filters</span><span><i class="l7"></i>Web server</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a stream look like in practice?</h3>
+<p>Think of a program that counts posts for each hour. The program is a listener. It reads the stream and adds one for each posted event.</p>
+<div class="example illustrative" data-title="Counting posts per hour"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Counting posts per hour</div><div class="example-body"><p>For example, the program reads three posted events in the 10 o'clock hour. Its count for that hour rises from 0 to 3. The book does not show this program.</p></div></div>
+<!-- steps-skip: proscons,alternatives: the book gives no pros and cons for the whole design. Each part below has its own trade-offs. -->
+
+<h2 id="data-to-be-streamed">Data to be streamed</h2>
+<div class="tldr"><p>The stream sends two kinds of events. One event says a status message was posted. The other says a status message was deleted.</p></div>
+
+<h3 class="q" data-step="what">What events does the stream send?</h3>
+<p>The first step is to understand the data that the API will process and produce.</p>
+<p>People do many actions on the social network. Each action passes through one of the API functions. The book spent most of its time on follow, unfollow, post and delete actions.</p>
+<p>A streaming API sends a sequence of these events over time. This keeps clients or other services updated about part of the network.</p>
+<p>This section sends only two events. One is a status being posted. The other is a status being deleted.</p>
+<p>The book says that <a data-ref="follow-user">follow</a> and <a data-ref="unfollow-user">unfollow</a> events would be easy to add later. The data structures the code passes around make this easy.</p>
+
+<h3 class="q" data-step="why">Which decisions must the design answer?</h3>
+<p>The book says a streaming API design must answer three questions.</p>
+<ol>
+<li>Which events should be exposed?</li>
+<li>What access restrictions (if any) should exist?</li>
+<li>What kinds of filtering options should be provided?</li>
+</ol>
+<p>The book answers the first and third questions here. It leaves the access question for later.</p>
+<p>The filters are follow (users), track (keywords) and location. The book also adds a random subset of messages, similar to Twitter's firehose and sample streams.</p>
+<p>The book says the access answer depends on privacy expectations and system resources.</p>
+
+<h3 class="q" data-step="how">What data does each event carry?</h3>
+<p>A posted event carries the data of the new status message. A deleted event carries the same data, with one more flag.</p>
+<p>A flag is a value that is either yes or no. Here the deleted flag is set to True. The posted event holds these fields:</p>
+<ul class="points">
+<li><b>message</b>The text of the status message.</li>
+<li><b>posted</b>The time the message was posted.</li>
+<li><b>id</b>The status ID, taken from the status:id: counter.</li>
+<li><b>uid</b>The ID of the user who posted it.</li>
+<li><b>login</b>The login name of the poster.</li>
+</ul>
+<p>Extra data can also travel with the message. For example, a location can be added to the event.</p>
+
+<figure class="diagram" id="dg-event-shapes">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two cards. Left card, green: a posted event with the fields message, posted, id, uid and login. Right card, orange: a deleted event with the same fields and the deleted flag set to True.">
+  <rect class="b2" x="30" y="24" width="320" height="252" rx="12"/>
+  <use href="#ic-message" class="ic i2" x="50" y="42" width="30" height="30"/>
+  <text class="t-b" x="92" y="66">Posted event</text><text class="t-sm t-mute" x="92" y="84">a new status message</text>
+  <text class="t-mono" x="52" y="122">message</text><text class="t-sm" x="160" y="122">the text of the post</text>
+  <text class="t-mono" x="52" y="150">posted</text><text class="t-sm" x="160" y="150">time it was posted</text>
+  <text class="t-mono" x="52" y="178">id</text><text class="t-sm" x="160" y="178">the status ID</text>
+  <text class="t-mono" x="52" y="206">uid</text><text class="t-sm" x="160" y="206">the poster's user ID</text>
+  <text class="t-mono" x="52" y="234">login</text><text class="t-sm" x="160" y="234">the poster's login name</text>
+  <path class="grid" d="M52 252 H 330"/>
+  <text class="t-sm t-mute" x="52" y="272">plus any extra data, such as location</text>
+  <rect class="b3" x="370" y="24" width="320" height="252" rx="12"/>
+  <use href="#ic-cross" class="ic i3" x="390" y="42" width="30" height="30"/>
+  <text class="t-b" x="432" y="66">Deleted event</text><text class="t-sm t-mute" x="432" y="84">the same status, marked deleted</text>
+  <text class="t-mono" x="392" y="122">all fields</text><text class="t-sm" x="500" y="122">same as posted</text>
+  <text class="t-mono t-b" x="392" y="150">deleted</text><text class="t-sm" x="500" y="150">set to True</text>
+  <path class="grid" d="M392 252 H 670"/>
+  <text class="t-sm t-mute" x="392" y="272">filters send only id and deleted</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Two event shapes.</b> A posted event holds the status data. A deleted event holds the same data, with deleted set to True.</figcaption>
+<div class="legend"><span><i class="l2"></i>Posted: new status</span><span><i class="l3"></i>Deleted: status removed</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What do the two events look like as text?</h3>
+<p>The code turns each event into JSON text before it is published. JSON (JavaScript Object Notation) is a plain text format for names and values.</p>
+<div class="example illustrative" data-title="A posted event and a deleted event"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A posted event and a deleted event</div><div class="example-body"><p>The book does not show these events as text. The values below are made up, to show the shape. The key order can differ in real output.</p></div></div>
+<pre><code class="lang-json">{"message": "Hello, Redis!", "posted": 1372623436.0, "id": 1234, "uid": 42, "login": "alice"}</code></pre>
+<p>The deleted event has the same fields, plus the deleted flag. Its text looks like this:</p>
+<pre><code class="lang-json">{"message": "Hello, Redis!", "posted": 1372623436.0, "id": 1234, "uid": 42, "login": "alice", "deleted": true}</code></pre>
+<p>In Python, True is written as true in JSON text. The filters later send the shorter form, with only the id and deleted fields.</p>
+
+<h2 id="serving-the-data">Serving the data</h2>
+<div class="tldr"><p>A streaming server sends each matching message as its own chunk. HTTP chunked transfer encoding makes this possible.</p></div>
+
+<h3 class="q" data-step="why">Why does a normal web server not fit?</h3>
+<p>Earlier functions assumed that an existing web server would call them at just the right time. A streaming API is more complicated than plugging these functions into an existing web service stack.</p>
+<p>Most web servers return the whole response to a request at once. A streaming API does not work this way.</p>
+<p>Its replies arrive one status message at a time, as each message is produced and matched.</p>
+<p>The book mentions WebSockets and SPDY. These can send data in pieces, but the book says their protocols were still being finalized.</p>
+<p>The book also says many programming languages had incomplete client support for them.</p>
+<p>The book's method is chunked transfer encoding, which works with an ordinary HTTP server. This section builds a simple web server for clients that can handle chunked HTTP replies. Later sections add the filtering options.</p>
+
+<h3 class="q" data-step="what" id="c-chunked-transfer-encoding" data-def="Chunked transfer encoding is an HTTP feature that sends a reply in pieces, and each piece states its own length.">What is chunked transfer encoding?</h3>
+<p>HTTP (Hypertext Transfer Protocol) is the set of rules that web clients and web servers use. Chunked transfer encoding is one feature of HTTP.</p>
+<p>The server first sends the header <code>Transfer-Encoding: chunked</code>. This header tells the client that the reply comes in chunks.</p>
+<p>Each chunk starts with its length in hexadecimal, which is base 16. The chunk data comes next. A chunk of length zero ends the reply.</p>
+<div class="example illustrative" data-title="One chunk of 26 bytes"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One chunk of 26 bytes</div><div class="example-body"><p>For example, a chunk that starts with 1A has 26 bytes of data. The hex number 1A equals 26 in normal decimal numbers.</p></div></div>
+
+<figure class="diagram" id="dg-chunk-layout">
+<svg class="dg" viewBox="0 0 720 220" role="img" aria-label="One reply in pieces: a header box, then one chunk with a length box (1A) and a data box, then a box for more chunks, then the end chunk with length zero.">
+  <rect class="b1" x="20" y="64" width="200" height="64" rx="10"/><text class="mid t-b" x="120" y="90">HTTP header</text><text class="mid t-sm" x="120" y="110">Transfer-Encoding: chunked</text>
+  <path class="ln thick" d="M244 52 H 478"/><text class="mid t-sm" x="361" y="44">one chunk</text>
+  <rect class="b4" x="244" y="64" width="70" height="64" rx="10"/><text class="mid t-b t-mono" x="279" y="90">1A</text><text class="mid t-sm" x="279" y="110">length</text>
+  <rect class="b2" x="338" y="64" width="140" height="64" rx="10"/><text class="mid t-b" x="408" y="90">26 bytes</text><text class="mid t-sm" x="408" y="110">message data</text>
+  <rect class="b0 dash" x="502" y="64" width="100" height="64" rx="10"/><text class="mid t-b" x="552" y="90">...</text><text class="mid t-sm" x="552" y="110">more chunks</text>
+  <rect class="b7" x="626" y="64" width="74" height="64" rx="10"/><text class="mid t-b" x="663" y="90">0</text><text class="mid t-sm" x="663" y="110">end</text>
+  <text class="mid t-sm t-mute" x="120" y="150">sent once</text>
+  <text class="mid t-sm t-mute" x="279" y="150">1A = 26</text>
+  <text class="mid t-sm t-mute" x="408" y="150">the message</text>
+  <text class="mid t-sm t-mute" x="552" y="150">other chunks</text>
+  <text class="mid t-sm t-mute" x="663" y="150">zero length</text>
+  <path class="ln arr" d="M120 170 V 190 H 660 V 170"/><text class="mid t-sm" x="390" y="206">the reply goes on until the zero chunk</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One reply in pieces.</b> The header is sent once. Each chunk has a hex length, then its data. A zero length ends the reply.</figcaption>
+<div class="legend"><span><i class="l1"></i>Header</span><span><i class="l4"></i>Length in hex</span><span><i class="l2"></i>Data</span><span><i class="l7"></i>End of reply</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the server handle one streaming request?</h3>
+<p>GET asks the server for data. POST sends data to the server, such as the filter settings. The server follows these steps.</p>
+<ol class="steps">
+<li>The server starts a new thread for each request. A thread is one path of work inside a program.</li>
+<li>The request handler checks the path. It accepts <code>/statuses/sample.json</code> for GET and <code>/statuses/filter.json</code> for POST. Other paths get a 404 (not found) error.</li>
+<li>It reads the client identifier from the query string. The query string is the part of the web address after the question mark.</li>
+<li>If the identifier or the filter is missing, it sends a 401 error.</li>
+<li>It sends a 200 (OK) reply with the chunked header.</li>
+<li>It loops over the matching events and writes each one as a chunk.</li>
+<li>If the client is still connected, it writes the zero-length end chunk.</li>
+</ol>
+
+<figure class="diagram" id="dg-threads">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Three clients on the left, each connected to one streaming server in the middle. The server starts one thread for each request, and each thread runs a request handler.">
+  <rect class="b1" x="30" y="40" width="150" height="56" rx="10"/><use href="#ic-laptop" class="ic i1" x="42" y="54" width="28" height="28"/><text class="t-b" x="82" y="75">Client 1</text>
+  <rect class="b1" x="30" y="120" width="150" height="56" rx="10"/><use href="#ic-laptop" class="ic i1" x="42" y="134" width="28" height="28"/><text class="t-b" x="82" y="155">Client 2</text>
+  <rect class="b1" x="30" y="200" width="150" height="56" rx="10"/><use href="#ic-laptop" class="ic i1" x="42" y="214" width="28" height="28"/><text class="t-b" x="82" y="235">Client 3</text>
+  <rect class="b7" x="250" y="88" width="170" height="120" rx="10"/><use href="#ic-server" class="ic i7" x="321" y="100" width="28" height="28"/><text class="mid t-b" x="335" y="152">Streaming server</text><text class="mid t-sm t-mute" x="335" y="172">a thread per request</text>
+  <rect class="b4" x="500" y="40" width="190" height="56" rx="10"/><text class="mid t-b" x="595" y="65">Thread 1</text><text class="mid t-sm" x="595" y="84">runs request handler</text>
+  <rect class="b4" x="500" y="120" width="190" height="56" rx="10"/><text class="mid t-b" x="595" y="145">Thread 2</text><text class="mid t-sm" x="595" y="164">runs request handler</text>
+  <rect class="b4" x="500" y="200" width="190" height="56" rx="10"/><text class="mid t-b" x="595" y="225">Thread 3</text><text class="mid t-sm" x="595" y="244">runs request handler</text>
+  <path class="ln arr" d="M180 68 H 210 V 118 H 246"/><path class="ln arr" d="M180 148 H 246"/><path class="ln arr" d="M180 228 H 210 V 178 H 246"/>
+  <path class="ln arr" d="M424 118 H 460 V 68 H 496"/><path class="ln arr" d="M424 148 H 496"/><path class="ln arr" d="M424 178 H 460 V 228 H 496"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One thread for each request.</b> Each client connects to the server. The server runs a separate thread for each request, and each thread runs a request handler.</figcaption>
+<div class="legend"><span><i class="l1"></i>Client</span><span><i class="l7"></i>Server</span><span><i class="l4"></i>Thread</span></div>
+</figure>
+
+<h3 class="q" data-step="how">What happens when a client leaves?</h3>
+<p>The server does not see a client leave at once. It finds out only when it writes the next chunk and the write fails.</p>
+<p>The filter checks a shared flag after each event. When the flag is set, the filter stops at the next event.</p>
+
+<figure class="diagram seq" id="dg-seq-streaming-request" data-seq-why="Four parties act in a fixed order over time: the client, the server, the filter and Redis. The client leaves before the filter notices, so the order of steps is the point.">
+<svg class="dg" viewBox="0 0 720 500" role="img" aria-label="Sequence: the client sends a GET request. The server replies and starts a filter. The filter subscribes to the Redis channel. Events pass back as chunks. A failed write sets quit, and the filter stops at the next event.">
+  <rect class="b1" x="40" y="16" width="124" height="44" rx="10"/><use href="#ic-laptop" class="ic i1" x="52" y="26" width="24" height="24"/><text class="t-b" x="84" y="43">Client</text>
+  <rect class="b7" x="220" y="16" width="124" height="44" rx="10"/><use href="#ic-server" class="ic i7" x="232" y="26" width="24" height="24"/><text class="t-b" x="264" y="43">Server</text>
+  <rect class="b4" x="400" y="16" width="124" height="44" rx="10"/><use href="#ic-filter" class="ic i4" x="412" y="26" width="24" height="24"/><text class="t-b" x="444" y="43">Filter</text>
+  <rect class="b6" x="580" y="16" width="124" height="44" rx="10"/><use href="#ic-database" class="ic i6" x="592" y="26" width="24" height="24"/><text class="t-b" x="624" y="43">Redis</text>
+  <path class="life" d="M102 60 V 480"/><path class="life" d="M282 60 V 480"/><path class="life" d="M462 60 V 480"/><path class="life" d="M642 60 V 480"/>
+  <path class="ln1 arr1" d="M102 110 H 278"/><text class="mid t-sm" x="192" y="104">GET with identifier</text>
+  <path class="ln2 dash arr2" d="M278 150 H 106"/><text class="mid t-sm" x="192" y="144">200 reply, chunked</text>
+  <path class="ln1 arr1" d="M282 190 H 458"/><text class="mid t-sm" x="372" y="184">start the filter</text>
+  <path class="ln1 arr1" d="M462 230 H 638"/><text class="mid t-sm" x="552" y="224">SUBSCRIBE to channel</text>
+  <path class="ln2 dash arr2" d="M638 270 H 466"/><text class="mid t-sm" x="552" y="264">posted or deleted event</text>
+  <path class="ln2 dash arr2" d="M458 310 H 286"/><text class="mid t-sm" x="372" y="304">matching event</text>
+  <path class="ln2 dash arr2" d="M278 350 H 106"/><text class="mid t-sm" x="192" y="344">one chunk</text>
+  <rect class="b5" x="182" y="372" width="200" height="32" rx="8"/><text class="mid t-sm" x="282" y="392">write fails: quit = True</text>
+  <path class="ln2 dash arr2" d="M638 430 H 466"/><text class="mid t-sm" x="552" y="424">next event arrives</text>
+  <rect class="b3" x="372" y="446" width="180" height="30" rx="8"/><text class="mid t-sm" x="462" y="466">quit seen: stop, reset</text>
+  <circle class="step" cx="22" cy="110" r="11"/><text class="step-t" x="22" y="114">1</text>
+  <circle class="step" cx="22" cy="150" r="11"/><text class="step-t" x="22" y="154">2</text>
+  <circle class="step" cx="22" cy="190" r="11"/><text class="step-t" x="22" y="194">3</text>
+  <circle class="step" cx="22" cy="230" r="11"/><text class="step-t" x="22" y="234">4</text>
+  <circle class="step" cx="22" cy="270" r="11"/><text class="step-t" x="22" y="274">5</text>
+  <circle class="step" cx="22" cy="310" r="11"/><text class="step-t" x="22" y="314">6</text>
+  <circle class="step" cx="22" cy="350" r="11"/><text class="step-t" x="22" y="354">7</text>
+  <circle class="step" cx="22" cy="388" r="11"/><text class="step-t" x="22" y="392">8</text>
+  <circle class="step" cx="22" cy="430" r="11"/><text class="step-t" x="22" y="434">9</text>
+  <circle class="step" cx="22" cy="461" r="11"/><text class="step-t" x="22" y="465">10</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One streaming request, from start to leave.</b> The filter runs until the server sets quit. The filter sees the flag only when the next event arrives.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Reply or event (dashed)</span><span><i class="l5"></i>Failure</span><span><i class="l3"></i>Stop</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does the server code look like?</h3>
+<p>Earlier sections used plain functions and generators. The server needs Python classes, which hold data and the methods that work on it. The book does not build a web server from scratch, because Python already has server classes to mix together.</p>
+<p>The server starts a new thread for each request. Each thread runs a request handler, which does basic routing for GET and POST requests.</p>
+<p>The book builds the server in four listings. Listing 8.9 defines the server and its request handler. Listing 8.10 starts the server.</p>
+<p>Listing 8.11 reads the client identifier. Listing 8.12 checks the request and streams the data.</p>
+<div class="block note" data-label="Not from the book"><p>The book's code is written for Python 2. Some names and statements differ in Python 3. The note after Listing 8.12 lists them.</p></div>
+
+<p class="listing-cap"><b>Listing 8.9</b> Server and request handler for our streaming HTTP server</p>
+<pre><code class="lang-python">class StreamingAPIServer(
+    SocketServer.ThreadingMixIn,
+    BaseHTTPServer.HTTPServer):
+    daemon_threads = True
+
+class StreamingAPIRequestHandler(
+    BaseHTTPServer.BaseHTTPRequestHandler):
+    def do_GET(self):
+        parse_identifier(self)
+        if self.path != '/statuses/sample.json':
+            return self.send_error(404)
+
+        process_filters(self)
+
+    def do_POST(self):
+        parse_identifier(self)
+        if self.path != '/statuses/filter.json':
+            return self.send_error(404)
+
+        process_filters(self)</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>class StreamingAPIServer(</code> creates a server class. It mixes two parent classes from Python's standard library.</li>
+<li><code>SocketServer.ThreadingMixIn,</code> makes the server start one thread for each request.</li>
+<li><code>BaseHTTPServer.HTTPServer):</code> is the basic HTTP server class that the new class builds on.</li>
+<li><code>daemon_threads = True</code> makes the request threads stop when the main server thread stops. A daemon thread is a background thread.</li>
+<li><code>class StreamingAPIRequestHandler(</code> creates a class that handles HTTP requests. Its parent is Python's basic request handler.</li>
+<li><code>def do_GET(self):</code> runs for every GET request.</li>
+<li><code>parse_identifier(self)</code> reads the client identifier first. See Listing 8.11.</li>
+<li><code>if self.path != '/statuses/sample.json':</code> checks the path. Any other GET path is not the sample stream.</li>
+<li><code>return self.send_error(404)</code> sends a 404 (not found) error and stops.</li>
+<li><code>process_filters(self)</code> handles the streaming request. See Listing 8.12.</li>
+<li><code>def do_POST(self):</code> runs for every POST request. It works like do_GET.</li>
+<li><code>if self.path != '/statuses/filter.json':</code> checks the filter path. Other paths get the 404 error.</li>
+<li><code>process_filters(self)</code> handles the filter request in the same way.</li>
+</ul>
+<p>The threads run methods on the request handler. These lead to do_GET() or do_POST(), which handle the filtered and sampled streaming requests.</p>
+<p>The book then gives the code that starts the server. Before you run these blocks, the two missing functions must be added: parse_identifier() and process_filters(). Listings 8.11 and 8.12 define them.</p>
+<div class="block warn" data-label="Possible book error"><p>The side note on do_GET says a "firehose" request is also accepted. The code checks only the sample path. The book says the sample filter also covers firehose access, so no separate firehose path appears in the code.</p><p>The side note on do_POST says "user, keyword, or location" filters. The code checks only the path. The reproduced listing is printed as the book shows it.</p></div>
+
+<p class="listing-cap"><b>Listing 8.10</b> The code to actually start and run the streaming HTTP server</p>
+<pre><code class="lang-python">if __name__ == '__main__':
+    server = StreamingAPIServer(
+        ('localhost', 8080), StreamingAPIRequestHandler)
+    print 'Starting server, use &lt;Ctrl-C&gt; to stop'
+    server.serve_forever()</code></pre>
+<p>The book gives no sample input or output for this listing. When the program runs, it prints the message in the print line. Line by line:</p>
+<ul>
+<li><code>if __name__ == '__main__':</code> runs the next lines only when this file is run directly. Importing the file does not run them.</li>
+<li><code>server = StreamingAPIServer(</code> creates the server object.</li>
+<li><code>('localhost', 8080), StreamingAPIRequestHandler)</code> sets the address and the handler class. Localhost means this computer, and port 8080 is the door it listens on.</li>
+<li><code>print 'Starting server, use &lt;Ctrl-C&gt; to stop'</code> prints a message. Ctrl-C stops the program in a terminal.</li>
+<li><code>server.serve_forever()</code> runs the server until someone stops it.</li>
+</ul>
+
+<p>The first missing function gets identifying information about the client. It reads the identifier from the request query arguments. For a production system, the identifier needs more validation.</p>
+
+<p class="listing-cap"><b>Listing 8.11</b> An example function to parse and store the client identifier</p>
+<pre><code class="lang-python">def parse_identifier(handler):
+    handler.identifier = None
+    handler.query = {}
+    if '?' in handler.path:
+        handler.path, _, query = handler.path.partition('?')
+        handler.query = urlparse.parse_qs(query)
+        identifier = handler.query.get('identifier') or [None]
+        handler.identifier = identifier[0]</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>def parse_identifier(handler):</code> takes the request handler. The handler holds the details of the request.</li>
+<li><code>handler.identifier = None</code> and <code>handler.query = {}</code> set placeholder values. The side note says the function does this first.</li>
+<li><code>if '?' in handler.path:</code> checks for a query string. A query string follows a question mark in the web address.</li>
+<li><code>handler.path, _, query = handler.path.partition('?')</code> splits the path at the first question mark. The path keeps the part before it. The middle value is the question mark itself, and the code does not use it.</li>
+<li><code>handler.query = urlparse.parse_qs(query)</code> turns the query text into a dictionary. Each value in the dictionary is a list.</li>
+<li><code>identifier = handler.query.get('identifier') or [None]</code> gets the identifier list. If there is none, it uses a list with None.</li>
+<li><code>handler.identifier = identifier[0]</code> stores the first identifier in the list.</li>
+</ul>
+<p>The function sets placeholder values first. It then parses the query arguments and stores the identifier, if the query had one.</p>
+<div class="example illustrative" data-title="Reading an identifier"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Reading an identifier</div><div class="example-body">
+<div class="io"><div><b>Input</b>The address /statuses/sample.json?identifier=alice.</div><div><b>Expected output</b>The path becomes /statuses/sample.json. The identifier becomes alice.</div></div>
+</div></div>
+
+<p>The last piece sends the filtered responses. First, the code checks that the request is valid. If it is, the server uses chunked transfer encoding, so messages can go out one at a time.</p>
+
+<p class="listing-cap"><b>Listing 8.12</b> A function that will verify the request and stream data to the client</p>
+<pre><code class="lang-python">FILTERS = ('track', 'filter', 'location')
+def process_filters(handler):
+    id = handler.identifier
+    if not id:
+        return handler.send_error(401, "identifier missing")
+    method = handler.path.rsplit('/')[-1].split('.')[0]
+    name = None
+    args = None
+    if method == 'filter':
+        data = cgi.FieldStorage(
+            fp=handler.rfile,
+            headers=handler.headers,
+            environ={'REQUEST_METHOD':'POST',
+                     'CONTENT_TYPE':handler.headers['Content-Type'],
+        })
+
+        for name in data:
+            if name in FILTERS:
+                args = data.getfirst(name).lower().split(',')
+                break
+
+        if not args:
+            return handler.send_error(401, "no filter provided")
+    else:
+        args = handler.query
+
+    handler.send_response(200)
+    handler.send_header('Transfer-Encoding', 'chunked')
+    handler.end_headers()
+
+    quit = [False]
+    for item in filter_content(id, method, name, args, quit):
+        try:
+            handler.wfile.write('%X\r\n%s\r\n'%(len(item), item))
+        except socket.error:
+            quit[0] = True
+    if not quit[0]:
+        handler.wfile.write('0\r\n\r\n')</code></pre>
+<p>The book gives no sample input or output for this listing. The output is an HTTP reply made of chunks. Line by line:</p>
+<ul>
+<li><code>FILTERS = ('track', 'filter', 'location')</code> is the list of form field names that need arguments. Note that <code>follow</code> is not in this list. See the warning below.</li>
+<li><code>def process_filters(handler):</code> checks the request and streams the matching data.</li>
+<li><code>id = handler.identifier</code> gets the client identifier.</li>
+<li><code>if not id:</code> and <code>return handler.send_error(401, "identifier missing")</code> send a 401 (unauthorized) error when the identifier is missing.</li>
+<li><code>method = handler.path.rsplit('/')[-1].split('.')[0]</code> takes the last part of the path and keeps the word before the dot. For sample.json, the method is sample.</li>
+<li><code>name = None</code> and <code>args = None</code> set placeholder values for the filter name and its arguments.</li>
+<li><code>if method == 'filter':</code> handles POST filter requests. Other requests use the query arguments.</li>
+<li><code>data = cgi.FieldStorage(...)</code> reads the form data from the body of the POST request. The cgi module is a standard Python module for form input. CGI stands for Common Gateway Interface.</li>
+<li><code>for name in data:</code> and <code>if name in FILTERS:</code> look for a form field named track, filter or location.</li>
+<li><code>args = data.getfirst(name).lower().split(',')</code> takes the field value, makes it lowercase, and splits it at each comma.</li>
+<li><code>break</code> stops the loop at the first filter field found.</li>
+<li><code>if not args:</code> and <code>return handler.send_error(401, "no filter provided")</code> send a 401 error when no filter field was found.</li>
+<li><code>else:</code> and <code>args = handler.query</code> use the query arguments for GET requests, such as the percent value for the sample.</li>
+<li><code>handler.send_response(200)</code> sends the status 200 (OK), which means success.</li>
+<li><code>handler.send_header('Transfer-Encoding', 'chunked')</code> tells the client that the reply comes in chunks.</li>
+<li><code>handler.end_headers()</code> ends the header part. The body of the reply starts next.</li>
+<li><code>quit = [False]</code> makes a list with one value. A list is shared, not copied. The filter can see a change that this code makes to quit[0].</li>
+<li><code>for item in filter_content(id, method, name, args, quit):</code> takes each matching event from the filter. The filter is a generator, which makes one value at a time.</li>
+<li><code>handler.wfile.write('%X\r\n%s\r\n'%(len(item), item))</code> writes one chunk. The %X part writes the length in hex. The \r\n pieces are a carriage return and a new line, which HTTP uses to end each line. The %s part writes the data.</li>
+<li><code>except socket.error:</code> and <code>quit[0] = True</code> run when the write fails. A failed write means the client has left. The flag is set to True.</li>
+<li><code>if not quit[0]:</code> and <code>handler.wfile.write('0\r\n\r\n')</code> write the end chunk, with length zero, only if the client is still there.</li>
+</ul>
+<p>A few details in this function are tricky. The basic idea is to check the client identifier and fetch the filter arguments. If everything is okay, the server announces the stream and hands the filtering to a generator.</p>
+<div class="block warn" data-label="Possible book error"><p>The FILTERS tuple does not include follow. So a POST request with a follow field stops with the 401 error. The filter code for follow in Listing 8.16 is never reached.</p><p>The book does not explain this. A fix would add 'follow' to the tuple. The listing is reproduced as printed.</p></div>
+<div class="block note" data-label="Not from the book"><p>Some parts of the book's Python 2 code need changes in Python 3. Print is a function, so print('text') is needed. The name xrange becomes range.</p><p>The modules SocketServer, BaseHTTPServer and urlparse have new names, such as socketserver and http.server. The cgi module was removed in Python 3.13.</p></div>
+
+<div class="example illustrative" data-title="One reply, end to end"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One reply, end to end</div><div class="example-body">
+<p>For example, a client asks for the sample stream with an identifier of alice. The reply starts with a 200 status and the chunked header. Each matching event then arrives as one chunk.</p>
+<pre><code class="lang-text">GET /statuses/sample.json?identifier=alice</code></pre>
+<p>The request line above is illustrative. The book does not show a full HTTP request.</p>
+</div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to chunked transfer encoding?</h3>
+<p>The book names two newer options and explains why it does not use them here.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Chunked transfer encoding (this section)</td><td>Works with an HTTP server. Each piece is sent when it is ready.</td><td>Your clients can handle chunked HTTP replies.</td></tr>
+<tr><td>WebSockets</td><td>Can send data in pieces, and the server can push messages. The book says the protocol was still being finalized.</td><td>Your client language has good support for it. The book says support is often incomplete.</td></tr>
+<tr><td>SPDY</td><td>Can send data in pieces, and the server can push messages. The book says it was still being finalized.</td><td>Your clients support it. The book does not give more detail.</td></tr>
+</tbody></table>
+<p>The book chooses chunked transfer encoding. It is a method that works with an ordinary HTTP server.</p>
+<p>That is all for the streaming HTTP server. The next section builds the methods that filter the messages.</p>
+
+<h2 id="filtering-streamed-messages">Filtering streamed messages</h2>
+<div class="tldr"><p>Each client gets only the events it asks for. Filters check each event, and only matching events go to the client.</p></div>
+<p>Our social network may not have much traffic. Sites like Twitter, Facebook or Google+ see tens to hundreds of thousands of events every second. The bandwidth needed to send all of that data can be quite high, so only matching messages should be sent.</p>
+
+<h3 class="q" data-step="what">What is a filter in this design?</h3>
+<p>A filter is a check that answers yes or no for one event. A yes sends the event to the client. A no drops it.</p>
+<p>These filters plug into the streaming web server from section 8.5.2. They support random sampling of all messages, access to the full firehose, and filtering by user, word and location.</p>
+
+<h3 class="q" data-step="example">Example: a track filter accepts or drops a post</h3>
+<div class="example illustrative" data-title="A track filter for the word redis"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A track filter for the word redis</div><div class="example-body"><p>A track filter for the word redis would accept a post that says redis is fast. It would drop a post that says cache is fast. The book does not give this example.</p></div></div>
+
+<h3 class="q" data-step="why">Why do we use PUBLISH and SUBSCRIBE?</h3>
+<p>Chapter 3 introduced <a data-ref="publish-subscribe">PUBLISH and SUBSCRIBE</a>. PUBLISH sends a message to a channel. SUBSCRIBE listens to that channel.</p>
+<p>When a status is posted or deleted, the code publishes the event to the channel streaming:status:. Every filter subscribes to that same channel. Each filter then yields the matching messages back to the web server.</p>
+<p>The posting code does not need to know which filters exist. Redis keeps an output buffer for each subscriber. The book shows a setting that limits this buffer.</p>
+
+<figure class="diagram" id="dg-pubsub-fanout">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="The posting code publishes to one Redis channel. The channel passes each event to four filters: sample, track, follow and location.">
+  <rect class="b1" x="24" y="96" width="150" height="90" rx="10"/><use href="#ic-code" class="ic i1" x="85" y="106" width="28" height="28"/><text class="mid t-b" x="99" y="156">Posting code</text><text class="mid t-sm t-mute" x="99" y="174">publishes events</text>
+  <rect class="b6" x="230" y="96" width="160" height="90" rx="10"/><use href="#ic-stream" class="ic i6" x="297" y="106" width="28" height="28"/><text class="mid t-b" x="310" y="156">Redis channel</text><text class="mid t-sm t-mute" x="310" y="174">streaming:status:</text>
+  <path class="ln arr" d="M174 141 H 226"/><text class="mid t-sm" x="200" y="134">publish</text>
+  <rect class="b4" x="470" y="26" width="226" height="44" rx="10"/><use href="#ic-filter" class="ic i4" x="484" y="34" width="28" height="28"/><text class="t-b" x="522" y="54">Sample filter</text>
+  <rect class="b4" x="470" y="90" width="226" height="44" rx="10"/><use href="#ic-filter" class="ic i4" x="484" y="98" width="28" height="28"/><text class="t-b" x="522" y="118">Track filter</text>
+  <rect class="b4" x="470" y="154" width="226" height="44" rx="10"/><use href="#ic-filter" class="ic i4" x="484" y="162" width="28" height="28"/><text class="t-b" x="522" y="182">Follow filter</text>
+  <rect class="b4" x="470" y="218" width="226" height="44" rx="10"/><use href="#ic-filter" class="ic i4" x="484" y="226" width="28" height="28"/><text class="t-b" x="522" y="246">Location filter</text>
+  <path class="ln arr" d="M390 141 H 430 V 48 H 466"/><path class="ln arr" d="M390 141 H 430 V 112 H 466"/><path class="ln arr" d="M390 141 H 430 V 176 H 466"/><path class="ln arr" d="M390 141 H 430 V 240 H 466"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One channel, four filters.</b> The posting code sends each event to the channel once. Each filter subscribed to the channel gets the event and checks it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Application code</span><span><i class="l6"></i>Redis channel</span><span><i class="l4"></i>Filters</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How do posts and deletes reach the channel?</h3>
+<p>The book changes two existing functions, from sections 8.1.2 and 8.4. Each one now publishes an event to the channel. Listing 8.13 shows the posting function.</p>
+
+<p class="listing-cap"><b>Listing 8.13</b> Updated create_status() from listing 8.2 to support streaming filters</p>
+<pre><code class="lang-python">def create_status(conn, uid, message, **data):
+    pipeline = conn.pipeline(True)
+    pipeline.hget('user:%s'%uid, 'login')
+    pipeline.incr('status:id:')
+    login, id = pipeline.execute()
+
+    if not login:
+        return None
+
+    data.update({
+        'message': message,
+        'posted': time.time(),
+        'id': id,
+        'uid': uid,
+        'login': login,
+    })
+    pipeline.hmset('status:%s'%id, data)
+    pipeline.hincrby('user:%s'%uid, 'posts')
+    pipeline.publish('streaming:status:', json.dumps(data))
+    pipeline.execute()
+    return id</code></pre>
+<p>The book gives no sample input or output for this listing. Posting needed only one more line, which the side note marks. Line by line:</p>
+<ul>
+<li><code>def create_status(conn, uid, message, **data):</code> is the same function as before. The <code>**data</code> part collects extra keyword values, such as a location.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a <a data-ref="pipelines">pipeline</a>. A pipeline groups commands and sends them together. True makes it a transaction.</li>
+<li><code>pipeline.hget('user:%s'%uid, 'login')</code> reads the login name from the <a data-ref="user-hash">user HASH</a>.</li>
+<li><code>pipeline.incr('status:id:')</code> adds one to the status ID counter. It returns the new number. See <a data-ref="incr-command">INCR</a>.</li>
+<li><code>login, id = pipeline.execute()</code> sends the queued commands. It returns the login name and the new status ID.</li>
+<li><code>if not login:</code> and <code>return None</code> stop the function when no login name is found.</li>
+<li><code>data.update({...})</code> adds the message, the posting time, the status ID, the user ID and the login name to the data.</li>
+<li><code>'posted': time.time(),</code> stores the current time. time.time() gives the time in seconds.</li>
+<li><code>pipeline.hmset('status:%s'%id, data)</code> stores all the data in the <a data-ref="status-message">status HASH</a>.</li>
+<li><code>pipeline.hincrby('user:%s'%uid, 'posts')</code> adds one to the user's post count.</li>
+<li><code>pipeline.publish('streaming:status:', json.dumps(data))</code> is the added line. It sends the data, as JSON text, to the channel. json.dumps turns a Python dictionary into JSON text.</li>
+<li><code>pipeline.execute()</code> runs all the queued commands. <code>return id</code> returns the new status ID.</li>
+</ul>
+
+<p class="listing-cap"><b>Listing 8.14</b> Updated delete_status() from listing 8.8 to support streaming filters</p>
+<pre><code class="lang-python">def delete_status(conn, uid, status_id):
+    key = 'status:%s'%status_id
+    lock = acquire_lock_with_timeout(conn, key, 1)
+    if not lock:
+        return None
+
+    if conn.hget(key, 'uid') != str(uid):
+        return None
+
+    pipeline = conn.pipeline(True)
+    status = conn.hgetall(key)
+    status['deleted'] = True
+    pipeline.publish('streaming:status:', json.dumps(status))
+    pipeline.delete(key)
+    pipeline.zrem('profile:%s'%uid, status_id)
+    pipeline.zrem('home:%s'%uid, status_id)
+    pipeline.hincrby('user:%s'%uid, 'posts', -1)
+    pipeline.execute()
+
+    release_lock(conn, key, lock)
+    return True</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>def delete_status(conn, uid, status_id):</code> takes the user ID and the ID of the status to delete.</li>
+<li><code>key = 'status:%s'%status_id</code> builds the name of the status key.</li>
+<li><code>lock = acquire_lock_with_timeout(conn, key, 1)</code> gets a <a data-ref="lock-timeout-expire">lock</a> on the status. The 1 is the time to wait for the lock, in seconds. The lock stops two deletes from running together.</li>
+<li><code>if not lock:</code> and <code>return None</code> stop the function when the lock is not found.</li>
+<li><code>if conn.hget(key, 'uid') != str(uid):</code> checks that the status belongs to this user. If not, the function stops.</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline that runs as a transaction.</li>
+<li><code>status = conn.hgetall(key)</code> reads all the fields of the status. The side note says the filters need the same data to check the delete.</li>
+<li><code>status['deleted'] = True</code> marks the copy as deleted.</li>
+<li><code>pipeline.publish('streaming:status:', json.dumps(status))</code> sends the deleted status to the channel.</li>
+<li><code>pipeline.delete(key)</code> deletes the status HASH.</li>
+<li><code>pipeline.zrem('profile:%s'%uid, status_id)</code> removes the status from the user's <a data-ref="profile-timeline">profile timeline</a>.</li>
+<li><code>pipeline.zrem('home:%s'%uid, status_id)</code> removes the status from the user's <a data-ref="home-timeline">home timeline</a>.</li>
+<li><code>pipeline.hincrby('user:%s'%uid, 'posts', -1)</code> subtracts one from the post count.</li>
+<li><code>pipeline.execute()</code> runs all the queued commands.</li>
+<li><code>release_lock(conn, key, lock)</code> releases the lock. <code>return True</code> reports success.</li>
+</ul>
+
+<h4 class="q">Why does a delete send the whole status?</h4>
+<p>At first, sending the whole status for a delete looks odd. Conceptually, only the clients that received the post need the delete notice. The book says the filters check a deleted status in the same way as a new one.</p>
+<p>So a client that received the post also receives the delete notice. The server does not need to remember which status IDs each client received.</p>
+<p>The book says this keeps the server simpler and reduces memory use.</p>
+
+<h3 class="q" data-step="how">How does a filter receive messages?</h3>
+<p>Each streaming request runs one function. The function subscribes to the channel and waits for events. Listing 8.15 shows this function.</p>
+
+<p class="listing-cap"><b>Listing 8.15</b> A function to receive and process streamed messages</p>
+<pre><code class="lang-python">@redis_connection('social-network')
+def filter_content(conn, id, method, name, args, quit):
+    match = create_filters(id, method, name, args)
+
+    pubsub = conn.pubsub()
+    pubsub.subscribe(['streaming:status:'])
+
+    for item in pubsub.listen():
+        message = item['data']
+        decoded = json.loads(message)
+
+        if match(decoded):
+            if decoded.get('deleted'):
+                yield json.dumps({
+                    'id': decoded['id'], 'deleted': True})
+            else:
+                yield message
+
+        if quit[0]:
+            break
+
+    pubsub.reset()</code></pre>
+<p>The book gives no sample input or output for this listing. The side notes mark each step. Line by line:</p>
+<ul>
+<li><code>@redis_connection('social-network')</code> is the automatic connection decorator from <a data-ref="redis-connection-decorator">chapter 5</a>. It gives the function a ready Redis connection called conn.</li>
+<li><code>def filter_content(conn, id, method, name, args, quit):</code> takes the connection, the client ID, the method, the filter name, the arguments and the quit flag.</li>
+<li><code>match = create_filters(id, method, name, args)</code> creates the filter. The filter is a check that returns True or False for an event. See Listing 8.16.</li>
+<li><code>pubsub = conn.pubsub()</code> creates a special object for subscriptions.</li>
+<li><code>pubsub.subscribe(['streaming:status:'])</code> subscribes to the status channel.</li>
+<li><code>for item in pubsub.listen():</code> waits for messages. The loop body runs each time an event arrives.</li>
+<li><code>message = item['data']</code> takes the message text from the subscription data.</li>
+<li><code>decoded = json.loads(message)</code> turns the JSON text back into a dictionary. It is the reverse of json.dumps.</li>
+<li><code>if match(decoded):</code> runs the filter on the event. True means the event matches.</li>
+<li><code>if decoded.get('deleted'):</code> checks the deleted flag. The get method returns None when the key is missing.</li>
+<li><code>yield json.dumps({'id': decoded['id'], 'deleted': True})</code> sends a short deleted notice. It holds only the status ID and the flag. yield passes a value out and pauses the function.</li>
+<li><code>yield message</code> sends the whole message for a new status.</li>
+<li><code>if quit[0]:</code> and <code>break</code> stop the loop when the web server has set quit to True.</li>
+<li><code>pubsub.reset()</code> resets the Redis connection after the loop. This lets Redis clear its outgoing buffers, if the client was too slow.</li>
+</ul>
+<p>This function also handles two problems. A client may leave. Redis may also send more data than a client can read.</p>
+<p>The quit flag covers the first problem, and the reset covers the second. Chapter 3 covered a Redis setting for the maximum outgoing buffer for subscriptions, which the book shows here:</p>
+<pre><code class="lang-text">client-output-buffer-limit pubsub</code></pre>
+<p>The book says the limit should be lower than the default of 32 megabytes per connection, so that Redis stays up even under heavy load. The right value depends on the number of clients and on the other data in Redis.</p>
+<div class="block note" data-label="Not from the book"><p>In the standard Redis configuration file, the pubsub limit has a default of 32mb 8mb 60. These are the hard limit, the soft limit and the soft time in seconds.</p></div>
+
+<h3 class="q" data-step="how">How does the server pick a filter?</h3>
+<p>Listing 8.16 is a factory function. A factory function makes an object and returns it. This one makes the right filter for each request.</p>
+<p>The book assumes clients send reasonable arguments. For a production scenario, the arguments need validation and verification.</p>
+
+<p class="listing-cap"><b>Listing 8.16</b> A factory function to dispatch to the actual filter creation</p>
+<pre><code class="lang-python">def create_filters(id, method, name, args):
+    if method == 'sample':
+        return SampleFilter(id, args)
+    elif name == 'track':
+        return TrackFilter(args)
+    elif name == 'follow':
+        return FollowFilter(args)
+    elif name == 'location':
+        return LocationFilter(args)
+    raise Exception("Unknown filter")</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>def create_filters(id, method, name, args):</code> takes the client ID, the method, the filter name and the arguments.</li>
+<li><code>if method == 'sample':</code> and <code>return SampleFilter(id, args)</code> make the sample filter. The name is not needed here, only the arguments.</li>
+<li><code>elif name == 'track':</code> and <code>return TrackFilter(args)</code> make the track filter.</li>
+<li><code>elif name == 'follow':</code> and <code>return FollowFilter(args)</code> make the follow filter.</li>
+<li><code>elif name == 'location':</code> and <code>return LocationFilter(args)</code> make the location filter.</li>
+<li><code>raise Exception("Unknown filter")</code> stops with an error when no case matches. Exception is Python's general error type.</li>
+</ul>
+<p>The book says nothing here is surprising. The code distinguishes the kinds of filters. The first filter is the sample filter, which covers the Twitter-style firehose, gardenhose and spritzer access levels, and anything in between.</p>
+<p>The four filters work in the same way. Each one returns a check function. The check takes one event and returns True or False.</p>
+
+<figure class="diagram" id="dg-four-filters">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Four rows, one for each filter. Each row shows the request input and the check the filter makes for each event.">
+  <text class="t-b" x="72" y="26">Filter</text><text class="t-b" x="335" y="26">Input from the request</text><text class="t-b" x="575" y="26">Check for each event</text>
+  <rect class="b4" x="20" y="36" width="190" height="76" rx="10"/><use href="#ic-chart" class="ic i4" x="34" y="60" width="28" height="28"/><text class="t-b" x="72" y="70">Sample filter</text><text class="t-sm t-mute" x="72" y="90">GET sample path</text>
+  <rect class="b0" x="230" y="36" width="210" height="76" rx="10"/><text class="mid t-sm" x="335" y="68">percent, default 10</text><text class="mid t-sm" x="335" y="88">identifier as random seed</text>
+  <rect class="b0" x="470" y="36" width="230" height="76" rx="10"/><text class="mid t-sm" x="585" y="68">status ID modulo 100</text><text class="mid t-sm" x="585" y="88">is in the chosen set</text>
+  <path class="ln arr" d="M440 74 H 466"/>
+  <rect class="b4" x="20" y="124" width="190" height="76" rx="10"/><use href="#ic-search" class="ic i4" x="34" y="148" width="28" height="28"/><text class="t-b" x="72" y="158">Track filter</text><text class="t-sm t-mute" x="72" y="178">POST track field</text>
+  <rect class="b0" x="230" y="124" width="210" height="76" rx="10"/><text class="mid t-sm" x="335" y="156">groups of words</text><text class="mid t-sm" x="335" y="176">split at commas</text>
+  <rect class="b0" x="470" y="124" width="230" height="76" rx="10"/><text class="mid t-sm" x="585" y="156">all words of one group</text><text class="mid t-sm" x="585" y="176">appear in the message</text>
+  <path class="ln arr" d="M440 162 H 466"/>
+  <rect class="b4" x="20" y="212" width="190" height="76" rx="10"/><use href="#ic-user" class="ic i4" x="34" y="236" width="28" height="28"/><text class="t-b" x="72" y="246">Follow filter</text><text class="t-sm t-mute" x="72" y="266">POST follow field</text>
+  <rect class="b0" x="230" y="212" width="210" height="76" rx="10"/><text class="mid t-sm" x="335" y="244">names of users</text><text class="mid t-sm" x="335" y="264">stored as @name</text>
+  <rect class="b0" x="470" y="212" width="230" height="76" rx="10"/><text class="mid t-sm" x="585" y="244">poster or @mention</text><text class="mid t-sm" x="585" y="264">is in the names set</text>
+  <path class="ln arr" d="M440 250 H 466"/>
+  <rect class="b4" x="20" y="300" width="190" height="76" rx="10"/><use href="#ic-globe" class="ic i4" x="34" y="324" width="28" height="28"/><text class="t-b" x="72" y="334">Location filter</text><text class="t-sm t-mute" x="72" y="354">POST location field</text>
+  <rect class="b0" x="230" y="300" width="210" height="76" rx="10"/><text class="mid t-sm" x="335" y="332">boxes of four numbers</text><text class="mid t-sm" x="335" y="352">min and max lat, lon</text>
+  <rect class="b0" x="470" y="300" width="230" height="76" rx="10"/><text class="mid t-sm" x="585" y="332">post location inside a box</text><text class="mid t-sm" x="585" y="352">lat and lon in range</text>
+  <path class="ln arr" d="M440 338 H 466"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The four filters at a glance.</b> Each filter takes its input from the request. Then it checks each event. The follow row describes the intended check. Listing 8.19 has a bug (see its warning).</figcaption>
+</figure>
+
+<h3 class="q" data-step="what" id="c-sample-filter" data-def="The sample filter sends a random subset of posts to a client. The subset is chosen from the client identifier, so it stays the same for that client.">What is the sample filter?</h3>
+<p>The sample filter sends a random subset of posts. The subset comes from the client identifier, so the same client gets the same subset.</p>
+<p>The book says this filter covers Twitter's firehose, gardenhose and spritzer access levels, and anything in between. The percent argument sets the share of posts. Its default value is 10.</p>
+
+<p class="listing-cap"><b>Listing 8.17</b> The function to handle firehose, gardenhose, and spritzer</p>
+<pre><code class="lang-python">def SampleFilter(id, args):
+    percent = int(args.get('percent', ['10'])[0], 10)
+    ids = range(100)
+    shuffler = random.Random(id)
+    shuffler.shuffle(ids)
+    keep = set(ids[:max(percent, 1)])
+
+    def check(status):
+        return (status['id'] % 100) in keep
+    return check</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>def SampleFilter(id, args):</code> creates the filter from the client identifier and the query arguments.</li>
+<li><code>percent = int(args.get('percent', ['10'])[0], 10)</code> reads the percent value. If it is missing, the value is 10. The text is turned into a whole number.</li>
+<li><code>ids = range(100)</code> makes a list of the numbers 0 to 99.</li>
+<li><code>shuffler = random.Random(id)</code> makes a random number generator. It starts from the client identifier. The same identifier gives the same random order.</li>
+<li><code>shuffler.shuffle(ids)</code> mixes the list into a random order.</li>
+<li><code>keep = set(ids[:max(percent, 1)])</code> keeps the first percent numbers, and at least one. It stores them in a set, which is fast to check.</li>
+<li><code>def check(status):</code> creates the check that runs for each status.</li>
+<li><code>return (status['id'] % 100) in keep</code> takes the status ID modulo 100. Modulo gives the remainder after dividing by 100. It returns True if that number is in the kept set.</li>
+<li><code>return check</code> returns the check function to the caller.</li>
+</ul>
+<div class="block warn" data-label="Possible book error"><p>The text calls SampleFilter a class. The listing defines a function that returns a check function. The side note for Listing 8.17 also mentions a method named __call__, which this code does not use.</p><p>The listing is reproduced as printed.</p></div>
+<p>The book uses a Python set here, because sets offer O(1) lookup time. O(1) means constant time, so a check takes about the same time whatever the set size. A Python list is O(n), or linear time, so it gets slower as it grows.</p>
+<p>The random seed comes from the client identifier. This lets the sampling filter receive a deleted notice for a message, even if the client had disconnected. This works as long as the client reconnected before the delete notification came through.</p>
+<figure class="diagram html-dg" id="dg-sample-check"><div class="flow">
+<div class="node n1">Status ID<small>for example, 1234</small></div>
+<div class="arrow">→</div>
+<div class="node n2">Remainder<small>1234 modulo 100 = 34</small></div>
+<div class="arrow">→</div>
+<div class="node n3">Kept set?<small>is 34 in the chosen set</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Send or drop<small>yes: send, no: drop</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A sample check, worked through.</b> The numbers are illustrative. The kept set depends on the client identifier and the percent value.</figcaption>
+</figure>
+<div class="example illustrative" data-title="Checking one status with the sample filter"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Status 1234</div><div class="example-body">
+<p>For example, status 1234 has the remainder 34 when divided by 100. If 34 is in the kept set, the sample filter sends this post. If not, it drops the post.</p>
+</div></div>
+
+<h3 class="q" data-step="what" id="c-track-filter" data-def="The track filter sends posts that contain every word of at least one keyword group.">What is the track filter?</h3>
+<p>The track filter lets a client follow words or phrases in status messages. Each group is a set of words. A post matches when it has every word of one group.</p>
+<p>The book says a group matches only when all of its words appear in the message. Listing 8.18 defines this filter.</p>
+
+<p class="listing-cap"><b>Listing 8.18</b> A filter that matches groups of words that are posted in status messages</p>
+<pre><code class="lang-python">def TrackFilter(list_of_strings):
+    groups = []
+    for group in list_of_strings:
+        group = set(group.lower().split())
+        if group:
+            groups.append(group)
+
+    def check(status):
+        message_words = set(status['message'].lower().split())
+        for group in groups:
+            if len(group &amp; message_words) == len(group):
+                return True
+        return False
+    return check</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line:</p>
+<ul>
+<li><code>def TrackFilter(list_of_strings):</code> takes a list of strings. Each string is one group of words.</li>
+<li><code>groups = []</code> makes an empty list for the groups.</li>
+<li><code>for group in list_of_strings:</code> and <code>group = set(group.lower().split())</code> make each string lowercase. They split it at spaces, and store the words in a set.</li>
+<li><code>if group:</code> and <code>groups.append(group)</code> keep only the groups that have at least one word.</li>
+<li><code>def check(status):</code> creates the check that runs for each status.</li>
+<li><code>message_words = set(status['message'].lower().split())</code> makes a set of the lowercase words in the message.</li>
+<li><code>for group in groups:</code> checks each group in turn.</li>
+<li><code>if len(group &amp; message_words) == len(group):</code> The &amp; sign gives the words that both sets share. Python sets, like Redis SETs, can calculate this intersection. If that number equals the group size, all group words are in the message.</li>
+<li><code>return True</code> means a group matched, so the message is accepted.</li>
+<li><code>return False</code> means no group matched.</li>
+<li><code>return check</code> returns the check function.</li>
+</ul>
+<div class="example illustrative" data-title="The group redis cache"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One group, two messages</div><div class="example-body">
+<p>For example, the group redis cache matches the message Redis cache is fast. It does not match Redis is fast, because cache is missing.</p>
+<p>The split is at spaces only. So cache. with a full stop is a different word from cache.</p>
+</div></div>
+
+<h3 class="q" data-step="what" id="c-follow-filter" data-def="The follow filter sends posts written by a group of users, or posts that mention one of those users.">What is the follow filter?</h3>
+<p>The follow filter matches posts that a group of users wrote. It also matches posts that mention one of those users.</p>
+<p>The book stores every name in lowercase, with an @ sign, such as @alice. A mention is a word such as @alice inside the message.</p>
+
+<p class="listing-cap"><b>Listing 8.19</b> Messages posted by or mentioning any one of a list of users</p>
+<pre><code class="lang-python">def FollowFilter(names):
+    names = set()
+    for name in names:
+        names.add('@' + name.lower().lstrip('@'))
+
+    def check(status):
+        message_words = set(status['message'].lower().split())
+        message_words.add('@' + status['login'].lower())
+
+        return message_words &amp; names
+    return check</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line, as printed:</p>
+<ul>
+<li><code>def FollowFilter(names):</code> takes a list of user names.</li>
+<li><code>names = set()</code> makes an empty set. It replaces the names argument. See the warning below.</li>
+<li><code>for name in names:</code> loops over the names. The side note says the names are matched against posters and messages.</li>
+<li><code>names.add('@' + name.lower().lstrip('@'))</code> would add each name in lowercase, with one @ sign at the front.</li>
+<li><code>def check(status):</code> creates the check that runs for each status.</li>
+<li><code>message_words = set(status['message'].lower().split())</code> makes a set of the lowercase words in the message.</li>
+<li><code>message_words.add('@' + status['login'].lower())</code> adds the poster's login name, with an @ sign, to the set.</li>
+<li><code>return message_words &amp; names</code> returns the words that appear in both sets. A non-empty result means a match.</li>
+<li><code>return check</code> returns the check function.</li>
+</ul>
+<div class="block warn" data-label="Possible book error"><p>The line names = set() replaces the names argument. So the loop runs over an empty set, and no name is ever added. As printed, this filter never matches anything.</p><p>A fix would give the argument another name, and loop over that argument. The listing is reproduced as printed. Also, FILTERS in Listing 8.12 does not list follow, so a follow request stops before this code runs.</p></div>
+<p>The book again uses Python sets as a fast way to check whether a name is in the set of names.</p>
+<div class="example illustrative" data-title="A fixed follow filter for alice"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Alice's posts and mentions</div><div class="example-body">
+<p>For example, suppose the fixed filter holds the name alice. A post by alice matches, because her login name is added to the words.</p>
+<p>A post that says hi @alice also matches, because the word @alice is in the message.</p>
+</div></div>
+
+<h3 class="q" data-step="what" id="c-location-filter" data-def="The location filter sends posts whose latitude and longitude fall inside one of several boxes.">What is the location filter?</h3>
+<p>Latitude is a position from south to north. Longitude is a position from west to east. A box is a range of latitudes and a range of longitudes.</p>
+<p>The book did not add location to the posting code. The posting function accepts extra keyword values, so a location can travel with the message, without changing the posting functions.</p>
+<p>Requests give the boxes as comma-separated numbers. Each box has four numbers: minimum longitude, minimum latitude, maximum longitude and maximum latitude. This is the same order that Twitter's API uses.</p>
+
+<p class="listing-cap"><b>Listing 8.20</b> Messages within boxes defined by ranges of latitudes and longitudes</p>
+<pre><code class="lang-python">def LocationFilter(list_of_boxes):
+    boxes = []
+    for start in xrange(0, len(list_of_boxes)-3, 4):
+        boxes.append(map(float, list_of_boxes[start:start+4]))
+
+    def check(self, status):
+        location = status.get('location')
+        if not location:
+            return False
+
+        lat, lon = map(float, location.split(','))
+        for box in self.boxes:
+            if (box[1] &lt;= lat &lt;= box[3] and
+                box[0] &lt;= lon &lt;= box[2]):
+                return True
+        return False
+    return check</code></pre>
+<p>The book gives no sample input or output for this listing. Line by line, as printed:</p>
+<ul>
+<li><code>def LocationFilter(list_of_boxes):</code> takes the flat list of box numbers.</li>
+<li><code>boxes = []</code> makes an empty list for the boxes.</li>
+<li><code>for start in xrange(0, len(list_of_boxes)-3, 4):</code> steps through the list four numbers at a time. xrange is the Python 2 loop counter. Python 3 calls it range.</li>
+<li><code>boxes.append(map(float, list_of_boxes[start:start+4]))</code> takes four numbers, turns each into a decimal number, and adds the box to the list.</li>
+<li><code>def check(self, status):</code> creates the check. The side note says the filter tests each status against the boxes.</li>
+<li><code>location = status.get('location')</code> reads the location text. It is None when the status has no location.</li>
+<li><code>if not location:</code> and <code>return False</code> mean that a post with no location cannot be inside a box.</li>
+<li><code>lat, lon = map(float, location.split(','))</code> splits the text, such as 45,-5, into a latitude and a longitude.</li>
+<li><code>for box in self.boxes:</code> loops over the boxes. See the warning below.</li>
+<li><code>if (box[1] &lt;= lat &lt;= box[3] and</code> and <code>box[0] &lt;= lon &lt;= box[2]):</code> check that the latitude is between the minimum and maximum latitude, and that the longitude is between the minimum and maximum longitude.</li>
+<li><code>return True</code> means the post is inside this box, so it matches.</li>
+<li><code>return False</code> means the post is in no box.</li>
+<li><code>return check</code> returns the check function.</li>
+</ul>
+<div class="block warn" data-label="Possible book error"><p>The check function is written as check(self, status), but no self exists in this function. The filter call match(decoded) passes one value, while check needs two. As printed, the code would fail when a message arrives.</p><p>The loop also reads self.boxes, but the boxes are stored in a local list called boxes. The listing is reproduced as printed.</p></div>
+<div class="example illustrative" data-title="One box and two posts"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A box over part of the map</div><div class="example-body">
+<p>For example, the box -10,40,0,50 covers longitudes -10 to 0 and latitudes 40 to 50. The text is in the order minimum longitude, minimum latitude, maximum longitude, maximum latitude.</p>
+<p>A post with the location 45,-5 is inside this box, so it matches. A post with the location 60,-5 is north of the box, so it does not match.</p>
+</div></div>
+
+<div class="block quote"><p>"With all of our filters built, a working web server, and the back-end API for everything else, it's now up to you to get traffic!"</p></div>
+
+<div class="takeaways"><ul>
+<li>A streaming API sends events over a long time, not as one quick reply.</li>
+<li>Posting and deleting functions publish events to the streaming:status: channel.</li>
+<li>A deleted event holds the status data, with deleted set to True.</li>
+<li>Chunked transfer encoding sends a reply in pieces. Each piece starts with its length in hex.</li>
+<li>The server starts one thread for each request, and each thread runs a request handler.</li>
+<li>Each filter is a check that returns True or False for each event.</li>
+<li>The sample filter picks a repeatable random subset, using the client identifier as the seed.</li>
+<li>The track, follow and location filters match words, names and map boxes.</li>
+<li>Listings 8.19 and 8.20 contain bugs as printed. Listing 8.12 leaves follow out of its FILTERS tuple, a design gap. The warnings above explain each one.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="streaming-api">Streaming API</a> · <a data-ref="chunked-transfer-encoding">Chunked transfer encoding</a> · <a data-ref="sample-filter">Sample filter</a> · <a data-ref="track-filter">Track filter</a> · <a data-ref="follow-filter">Follow filter</a> · <a data-ref="location-filter">Location filter</a> · <a data-ref="publish-subscribe">Publish/subscribe</a> · <a data-ref="pubsub-reliability-tradeoff">Pub/sub reliability limits</a> · <a data-ref="redis-connection-decorator">Redis connection decorator</a> · <a data-ref="status-message">Status message</a> · <a data-ref="post-status">Post status update</a> · <a data-ref="delete-status">Delete status update</a></p></div>
+
+
+
+

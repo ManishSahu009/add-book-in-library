@@ -1,0 +1,96 @@
+267Sharding LISTs with Lua
+def sharded_push_helper(conn, key, *items, **kwargs):
+items = list(items)
+total = 0
+while items:
+pushed = sharded_push_lua(conn,
+[key+':', key+':first', key+':last'],
+[kwargs['cmd']] + items[:64])
+total += pushed
+del items[:pushed]
+return total
+def sharded_lpush(conn, key, *items):
+return sharded_push_helper(conn, key, *items, cmd='lpush')
+def sharded_rpush(conn, key, *items):
+return sharded_push_helper(conn, key, *items, cmd='rpush')
+sharded_push_lua = script_load('''
+local max = tonumber(redis.call(
+'config', 'get', 'list-max-ziplist-entries')[2])
+if #ARGV < 2 or max < 2 then return 0 end
+local skey = ARGV[1] == 'lpush' and KEYS[2] or KEYS[3]
+local shard = redis.call('get', skey) or '0'
+while 1 do
+local current = tonumber(redis.call('llen', KEYS[1]..shard))
+local topush = math.min(#ARGV - 1, max - current - 1)
+if topush > 0 then
+redis.call(ARGV[1], KEYS[1]..shard, unpack(ARGV, 2, topush+1))
+return topush
+end
+shard = redis.call(ARGV[1] == 'lpush' and 'decr' or 'incr', skey)
+end
+''')
+As I mentioned before, because we don’t know about whether clients are blocking on
+pops, we can’t push all items in a single call, so we choose a modestly sized block of 64
+at a time, though you should feel free to adjust it up or down depending on the size of
+your maximum ziplist-encoded LIST configuration.
+LIMITATIONS TO THIS SHARDED LIST Earlier in this chapter, I mentioned that
+in order to properly check keys for sharded databases (like in the future Redis
+cluster), we’re supposed to pass all of the keys that will be modified as part of
+the KEYS argument to the Redis script. But since the shards we’re supposed to
+write to aren’t necessarily known in advance, we can’t do that here. As a
+result, this sharded LIST is only able to be contained on a single actual Redis
+server, not sharded onto multiple servers.
+Listing 11.14 Functions for pushing items onto a sharded LIST
+Convert our sequence 
+of items into a list.
+While we still have
+items to push... Note that we only push 
+up to 64 items at a time 
+here; you may want to 
+adjust this up or down, 
+depending on your 
+maximum ziplist size.
+Remove the items that 
+we’ve already pushed.
+...push items
+onto the sharded
+list by calling the
+Lua script.
+Count the
+number of items
+that we pushed.
+Return the total number 
+of items pushed.
+Make a call to the
+sharded_push_helper
+function with a special
+argument that tells it
+to use lpush or rpush.
+Determine the maximum 
+size of a LIST shard.
+If there’s nothing to 
+push, or if our max 
+ziplist LIST entries is 
+too small, return 0.
+Find out whether
+we’re pushing onto
+the left or right end of
+the LIST, and get the
+correct end shard.
+Get the current
+length of that
+shard.
+Calculate how many
+of our current items
+we can push onto the
+current LIST shard
+without going over
+the limit, saving one
+entry for later
+blocking pop
+purposes.
+Otherwise, generate a 
+new shard, and try again.
+If we can push some
+items, then push as
+many items as we can.

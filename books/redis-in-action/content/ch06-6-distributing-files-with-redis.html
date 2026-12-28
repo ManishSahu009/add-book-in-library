@@ -1,0 +1,711 @@
+<h1>Distributing files with Redis</h1>
+<p class="lead">This section shows how Redis can move files between machines. A sender stores log files in Redis, and worker programs read them from there. The section also shows how to count visits per country while the files are read.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>Why use Redis to distribute files, instead of NFS, Samba, Rsync or BitTorrent?</li>
+<li>How does local aggregation cut the number of writes to Redis?</li>
+<li>How does copy_logs_to_redis() send files in blocks, within a memory limit?</li>
+<li>How do the receiver and the block readers turn Redis data back into log lines?</li>
+</ul></div>
+
+<h2 id="file-distribution-overview">Why use Redis to distribute files?</h2>
+<div class="tldr"><p>Redis can hold a file so that many machines can read it. The book uses Redis because it is already installed and running.</p></div>
+
+<h3 class="q" data-step="what" id="c-file-distribution-redis" data-def="Distributing files through Redis means storing the file data in Redis so that other machines can read it there.">What is distributing files through Redis?</h3>
+<p>Distributed software runs on many machines. Such software often needs to copy, distribute or process data files on more than one machine.</p>
+<p>Distributing files through Redis means storing the file data in Redis. Other machines then read that data from Redis.</p>
+<p>Each file is stored under a <dfn>key</dfn>. A key is a name that points to a value in Redis.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One log file, one key</div><div class="example-body"><p>A log file named access.log could be stored under a key that includes its name. Each worker machine reads that key from Redis. None of them needs the original file.</p></div></div>
+
+<p>The book first looks at four other tools. Each one solves part of the problem.</p>
+<ul class="points">
+<li><b>NFS (Network File System)</b>Shares a path or drive over a network. Machines can mount it, so it looks like a local folder.</li>
+<li><b>Samba</b>Shares a path or drive over a network, so that machines can mount it.</li>
+<li><b>Rsync</b>A tool that copies only the parts of a file that changed. It can resume a partial copy.</li>
+<li><b>BitTorrent</b>A protocol that splits a file into pieces. Machines share the pieces with each other, which lowers the load on one server.</li>
+</ul>
+
+<figure class="diagram" id="dg-file-distribution">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="The sender stores file blocks in Redis. Ten workers read the blocks from Redis. The workers send a done counter back to Redis.">
+  <rect class="b1" x="20" y="50" width="170" height="120" rx="10"/>
+  <use href="#ic-server" class="ic i1" x="77" y="60" width="56" height="56"/>
+  <text class="mid t-b" x="105" y="138">Sender</text><text class="mid t-sm t-mute" x="105" y="156">reads log files</text>
+  <rect class="b2" x="275" y="50" width="170" height="120" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="332" y="60" width="56" height="56"/>
+  <text class="mid t-b" x="360" y="138">Redis</text><text class="mid t-sm t-mute" x="360" y="156">holds file blocks</text>
+  <rect class="b1" x="530" y="50" width="170" height="120" rx="10"/>
+  <use href="#ic-cluster" class="ic i1" x="587" y="60" width="56" height="56"/>
+  <text class="mid t-b" x="615" y="138">10 workers</text><text class="mid t-sm t-mute" x="615" y="156">each reads the file</text>
+  <path class="ln1 arr1" d="M190 100 H 271"/><text class="mid t-sm" x="232" y="90">store</text>
+  <path class="ln2 arr2" d="M445 100 H 526"/><text class="mid t-sm" x="487" y="90">read</text>
+  <path class="ln4 dash arr4" d="M615 170 V 236 H 360 V 174"/><text class="mid t-sm" x="487" y="254">done counter</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Redis sits between the sender and the workers.</b> The workers read file blocks from Redis, not from the sender. Their done counter goes back to Redis.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sender and workers</span><span><i class="l2"></i>Redis</span><span><i class="l4"></i>Done counter</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do the other tools cause problems?</h3>
+<p>Each of the other tools needs setup and upkeep. This includes users, permissions or servers.</p>
+<p>NFS and Samba can have serious issues when the network is not perfect. The book says they can also have issues on a good network. The cause is how both are built into the operating system.</p>
+<p>Rsync handles unstable connections, because it can resume a partial transfer. However, it must download a whole file before processing can start. The software must also connect to Rsync to fetch the files.</p>
+<p>BitTorrent helps only when sending from the server is the limit. It also helps when the network is not fully used. It needs a BitTorrent client, which may not exist on every platform.</p>
+<p>Redis avoids these issues in three ways.</p>
+<ul class="points">
+<li><b>Connections</b>The client handles connection problems well.</li>
+<li><b>Direct fetch</b>The client can fetch the data directly, using its normal commands.</li>
+<li><b>Early start</b>Processing can start at once, without waiting for an entire file.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does Redis hand a file to the workers?</h3>
+<p>The full steps are in the sending and receiving sections. This is the short version.</p>
+<ol class="steps">
+<li><b>Store.</b> The sender stores each file in Redis, in blocks.</li>
+<li><b>Announce.</b> The sender tells the workers the file name, through a group chat.</li>
+<li><b>Read.</b> Each worker reads the blocks from Redis and processes the lines.</li>
+<li><b>Clean up.</b> Each worker reports when it finishes. The sender then removes the file.</li>
+</ol>
+
+<h3 class="q" data-step="example">Example: one file, ten workers</h3>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One file read by ten workers</div><div class="example-body"><p>The sender stores one log file in Redis once. Ten worker programs each read the same key. No worker copies the file to its own disk.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of using Redis for files?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Redis is already installed and running in the book's setup.</li>
+<li>The client handles connection problems well.</li>
+<li>Clients fetch the data directly, with their usual commands.</li>
+<li>Processing can start before the whole file is in Redis.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>File data uses Redis memory until the file is removed.</li>
+<li>The sender and the workers need careful code. The book says the setup, sending and cleanup are pretty detailed.</li>
+<li>The sender must wait for every worker before it removes a file.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to distributing files through Redis?</h3>
+<p>Redis fits best when it already runs, and workers must start before a file is complete. The table compares it with the other tools.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Redis (this section)</td><td>Stores file blocks in Redis. Workers read them with Redis commands.</td><td>Redis already runs, and workers must start before a file is complete.</td></tr>
+<tr><td>NFS or Samba</td><td>Mounts a shared path or drive from one server.</td><td>One server always holds the files, and machines can mount it.</td></tr>
+<tr><td>Rsync</td><td>Copies only changed parts, and resumes partial copies. Needs whole files before processing.</td><td>The file contents change a little at a time.</td></tr>
+<tr><td>BitTorrent</td><td>Machines share the file pieces with each other.</td><td>Many copies must reach many machines, and sending from the server is the limit.</td></tr>
+</tbody></table>
+
+<h2 id="aggregating-users-by-location">Aggregating users by location</h2>
+<div class="tldr"><p>Aggregating means adding up counts. Fake Game Company counts visits per country and per day. Local counts in memory cut the number of writes to Redis.</p></div>
+
+<h3 class="q" data-step="what">What is aggregating users by location?</h3>
+<p>Fake Game Company has found that it must reparse many gigabytes of log files. It wants visit counts over time, per country, per region, per city and more.</p>
+<p>An <dfn>IP (Internet Protocol) address</dfn> is a number that identifies a device on a network. The company uses the <a data-ref="ip-to-city-lookup">IP-to-city lookup</a> from chapter 5 to find each user's location.</p>
+<p>Each log line holds an IP address, a date, a time and an operation. A log line is one row of text in a log file.</p>
+
+<h3 class="q" data-step="why">Why is this work hard?</h3>
+<p>The company has about 1,000,000 users a day. Each user creates about 10 events a day.</p>
+<p>That gives about 10 million log lines a day. Over about 2 years, it gives about 7.3 billion log lines.</p>
+<p>The company needs this work to run in real time, over new data. The book has already built <dfn>callbacks</dfn> for the aggregate work. A callback is a function that another function calls for each item.</p>
+<p>The book sets aside three standard methods for this job.</p>
+<ul class="points">
+<li><b>NFS or Samba</b>Shared drives are the first method. The book sets them aside for this job.</li>
+<li><b>Copying the log files</b>Each machine that processes the data needs its own copy. Copying can delay processing. It also uses storage on every machine, which must be cleaned up later.</li>
+<li><b>A one-time map-reduce job</b>It could process all the data. But map-reduces do not share memory between items, and each item is usually one log line.</li>
+</ul>
+<div class="block note" data-label="Footnote 3 from the book"><p><dfn>MapReduce</dfn> (or Map/Reduce) is a type of distributed computation popularized by Google. It can offer high performance and simplicity for some problems.</p></div>
+<p>Hand-written Python code can share memory between log lines. If it loads the IP-to-city table into memory, it can do about 200k lookups per second.</p>
+<p>The book says a single Redis instance would be slower at the same lookups. An instance is one running copy of the Redis server. A map-reduce job would also need at least a few Redis instances to keep up.</p>
+
+<h3 class="q" data-step="how" id="c-local-aggregation" data-def="Local aggregation means adding up counts in the program's own memory, then writing the totals to Redis.">How does local aggregation cut the writes to Redis?</h3>
+<p>A <dfn>round trip</dfn> is one request sent to Redis and one reply sent back. Each write to Redis normally costs one round trip.</p>
+<p>Writing every log line would mean about 10 million writes a day. That many round trips adds up to a lot of processing time.</p>
+<p>Local aggregation keeps the counts in memory. The program writes only the totals to Redis.</p>
+<p>There are about 300 countries. So the program writes about 300 values a day, not 10 million.</p>
+
+<figure class="diagram" id="dg-local-aggregation">
+<svg class="dg" viewBox="0 0 720 260" role="img" aria-label="Top row: each log line makes one write to Redis. Bottom row: lines are counted in memory first, then about 300 values are written to Redis.">
+  <text class="t-b" x="20" y="34">Before: one write for each line</text>
+  <rect class="b7" x="20" y="46" width="170" height="60" rx="10"/>
+  <use href="#ic-log" class="ic i7" x="30" y="54" width="40" height="40"/>
+  <text class="t-b" x="80" y="74">Log lines</text><text class="t-sm t-mute" x="80" y="92">a day</text>
+  <path class="ln3 arr3" d="M190 76 H 526"/><text class="mid t-sm" x="358" y="66">10 million writes</text>
+  <rect class="b2" x="530" y="46" width="170" height="60" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="540" y="54" width="40" height="40"/>
+  <text class="t-b" x="590" y="74">Redis</text><text class="t-sm t-mute" x="590" y="92">many writes</text>
+  <text class="t-b" x="20" y="150">After: count in memory first</text>
+  <rect class="b7" x="20" y="162" width="170" height="60" rx="10"/>
+  <use href="#ic-log" class="ic i7" x="30" y="170" width="40" height="40"/>
+  <text class="t-b" x="80" y="190">Log lines</text><text class="t-sm t-mute" x="80" y="208">a day</text>
+  <path class="ln arr" d="M190 192 H 264"/><text class="mid t-sm" x="227" y="184">each line</text>
+  <rect class="b1" x="268" y="162" width="170" height="60" rx="10"/>
+  <use href="#ic-memory" class="ic i1" x="278" y="170" width="40" height="40"/>
+  <text class="t-b" x="328" y="190">Local counts</text><text class="t-sm t-mute" x="328" y="208">one per country</text>
+  <path class="ln2 arr2" d="M442 192 H 526"/><text class="mid t-sm" x="484" y="184">300 writes</text>
+  <rect class="b2" x="530" y="162" width="170" height="60" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="540" y="170" width="40" height="40"/>
+  <text class="t-b" x="590" y="190">Redis</text><text class="t-sm t-mute" x="590" y="208">300 values</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Counting first cuts the writes.</b> The top row writes once per line. The bottom row writes once per country. The counts of 10 million and 300 come from the book.</figcaption>
+<div class="legend"><span><i class="l3"></i>Many writes</span><span><i class="l1"></i>Program memory</span><span><i class="l2"></i>Redis</span><span><i class="l7"></i>Log lines</span></div>
+</figure>
+
+<p>The text assumes that copies of the two lookup tables from section 5.3 are already cached. One table is a ZSET (a sorted set). The other is a HASH (a set of field and value pairs).</p>
+<p>With the lookup tables in place, the book only has to aggregate the data.</p>
+<p>Country and region counts can be completed for the whole day before they go to Redis.</p>
+<p>The book also suggests caching city-level counts locally. There are roughly 350,000 cities in the sample dataset. The top 10% of cities make up more than 90% of users.</p>
+<div class="block note" data-label="Book typo"><p>The book says the top cities “amount for more than 90%”. It probably means “account for more than 90%”.</p></div>
+<p>Without local caching, 10 aggregates would take about 10 days to process. The book gives no working for this figure.</p>
+<p>The callback works in four steps.</p>
+<ol class="steps">
+<li><b>Read the line.</b> Split it into parts. The IP address and the date are the parts used.</li>
+<li><b>Find the country.</b> Look up the country for the IP address.</li>
+<li><b>Count it.</b> Add 1 to the counter for that day and country.</li>
+<li><b>Write at the end of the day.</b> An empty line means the day is done. Write each country total to Redis.</li>
+</ol>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Three lines, two writes</div><div class="example-body"><p>Three log lines arrive for 2011-10-10. Two come from the country US, and one comes from CA.</p><p>The program keeps US at 2 and CA at 1 in memory. At the end of the day, it writes two values to Redis, not three.</p></div></div>
+
+<h3 class="q" data-step="example">Example: the daily country aggregate (Listing 6.29)</h3>
+<p>The book shows one log line in this format before the code.</p>
+<p class="listing-cap"><b>Log line format</b> The sample line from the text, before Listing 6.29. It is not a numbered listing.</p>
+<pre><code class="lang-text">173.194.38.137 2011-10-10 13:55:36 achievement-762</code></pre>
+<p>The code below is a callback. It receives one log line at a time. An empty line tells it that the day is done.</p>
+<p class="listing-cap"><b>Listing 6.29</b> A locally aggregating callback for a daily country-level aggregate</p>
+<pre><code class="lang-python">aggregates = defaultdict(lambda: defaultdict(int))
+
+def daily_country_aggregate(conn, line):
+    if line:
+        line = line.split()
+        ip = line[0]
+        day = line[1]
+        country = find_city_by_ip_local(ip)[2]
+        aggregates[day][country] += 1
+        return
+
+    for day, aggregate in aggregates.items():
+        conn.zadd('daily:country:' + day, **aggregate)
+        del aggregates[day]</code></pre>
+<ul>
+<li><code>aggregates = defaultdict(lambda: defaultdict(int))</code> creates the counter store in memory. The side note says: “Prepare the local aggregate dictionary.” A <code>defaultdict</code> gives a new key a default value. The outer key is the day. The inner key is the country. <code>int()</code> gives 0 for a new country.</li>
+<li><code>def daily_country_aggregate(conn, line):</code> defines the callback. It takes a Redis connection and one line.</li>
+<li><code>if line:</code> runs the main block only for a real line. An empty line or <code>None</code> skips it.</li>
+<li><code>line = line.split()</code> splits the line at each space. The side note says: “Extract the information from our log lines.” The result is a list of parts.</li>
+<li><code>ip = line[0]</code> takes the first part, the IP address. <code>day = line[1]</code> takes the second part, the date.</li>
+<li><code>country = find_city_by_ip_local(ip)[2]</code> finds the country for the IP address. The third item of the result, at index 2, is the country. The side note says: “Find the country from the IP address.” The book does not define <code>find_city_by_ip_local()</code> on these pages. The name suggests a local, in-memory lookup.</li>
+<li><code>aggregates[day][country] += 1</code> adds one to the counter for that day and country. The side note says: “Increment our local aggregate.”</li>
+<li><code>return</code> ends the call. Nothing is written to Redis yet.</li>
+<li><code>for day, aggregate in aggregates.items():</code> runs only for an empty line. It loops over each day held in memory. The side note says: “The day file is done; write our aggregate to Redis.”</li>
+<li><code>conn.zadd('daily:country:' + day, **aggregate)</code> writes one sorted set, called a ZSET, for the day. Each country is a member, and its count is the score. The <code>**</code> passes the country counts as named arguments.</li>
+<li><code>del aggregates[day]</code> removes the day from memory after it is written.</li>
+</ul>
+<div class="io"><div><b>Input</b>One log line per call, such as 173.194.38.137 2011-10-10 13:55:36 achievement-762. The last call uses an empty line.</div><div><b>Output</b>No value is returned. At the end of a day, Redis holds a ZSET named daily:country: followed by the date. The book gives no sample output.</div></div>
+<div class="block note" data-label="Not from the book: Python 3 loop change"><p>In Python 3, deleting a key while you loop over <code>items()</code> raises a RuntimeError. Loop over <code>list(aggregates.items())</code> instead.</p></div>
+<div class="block note" data-label="Not from the book: newer redis-py zadd form"><p>In redis-py 3.0 and later, <code>zadd</code> takes a dictionary of member and score pairs. For example: <code>conn.zadd('daily:country:' + day, aggregate)</code>. The book's <code>**</code> form is from an older client.</p></div>
+
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Redis gets about 300 writes a day, not about 10 million.</li>
+<li>Redis is no longer the limit for aggregate throughput.</li>
+<li>The in-memory lookup table does about 200k lookups per second.</li>
+<li>After one aggregate is written, the others are similar and easy to write.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Counts wait in the program's memory until the day ends.</li>
+<li>If the program stops early, the counts are not yet in Redis.</li>
+<li>Loading the lookup table takes memory. The book says this pays off only for a lot of processing.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to local aggregation?</h3>
+<p>Local aggregation fits large volumes of log lines, like this one. The table compares it with the other methods.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Local aggregation, then write totals (this section)</td><td>Counts stay in memory. Redis gets one write per country per day.</td><td>Many log lines must be counted, and direct writes would be too many.</td></tr>
+<tr><td>Copy the log files to each machine</td><td>Each machine holds its own copy of the files, which must be cleaned up later.</td><td>Each machine has room for the copies.</td></tr>
+<tr><td>One-time map-reduce job</td><td>Items are handled separately, with no shared memory between them.</td><td>Each item can be handled alone, and you can run a cluster.</td></tr>
+<tr><td>Write every line to Redis</td><td>Each log line makes its own write. The book counts about 10 million writes a day.</td><td>The number of lines is small enough that many writes are fine.</td></tr>
+</tbody></table>
+
+<h2 id="sending-files">Sending files</h2>
+<div class="tldr"><p>The sender copies each log file into Redis in blocks. It removes a file only after every worker has finished with it.</p></div>
+
+<h3 class="q" data-step="what" id="c-copy-logs-to-redis" data-def="copy_logs_to_redis() stores log files in Redis in blocks, announces each file, and removes it after all workers finish.">What does copy_logs_to_redis() do?</h3>
+<p>The sender is a script. It takes the log files from a folder. It stores each file in Redis, under a named key.</p>
+<p>The number 10 is the number of aggregation processes. Each one reports when it finishes a file.</p>
+<p>It then sends the file name through the <a data-ref="group-chat-pull-messaging">group chat</a> from section 6.5. The workers use that chat to learn about new files.</p>
+<p>The sender waits for a signal from the workers. A file is removed only after all 10 workers finish it.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Two files, in name order</div><div class="example-body"><p>A folder holds the files b.log and a.log. The sender sorts the names first. So it sends a.log first, then b.log.</p></div></div>
+
+<h3 class="q" data-step="how">How does the sender move each file?</h3>
+<p>The function runs these steps in order.</p>
+<ol class="steps">
+<li><b>Create the chat.</b> The chat is named source. The receivers are the IDs '0' to '9', one for each of the 10 workers.</li>
+<li><b>Check the memory limit.</b> The limit is 2**30 bytes. That is 1 GiB (gibibyte), or 1,073,741,824 bytes.</li>
+<li><b>Make room if needed.</b> If the oldest file is finished, remove it. If not, wait 0.25 seconds and check again.</li>
+<li><b>Store the blocks.</b> Read the file in blocks of 2**17 bytes, which is 131,072 bytes. Append each block to the Redis key.</li>
+<li><b>Announce the file.</b> Send the file name to the chat. The workers now know the file is ready.</li>
+<li><b>Track the file.</b> Add the file size to the memory count. Add the file to the waiting list.</li>
+<li><b>Finish.</b> After the last file, send the message <code>:done</code>. Then wait until every file is removed.</li>
+</ol>
+
+<figure class="diagram" id="dg-send-memory-limit">
+<svg class="dg" viewBox="0 0 720 290" role="img" aria-label="A bar stands for the Redis memory limit. Three files sit inside it in order. File A has 10 of 10 done. File B has 4 of 10 done. File C has none done.">
+  <text class="t-b" x="20" y="30">Redis memory limit: 2**30 bytes (1 GiB)</text>
+  <rect class="b0" x="20" y="40" width="680" height="34" rx="8"/>
+  <rect class="f2" x="26" y="46" width="200" height="22" rx="5"/>
+  <rect class="f3" x="236" y="46" width="200" height="22" rx="5"/>
+  <rect class="f1" x="446" y="46" width="200" height="22" rx="5"/>
+  <rect class="b2" x="20" y="100" width="210" height="120" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="34" y="112" width="34" height="34"/>
+  <text class="t-b" x="80" y="134">File A (oldest)</text><text class="t-sm" x="80" y="154">10 of 10 done</text><text class="t-sm t-mute" x="80" y="172">can be removed</text>
+  <rect class="b3" x="255" y="100" width="210" height="120" rx="10"/>
+  <use href="#ic-sync" class="ic i3" x="269" y="112" width="34" height="34"/>
+  <text class="t-b" x="315" y="134">File B</text><text class="t-sm" x="315" y="154">4 of 10 done</text><text class="t-sm t-mute" x="315" y="172">still in Redis</text>
+  <rect class="b1" x="490" y="100" width="210" height="120" rx="10"/>
+  <use href="#ic-file" class="ic i1" x="504" y="112" width="34" height="34"/>
+  <text class="t-b" x="550" y="134">File C (newest)</text><text class="t-sm" x="550" y="154">0 of 10 done</text><text class="t-sm t-mute" x="550" y="172">waits for room</text>
+  <path class="ln arr" d="M20 252 H 700"/><text class="mid t-sm" x="360" y="272">older files on the left</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Files use memory until all workers are done.</b> The counts 10 of 10, 4 of 10 and 0 of 10 are illustrative. The bar stands for the limit, not for real sizes.</figcaption>
+<div class="legend"><span><i class="l2"></i>All workers done</span><span><i class="l3"></i>Some workers done</span><span><i class="l1"></i>Waiting for room</span></div>
+</figure>
+
+<p>The next figure follows one file from start to cleanup. The order of the steps is the point.</p>
+
+<figure class="diagram seq" id="dg-seq-copy-logs" data-seq-why="The sender must wait for every worker before it deletes a file. The order of these messages is the whole point.">
+<svg class="dg" viewBox="0 0 720 460" role="img" aria-label="Sequence: the sender appends blocks to Redis and sends the file name. A worker fetches the name, reads the blocks and increments the done counter. The sender reads the counter, sees 10, and deletes the file.">
+  <rect class="b1" x="30" y="20" width="200" height="54" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="42" y="31" width="30" height="30"/>
+  <text class="t-b" x="84" y="46">Sender</text><text class="t-sm t-mute" x="84" y="63">copy_logs_to_redis()</text>
+  <rect class="b2" x="270" y="20" width="180" height="54" rx="10"/>
+  <use href="#ic-cache" class="ic i2" x="282" y="31" width="30" height="30"/>
+  <text class="t-b" x="324" y="46">Redis</text><text class="t-sm t-mute" x="324" y="63">keys and counters</text>
+  <rect class="b1" x="490" y="20" width="200" height="54" rx="10"/>
+  <use href="#ic-node" class="ic i1" x="502" y="31" width="30" height="30"/>
+  <text class="t-b" x="544" y="46">Worker</text><text class="t-sm t-mute" x="544" y="63">one of 10 workers</text>
+  <path class="life" d="M130 74 V 440"/><path class="life" d="M360 74 V 440"/><path class="life" d="M590 74 V 440"/>
+  <circle class="step" cx="100" cy="112" r="11"/><text class="step-t" x="100" y="116">1</text>
+  <path class="ln1 arr1" d="M130 112 H 354"/><text class="mid t-sm" x="242" y="104">APPEND each block</text>
+  <circle class="step" cx="100" cy="152" r="11"/><text class="step-t" x="100" y="156">2</text>
+  <path class="ln1 arr1" d="M130 152 H 354"/><text class="mid t-sm" x="242" y="144">send_message: file name</text>
+  <circle class="step" cx="100" cy="200" r="11"/><text class="step-t" x="100" y="204">3</text>
+  <path class="ln2 arr2" d="M584 200 H 366"/><text class="mid t-sm" x="475" y="192">fetch the file name</text>
+  <circle class="step" cx="100" cy="240" r="11"/><text class="step-t" x="100" y="244">4</text>
+  <path class="ln2 arr2" d="M584 240 H 366"/><text class="mid t-sm" x="475" y="232">read blocks (SUBSTR)</text>
+  <circle class="step" cx="100" cy="280" r="11"/><text class="step-t" x="100" y="284">5</text>
+  <path class="ln2 arr2" d="M584 280 H 366"/><text class="mid t-sm" x="475" y="272">INCR file:done</text>
+  <circle class="step" cx="100" cy="320" r="11"/><text class="step-t" x="100" y="324">6</text>
+  <path class="ln1 arr1" d="M130 320 H 354"/><text class="mid t-sm" x="242" y="312">GET file:done</text>
+  <path class="ln dash arr" d="M354 344 H 136"/><text class="mid t-sm t-mute" x="242" y="338">reply: 10</text>
+  <circle class="step" cx="100" cy="384" r="11"/><text class="step-t" x="100" y="388">7</text>
+  <path class="ln1 arr1" d="M130 384 H 354"/><text class="mid t-sm" x="242" y="376">DELETE file keys</text>
+  <rect class="b0" x="150" y="412" width="420" height="34" rx="10"/><text class="mid t-b" x="360" y="434">Delete happens only when the count is 10.</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One file, from store to delete.</b> The sender writes, the worker reads and counts, and the sender deletes only when the count reaches 10.</figcaption>
+<div class="legend"><span><i class="l1"></i>Sender actions</span><span><i class="l2"></i>Worker actions</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: the sender's code (Listing 6.30)</h3>
+<p>The listing below has two functions. The second one, <code>_clean()</code>, is called by the first.</p>
+<p class="listing-cap"><b>Listing 6.30</b> The copy_logs_to_redis() function</p>
+<pre><code class="lang-python">def copy_logs_to_redis(conn, path, channel, count=10,
+                       limit=2**30, quit_when_done=True):
+    bytes_in_redis = 0
+    waiting = deque()
+    create_chat(conn, 'source', map(str, range(count)), '', channel)
+    count = str(count)
+    for logfile in sorted(os.listdir(path)):
+        full_path = os.path.join(path, logfile)
+
+        fsize = os.stat(full_path).st_size
+        while bytes_in_redis + fsize &gt; limit:
+            cleaned = _clean(conn, channel, waiting, count)
+            if cleaned:
+                bytes_in_redis -= cleaned
+            else:
+                time.sleep(.25)
+
+        with open(full_path, 'rb') as inp:
+            block = ' '
+            while block:
+                block = inp.read(2**17)
+                conn.append(channel+logfile, block)
+
+        send_message(conn, channel, 'source', logfile)
+
+        bytes_in_redis += fsize
+        waiting.append((logfile, fsize))
+
+    if quit_when_done:
+        send_message(conn, channel, 'source', ':done')
+
+    while waiting:
+        cleaned = _clean(conn, channel, waiting, count)
+        if cleaned:
+            bytes_in_redis -= cleaned
+        else:
+            time.sleep(.25)
+
+def _clean(conn, channel, waiting, count):
+    if not waiting:
+        return 0
+    w0 = waiting[0][0]
+    if conn.get(channel + w0 + ':done') == count:
+        conn.delete(channel + w0, channel + w0 + ':done')
+        return waiting.popleft()[1]
+    return 0</code></pre>
+<ul>
+<li><code>def copy_logs_to_redis(conn, path, channel, count=10,</code> starts the function. The defaults are 10 workers, a limit of <code>2**30</code> bytes and a final <code>:done</code> message. The next line continues the arguments.</li>
+<li><code>bytes_in_redis = 0</code> starts a local count of the bytes that the sender has put into Redis. The count lives in the sender's memory. It is not read from Redis.</li>
+<li><code>waiting = deque()</code> creates an empty deque. A deque is a list that is fast to add to and remove from both ends. It holds the files that are not yet removed.</li>
+<li><code>create_chat(conn, 'source', map(str, range(count)), '', channel)</code> creates the chat that will be used to send messages to clients. The side note says exactly that. The receivers are the IDs '0' to '9'. The book does not show <code>create_chat()</code> on these pages. It is defined in section 6.5.</li>
+<li><code>count = str(count)</code> changes the count to text. The <code>_clean()</code> function compares this text with the value read from Redis.</li>
+<li><code>for logfile in sorted(os.listdir(path)):</code> goes through the file names in sorted order. The side note says: “Iterate over all of the log files.”</li>
+<li><code>full_path = os.path.join(path, logfile)</code> joins the folder path and the file name.</li>
+<li><code>fsize = os.stat(full_path).st_size</code> reads the size of the file in bytes.</li>
+<li><code>while bytes_in_redis + fsize &gt; limit:</code> repeats while the file would not fit under the limit. The side note says: “Clean out finished files if we need more room.”</li>
+<li><code>cleaned = _clean(conn, channel, waiting, count)</code> tries to remove the oldest finished file. It returns that file's size, or 0.</li>
+<li><code>if cleaned:</code> and <code>bytes_in_redis -= cleaned</code> take the removed size off the local count.</li>
+<li><code>else: time.sleep(.25)</code> waits a quarter of a second, then checks again.</li>
+<li><code>with open(full_path, 'rb') as inp:</code> opens the file for reading as bytes. The side note says: “Upload the file to Redis.”</li>
+<li><code>block = ' '</code> sets a value that is true. This makes the <code>while</code> loop run at least once.</li>
+<li><code>block = inp.read(2**17)</code> reads the next 131,072 bytes. An empty result means the end of the file.</li>
+<li><code>conn.append(channel+logfile, block)</code> adds the block to the end of the Redis key for this file. The side note “Upload the file to Redis.” covers this block. <code>APPEND</code> is covered in <a data-ref="string-substring-commands">string commands</a>.</li>
+<li><code>send_message(conn, channel, 'source', logfile)</code> sends the file name to the chat. The side note says: “Notify the listeners that the file is ready.”</li>
+<li><code>bytes_in_redis += fsize</code> adds the file size to the local count. The side note says: “Update our local information about Redis' memory use.”</li>
+<li><code>waiting.append((logfile, fsize))</code> adds the file name and its size to the end of the waiting list.</li>
+<li><code>if quit_when_done:</code> and <code>send_message(conn, channel, 'source', ':done')</code> send the <code>:done</code> message after the last file. The side note says: “We are out of files, so signal that it's done.”</li>
+<li><code>while waiting:</code> repeats until every file is removed. The side note says: “Clean up the files when we're done.” The loop has the same steps as above.</li>
+<li><code>def _clean(conn, channel, waiting, count):</code> defines the cleanup helper. The side note says: “How we actually perform the cleanup from Redis.”</li>
+<li><code>if not waiting: return 0</code> returns 0 when no file is waiting.</li>
+<li><code>w0 = waiting[0][0]</code> gets the name of the oldest waiting file. Only this file is checked.</li>
+<li><code>if conn.get(channel + w0 + ':done') == count:</code> reads the done counter for that file. It checks whether all workers have finished.</li>
+<li><code>conn.delete(channel + w0, channel + w0 + ':done')</code> removes the file key and its done counter.</li>
+<li><code>return waiting.popleft()[1]</code> removes the file from the waiting list and returns its size.</li>
+<li><code>return 0</code> means no file was removed. The caller then waits.</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection, a folder path, a channel name, the worker count (10 by default), a limit in bytes (2**30 by default) and a flag for the final message.</div><div><b>Output</b>No return value. Files are stored in Redis and then removed. The book gives no sample output.</div></div>
+<div class="block note" data-label="Not from the book: Python 3 and bytes"><p>With Python 3 and the default client, <code>conn.get()</code> returns bytes, such as <code>b'10'</code>. That value does not equal the text <code>'10'</code>. Create the client with <code>decode_responses=True</code>, or compare with the number instead.</p></div>
+
+<h2 id="receiving-files">Receiving files</h2>
+<div class="tldr"><p>A worker waits for file names in the chat. It reads each file from Redis, line by line, and then counts the file as done.</p></div>
+
+<h3 class="q" data-step="what" id="c-process-logs-from-redis" data-def="process_logs_from_redis() is the worker loop. It fetches file names from the chat, reads each file from Redis, and stops at the :done signal.">What does process_logs_from_redis() do?</h3>
+<p>Each worker runs this function. It fetches the names of new log files from the group chat.</p>
+<p>It reads each file from Redis and passes every line to a callback. A callback is a function that another function calls for each item.</p>
+<p>After each file, it increases the done counter for that file. It stops when it receives <code>:done</code>.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A worker gets two messages</div><div class="example-body"><p>A worker receives the name a.log, then the name :done. It reads all of a.log, counts it as done, and then stops.</p></div></div>
+
+<h3 class="q" data-step="how">How does a worker process one file?</h3>
+<p>The loop repeats these steps for each message.</p>
+<ol class="steps">
+<li><b>Fetch.</b> Get the new messages from the chat. Each message holds a file name.</li>
+<li><b>Check for the end.</b> If the name is <code>:done</code>, stop the loop.</li>
+<li><b>Skip empty names.</b> Go to the next message.</li>
+<li><b>Choose a reader.</b> Use the gzip reader for names ending in .gz. Use the plain reader for all other names.</li>
+<li><b>Read the lines.</b> Pass each line to the callback.</li>
+<li><b>Flush.</b> Call the callback with None. This makes it write its counts to Redis.</li>
+<li><b>Count it done.</b> Increase the done counter for the file. The sender reads this counter.</li>
+<li><b>Wait if idle.</b> If no messages came in, wait 0.1 seconds, then fetch again.</li>
+</ol>
+
+<figure class="diagram" id="dg-receive-flow">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Worker loop. Fetch file names from the chat. If the name is done, stop. Otherwise read lines from Redis, call the callback for each line, and increase the done counter. The loop repeats.">
+  <rect class="b1" x="20" y="50" width="116" height="110" rx="10"/>
+  <use href="#ic-chat" class="ic i1" x="60" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="78" y="116">Fetch</text><text class="mid t-sm" x="78" y="134">file names</text><text class="mid t-sm" x="78" y="152">from chat</text>
+  <circle class="step" cx="24" cy="46" r="12"/><text class="step-t" x="24" y="50">1</text>
+  <rect class="b4" x="161" y="50" width="116" height="110" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="199" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="219" y="116">Is it</text><text class="mid t-mono" x="219" y="134">:done?</text>
+  <circle class="step" cx="165" cy="46" r="12"/><text class="step-t" x="165" y="50">2</text>
+  <rect class="b5" x="161" y="200" width="116" height="50" rx="10"/>
+  <use href="#ic-power" class="ic i5" x="170" y="210" width="30" height="30"/>
+  <text class="t-b" x="210" y="230">Stop</text>
+  <path class="ln5 arr5" d="M219 160 V 196"/><text class="t-sm" x="231" y="184">yes</text>
+  <rect class="b1" x="302" y="50" width="116" height="110" rx="10"/>
+  <use href="#ic-file" class="ic i1" x="340" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="360" y="116">Read lines</text><text class="mid t-sm" x="360" y="134">from Redis</text>
+  <circle class="step" cx="306" cy="46" r="12"/><text class="step-t" x="306" y="50">3</text>
+  <rect class="b1" x="443" y="50" width="116" height="110" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="481" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="501" y="116">Call the</text><text class="mid t-b" x="501" y="134">callback</text><text class="mid t-sm" x="501" y="152">per line</text>
+  <circle class="step" cx="447" cy="46" r="12"/><text class="step-t" x="447" y="50">4</text>
+  <rect class="b2" x="584" y="50" width="116" height="110" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="622" y="60" width="36" height="36"/>
+  <text class="mid t-b" x="642" y="116">INCR</text><text class="mid t-mono" x="642" y="134">file:done</text>
+  <circle class="step" cx="588" cy="46" r="12"/><text class="step-t" x="588" y="50">5</text>
+  <path class="ln arr" d="M136 105 H 157"/>
+  <path class="ln arr" d="M277 105 H 298"/><text class="mid t-sm" x="287" y="94">no</text>
+  <path class="ln arr" d="M418 105 H 439"/>
+  <path class="ln arr" d="M559 105 H 580"/>
+  <path class="ln arr" d="M642 160 V 262 H 78 V 164"/><text class="mid t-sm" x="360" y="282">repeat for the next message</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One pass of the worker loop.</b> A name of <code>:done</code> stops the loop. Any other name is read line by line, and its done counter goes up.</figcaption>
+<div class="legend"><span><i class="l1"></i>Read and callback steps</span><span><i class="l4"></i>Decision</span><span><i class="l5"></i>Stop</span><span><i class="l2"></i>Done counter</span></div>
+</figure>
+
+<p>Receiving file names is straightforward. The hard work of reading the file is in helper functions. Those functions return sequences of log lines.</p>
+<p>The worker must increase the counter for each file. Without it, the sender never learns that the file is finished. The sender then cannot remove the file.</p>
+
+<h3 class="q" data-step="example">Example: the worker loop (Listing 6.31)</h3>
+<p class="listing-cap"><b>Listing 6.31</b> The process_logs_from_redis() function</p>
+<pre><code class="lang-python">def process_logs_from_redis(conn, id, callback):
+    while 1:
+        fdata = fetch_pending_messages(conn, id)
+
+        for ch, mdata in fdata:
+            for message in mdata:
+                logfile = message['message']
+
+                if logfile == ':done':
+                    return
+                elif not logfile:
+                    continue
+
+                block_reader = readblocks
+                if logfile.endswith('.gz'):
+                    block_reader = readblocks_gz
+
+                for line in readlines(conn, ch+logfile, block_reader):
+                    callback(conn, line)
+                callback(conn, None)
+
+                conn.incr(ch + logfile + ':done')
+
+        if not fdata:
+            time.sleep(.1)</code></pre>
+<ul>
+<li><code>def process_logs_from_redis(conn, id, callback):</code> defines the worker loop. It takes a Redis connection, the worker's ID and a callback.</li>
+<li><code>while 1:</code> repeats forever. The loop ends only when the <code>:done</code> message arrives.</li>
+<li><code>fdata = fetch_pending_messages(conn, id)</code> fetches the new messages for this worker. The side note says: “Fetch the list of files.” The book defines this function in section 6.5.</li>
+<li><code>for ch, mdata in fdata:</code> goes through each chat with new messages. <code>ch</code> is the chat. <code>mdata</code> holds its messages.</li>
+<li><code>for message in mdata:</code> goes through each message in that chat.</li>
+<li><code>logfile = message['message']</code> takes the text of the message. That text is the file name.</li>
+<li><code>if logfile == ':done':</code> checks for the end signal. The side note says: “No more log files.” Then <code>return</code> ends the function.</li>
+<li><code>elif not logfile:</code> and <code>continue</code> skip an empty message and move to the next one.</li>
+<li><code>block_reader = readblocks</code> chooses the plain block reader. The side note says: “Choose a block reader.”</li>
+<li><code>if logfile.endswith('.gz'):</code> checks for a gzip file name. If it matches, <code>block_reader = readblocks_gz</code> picks the gzip reader.</li>
+<li><code>for line in readlines(conn, ch+logfile, block_reader):</code> goes through the lines of the file. The Redis key is the chat name plus the file name. This is the same key the sender used. The side note says: “Iterate over the lines.”</li>
+<li><code>callback(conn, line)</code> passes one line to the callback. The side note says: “Pass each line to the callback.”</li>
+<li><code>callback(conn, None)</code> passes <code>None</code> after the last line. The side note says: “Force a flush of our aggregate caches.” This writes the pending counts to Redis.</li>
+<li><code>conn.incr(ch + logfile + ':done')</code> adds 1 to the done counter for this file. The side note says: “Report that we're finished with the log.” The sender reads this counter. <code>INCR</code> is covered in <a data-ref="incr-command">INCR</a>.</li>
+<li><code>if not fdata:</code> and <code>time.sleep(.1)</code> wait 0.1 seconds when no messages came in. This stops the loop from running at full speed while it waits.</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection, the worker's ID (such as '0'), and a callback function.</div><div><b>Output</b>No value is returned. The function returns only when the <code>:done</code> message arrives. The book gives no sample output.</div></div>
+
+<h2 id="processing-files">Processing files</h2>
+<div class="tldr"><p>Reader functions turn Redis data into lines. A generator gives back one line at a time. A gzip reader removes the header and decompresses each block.</p></div>
+
+<h3 class="q" data-step="what" id="c-readlines-generator" data-def="The line reader generator, readlines(), reads blocks of data from Redis and yields one complete line at a time. It uses readblocks() to read the blocks.">What are the line reader generators?</h3>
+<p>A <dfn>generator</dfn> is a function that gives back values one at a time. It uses the keyword <code>yield</code> to do this.</p>
+<p><code>readlines()</code> gets blocks of data from a block reader. It finds the line breaks, and it yields each complete line.</p>
+<p><code>readblocks()</code> is a block reader. It reads raw blocks of data from one Redis key.</p>
+<p><code>readblocks_gz()</code> is the second block reader. It reads the same blocks, but it also decompresses gzip files.</p>
+<p>The block reader is a separate layer on purpose. The book says this layer can be replaced later. Other readers could read from a file system, from memcached, or from a ZSET.</p>
+<p>memcached is a separate cache server, similar to Redis.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A line split across two blocks</div><div class="example-body"><p>Block 1 ends with the text 13:5. Block 2 starts with 5:36 achievement-762. readlines() keeps the first part, then yields the full line once block 2 arrives.</p></div></div>
+
+<div class="block note" data-label="Sidebar from the book: generators with yield"><p>Listing 6.32 is the first real use of Python generators with the <code>yield</code> statement. A generator lets Python pause and resume code. This makes it easy to loop over a sequence of data.</p><p>The book links to the Python language tutorial on generators: <code>http://mng.bz/Z2b1</code>.</p></div>
+
+<h3 class="q" data-step="how">How does readlines() turn blocks into lines?</h3>
+<p>A block can stop in the middle of a line. The reader keeps that partial line and joins it to the next block.</p>
+<ol class="steps">
+<li><b>Start.</b> Set an empty text value called <code>out</code>.</li>
+<li><b>Get a block.</b> Take the next block from the block reader and add it to <code>out</code>.</li>
+<li><b>Find the last break.</b> Find the last line break with <code>rfind()</code>. The result is -1 if there is none.</li>
+<li><b>Yield complete lines.</b> If a break exists, split the text before it into lines. Yield each line, with its break. Keep the rest in <code>out</code>.</li>
+<li><b>Stop at the end.</b> If the block is empty, yield what is left in <code>out</code>, then stop.</li>
+</ol>
+<p>The book says <code>rfind()</code> with <code>split()</code> is faster than other ways of finding line breaks in Python.</p>
+
+<figure class="diagram" id="dg-block-carryover">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Block 1 ends with a partial line, 13:5. Block 2 starts with 5:36 achievement-762. The reader joins the two parts and yields one full log line.">
+  <text class="t-b" x="20" y="30">Block 1 (illustrative split)</text>
+  <rect class="b0" x="20" y="38" width="440" height="46" rx="8"/>
+  <text class="t-mono" x="34" y="66">173.194.38.137 2011-10-10 13:5</text>
+  <rect class="b3" x="480" y="38" width="220" height="46" rx="8"/>
+  <text class="t-sm" x="494" y="56">kept for the next block</text>
+  <text class="t-mono" x="494" y="74">13:5</text>
+  <text class="t-b" x="20" y="116">Block 2 (illustrative split)</text>
+  <rect class="b0" x="20" y="124" width="440" height="46" rx="8"/>
+  <text class="t-mono" x="34" y="152">5:36 achievement-762</text>
+  <path class="ln3 arr3" d="M590 84 V 172"/>
+  <path class="ln arr" d="M460 147 H 500 V 172"/>
+  <rect class="b4" x="120" y="176" width="480" height="44" rx="10"/>
+  <text class="mid t-b" x="360" y="203">join the kept part and block 2</text>
+  <path class="ln arr" d="M360 220 V 250"/>
+  <rect class="b2" x="90" y="252" width="540" height="44" rx="10"/>
+  <text class="mid t-mono" x="360" y="280">173.194.38.137 2011-10-10 13:55:36 achievement-762</text>
+  <text class="mid t-sm t-mute" x="360" y="318">readlines() yields this as one full line</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>A line that spans two blocks.</b> The split point is illustrative. The book does not show block boundaries here. The full line is the book's sample line.</figcaption>
+<div class="legend"><span><i class="l3"></i>Kept partial line</span><span><i class="l4"></i>Join step</span><span><i class="l2"></i>Full line</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: the line reader (Listing 6.32)</h3>
+<div class="block note" data-label="Book wording"><p>The text says that readlines() works “when provided with blocks as in listing 6.32”. Listing 6.32 does not provide blocks. The blocks come from listings 6.33 and 6.34, so this is a wording slip, not a code error.</p></div>
+<p class="listing-cap"><b>Listing 6.32</b> The readlines() function</p>
+<pre><code class="lang-python">def readlines(conn, key, rblocks):
+    out = ''
+    for block in rblocks(conn, key):
+        out += block
+        posn = out.rfind('\n')
+        if posn &gt;= 0:
+            for line in out[:posn].split('\n'):
+                yield line + '\n'
+            out = out[posn+1:]
+        if not block:
+            yield out
+            break</code></pre>
+<ul>
+<li><code>def readlines(conn, key, rblocks):</code> defines the line reader. It takes a connection, a Redis key and a block reader function, named <code>rblocks</code>.</li>
+<li><code>out = ''</code> starts an empty text value. It holds the data that has not yet become a full line.</li>
+<li><code>for block in rblocks(conn, key):</code> gets the blocks one at a time from the block reader.</li>
+<li><code>out += block</code> adds the new block to the unfinished text.</li>
+<li><code>posn = out.rfind('\n')</code> finds the position of the last line break. <code>rfind()</code> returns -1 when there is none. The side note says: “Find the rightmost line break if any; rfind() returns -1 on failure.”</li>
+<li><code>if posn &gt;= 0:</code> checks that a line break was found. The side note says: “We found a line break.”</li>
+<li><code>for line in out[:posn].split('\n'):</code> splits all the text before the last break into lines. The side note says: “Split on all of the line breaks.”</li>
+<li><code>yield line + '\n'</code> gives back each line, with its line break added back. The side note says: “Yield each line.”</li>
+<li><code>out = out[posn+1:]</code> keeps the text after the last break. This partial line waits for the next block. The side note says: “Keep track of the trailing data.”</li>
+<li><code>if not block:</code> checks for an empty block, which means there is no more data. The side note says: “We're out of data.”</li>
+<li><code>yield out</code> and <code>break</code> give back the last text and then end the loop.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection, a Redis key, and a block reader such as readblocks or readblocks_gz.</div><div><b>Output</b>One complete line at a time. Each line ends with a line break. The book gives no sample output.</div></div>
+
+<p class="listing-cap"><b>Listing 6.33</b> The readblocks() generator</p>
+<pre><code class="lang-python">def readblocks(conn, key, blocksize=2**17):
+    lb = blocksize
+    pos = 0
+    while lb == blocksize:
+        block = conn.substr(key, pos, pos + blocksize - 1)
+        yield block
+        lb = len(block)
+        pos += lb
+    yield ''</code></pre>
+<ul>
+<li><code>def readblocks(conn, key, blocksize=2**17):</code> defines a block reader. The default block size is <code>2**17</code>, which is 131,072 bytes.</li>
+<li><code>lb = blocksize</code> sets the length of the last block to the full size. This lets the loop start.</li>
+<li><code>pos = 0</code> is the byte position where the next block starts.</li>
+<li><code>while lb == blocksize:</code> repeats while the last block was full. The side note says: “Keep fetching more data as long as we don't have a partial read.”</li>
+<li><code>block = conn.substr(key, pos, pos + blocksize - 1)</code> reads the bytes from <code>pos</code> to <code>pos + blocksize - 1</code>. The range includes both ends, so this reads exactly one block. The side note says: “Fetch the block.” <code>SUBSTR</code> is an older name for <code>GETRANGE</code>, covered in <a data-ref="string-substring-commands">string commands</a>.</li>
+<li><code>yield block</code> gives the block to the caller.</li>
+<li><code>lb = len(block)</code> stores the real length of the block. <code>pos += lb</code> moves the position forward. The side note says: “Prepare for the next pass.”</li>
+<li><code>yield ''</code> gives an empty block at the end. The <code>readlines()</code> function uses it as the end signal.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection and a Redis key.</div><div><b>Output</b>Blocks of up to 131,072 bytes, then one empty block. The book gives no sample output.</div></div>
+
+<h3 class="q" data-step="how" id="c-readblocks-gz" data-def="readblocks_gz() is a block reader for gzip files. It skips the gzip header, then decompresses each block of data.">How does readblocks_gz() read gzip data?</h3>
+<p><dfn>gzip</dfn> is a file format that stores data in fewer bytes. A gzip file starts with a header. The header holds extra information about the file.</p>
+<p>The basic header is 10 bytes long. Some headers add optional fields, and flag bits say which fields are present.</p>
+
+<figure class="diagram" id="dg-gzip-layout">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="A gzip file has a header of at least 10 bytes, optional fields, and compressed data. The first three bytes must be 1f, 8b and 08.">
+  <use href="#ic-file" class="ic i7" x="20" y="14" width="34" height="34"/>
+  <text class="t-b" x="64" y="38">gzip file</text>
+  <text class="t-sm t-mute" x="20" y="72">The first three bytes must be:</text>
+  <rect class="b1" x="20" y="80" width="56" height="30" rx="6"/><text class="mid t-mono" x="48" y="100">1f</text>
+  <rect class="b1" x="86" y="80" width="56" height="30" rx="6"/><text class="mid t-mono" x="114" y="100">8b</text>
+  <rect class="b1" x="152" y="80" width="56" height="30" rx="6"/><text class="mid t-mono" x="180" y="100">08</text>
+  <rect class="b3" x="20" y="130" width="250" height="70" rx="10"/>
+  <text class="mid t-b" x="145" y="160">Header</text><text class="mid t-sm" x="145" y="180">at least 10 bytes</text>
+  <rect class="b0" x="280" y="130" width="150" height="70" rx="10"/>
+  <text class="mid t-b" x="355" y="160">Optional</text><text class="mid t-sm" x="355" y="180">if flag bits are set</text>
+  <rect class="b2" x="440" y="130" width="260" height="70" rx="10"/>
+  <text class="mid t-b" x="570" y="160">Compressed data</text><text class="mid t-sm" x="570" y="180">decompressed block by block</text>
+  <path class="ln3 arr3" d="M145 204 V 224"/><text class="mid t-sm" x="145" y="242">skipped after checks</text>
+  <path class="ln2 arr2" d="M570 204 V 224"/><text class="mid t-sm" x="570" y="242">decompressed</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The layout of a gzip file.</b> The reader checks the first three bytes, skips the header, and decompresses the rest.</figcaption>
+<div class="legend"><span><i class="l1"></i>Bytes to check</span><span><i class="l3"></i>Skipped header</span><span><i class="l2"></i>Compressed data</span></div>
+</figure>
+
+<p>The reader reads the header first. It then decompresses the data after the header.</p>
+<p>Much of the code in <code>readblocks_gz()</code> parses the header. The book says this is unfortunately necessary.</p>
+<ol class="steps">
+<li><b>Read blocks.</b> Use <code>readblocks()</code> to get raw blocks until the header is complete.</li>
+<li><b>Check the start.</b> The first three bytes must be <code>\x1f\x8b\x08</code>. Otherwise the reader stops with an error.</li>
+<li><b>Skip the header.</b> Read the flag bits to find the optional fields, and skip them.</li>
+<li><b>Start a decompressor.</b> Create a decompressor for the compressed data that follows the header.</li>
+<li><b>Decompress each block.</b> Give back the decompressed bytes. At the end, give back the last chunk.</li>
+</ol>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>A valid start and an invalid start</div><div class="example-body"><p>A file that starts with the bytes 1f 8b 08 passes the first check. A file that starts with other bytes raises an IOError, and the reader stops.</p></div></div>
+
+<p class="listing-cap"><b>Listing 6.34</b> The readblocks_gz() generator</p>
+<pre><code class="lang-python">def readblocks_gz(conn, key):
+    inp = ''
+    decoder = None
+    for block in readblocks(conn, key, 2**17):
+        if not decoder:
+            inp += block
+            try:
+                if inp[:3] != "\x1f\x8b\x08":
+                    raise IOError("invalid gzip data")
+                i = 10
+                flag = ord(inp[3])
+                if flag &amp; 4:
+                    i += 2 + ord(inp[i]) + 256*ord(inp[i+1])
+                if flag &amp; 8:
+                    i = inp.index('\0', i) + 1
+                if flag &amp; 16:
+                    i = inp.index('\0', i) + 1
+                if flag &amp; 2:
+                    i += 2
+
+                if i &gt; len(inp):
+                    raise IndexError("not enough data")
+            except (IndexError, ValueError):
+                continue
+
+            else:
+                block = inp[i:]
+                inp = None
+                decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                if not block:
+                    continue
+
+        if not block:
+            yield decoder.flush()
+            break
+
+        yield decoder.decompress(block)</code></pre>
+<ul>
+<li><code>def readblocks_gz(conn, key):</code> defines the gzip block reader. It takes a connection and a Redis key.</li>
+<li><code>inp = ''</code> holds the header bytes until the header is read in full.</li>
+<li><code>decoder = None</code> holds the decompressor, once it is ready.</li>
+<li><code>for block in readblocks(conn, key, 2**17):</code> reads raw blocks from Redis. The side note says: “Read the raw data from Redis.”</li>
+<li><code>if not decoder:</code> is true until the header has been read.</li>
+<li><code>inp += block</code> adds the block to the header text.</li>
+<li><code>try:</code> starts a block that catches errors caused by an incomplete header.</li>
+<li><code>if inp[:3] != "\x1f\x8b\x08":</code> checks the first three bytes. If they do not match, <code>raise IOError("invalid gzip data")</code> stops the reader.</li>
+<li><code>i = 10</code> sets the position just after the basic 10-byte header.</li>
+<li><code>flag = ord(inp[3])</code> reads the flag byte. Each bit says whether an optional field is present. This part covers the header lines, down to <code>if flag &amp; 2:</code>. The side note says: “Parse the header information so that we can get the compressed data.”</li>
+<li><code>if flag &amp; 4:</code> checks for an extra field. When it is set, <code>i</code> moves past it. The length of the field is stored in the next two bytes.</li>
+<li><code>if flag &amp; 8:</code> checks for a file name field. The field ends at a zero byte. <code>inp.index('\0', i)</code> finds that byte.</li>
+<li><code>if flag &amp; 16:</code> checks for a comment field. It also ends at a zero byte.</li>
+<li><code>if flag &amp; 2:</code> checks for a 2-byte header check value. <code>i += 2</code> skips it.</li>
+<li><code>if i &gt; len(inp):</code> checks whether the header is longer than the data read so far. The side note says: “We haven't read the full header yet.” Then <code>raise IndexError</code> starts the retry path.</li>
+<li><code>except (IndexError, ValueError): continue</code> moves on to the next block. <code>inp.index()</code> raises ValueError until the zero byte arrives.</li>
+<li><code>else:</code> runs when the header was read without errors. The side note says: “We found the header; prepare the decompressor.”</li>
+<li><code>block = inp[i:]</code> keeps the bytes after the header. <code>inp = None</code> frees the header text.</li>
+<li><code>decoder = zlib.decompressobj(-zlib.MAX_WBITS)</code> creates a decompressor. zlib is a Python library for compression. The negative value means the data has no zlib header.</li>
+<li><code>if not block: continue</code> reads the next block when no data follows the header.</li>
+<li>The second <code>if not block:</code> runs when there are no more blocks. It yields <code>decoder.flush()</code>, which holds the last decompressed bytes, and then <code>break</code> ends the loop. The side note says: “We're out of data; yield the last chunk.”</li>
+<li><code>yield decoder.decompress(block)</code> gives back the decompressed bytes for this block. The side note says: “Yield a decompressed block.”</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection and a Redis key that holds gzip data.</div><div><b>Output</b>Decompressed bytes, one block at a time. The book gives no sample output.</div></div>
+<div class="block note" data-label="Book typo"><p>The side note next to <code>block = inp[i:]</code> says “prepare the decompresser”. The word should be “decompressor”.</p></div>
+
+<h3 class="q">Why does the book use gzip for log files?</h3>
+<p>The book gives a short comparison of compression methods. Each method trades size, speed and availability.</p>
+<ul class="points">
+<li><b>gzip</b>For log files, it cuts the storage space by 2 to 5 times. Decompression is fairly fast, and gzip is widely available.</li>
+<li><b>bzip2 and lzma/xz</b>These compress better than gzip. The book says many other methods also compress better.</li>
+<li><b>lz4, lzop, snappy and QuickLZ</b>These are faster than gzip. The book says many other methods are also faster.</li>
+<li><b>bzip2</b>It comes close to gzip for availability. The book says no other method is as widely available.</li>
+</ul>
+<p>gzip also gives a useful range of trade-offs between compression and CPU use. CPU means the processor that runs the program.</p>
+<div class="block note" data-label="Not from the book: Python 3 and bytes"><p>The book's code uses Python 2 string handling. In Python 3, data from Redis is bytes. The string checks and the <code>ord()</code> calls need changes.</p></div>
+
+<div class="takeaways"><ul>
+<li>Redis can hold a file, so that many workers can read it without copies.</li>
+<li>Local aggregation counts in memory and writes totals to Redis. The book cuts about 10 million writes a day to about 300.</li>
+<li>The sender stores each file in blocks of 131,072 bytes, under a memory limit of 2**30 bytes.</li>
+<li>A file is removed only after all 10 workers have counted it as done.</li>
+<li>A worker reads each file line by line, and it stops at the <code>:done</code> message.</li>
+<li>A block can end in the middle of a line. The reader keeps the partial line and joins it to the next block.</li>
+<li>A gzip file starts with the bytes 1f 8b 08. The reader skips the header and then decompresses the data.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="file-distribution-redis">Distributing files through Redis</a> · <a data-ref="local-aggregation">Local aggregation</a> · <a data-ref="copy-logs-to-redis">copy_logs_to_redis()</a> · <a data-ref="process-logs-from-redis">process_logs_from_redis()</a> · <a data-ref="readlines-generator">Line reader generator</a> · <a data-ref="readblocks-gz">Gzip block reader</a> · <a data-ref="ip-to-city-lookup">IP-to-city lookup</a> · <a data-ref="group-chat-pull-messaging">Group chat pull messaging</a> · <a data-ref="string-substring-commands">String commands</a> · <a data-ref="incr-command">INCR</a></p></div>

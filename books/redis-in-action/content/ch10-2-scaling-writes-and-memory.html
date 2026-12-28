@@ -1,0 +1,442 @@
+<h1>Scaling writes and memory capacity</h1>
+<p class="lead">One Redis server has a limit on memory and on writes. <a data-ref="client-side-sharding">Sharding</a> splits your data across several servers, so each server holds only part of it. This page explains sharding and the Python code the book uses for it.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>When must you split data across several Redis servers?</li>
+<li>What should you try before you add more servers?</li>
+<li>What is presharding, and why plan the number of shards early?</li>
+<li>How are the settings for each shard stored?</li>
+<li>How does a decorator give a function the right shard connection?</li>
+</ul></div>
+
+<h2 id="scaling-writes-and-memory-capacity">Scaling writes and memory capacity</h2>
+<div class="tldr"><p>Sharding splits keys across several Redis servers. Each server then stores less data and takes fewer writes. Try the cheaper fixes first.</p></div>
+
+<h3 class="q" data-step="what" id="c-scaling-writes" data-def="Scaling writes and memory with sharding means splitting data across several Redis servers, so each server stores and writes only part of the data.">What does it mean to scale writes and memory?</h3>
+<p>Chapter 2 built a cache. The cache stores rendered web pages in Redis. It made pages load faster and cut processing work.</p>
+<p>The cache has grown to the largest machine the team can afford. A machine is one computer. The data must now split among a group of smaller machines.</p>
+<p>Sharding is the way to split the data. Each key goes to one shard, and each shard is its own Redis server. For example, the page cache could place its keys across four servers (illustrative).</p>
+
+<figure class="diagram" id="dg-keys-to-shards">
+<svg class="dg" viewBox="0 0 720 340" role="img" aria-label="Your app sends each key to a shard function. The shard function sends each key to one of four shard servers.">
+  <rect class="b1" x="20" y="116" width="150" height="100" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="65" y="124" width="40" height="40"/>
+  <text class="mid t-b" x="95" y="190">Your app</text>
+  <text class="mid t-sm t-mute" x="95" y="208">sends each key</text>
+  <path class="ln arr" d="M170 166 H 230"/>
+  <rect class="b4" x="230" y="106" width="170" height="120" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="265" y="114" width="40" height="40"/>
+  <text class="mid t-b" x="315" y="182">Shard function</text>
+  <text class="mid t-sm" x="315" y="200">picks one shard</text>
+  <text class="mid t-sm" x="315" y="216">for each key</text>
+  <path class="ln arr" d="M400 166 H 435 V 50 H 470"/>
+  <rect class="b2" x="470" y="20" width="230" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="486" y="30" width="40" height="40"/>
+  <text class="t-b" x="540" y="50">Shard 0</text>
+  <text class="t-sm t-mute" x="540" y="68">holds some keys</text>
+  <path class="ln arr" d="M400 166 H 435 V 130 H 470"/>
+  <rect class="b2" x="470" y="100" width="230" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="486" y="110" width="40" height="40"/>
+  <text class="t-b" x="540" y="130">Shard 1</text>
+  <text class="t-sm t-mute" x="540" y="148">holds some keys</text>
+  <path class="ln arr" d="M400 166 H 435 V 210 H 470"/>
+  <rect class="b2" x="470" y="180" width="230" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="486" y="190" width="40" height="40"/>
+  <text class="t-b" x="540" y="210">Shard 2</text>
+  <text class="t-sm t-mute" x="540" y="228">holds some keys</text>
+  <path class="ln arr" d="M400 166 H 435 V 290 H 470"/>
+  <rect class="b2" x="470" y="260" width="230" height="60" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="486" y="270" width="40" height="40"/>
+  <text class="t-b" x="540" y="290">Shard 3</text>
+  <text class="t-sm t-mute" x="540" y="308">holds some keys</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Each key goes to one shard.</b> The shard function picks one shard for each key. Each shard holds only some of the keys (illustrative).</figcaption>
+<div class="legend"><span><i class="l1"></i>App</span><span><i class="l4"></i>Shard function</span><span><i class="l2"></i>Shard (Redis server)</span></div>
+</figure>
+
+<div class="block note" data-label="Scaling write volume"><p>The book discusses sharding mainly as a way to add memory. It also raises write throughput. Throughput means how many writes a server handles each second.</p><p>This helps when one machine has reached its limit for writes.</p></div>
+
+<h3 class="q" data-step="why">Why do we need to shard?</h3>
+<p>One Redis server can hold only so much data in memory. It can also handle only so many writes each second. When you reach one of these limits, a bigger machine may not be enough.</p>
+<p>The book says to check the cheaper fixes first. Sharding is the step to take when they are not enough.</p>
+
+<h3 class="q" data-step="how">What should you try before you shard?</h3>
+<p>The book gives five checks. Work through them before you split the data.</p>
+<ul class="points">
+<li><b>Reduce read data first</b>Check your ways to reduce read data volume. The previous section, Scaling reads, lists several of them.</li>
+<li><b>Move unrelated work apart</b>Move larger, unrelated parts of the work to different servers. The connection decorators from chapter 5 make this easy.</li>
+<li><b>Combine writes in memory</b>Aggregate, or combine, many small writes in your program's memory first. Then send them to Redis. The book says this works for most analytics and statistics work. Chapter 6 covers it.</li>
+<li><b>Use locks or Lua for complex changes</b><a data-ref="watch-multi-exec">WATCH, MULTI and EXEC</a> are Redis commands for changing several keys safely. If they limit you, consider locks from chapter 6. Lua is a scripting language that Redis can run. Chapter 11 covers it.</li>
+<li><b>Check the disk for AOF</b>An <a data-ref="persistence-append-only-file">append-only file (AOF)</a> is a log of write commands. If you use AOF, your disk must keep up with the write volume.</li>
+</ul>
+<p>The book gives two cases to show the disk load.</p>
+<table><thead><tr><th>Write pattern (book's numbers)</th><th>Data written each second</th></tr></thead><tbody>
+<tr><td>400,000 small commands</td><td>A few megabytes per second</td></tr>
+<tr><td>100,000 writes of 1 KB each</td><td>100 megabytes per second</td></tr>
+</tbody></table>
+<p>A kilobyte (KB) is about one thousand bytes. A megabyte is about one million bytes. The second case needs a much faster disk.</p>
+
+<h3 class="q" data-step="what" id="c-presharding" data-def="Presharding means choosing a large, fixed number of shards early, so the number covers the growth you expect later.">What is presharding?</h3>
+<p>The book's methods depend on the number of Redis servers staying more or less fixed. So you choose the number of shards early. This early choice is called presharding.</p>
+
+<h3 class="q" data-step="example">Example: how many shards for two years of growth?</h3>
+<div class="example book" data-title="Presharding into 256 shards"><div class="example-head"><span class="src-badge book">From the book</span>Presharding into 256 shards</div><div class="example-body">
+<p>The book assumes write volume grows 4 times every 6 months. Presharding into 256 shards then covers the next 2 years.</p>
+<p>Two years is four periods of 6 months. So 4 × 4 × 4 × 4 = 256. The book says how far ahead to plan is up to you.</p>
+</div></div>
+<p>The table shows the same growth over time. It is illustrative. It uses the book's rate of 4 times every 6 months.</p>
+<table><thead><tr><th>Time from now</th><th>Write volume compared with today</th></tr></thead><tbody>
+<tr><td>Now</td><td>1 time</td></tr>
+<tr><td>6 months</td><td>4 times</td></tr>
+<tr><td>12 months</td><td>16 times</td></tr>
+<tr><td>18 months</td><td>64 times</td></tr>
+<tr><td>24 months</td><td>256 times</td></tr>
+</tbody></table>
+
+<h3 class="q" data-step="how">How can you start with only a few machines?</h3>
+<p>You may not have enough data yet to justify many machines. The book gives a way to start on one machine.</p>
+<ol class="steps">
+<li>Run one Redis server for each shard on a single machine. Give each server its own port number.</li>
+<li>Or run one Redis server with several databases. Redis databases are separate sets of keys inside one server. Use one database for each shard.</li>
+<li>Give each server its own <a data-ref="persistence-snapshots">snapshot</a> file and AOF file. A snapshot is a saved copy of the data. Each server must write to its own files.</li>
+<li>Later, move each shard to its own machine. The book uses <a data-ref="replication-master-slave">replication</a> and configuration management for this. Configuration management means keeping server settings in one managed place. <a href="#handling-shard-configuration">Handling shard configuration</a> explains the settings.</li>
+</ol>
+
+<figure class="diagram" id="dg-presharding-start">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Left: four shard servers share one machine. Right: each shard runs on its own machine. An arrow shows the move.">
+  <rect class="zone" x="20" y="20" width="330" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">NOW (illustrative)</text>
+  <rect class="b7" x="40" y="60" width="290" height="200" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="54" y="70" width="30" height="30"/>
+  <text class="t-b" x="94" y="91">One machine</text>
+  <rect class="b2" x="60" y="110" width="120" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="68" y="120" width="36" height="36"/>
+  <text class="t-b" x="112" y="144">Shard 0</text>
+  <rect class="b2" x="200" y="110" width="120" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="208" y="120" width="36" height="36"/>
+  <text class="t-b" x="252" y="144">Shard 1</text>
+  <rect class="b2" x="60" y="186" width="120" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="68" y="196" width="36" height="36"/>
+  <text class="t-b" x="112" y="220">Shard 2</text>
+  <rect class="b2" x="200" y="186" width="120" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="208" y="196" width="36" height="36"/>
+  <text class="t-b" x="252" y="220">Shard 3</text>
+  <path class="ln thick arr" d="M356 150 H 384"/>
+  <text class="mid t-sm" x="370" y="138">move</text>
+  <rect class="zone" x="390" y="20" width="310" height="260" rx="12"/>
+  <text class="t-sm t-mute t-b" x="406" y="44">LATER (illustrative)</text>
+  <rect class="b7" x="406" y="64" width="130" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="416" y="74" width="30" height="30"/>
+  <text class="t-b" x="454" y="96">Machine 1</text>
+  <use href="#ic-shard" class="ic i2" x="416" y="110" width="30" height="30"/>
+  <text class="t-sm" x="454" y="130">Shard 0</text>
+  <rect class="b7" x="556" y="64" width="130" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="566" y="74" width="30" height="30"/>
+  <text class="t-b" x="604" y="96">Machine 2</text>
+  <use href="#ic-shard" class="ic i2" x="566" y="110" width="30" height="30"/>
+  <text class="t-sm" x="604" y="130">Shard 1</text>
+  <rect class="b7" x="406" y="172" width="130" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="416" y="182" width="30" height="30"/>
+  <text class="t-b" x="454" y="204">Machine 3</text>
+  <use href="#ic-shard" class="ic i2" x="416" y="218" width="30" height="30"/>
+  <text class="t-sm" x="454" y="238">Shard 2</text>
+  <rect class="b7" x="556" y="172" width="130" height="96" rx="10"/>
+  <use href="#ic-server" class="ic i7" x="566" y="182" width="30" height="30"/>
+  <text class="t-b" x="604" y="204">Machine 4</text>
+  <use href="#ic-shard" class="ic i2" x="566" y="218" width="30" height="30"/>
+  <text class="t-sm" x="604" y="238">Shard 3</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Start small, then spread out.</b> At first, four shards share one machine. Later, each shard can run on its own machine (four shards, illustrative).</figcaption>
+<div class="legend"><span><i class="l7"></i>Machine</span><span><i class="l2"></i>Shard</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharding?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each shard holds only part of the data, so memory needs are shared.</li>
+<li>Each shard takes only part of the writes, so the write load is shared.</li>
+<li>You add memory and write capacity by adding servers.</li>
+<li>The same key goes to the same shard, while the shard count stays the same.</li>
+<li>Much of your existing connection code still works, with small changes.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each shard is another server to run and watch.</li>
+<li>The number of shards should stay about the same, so plan it early.</li>
+<li>Some tasks need data from many shards. These tasks are harder to write.</li>
+<li>Your code must find the right shard for each key.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharding?</h3>
+<p>Sharding fits when one server cannot hold the data or take all the writes. The other options solve only parts of the problem.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sharding</td><td>Keys are split across several servers. Each server holds part of the data.</td><td>One server cannot hold the data or take all the writes.</td></tr>
+<tr><td>Tune first</td><td>Reduce the data, combine writes, and use locks or Lua.</td><td>The server still has room to grow.</td></tr>
+<tr><td>Read replicas</td><td>Copies of the main server, the master, answer reads. Each copy holds all the data, so memory does not grow.</td><td>Reads are the limit, not memory or writes.</td></tr>
+<tr><td>Redis Cluster (not from the book)</td><td>Redis splits keys across servers, called nodes, for you. It uses 16,384 hash slots, which are groups of keys.</td><td>You want Redis itself to manage the shards. The book's code does not use it.</td></tr>
+</tbody></table>
+<p>Shard only after the cheaper fixes are not enough. Plan the shard count early, because the methods rely on it staying fixed.</p>
+
+<h2 id="handling-shard-configuration">Handling shard configuration</h2>
+<div class="tldr"><p>Each shard has its own connection settings. The settings live in Redis, under keys such as config:redis:logs:7.</p></div>
+
+<h3 class="q" data-step="what" id="c-shard-configuration" data-def="Sharded connection configuration stores the connection settings for each shard under a key named config:redis:component:shard.">What is sharded connection configuration?</h3>
+<p>Chapter 5 wrote code that stores connection settings in Redis. The settings are stored as JSON text, which is a simple text format for named values.</p>
+<p>The key pattern is <code>config:redis:&lt;component&gt;</code>. This section uses the same idea for shards. For example, shard 7 of component logs is stored at the key <code>config:redis:logs:7</code>.</p>
+
+<h3 class="q" data-step="why">Why store each shard's settings the same way?</h3>
+<p>The same key pattern lets the code reuse what it already has. The book says you can use much of the chapter 9 code with minor changes.</p>
+<p>The program can also pick up changed settings. It does not need a restart. The book's code checks the stored settings again after a wait time.</p>
+
+<h3 class="q" data-step="how">How does get_redis_connection() return a connection?</h3>
+<p>Listing 10.1 is the book's function for one named configuration. It gets a Redis connection. It makes a new connection only when the settings change.</p>
+<p class="listing-cap"><b>Listing 10.1</b> A function to get a Redis connection based on a named configuration</p>
+<pre><code class="lang-python">def get_redis_connection(component, wait=1):
+    key = 'config:redis:' + component
+    old_config = CONFIGS.get(key, object())
+    config = get_config(
+        config_connection, 'redis', component, wait)
+
+    if config != old_config:
+        REDIS_CONNECTIONS[key] = redis.Redis(**config)
+
+    return REDIS_CONNECTIONS.get(key)</code></pre>
+<p>The book gives no sample input or output for this listing. Here is what each line does.</p>
+<ol class="steps">
+<li><code>def get_redis_connection(component, wait=1):</code> starts the function. <code>component</code> names the settings, such as <code>logs:7</code>. <code>wait=1</code> is the default wait, in seconds, before the settings are read again.</li>
+<li><code>key = 'config:redis:' + component</code> builds the key name. For <code>logs:7</code>, the key is <code>config:redis:logs:7</code>.</li>
+<li><code>old_config = CONFIGS.get(key, object())</code> reads the settings the program saw last time. The book's side note says: fetch the old configuration, if any. If none exist, <code>object()</code> is a placeholder that never matches the settings.</li>
+<li><code>config = get_config(...)</code> reads the current settings. The book's side note says: get the new configuration, if any. The chapter 5 function <code>get_config</code> also saves changed settings in <code>CONFIGS</code>.</li>
+<li><code>if config != old_config:</code> compares the new settings with the old ones. The side note says: create a new connection if they do not match.</li>
+<li><code>REDIS_CONNECTIONS[key] = redis.Redis(**config)</code> makes the new connection. <code>redis.Redis</code> is the class in redis-py, the Python client library for Redis. <code>**config</code> passes each saved setting as a named argument.</li>
+<li><code>return REDIS_CONNECTIONS.get(key)</code> returns the stored connection. The side note says: return the desired connection object. If nothing changed, this is the older connection.</li>
+</ol>
+<p>In short, the function creates a connection only when the settings change. Otherwise, it returns the connection it already has.</p>
+<p>The <code>wait</code> value limits how often Redis is read. The chapter 5 code reads the settings again only after <code>wait</code> seconds have passed.</p>
+<p>The book does not define <code>config_connection</code> on these pages. It is the connection that holds the settings.</p>
+
+<h3 class="q" data-step="how">How does a sharded connection pick its shard?</h3>
+<p>Listing 10.2 gets a connection for one shard of a sharded component. It builds the shard name first. Then it reuses Listing 10.1.</p>
+<p class="listing-cap"><b>Listing 10.2</b> Fetch a connection based on shard information</p>
+<pre><code class="lang-python">def get_sharded_connection(component, key, shard_count, wait=1):
+    shard = shard_key(component, 'x'+str(key), shard_count, 2)
+    return get_redis_connection(shard, wait)</code></pre>
+<p>The book gives no sample input or output for this listing. Here is what each line does.</p>
+<ol class="steps">
+<li><code>def get_sharded_connection(component, key, shard_count, wait=1):</code> starts the function. It takes a component name, an item key such as a session ID, and a shard count.</li>
+<li><code>shard = shard_key(component, 'x'+str(key), shard_count, 2)</code> builds the shard name. The book's side note says: calculate the shard ID of the form component:shard. The result looks like <code>unique:7</code> (illustrative).</li>
+<li><code>'x'+str(key)</code> puts an <code>x</code> in front of the key. The text is then not a plain number, so <code>shard_key()</code> uses its CRC32 path.</li>
+<li>The last number, <code>2</code>, is the shard size that <code>shard_key()</code> expects. With 16 shards, the formula gives 2 × 16 ÷ 2 = 16 shard numbers, from 0 to 15.</li>
+<li><code>return get_redis_connection(shard, wait)</code> passes the shard name to Listing 10.1. The side note says: return the connection.</li>
+</ol>
+<p>Chapter 9 defines <code>shard_key()</code>. See <a data-ref="sharded-hash">Sharded HASH</a> for more. For text keys, the function uses a CRC32 checksum.</p>
+<p>A checksum is a number made from the text. The function then keeps the remainder after dividing by the number of shards. The remainder is what is left after division.</p>
+<p>For 16 shards named <code>unique</code>, the shard names run from <code>unique:0</code> to <code>unique:15</code>. Their settings are at <code>config:redis:unique:0</code> to <code>config:redis:unique:15</code>.</p>
+<div class="block note" data-label="Not from the book: Python 3"><p>The chapter 9 <code>shard_key()</code> code uses Python 2 names. For example, <code>long</code> does not exist in Python 3.</p><p>Also, Python 3's <code>binascii.crc32()</code> needs bytes, so encode the key text first. Check that code before you run it.</p></div>
+
+<h3 class="q" data-step="example">What does one shard's settings look like?</h3>
+<p>The book does not show a settings value. This example is illustrative. It uses made-up host and port values.</p>
+<pre><code class="lang-json">{"host": "10.0.0.17", "port": 6379, "db": 0}</code></pre>
+<p>Here <code>host</code> is the server address. <code>port</code> is the port number. The number 6379 is the usual Redis port. <code>db</code> picks one database inside that server.</p>
+<p>If Redis holds this value at <code>config:redis:logs:7</code>, then <code>get_redis_connection('logs:7')</code> returns a connection to that server (illustrative).</p>
+
+<figure class="diagram html-dg" id="dg-shard-settings-flow"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-shard"/></svg>logs:7<small>shard name</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-key"/></svg>config:redis:logs:7<small>key in Redis</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-file"/></svg>JSON settings<small>host, port and db</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-server"/></svg>Connection<small>made by redis-py</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>From shard name to connection.</b> The name logs:7 becomes a key. The key holds JSON settings. The settings make the connection (illustrative flow).</figcaption>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this design?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each shard has its own settings key, so you can change one shard alone.</li>
+<li>The program can pick up changed settings without a restart.</li>
+<li>Existing connections are kept when the settings do not change.</li>
+<li>It reuses the chapter 5 pattern, so the code looks familiar.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Every shard needs its own key, so 16 shards need 16 keys.</li>
+<li>A wrong value in Redis points the program at the wrong server.</li>
+<li>The program cannot read the settings if the server that holds them is down.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to storing shard settings in Redis?</h3>
+<p>The book stores shard settings in Redis keys. Simpler options also exist. Those options are not from the book.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Settings in Redis keys</td><td>Each shard has a config:redis key. The program reads the keys again after a wait time.</td><td>You want to change settings while the program runs.</td></tr>
+<tr><td>Settings in code (not from the book)</td><td>Host and port values are written in the program or its config file.</td><td>The servers never change, so you do not need to read settings from Redis.</td></tr>
+<tr><td>One key for all shards (not from the book)</td><td>One JSON value holds the settings of every shard.</td><td>There are few shards, and you want one place to edit them.</td></tr>
+</tbody></table>
+
+<h2 id="creating-a-server-sharded-connection-decorator">Creating a server-sharded connection decorator</h2>
+<div class="tldr"><p>A sharded connection decorator finds the shard for a key. It then passes that shard's connection to the function. The function does not need to find the shard itself.</p></div>
+
+<h3 class="q" data-step="what" id="c-sharded-connection-decorator" data-def="A sharded connection decorator is a Python decorator that picks the shard for a key and passes that shard's connection to the function it wraps.">What is a sharded connection decorator?</h3>
+<p>A Python decorator is a function that wraps another function. The line that starts with <code>@</code> applies it. The wrapper can run extra code before and after the original function.</p>
+<p>Chapter 5 wrote a <a data-ref="redis-connection-decorator">redis_connection() decorator</a>. It gives a function a connection for one component.</p>
+<p>This decorator works the same way, but it first picks a shard. For example, <code>count_visit()</code> gets a shard connection without any code to find the shard.</p>
+
+<h3 class="q" data-step="why">Why use a decorator instead of finding the shard in each function?</h3>
+<p>You could call <code>get_sharded_connection()</code> inside every function. The decorator does this work in one place. Each decorated function then uses <code>conn</code> and nothing more.</p>
+<p>The book uses the same three-layer style as chapter 5. The component name goes into the decorator, as before. The decorator also takes the number of shards.</p>
+
+<h3 class="q" data-step="how">How does the decorator wrap a function?</h3>
+<p>Listing 10.3 shows the decorator. It has three nested functions, so it has three layers. Each layer takes a different input.</p>
+<figure class="diagram" id="dg-decorator-layers">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three nested boxes. The outer box takes the settings. The middle box takes the function. The inner box finds the shard and runs the function.">
+  <rect class="zone" x="20" y="16" width="680" height="268" rx="14"/>
+  <text class="t-b" x="40" y="46">Layer 1: sharded_connection(component, shard_count)</text>
+  <text class="t-sm t-mute" x="40" y="66">takes the settings, such as unique and 16</text>
+  <rect class="b1" x="50" y="82" width="620" height="192" rx="12"/>
+  <text class="t-b" x="70" y="112">Layer 2: wrapper(function)</text>
+  <text class="t-sm t-mute" x="70" y="132">takes the function to wrap, such as count_visit</text>
+  <rect class="b2" x="80" y="150" width="560" height="110" rx="10"/>
+  <text class="t-b" x="100" y="180">Layer 3: call(key, *args, **kwargs)</text>
+  <text class="t-sm t-mute" x="100" y="200">takes the key first, then the other arguments</text>
+  <circle class="step" cx="112" cy="232" r="11"/><text class="step-t" x="112" y="236">1</text>
+  <text class="t-sm" x="132" y="236">Get the shard connection</text>
+  <path class="ln arr" d="M302 232 H 322"/>
+  <circle class="step" cx="340" cy="232" r="11"/><text class="step-t" x="340" y="236">2</text>
+  <text class="t-sm" x="360" y="236">Run the function with conn</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three layers, one decorator.</b> The outer layer takes the settings. The middle layer takes the function. The inner layer finds the shard and runs the function.</figcaption>
+</figure>
+
+<p class="listing-cap"><b>Listing 10.3</b> A shard-aware connection decorator</p>
+<pre><code class="lang-python">def sharded_connection(component, shard_count, wait=1):
+    def wrapper(function):
+        @functools.wraps(function)
+        def call(key, *args, **kwargs):
+            conn = get_sharded_connection(
+                component, key, shard_count, wait)
+            return function(conn, key, *args, **kwargs)
+        return call
+    return wrapper</code></pre>
+<p>The book gives no sample input or output for this listing. Here is what each line does.</p>
+<ol class="steps">
+<li><code>def sharded_connection(component, shard_count, wait=1):</code> is the outer layer. It takes the component name and the number of shards. The book's side note says: the decorator takes a component name and the number of shards.</li>
+<li><code>def wrapper(function):</code> is the middle layer. It takes the function to decorate. The side note says: create a wrapper that will decorate the function.</li>
+<li><code>@functools.wraps(function)</code> copies details, such as the name, from the original function to the new one. The side note calls this metadata. The book's side note also says "configuration handler." The new function is really the one that callers run.</li>
+<li><code>def call(key, *args, **kwargs):</code> is the inner layer. The first argument, <code>key</code>, is the shard key. <code>*args</code> and <code>**kwargs</code> collect any other arguments.</li>
+<li><code>conn = get_sharded_connection(component, key, shard_count, wait)</code> finds the connection for the shard of this key. The side note says: fetch the sharded connection.</li>
+<li><code>return function(conn, key, *args, **kwargs)</code> calls the original function. It passes the connection first, then the same arguments. The side note says: call the function, passing the connection and existing arguments.</li>
+<li><code>return call</code> gives back the inner layer. The side note says: return the fully wrapped function.</li>
+<li><code>return wrapper</code> gives back the middle layer to the decorator. The side note says: return a function that can wrap functions that need a sharded connection.</li>
+</ol>
+<p>Python runs the decorator line once, when it defines the function. The line <code>@sharded_connection('unique', 16)</code> replaces <code>count_visit</code> with <code>call</code>. So a caller runs <code>call</code>, which gets the shard connection first.</p>
+
+<h3 class="q" data-step="example">Example: counting unique visitors with sharding</h3>
+<p>The book says <code>count_visit()</code> from chapter 9 needs almost no change. One part needs care.</p>
+<p>The daily count is used on many days and by many users. So it needs a nonsharded connection.</p>
+<p class="listing-cap"><b>Listing 10.4</b> A machine and key-sharded <code>count_visit()</code> function</p>
+<pre><code class="lang-python">@sharded_connection('unique', 16)
+def count_visit(conn, session_id):
+    today = date.today()
+    key = 'unique:%s'%today.isoformat()
+    conn2, expected = get_expected(key, today)
+
+    id = int(session_id.replace('-', '')[:15], 16)
+    if shard_sadd(conn, key, id, expected, SHARD_SIZE):
+        conn2.incr(key)
+
+@redis_connection('unique')
+def get_expected(conn, key, today):
+    'all of the same function body as before, except the last line'
+    return conn, EXPECTED[key]</code></pre>
+<p>The book gives no sample input or output for this listing. Here is what each line does.</p>
+<ol class="steps">
+<li><code>@sharded_connection('unique', 16)</code> applies the decorator with the component <code>unique</code> and 16 shards. The side note says: this shards to 16 machines, and each machine shards to several keys.</li>
+<li><code>def count_visit(conn, session_id):</code> The decorator passes the shard connection as <code>conn</code>. The caller passes <code>session_id</code>. The decorator uses this first argument as its key, so the session ID chooses the machine.</li>
+<li><code>today = date.today()</code> gets today's date.</li>
+<li><code>key = 'unique:%s'%today.isoformat()</code> builds the name of today's unique-visitor set. <code>isoformat()</code> writes the date as year-month-day. For example, on 2026-12-28 the key is <code>unique:2026-12-28</code> (illustrative).</li>
+<li><code>conn2, expected = get_expected(key, today)</code> gets two values. <code>conn2</code> is the nonsharded connection. <code>expected</code> is the expected visitor count for today. The side note says: our changed call to get_expected().</li>
+<li><code>id = int(session_id.replace('-', '')[:15], 16)</code> removes the dashes from the session ID. It keeps the first 15 characters and reads them as a hexadecimal number. A hex digit uses base 16, with the digits 0 to 9 and the letters a to f.</li>
+<li><code>if shard_sadd(conn, key, id, expected, SHARD_SIZE):</code> adds the ID to one set on this machine. The chapter 9 function <a data-ref="unique-visitor-count">shard_sadd</a> picks the set key. It returns 1 when the ID is new, and 0 when it was already there. Chapter 9 sets <code>SHARD_SIZE</code> to 1024.</li>
+<li><code>conn2.incr(key)</code> adds 1 to today's count on the nonsharded server. It runs only when the visitor is new. The side note says: use the returned nonsharded connection to increment our unique counts.</li>
+<li><code>@redis_connection('unique')</code> is the chapter 5 decorator. It passes a connection for the component <code>unique</code>, which is not sharded. The side note says: use a nonsharded connection to get_expected().</li>
+<li><code>def get_expected(conn, key, today):</code> starts the function. <code>conn</code> is the nonsharded connection that the decorator passes in.</li>
+<li><code>'all of the same function body as before, except the last line'</code> is the book's placeholder. It is not runnable code. The chapter 9 version reads yesterday's count from Redis and saves the expected count.</li>
+<li><code>return conn, EXPECTED[key]</code> returns both values. The side note says: also return the nonsharded connection, so count_visit() can increment the count.</li>
+</ol>
+<div class="block warn" data-label="Book note: 56 bits or 60 bits?"><p>The chapter 9 text says the ID uses the first 56 bits of the session UUID. A UUID is a long random ID with dashes. This listing keeps 15 hex digits, and each digit holds 4 bits, so the result is 60 bits.</p><p>The text and the code do not match. This page follows the code.</p></div>
+<p>For example, a new visitor's session ID joins one unique-visitor set. Today's count then goes up by 1 (illustrative).</p>
+
+<p>The book stores the settings for both parts under these keys.</p>
+<table><thead><tr><th>Redis key</th><th>What it holds</th><th>Where it lives</th></tr></thead><tbody>
+<tr><td><code>config:redis:unique:0</code> to <code>config:redis:unique:15</code></td><td>Settings for the 16 machines that hold the unique-visitor sets</td><td>16 sharded machines</td></tr>
+<tr><td><code>config:redis:unique</code></td><td>Settings for the server that holds the daily counts</td><td>One nonsharded server</td></tr>
+</tbody></table>
+
+<figure class="diagram" id="dg-visit-route">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="One visit. The session ID goes to the decorator, which picks one of 16 machines. The machine's shard_sadd picks a set and adds the ID. If the ID is new, the daily count on the nonsharded server goes up by 1.">
+  <rect class="b1" x="20" y="36" width="160" height="84" rx="10"/>
+  <use href="#ic-key" class="ic i1" x="34" y="50" width="34" height="34"/>
+  <text class="t-b" x="80" y="76">Session ID</text>
+  <text class="t-sm t-mute" x="80" y="96">one visitor</text>
+  <path class="ln arr" d="M180 78 H 220"/>
+  <rect class="b4" x="220" y="36" width="240" height="84" rx="10"/>
+  <use href="#ic-code" class="ic i4" x="234" y="50" width="34" height="34"/>
+  <text class="t-b" x="280" y="72">Decorator</text>
+  <text class="t-sm" x="280" y="92">picks one of 16 machines</text>
+  <path class="ln arr" d="M460 78 H 500"/>
+  <rect class="b2" x="500" y="36" width="200" height="84" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="514" y="50" width="34" height="34"/>
+  <text class="t-b" x="560" y="72">Machine</text>
+  <text class="t-sm" x="560" y="92">holds the unique sets</text>
+  <path class="ln arr" d="M600 120 V 176"/>
+  <rect class="b4" x="500" y="176" width="200" height="84" rx="10"/>
+  <use href="#ic-hash" class="ic i4" x="514" y="190" width="34" height="34"/>
+  <text class="t-b" x="560" y="212">shard_sadd()</text>
+  <text class="t-sm" x="560" y="232">picks one set key</text>
+  <path class="ln arr" d="M500 218 H 460"/>
+  <rect class="b2" x="220" y="176" width="240" height="84" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="234" y="190" width="34" height="34"/>
+  <text class="t-b" x="280" y="212">Unique visit set</text>
+  <text class="t-sm t-mute" x="280" y="232">stores the visitor ID</text>
+  <path class="ln arr" d="M220 218 H 170"/>
+  <text class="mid t-sm" x="195" y="210">if new</text>
+  <rect class="b2" x="20" y="176" width="150" height="84" rx="10"/>
+  <use href="#ic-database" class="ic i2" x="34" y="186" width="34" height="34"/>
+  <text class="t-b" x="34" y="240">Daily count</text>
+  <text class="t-sm t-mute" x="34" y="256">nonsharded server</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where one visit is stored.</b> The decorator picks a machine from the session ID. The machine stores the visitor ID in a set. A new visitor also raises the daily count (illustrative route).</figcaption>
+<div class="legend"><span><i class="l1"></i>Input</span><span><i class="l4"></i>Decorator or shard logic</span><span><i class="l2"></i>Redis data</span></div>
+</figure>
+
+<div class="block note" data-label="Several servers on one machine"><p>Sharding across machines adds memory and write capacity. Redis handles commands on a single thread. The book calls this the single-threaded processing limit.</p><p>If the machine has spare CPU cores, network and disk, run several Redis servers on it. Give each one its own port and its own snapshot and AOF files.</p></div>
+
+<div class="block note" data-label="Counting unique visitors with bits"><p>You can count unique visitors without sharding. The commands <a data-ref="bit-operations">SETBIT, BITCOUNT and BITOP</a> work on bits, which are single 0 or 1 values. This works like the location lookup in chapter 9.</p><p>The book names a Python library for this, called bitmapist. Its address is https://github.com/Doist/bitmapist.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the decorator?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Callers do not need to know which shard holds a key.</li>
+<li>The decorated function changes very little.</li>
+<li>One decorator can serve many functions that use the same component.</li>
+<li>It uses the same three-layer style as chapter 5, so the code is familiar.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The first argument must be the right key, because the decorator uses it to pick the machine.</li>
+<li>Work that needs data from every shard needs extra code.</li>
+<li>Three nested functions can be hard to read at first.</li>
+<li>Data that is not sharded, such as the daily count, needs its own connection.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this decorator?</h3>
+<p>The decorator saves work when many functions need a shard connection. Other options fit smaller cases.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sharded connection decorator</td><td>Each function gets a shard connection without finding the shard.</td><td>Many functions need the same shard logic.</td></tr>
+<tr><td>Call get_sharded_connection() directly</td><td>The function asks for the connection and uses it.</td><td>Only one or two places need a shard connection.</td></tr>
+<tr><td>redis_connection() decorator (chapter 5)</td><td>Gives a connection for one component, with no shards.</td><td>The component fits on one Redis server.</td></tr>
+<tr><td>Several servers on one machine</td><td>Runs more Redis servers on one machine, each with its own port and files.</td><td>The machine has spare cores, and one Redis process is the limit.</td></tr>
+<tr><td>Bit counting (SETBIT, BITCOUNT, BITOP)</td><td>Counts unique visitors with bits, without sharding.</td><td>Unique visitor counts are the problem, and bit lookups fit.</td></tr>
+</tbody></table>
+
+<p>The next section, <a href="ch10-3-scaling-complex-queries.html">Scaling complex queries</a>, scales search in two ways. It also scales the social network example.</p>
+
+<div class="takeaways"><ul>
+<li>Sharding splits keys across several Redis servers, so memory and writes are shared.</li>
+<li>Try the cheaper fixes first: reduce data, combine writes, use locks or Lua, and check the disk for AOF.</li>
+<li>Presharding chooses a large, fixed number of shards early, to cover expected growth.</li>
+<li>Each shard's settings live under a key such as config:redis:logs:7.</li>
+<li>For text keys, shard_key() uses a CRC32 checksum, then keeps the remainder.</li>
+<li>A sharded connection decorator picks the shard, then passes its connection to the function.</li>
+<li>Data that is not sharded, such as daily counts, uses a nonsharded connection.</li>
+<li>A replica copies all the data, so it adds reads but not memory.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="client-side-sharding">Client-side sharding</a> · <a data-ref="sharded-hash">Sharded HASH</a> · <a data-ref="unique-visitor-count">Unique visitor count</a> · <a data-ref="redis-connection-decorator">redis_connection() decorator</a> · <a data-ref="get-config-set-config">Config storage</a> · <a data-ref="master-slave-scaling">Scaling reads with read replicas</a> · <a data-ref="sharded-redis-routing">Sharded Redis routing</a> · <a data-ref="watch-multi-exec">WATCH and MULTI/EXEC</a></p></div>

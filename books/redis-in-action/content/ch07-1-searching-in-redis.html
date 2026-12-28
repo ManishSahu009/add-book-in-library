@@ -1,0 +1,534 @@
+<h1>Searching in Redis</h1>
+<p class="lead">Redis can search many documents for words quickly. It does this by building an index before any search starts. This section explains that index, the helper functions that search it, and how to sort the results.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is an inverted index, and why is it fast?</li>
+<li>How do tokenization and stop words prepare documents?</li>
+<li>How do SET intersection, union and difference answer a query?</li>
+<li>How do +synonyms and -unwanted words change a search?</li>
+<li>How can search results be sorted, paged and cached?</li>
+</ul></div>
+
+<h2 id="basic-search-theory">Basic search theory</h2>
+<div class="tldr"><p>Search is fast when the documents are indexed first. An inverted index maps each word to the documents that contain it. Redis SETs hold these lists, and SET commands combine them to answer a query.</p></div>
+
+<p>Searching a document in a text editor means scanning it word by word. The same is true for grep on Linux, Unix or OS X, and for Windows file search. The more documents there are, the longer the scan takes.</p>
+<p>Searching the web is very fast, even though the web is much larger. This section shows how Redis can reduce search times for almost any keyword search.</p>
+
+<h3 class="q" data-step="what" id="c-inverted-index" data-def="An inverted index maps each word to the set of documents that contain that word. It is built in advance, so a search only reads the lists it needs.">What is an inverted index?</h3>
+<p>Searching documents faster than scanning them needs preparation first. This preparation step is called <dfn>indexing</dfn>. The structures it creates are called <dfn>inverted indexes</dfn>.</p>
+<p>An inverted index is a table of words. For each word, it lists the documents that contain that word. Almost every search engine on the internet uses this kind of index.</p>
+<p>It works like the index at the back of this book. Redis is a good place to store it, because Redis has SET and ZSET types built for this job.</p>
+<p>A <dfn>SET</dfn> is a group of unique members, with no order. A <dfn>ZSET</dfn>, or sorted set, is a group of unique members. Each member has a score, and Redis keeps the members in score order.</p>
+<div class="block note" data-label="Footnote 1 in the book"><p>A relational database (a database that stores data in tables) can copy SETs and ZSETs. It needs a table with a unique index. For more than a few terms, SQL (Structured Query Language) set operations become cumbersome.</p></div>
+
+<div class="example book" data-title="Two documents, one index"><div class="example-head"><span class="src-badge book">Book example</span>Two document titles</div><div class="example-body">
+<p>docA has the title “lord of the rings”. docB has the title “lord of the dance”.</p>
+<p>Both titles contain the word lord. So the SET for lord holds both docA and docB. Figure 7.1 shows the full index for these two documents.</p>
+</div></div>
+
+<figure class="book-fig" id="fig-7-1"><div class="fig-frame"><img src="assets/figures/fig-7-1.png" alt="Five boxes, each one a Redis SET. Left column: ind:lord, ind:the and ind:dance. Right column: ind:of and ind:rings. The boxes for lord, the and of list docA and docB. The rings box lists only docA. The dance box lists only docB." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-1</span><b>The inverted index for docA and docB.</b> Each box is one SET, named for a word. Its members are the documents that contain that word.</figcaption>
+<div class="fig-notes"><ol>
+<li>Each box has a label, such as ind:lord. The label is the name of one Redis SET.</li>
+<li>The members inside a box are document names, such as docA and docB.</li>
+<li>The boxes for ind:lord, ind:the and ind:of each list docA and docB. Both titles contain these words.</li>
+<li>The ind:rings box lists only docA. The ind:dance box lists only docB.</li>
+</ol></div></figure>
+<div class="block note" data-label="Note on the book"><ul>
+<li>Figure 7.1 names the keys ind:word.</li>
+<li>Listing 7.1 uses the prefix idx: for the same keys.</li>
+<li>This page uses idx: in the code, and treats both names as the same idea.</li>
+</ul></div>
+
+<h3 class="q" data-step="why">Why is an index faster than a scan?</h3>
+<p>Fake Garage Startup has a knowledge base of troubleshooting articles. Customers use it to solve their problems. As the number of articles grew, the database search slowed substantially.</p>
+<p>A scan reads each document word by word. It gets slower as documents grow in number and size. An index avoids the scan, because it already knows which documents hold each word.</p>
+<p>The team chose Redis. It has all the functions needed to build a content search engine.</p>
+
+<h3 class="q" data-step="how">How does indexing turn documents into SETs?</h3>
+<p>Indexing has four steps. Each document goes through them in order.</p>
+<ol class="steps">
+<li>Read the document text.</li>
+<li>Tokenize the text. Split it into words, and lowercase them.</li>
+<li>Remove the stop words.</li>
+<li>For each remaining word, add the document ID to the SET named <code>idx:</code> plus that word.</li>
+</ol>
+
+<h4 class="q" id="c-tokenization" data-def="Tokenization splits a text into tokens, which are the words that identify a document. In this book, a token is a word of letters and apostrophes.">What is tokenization?</h4>
+<p>The process of extracting words from documents is called parsing and tokenization. The result is a set of tokens, or words, that identify the document.</p>
+<p>There are many ways to make tokens. Web pages, database rows and document stores each need their own rules. This book keeps the rules simple.</p>
+<p>The rule is: keep words of letters and apostrophes (') that are at least two characters long. For example, I and a are dropped, because each has one character.</p>
+
+<figure class="book-fig" id="fig-7-2"><div class="fig-frame"><img src="assets/figures/fig-7-2.png" alt="Three boxes in a column, joined by arrows labelled Tokenization and Remove stop words. The top box holds an original paragraph. The middle box holds lowercase words with no order. The bottom box holds the words left after stop words are removed." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-2</span><b>Tokenizing text, then removing stop words.</b> The example uses a paragraph from an early version of this section. The text gets shorter at each step.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top box. It is ordinary text, with capital letters and punctuation.</li>
+<li>The Tokenization arrow turns the text into lowercase words. The middle box has no order.</li>
+<li>The Remove stop words arrow drops common words, such as and, are, the and of.</li>
+<li>The bottom box holds the words that go into the index, such as construct, document and tokens.</li>
+</ol></div></figure>
+
+<h4 class="q" id="c-stop-words" data-def="Stop words are very common words, such as the and of, that carry little meaning. The index leaves them out.">What are stop words?</h4>
+<p>Stop words are words that occur so often that they add little information. Searching for them returns too many documents to be useful.</p>
+<p>Removing stop words makes searches faster. It also makes the index smaller. For example, the words the and of are stop words, so they are never indexed.</p>
+<p>Choosing a useful stop-word list is a challenge. Each group of documents has its own common words. Listing 7.1 uses a list fetched from textfixer.com.</p>
+
+<h3 class="q" data-step="example">What does the tokenizing and indexing code look like?</h3>
+<p>Listing 7.1 has the stop-word list, the tokenize() function and the index_document() function. The code is shown in full below.</p>
+
+<p class="listing-cap"><b>Listing 7.1</b> Functions to tokenize and index a document</p>
+<pre><code class="lang-python">STOP_WORDS = set('''able about across after all almost also am among
+an and any are as at be because been but by can cannot could dear did
+do does either else ever every for from get got had has have he her
+hers him his how however if in into is it its just least let like
+likely may me might most must my neither no nor not of off often on
+only or other our own rather said say says she should since so some
+than that the their them then there these they this tis to too twas us
+wants was we were what when where which while who whom why will with
+would yet you your'''.split())
+
+WORDS_RE = re.compile("[a-z']{2,}")
+
+def tokenize(content):
+    words = set()
+    for match in WORDS_RE.finditer(content.lower()):
+        word = match.group().strip("'")
+        if len(word) &gt;= 2:
+            words.add(word)
+    return words - STOP_WORDS
+
+def index_document(conn, docid, content):
+    words = tokenize(content)
+
+    pipeline = conn.pipeline(True)
+    for word in words:
+        pipeline.sadd('idx:' + word, docid)
+    return len(pipeline.execute())
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>STOP_WORDS = set('''...'''.split())</code> makes a Python set of stop words. Side note: “We predeclare our known stop words.” The list was fetched from textfixer.com.</li>
+<li><code>WORDS_RE = re.compile("[a-z']{2,}")</code> makes a regular expression. A regular expression is a pattern for finding text. This one matches runs of two or more letters or apostrophes. Side note: “A regular expression that extracts words as we defined them.”</li>
+<li><code>def tokenize(content):</code> starts the tokenizer. It takes the document text.</li>
+<li><code>words = set()</code> starts an empty set. Side note: “Our Python set of words that we have found in the document content.”</li>
+<li><code>for match in WORDS_RE.finditer(content.lower()):</code> lowercases the text, then loops over each match. Side note: “Iterate over all of the words in the content.”</li>
+<li><code>word = match.group().strip("'")</code> takes the matched text and removes leading or trailing apostrophes. Side note: “Strip any leading or trailing single-quote characters.”</li>
+<li><code>if len(word) &gt;= 2:</code> keeps the word only if it has at least two characters. Side note: “Keep any words that are still at least two characters long.”</li>
+<li><code>words.add(word)</code> adds the word to the set. A set keeps each word only once.</li>
+<li><code>return words - STOP_WORDS</code> removes the stop words and returns the rest. Side note: “Return the set of words that remain that are also not stop words.”</li>
+<li><code>def index_document(conn, docid, content):</code> takes a Redis connection, a document ID and the text.</li>
+<li><code>words = tokenize(content)</code> gets the words for the content. Side note: “Get the tokenized words for the content.”</li>
+<li><code>pipeline = conn.pipeline(True)</code> starts a pipeline. A pipeline groups commands and sends them together. The True value makes it a transactional pipeline.</li>
+<li><code>pipeline.sadd('idx:' + word, docid)</code> adds the document ID to the SET for each word. SADD is the Redis command that adds members to a SET. Side note: “Add the documents to the appropriate inverted index entries.”</li>
+<li><code>return len(pipeline.execute())</code> sends the commands. It returns the number of words added. Side note: “Return the number of unique non-stop words that were added for the document.”</li>
+</ol>
+<div class="io"><div><b>Input</b>docA and docB, with the titles “lord of the rings” and “lord of the dance”.</div><div><b>Expected output</b>Three SETs: lord, rings and dance. The words of and the are stop words, so they are not kept.</div></div>
+<p>The listing does not show the import lines. It needs <code>import re</code> for the regular expression, and <code>import uuid</code> for Listing 7.2.</p>
+
+<div class="block note" data-label="Removing a document from the index"><ul>
+<li>When a document changes, remove it from the index before indexing it again.</li>
+<li>Or update only the indexes that the change affects.</li>
+<li>A simple way: use the SET command to store a JSON-encoded list of the document’s words. JSON (JavaScript Object Notation) is a text format for data.</li>
+<li>At the start of index_document(), read that list and un-index those words.</li>
+</ul></div>
+
+<h3 class="q" data-step="how">How does a search combine the word SETs?</h3>
+<p>Searching one word is easy. Fetch the SET of documents for that word. To find documents with two or more words, Redis has commands that combine SETs.</p>
+<p>Use <a data-ref="set-combine-commands">SINTER</a> to find the members that are in all of the SETs. SINTERSTORE does the same, and saves the result in a new SET.</p>
+<p>An index ignores most of the data. The search only filters the documents that hold each word. It never reads the text of the other documents.</p>
+<p id="c-search-set-operations" data-def="Searching with SET operations means combining document lists. SINTER keeps the documents in every list, SUNION keeps documents from any list, and SDIFF removes some documents.">Searching with SET intersection, union and difference uses three commands. <a data-ref="set-combine-commands">SINTER</a> keeps the members in all the SETs. <a data-ref="set-combine-commands">SUNION</a> keeps members from any SET.</p>
+<p><a data-ref="set-combine-commands">SDIFF</a> keeps the members of the first SET that are not in the others. A synonym is a word that should count as the same. An unwanted word should remove a document from the result.</p>
+
+<figure class="diagram" id="dg-sinter-lord-rings">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two stored SETs, ind:lord and ind:rings, feed a SINTER step. The result is a temporary SET that holds docA.">
+  <rect class="b2" x="40" y="40" width="260" height="104" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="56" y="54" width="32" height="32"/>
+  <text class="t-b" x="98" y="68">ind:lord</text><text class="t-sm t-mute" x="98" y="86">stored SET</text>
+  <rect class="b0" x="60" y="98" width="100" height="32" rx="8"/><text class="mid t-b" x="110" y="119">docA</text>
+  <rect class="b0" x="172" y="98" width="100" height="32" rx="8"/><text class="mid t-b" x="222" y="119">docB</text>
+  <rect class="b2" x="40" y="176" width="260" height="104" rx="10"/>
+  <use href="#ic-files" class="ic i2" x="56" y="190" width="32" height="32"/>
+  <text class="t-b" x="98" y="204">ind:rings</text><text class="t-sm t-mute" x="98" y="222">stored SET</text>
+  <rect class="b0" x="60" y="234" width="100" height="32" rx="8"/><text class="mid t-b" x="110" y="255">docA</text>
+  <path class="ln arr" d="M300 92 H 330 V 130 H 344"/>
+  <path class="ln arr" d="M300 228 H 330 V 170 H 344"/>
+  <rect class="b4" x="344" y="112" width="120" height="76" rx="10"/>
+  <use href="#ic-filter" class="ic i4" x="360" y="118" width="28" height="28"/>
+  <text class="mid t-b" x="404" y="164">SINTER</text><text class="mid t-sm t-mute" x="404" y="181">in both SETs</text>
+  <path class="ln arr" d="M464 150 H 520"/>
+  <rect class="b1" x="520" y="100" width="170" height="100" rx="10"/>
+  <text class="mid t-b" x="605" y="128">Temporary SET</text><text class="mid t-sm t-mute" x="605" y="146">name: idx: plus an ID</text>
+  <rect class="b0" x="560" y="160" width="90" height="28" rx="8"/><text class="mid t-b" x="605" y="179">docA</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>SINTER on two word SETs.</b> Only docA is in both ind:lord and ind:rings. So the temporary result holds docA alone.</figcaption>
+<div class="legend"><span><i class="l2"></i>Stored SET</span><span><i class="l4"></i>SET command</span><span><i class="l1"></i>Temporary result</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Searching for lord and rings"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Searching for lord and rings</div><div class="example-body">
+<p>A search for lord and rings uses the two SETs in Figure 7.1. The command below is an illustration. It uses the idx: names from Listing 7.1.</p>
+<pre><code class="lang-text">SINTER idx:lord idx:rings</code></pre>
+<div class="io"><div><b>Input</b>The SETs idx:lord (docA, docB) and idx:rings (docA).</div><div><b>Expected output</b>docA. It is the only member in both SETs.</div></div>
+</div></div>
+
+<figure class="book-fig" id="fig-7-3"><div class="fig-frame"><img src="assets/figures/fig-7-3.png" alt="Top: two overlapping circles labelled A and B, with the overlap labelled A and B. Below, three arrows lead to: SINTER A B, a lens shape labelled A and B; SUNION A B, two joined circles labelled A or B; and SDIFF A B, a crescent labelled A minus B." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-3</span><b>SINTER, SUNION and SDIFF as Venn diagrams.</b> Each command keeps one part of the two circles.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top picture shows two sets, A and B, as overlapping circles.</li>
+<li>SINTER A B keeps only the overlap. That is A and B.</li>
+<li>SUNION A B keeps both circles together. That is A or B.</li>
+<li>SDIFF A B keeps the part of A that is outside B. That is A minus B.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How do the SET helper functions work?</h3>
+<p>Each search step needs a new temporary SET. The helper functions create them. All three functions call one shared helper, because they do the same steps.</p>
+<p id="c-temporary-result-set" data-def="A temporary result SET is a Redis SET that holds the output of one search step. A time to live (TTL) makes Redis delete it after a set time.">A <dfn>temporary result SET</dfn> holds the output of one search step. Each one gets a new name from a UUID (universally unique identifier), which is a long random ID.</p>
+<p>Each helper also sets a time to live (TTL) on the new SET. The TTL is the number of seconds before Redis deletes the key. The default TTL is 30 seconds.</p>
+
+<figure class="diagram html-dg" id="dg-temp-set-lifecycle"><div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-clock"/></svg>Created<small>EXPIRE sets the TTL</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-search"/></svg>Read<small>later steps use the SET</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-warning"/></svg>TTL ends<small>default 30 seconds</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-cross"/></svg>Deleted<small>Redis removes the key</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>Life of a temporary result SET.</b> For example, a search result made with the default TTL is gone 30 seconds after it is created.</figcaption>
+</figure>
+
+<p class="listing-cap"><b>Listing 7.2</b> SET intersection, union, and difference operation helpers</p>
+<pre><code class="lang-python">def _set_common(conn, method, names, ttl=30, execute=True):
+    id = str(uuid.uuid4())
+    pipeline = conn.pipeline(True) if execute else conn
+    names = ['idx:' + name for name in names]
+    getattr(pipeline, method)('idx:' + id, *names)
+    pipeline.expire('idx:' + id, ttl)
+    if execute:
+        pipeline.execute()
+    return id
+
+def intersect(conn, items, ttl=30, _execute=True):
+    return _set_common(conn, 'sinterstore', items, ttl, _execute)
+
+def union(conn, items, ttl=30, _execute=True):
+    return _set_common(conn, 'sunionstore', items, ttl, _execute)
+
+def difference(conn, items, ttl=30, _execute=True):
+    return _set_common(conn, 'sdiffstore', items, ttl, _execute)
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def _set_common(conn, method, names, ttl=30, execute=True):</code> is the shared helper. The method is a Redis command name. The ttl is 30 seconds by default. The execute flag decides whether to run the commands now.</li>
+<li><code>id = str(uuid.uuid4())</code> creates a new random ID as text. Side note: “Create a new temporary identifier.”</li>
+<li><code>pipeline = conn.pipeline(True) if execute else conn</code> starts a transactional pipeline. If execute is False, the caller’s connection is used instead. Side note: “Set up a transactional pipeline so that we have consistent results for each individual call.”</li>
+<li><code>names = ['idx:' + name for name in names]</code> adds the idx: prefix to each word. Side note: “Add the ‘idx:’ prefix to our terms.”</li>
+<li><code>getattr(pipeline, method)('idx:' + id, *names)</code> picks the command by name, such as sinterstore. The star passes each name as its own argument. Side note: “Set up the call for one of the operations.”</li>
+<li><code>pipeline.expire('idx:' + id, ttl)</code> sets the TTL on the new SET. Side note: “Instruct Redis to expire the SET in the future.”</li>
+<li><code>if execute: pipeline.execute()</code> runs the commands. Side note: “Actually execute the operation.”</li>
+<li><code>return id</code> returns the bare ID, without the idx: prefix. Side note: “Return the ID for the caller to process the results.”</li>
+<li><code>intersect()</code>, <code>union()</code> and <code>difference()</code> call the helper with a different Redis command: SINTERSTORE, SUNIONSTORE or SDIFFSTORE. Side notes: “Helper function to perform SET intersections”, “…unions” and “…differences.”</li>
+</ol>
+<div class="example illustrative" data-title="One call to intersect()"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One call to intersect()</div><div class="example-body">
+<p>For example, intersect(conn, ['lord', 'rings']) makes a new SET named idx: plus a new ID. It holds the documents that are in both word SETs.</p>
+<p>The new SET lasts 30 seconds, then Redis deletes it. The function returns the bare ID, so the caller can read the result.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does search query syntax work?</h3>
+<p id="c-search-query-syntax" data-def="Search query syntax uses a plus sign for synonyms and a minus sign for unwanted words.">Search query syntax is a simple way to write a search. A plus sign (+) before a word marks a synonym. A minus sign (-) before a word marks an unwanted word.</p>
+<p>In this book, a synonym is a word that should count as the same as the word before it. The code groups each synonym with its word, and joins the group with a union.</p>
+<p>Then it intersects the groups. Unwanted words are removed at the end, with SDIFF.</p>
+
+<figure class="diagram" id="dg-query-flow">
+<svg class="dg" viewBox="0 0 720 540" role="img" aria-label="One search query goes through four steps: parse, union, intersect and difference. The result is one temporary SET ID.">
+  <rect class="b0" x="40" y="20" width="640" height="86" rx="10"/>
+  <use href="#ic-search" class="ic i1" x="58" y="36" width="32" height="32"/>
+  <text class="t-b" x="104" y="56">Search query</text>
+  <text class="t-mono t-sm" x="104" y="76">connect +connection +disconnect +disconnection</text>
+  <text class="t-mono t-sm" x="104" y="94">chat   -proxy -proxies</text>
+  <path class="ln arr" d="M360 106 V 126"/>
+  <rect class="b1" x="40" y="126" width="640" height="56" rx="10"/>
+  <circle class="step" cx="60" cy="154" r="11"/><text class="step-t" x="60" y="158">1</text>
+  <text class="t-b" x="86" y="150">parse()</text><text class="t-sm t-mute" x="86" y="168">synonym groups and unwanted words</text>
+  <path class="ln arr" d="M360 182 V 204"/>
+  <rect class="b4" x="40" y="204" width="400" height="74" rx="10"/>
+  <circle class="step" cx="60" cy="232" r="11"/><text class="step-t" x="60" y="236">2</text>
+  <text class="t-b" x="86" y="228">union() of the synonyms</text>
+  <text class="t-sm t-mute" x="86" y="248">connect, connection, disconnect,</text>
+  <text class="t-sm t-mute" x="86" y="264">disconnection</text>
+  <rect class="b1" x="460" y="204" width="220" height="74" rx="10"/>
+  <text class="t-b" x="480" y="228">chat</text>
+  <text class="t-sm t-mute" x="480" y="248">one word, so no union</text>
+  <path class="ln" d="M240 278 V 296 H 360"/>
+  <path class="ln" d="M570 278 V 296 H 360"/>
+  <path class="ln arr" d="M360 296 V 316"/>
+  <rect class="b4" x="40" y="316" width="640" height="56" rx="10"/>
+  <circle class="step" cx="60" cy="344" r="11"/><text class="step-t" x="60" y="348">3</text>
+  <text class="t-b" x="86" y="340">intersect()</text><text class="t-sm t-mute" x="86" y="360">keep the members in every group</text>
+  <path class="ln arr" d="M360 372 V 392"/>
+  <rect class="b4" x="40" y="392" width="640" height="56" rx="10"/>
+  <circle class="step" cx="60" cy="420" r="11"/><text class="step-t" x="60" y="424">4</text>
+  <text class="t-b" x="86" y="416">difference()</text><text class="t-sm t-mute" x="86" y="436">remove proxy and proxies</text>
+  <path class="ln arr" d="M360 448 V 468"/>
+  <rect class="b2" x="40" y="468" width="640" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="58" y="480" width="32" height="32"/>
+  <text class="t-b" x="104" y="494">Result SET ID</text><text class="t-sm t-mute" x="104" y="512">matching documents, in one SET</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One query, four steps.</b> The query becomes one result SET. Each step makes a new temporary SET, with a TTL of 30 seconds by default.</figcaption>
+<div class="legend"><span><i class="l1"></i>Parse step</span><span><i class="l4"></i>SET command</span><span><i class="l2"></i>Final result</span></div>
+</figure>
+
+<p>Consider a search for a chat connection problem. The goal is an article with connect, connection, disconnect or disconnection, and the word chat.</p>
+<p>The search must skip proxy and proxies, because we are not using a proxy. The query lists them with minus signs.</p>
+<div class="example illustrative" data-title="Synonyms and unwanted words"><div class="example-head"><span class="src-badge ill">Illustrative example</span>Synonyms and unwanted words</div><div class="example-body">
+<p>For example, take the query cat +dog -fish. The plus sign makes dog a synonym of cat. The minus sign removes fish.</p>
+<div class="io"><div><b>Input</b>The query cat +dog -fish.</div><div><b>Expected output</b>Documents that contain cat or dog, but not fish. The steps are union() for cat and dog, then difference() for fish.</div></div>
+</div></div>
+
+<p class="listing-cap"><b>Listing 7.3</b> A function for parsing a search query</p>
+<pre><code class="lang-python">QUERY_RE = re.compile("[+-]?[a-z']{2,}")
+
+def parse(query):
+    unwanted = set()
+    all = []
+    current = set()
+    for match in QUERY_RE.finditer(query.lower()):
+        word = match.group()
+        prefix = word[:1]
+        if prefix in '+-':
+            word = word[1:]
+        else:
+            prefix = None
+
+        word = word.strip("'")
+        if len(word) &lt; 2 or word in STOP_WORDS:
+            continue
+
+        if prefix == '-':
+            unwanted.add(word)
+            continue
+
+        if current and not prefix:
+            all.append(list(current))
+            current = set()
+        current.add(word)
+
+    if current:
+        all.append(list(current))
+    return all, list(unwanted)
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>QUERY_RE = re.compile("[+-]?[a-z']{2,}")</code> is the pattern for a query word. It allows an optional + or - sign, then two or more letters or apostrophes. Side note: “Our regular expression for finding wanted, unwanted, and synonym words.”</li>
+<li><code>unwanted = set()</code> starts a unique set of unwanted words. Side note: “A unique set of unwanted words.”</li>
+<li><code>all = []</code> starts the final list of word groups to intersect. Side note: “Our final result of words that we’re looking to intersect.”</li>
+<li><code>current = set()</code> starts the current set of synonyms. Side note: “The current unique set of words to consider as synonyms.”</li>
+<li><code>for match in QUERY_RE.finditer(query.lower()):</code> loops over every word in the lowercase query. Side note: “Iterate over all words in the search query.”</li>
+<li><code>word = match.group()</code> gets the matched text, sign included.</li>
+<li><code>prefix = word[:1]</code> gets the first character, which may be a sign.</li>
+<li><code>if prefix in '+-':</code> removes the sign from the word. Otherwise, prefix becomes None. Side note: “Discover +/- prefixes, if any.”</li>
+<li><code>word = word.strip("'")</code> removes leading or trailing apostrophes.</li>
+<li><code>if len(word) &lt; 2 or word in STOP_WORDS:</code> skips short words and stop words. Side note: “Strip any leading or trailing single quotes, and skip anything that’s a stop word.”</li>
+<li><code>if prefix == '-':</code> adds an unwanted word to the unwanted set, then moves on. Side note: “If the word is unwanted, add it to the unwanted set.”</li>
+<li><code>if current and not prefix:</code> saves the current synonym group and starts a new one, when a new plain word starts. Side note: “Set up a new synonym set if we have no synonym prefix and we already have words.”</li>
+<li><code>current.add(word)</code> adds the word to the current group. Side note: “Add the current word to the current set.”</li>
+<li><code>if current:</code> saves the last group. Side note: “Add any remaining words to the final intersection.”</li>
+<li><code>return all, list(unwanted)</code> returns the groups and the unwanted words.</li>
+</ol>
+
+<p>The book shows an interactive session with this function. The query is written over several lines, grouped for easy reading.</p>
+<p class="listing-cap"><b>Session after Listing 7.3</b> Calling parse() on the chat connection query</p>
+<pre><code class="lang-python">&gt;&gt;&gt; parse('''
+connect +connection +disconnect +disconnection
+chat
+-proxy -proxies''')
+([['disconnection', 'connection', 'disconnect', 'connect'], ['chat']],
+['proxies', 'proxy'])
+&gt;&gt;&gt;</code></pre>
+<div class="io"><div><b>Input</b>The query text, with four synonym words, one plain word and two unwanted words.</div><div><b>Expected output</b>A list of two groups: the four connect words, then chat. Then a list of the unwanted words, proxies and proxy.</div></div>
+<p>The order inside each list comes from a Python set. The order can differ from one run to the next.</p>
+<p>The parse function found the synonyms for connect and disconnect. It kept chat in its own group.</p>
+<p>It also found the unwanted proxy and proxies. The next function uses these results to run the search.</p>
+
+<p class="listing-cap"><b>Listing 7.4</b> A function to parse a query and search documents</p>
+<pre><code class="lang-python">def parse_and_search(conn, query, ttl=30):
+    all, unwanted = parse(query)
+    if not all:
+        return None
+
+    to_intersect = []
+    for syn in all:
+        if len(syn) &gt; 1:
+            to_intersect.append(union(conn, syn, ttl=ttl))
+        else:
+            to_intersect.append(syn[0])
+
+    if len(to_intersect) &gt; 1:
+        intersect_result = intersect(conn, to_intersect, ttl=ttl)
+    else:
+        intersect_result = to_intersect[0]
+
+    if unwanted:
+        unwanted.insert(0, intersect_result)
+        return difference(conn, unwanted, ttl=ttl)
+
+    return intersect_result
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def parse_and_search(conn, query, ttl=30):</code> takes a connection, the query text and a TTL of 30 seconds by default.</li>
+<li><code>all, unwanted = parse(query)</code> parses the query. Side note: “Parse the query.”</li>
+<li><code>if not all: return None</code> stops when only stop words were given. Side note: “If there are only stop words, we don’t have a result.”</li>
+<li><code>to_intersect = []</code> starts the list of results to intersect.</li>
+<li><code>for syn in all:</code> loops over each group of synonyms. Side note: “Iterate over each list of synonyms.”</li>
+<li><code>if len(syn) &gt; 1:</code> runs union() when a group has more than one word. Side note: “If the synonym list is more than one word long, perform the union operation.”</li>
+<li><code>else: to_intersect.append(syn[0])</code> uses the single word directly. Side note: “Otherwise, use the individual word directly.”</li>
+<li><code>if len(to_intersect) &gt; 1:</code> runs intersect() when there is more than one result. Side note: “If we have more than one word/result to intersect, intersect them.”</li>
+<li><code>else: intersect_result = to_intersect[0]</code> uses the only result directly. Side note: “Otherwise, use the individual word/result directly.”</li>
+<li><code>if unwanted:</code> adds the intersect result to the front of the unwanted list. Then difference() removes the unwanted words. Side note: “If we have any unwanted words, remove them from our earlier result and return it.”</li>
+<li><code>return intersect_result</code> returns the result SET ID when nothing is unwanted. Side note: “Otherwise, return the intersection result.”</li>
+</ol>
+<div class="io"><div><b>Input</b>The chat connection query from the session above, and the default TTL of 30 seconds.</div><div><b>Expected output</b>The ID of one temporary result SET. The SET holds the articles that match the query.</div></div>
+<p>The final result is the ID of a SET. The SET holds the documents that match the query. Fake Garage Startup needs the documents indexed first, using index_document().</p>
+<p>The search now works. But when there are many documents, the user needs them in a specific order. The next topic shows how to sort the results.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of basic search theory?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A search reads only the documents that hold the words. It ignores most of the data.</li>
+<li>Removing stop words makes the index smaller and the searches faster.</li>
+<li>Redis SET commands do the work. Redis alone can hold the index and run the search.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The index must be built first. It must be updated when a document changes.</li>
+<li>The stop-word list must suit each group of documents.</li>
+<li>The tokenizer keeps only letters and apostrophes, so numbers are not indexed. This follows from the rule in Listing 7.1.</li>
+<li>A plain query word must match exactly. Synonyms need the plus sign.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an inverted index?</h3>
+<p>An inverted index is not the only choice. Each other approach has a cost, and fits a different case.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Inverted index in Redis</td><td>Each word has a SET of documents. Searches combine the SETs.</td><td>Searches must be fast, and the index can be updated when documents change.</td></tr>
+<tr><td>Scan each document</td><td>Read every document word by word, as a text editor or grep does.</td><td>The collection is small, or it changes too often to index.</td></tr>
+<tr><td>Relational database search</td><td>Rows and a unique index hold the words. SQL combines them.</td><td>There are only a few search terms. For many terms, SQL becomes cumbersome (footnote 1).</td></tr>
+</tbody></table>
+<p>Fake Garage Startup moved from a database search to Redis for speed. The database search had slowed substantially as the articles grew.</p>
+
+<h2 id="sorting-search-results">Sorting search results</h2>
+<div class="tldr"><p>A search returns many documents, but in no useful order. Sorting puts the most relevant documents first. One simple way is to sort by the last update time, using a HASH for each document.</p></div>
+
+<h3 class="q" data-step="what" id="c-sort-search-results" data-def="Sorting search results puts the matching documents in order of relevance, which shows which document matters most.">What is relevance, and why sort results?</h3>
+<p>After a search, we have a list of matching documents. We must decide which one matters most. The search world calls this idea relevance.</p>
+<p>One way to measure relevance is the update time. An article updated more recently is more relevant. Sorting by update time puts recent articles first.</p>
+<h3 class="q" data-step="why">Why do search results need an order?</h3>
+<p>When there are many documents, the user needs a specific order. Relevance gives that order.</p>
+<div class="example book" data-title="Fake Garage articles by update time"><div class="example-head"><span class="src-badge book">Book example</span>Fake Garage articles</div><div class="example-body">
+<p>Fake Garage Startup sorts its knowledge base articles. The most recently updated article should come first. Each article has a last-updated time that the sort can read.</p>
+</div></div>
+
+<h3 class="q" data-step="how">How does SORT use a HASH for each article?</h3>
+<p>The Redis SORT command sorts the members of a LIST or a SET. It can also read values from other keys.</p>
+<p>This is the BY option, which reads a field from a HASH. <a data-ref="sort-command">SORT</a> covers both options.</p>
+<p>A HASH is a Redis type that holds field and value pairs. For each article, Fake Garage Startup stores a HASH. It holds the title, the creation time, the update time and the document ID.</p>
+
+<figure class="book-fig" id="fig-7-4"><div class="fig-frame"><img src="assets/figures/fig-7-4.png" alt="A rounded box labelled kb:doc276 on the left and hash on the right. A dashed line splits the box into two columns. Field names on the left: id, created, updated, title and an ellipsis. Values on the right: 276, 1324114412, 1327562777, Troubleshooting and an ellipsis." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-4</span><b>An example document stored in a HASH.</b> The HASH holds one article. Its fields hold the ID, the creation time, the update time and the title.</figcaption>
+<div class="fig-notes"><ol>
+<li>The label kb:doc276 is the key of the HASH.</li>
+<li>The left column lists the field names: id, created, updated and title.</li>
+<li>The right column holds their values. For example, the id field holds 276.</li>
+<li>The created and updated values are numbers. SORT compares the updated number to order the articles.</li>
+</ol></div></figure>
+<div class="block note" data-label="Note on the book"><ul>
+<li>Figure 7.4 names the key kb:doc276.</li>
+<li>Listing 7.5 expects the key kb:doc:276, with a colon.</li>
+<li>Use one key format in both places.</li>
+</ul></div>
+
+<p>With documents stored this way, SORT can order them by one field. The temporary SETs expire soon after use. The final sorted result can stay longer.</p>
+<p>A longer-lived result lets the code sort again, or show another page, without a new search.</p>
+
+<h3 class="q" data-step="example">What does the sorting function look like?</h3>
+<p>Listing 7.5 searches, then sorts the results. It keeps the sorted result so the next page needs no new search.</p>
+
+<p class="listing-cap"><b>Listing 7.5</b> A function to parse and search, sorting the results</p>
+<pre><code class="lang-python">def search_and_sort(conn, query, id=None, ttl=300, sort="-updated",
+                    start=0, num=20):
+    desc = sort.startswith('-')
+    sort = sort.lstrip('-')
+    by = "kb:doc:*-&gt;" + sort
+    alpha = sort not in ('updated', 'id', 'created')
+    if id and not conn.expire(id, ttl):
+        id = None
+
+    if not id:
+        id = parse_and_search(conn, query, ttl=ttl)
+
+    pipeline = conn.pipeline(True)
+    pipeline.scard('idx:' + id)
+    pipeline.sort('idx:' + id, by=by, alpha=alpha,
+        desc=desc, start=start, num=num)
+    results = pipeline.execute()
+
+    return results[0], results[1], id
+</code></pre>
+<p>Explanation, line by line:</p>
+<ol class="steps">
+<li><code>def search_and_sort(conn, query, id=None, ttl=300, sort="-updated", start=0, num=20):</code> takes an optional earlier result ID, a sort field, a start position and a page size. Side note: “We’ll optionally take a previous result ID, a way to sort the results, and options for paginating over the results.”</li>
+<li><code>desc = sort.startswith('-')</code> checks for a leading minus. A minus means descending order, from high to low.</li>
+<li><code>sort = sort.lstrip('-')</code> removes the minus sign from the field name. Side note: “Determine which attribute to sort by and whether to sort ascending or descending.”</li>
+<li><code>by = "kb:doc:*-&gt;" + sort</code> builds the BY pattern. Redis puts each document ID in place of the star. Then it reads the field after the arrow from that HASH.</li>
+<li><code>alpha = sort not in ('updated', 'id', 'created')</code> sets the sort type. Side note: “We need to tell Redis whether we’re sorting by a number or alphabetically.” Times and IDs are numbers, so alpha is False for them.</li>
+<li><code>if id and not conn.expire(id, ttl):</code> tries to extend an earlier result. If that fails, the ID is cleared. Side note: “If there was a previous result, try to update its expiration time if it still exists.”</li>
+<li><code>if not id: id = parse_and_search(conn, query, ttl=ttl)</code> runs a new search when there is no usable earlier result. Side note: “Perform the search if we didn’t have a past search ID, or if our results expired.”</li>
+<li><code>pipeline.scard('idx:' + id)</code> counts the members of the result SET. Side note: “Fetch the total number of results.”</li>
+<li><code>pipeline.sort(...)</code> sorts the result SET by the BY pattern. It returns only the members from start, up to num of them. Side note: “Sort the result list by the proper column and fetch only those results we want.”</li>
+<li><code>results = pipeline.execute()</code> runs both commands.</li>
+<li><code>return results[0], results[1], id</code> returns the count, the page of IDs and the result ID. Side note: “Return the number of items in the results, the results we wanted, and the ID of the results.” The ID lets us fetch them again later.</li>
+</ol>
+<div class="io"><div><b>Input</b>A query, with the default sort "-updated", start 0 and num 20.</div><div><b>Expected output</b>Three values: the total count, up to 20 article IDs in order, and the result ID for later pages.</div></div>
+
+<div class="block warn" data-label="Check this line in the book’s code"><ul>
+<li>The line <code>conn.expire(id, ttl)</code> uses the bare ID.</li>
+<li>The result SET is stored under the key <code>'idx:' + id</code>, not under the bare ID.</li>
+<li>In Redis, EXPIRE returns 0 when the key does not exist. So the earlier result is never reused, and the search runs again.</li>
+<li>Not from the book: the check would need <code>conn.expire('idx:' + id, ttl)</code>. Test it on your own Redis server.</li>
+</ul></div>
+
+<h3 class="q" data-step="how" id="c-cached-search-results" data-def="Cached, paginated search results are a saved sorted result list. Pages are read from it, so the next page needs no new search.">How are results cached and paged?</h3>
+<p>Paging means showing results in parts, such as 20 at a time. The start argument is the offset, where the page begins. The num argument is how many IDs to return.</p>
+<p>For example, start 0 and num 20 give the first 20 IDs. Start 20 and num 20 give the next 20 IDs.</p>
+<p>The ttl argument sets how long the sorted result stays. The default is 300 seconds, which is five minutes. The sort argument changes the order, and the id argument reuses an earlier result.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sorting with SORT?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>SORT can read the sort value from a HASH field. The value stays with the document.</li>
+<li>A sorted result can be cached, so it can be paged without a new search.</li>
+<li>The alpha setting lets the same call sort numbers or text.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>SORT orders by one value at a time. It cannot combine two values. The next section shows how.</li>
+<li>Each sort reads one HASH for each matching document.</li>
+<li>A cached result does not change when documents change. It lasts only until its TTL ends.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sorting with SORT?</h3>
+<p>SORT suits a single field, such as an update time. Other options fit other sorting needs.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>SORT with a HASH field</td><td>Redis reads one field from each document HASH, and sorts by it.</td><td>One field, such as the update time, decides the order.</td></tr>
+<tr><td>A score field in the HASH</td><td>Store a computed value, such as a vote count, in the HASH. Then sort by that field with SORT.</td><td>One value is enough, and you already know how to compute it.</td></tr>
+<tr><td>A sorted index with weights</td><td>Use ZSETs for each value, then combine them with weights.</td><td>You need a mix of values, and the right balance is not yet known.</td></tr>
+</tbody></table>
+<p>The book notes that putting vote counts in the article HASH and using SORT is reasonable. The weighted ZSET method is for balancing several values.</p>
+<p>These functions will not let us build a search engine to compete with Google. This problem and solution are what first brought the author to Redis. Limits on SORT lead to ZSETs, which can combine scores into one composite sort order.</p>
+
+<div class="takeaways"><ul>
+<li>An inverted index maps each word to a SET of documents. It is built before any search runs.</li>
+<li>Tokenization splits text into words. Stop words are common words, and the index leaves them out.</li>
+<li>SINTER, SUNION and SDIFF combine word SETs. In plain words, they mean AND, OR and NOT.</li>
+<li>Plus signs mark synonyms, and minus signs mark unwanted words in a query.</li>
+<li>Temporary result SETs get a TTL, so Redis deletes them after a short time.</li>
+<li>SORT orders results by one field, read from each document’s HASH.</li>
+<li>A cached, sorted result lets the code show more pages without a new search.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="inverted-index">Inverted index</a> · <a data-ref="tokenization">Tokenization</a> · <a data-ref="stop-words">Stop words</a> · <a data-ref="search-set-operations">Searching with SET operations</a> · <a data-ref="search-query-syntax">Search query syntax</a> · <a data-ref="temporary-result-set">Temporary result SET</a> · <a data-ref="sort-search-results">Sorting search results</a> · <a data-ref="cached-search-results">Cached, paginated results</a> · <a data-ref="set-combine-commands">SET combine commands</a> · <a data-ref="sort-command">SORT</a> · <a data-ref="zinterstore-command">ZINTERSTORE</a> · <a data-ref="sorted-index-search">Sorted index search</a></p></div>

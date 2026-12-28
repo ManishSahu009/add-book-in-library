@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Figure extractor for books whose diagrams are VECTOR drawings (nothing to extract with figs3.py).
-Run inside books/<slug>/ (needs book.pdf, pages/, manifest.json). macOS only (PDFKit via scripts/pdfcrop.swift).
+Run inside books/<slug>/ (needs pages/, manifest.json and env BOOK_PDF = path of the original PDF). macOS only (PDFKit via scripts/pdfcrop.swift).
 Layout assumed (Manning style): the figure sits directly above its caption "Figure C.N ..." (caption font = sans demi),
 body text is serif, diagram labels use other fonts. For each caption the crop band runs from the last text line above
 the figure down to the caption, then the renderer trims the white margins.
 Writes figures/fig-C-N.png + figs.json (same format as figs3.py). Env: SCALE (default 3), CAPFONT (default FranklinGothic-Demi),
 BODYFONTS (comma list of font-name fragments that block the figure top; default NewBaskerville,FranklinGothic)."""
 import os, re, sys, json, subprocess, pypdf
+import os, sys
+BOOK_PDF = os.environ.get("BOOK_PDF")
+if not BOOK_PDF or not os.path.isfile(BOOK_PDF):
+    sys.exit("Set BOOK_PDF to the path of the original PDF, e.g. BOOK_PDF=\"/path/to/Book.pdf\" python3 %s" % sys.argv[0])
 SCALE = os.environ.get("SCALE", "3")
 CAPFONT = os.environ.get("CAPFONT", "FranklinGothic-Demi")
 BODY = tuple(os.environ.get("BODYFONTS", "NewBaskerville,FranklinGothic").split(","))
@@ -17,7 +21,7 @@ BIN = "/tmp/pdfcrop_bin"
 if not os.path.exists(BIN) or os.path.getmtime(BIN) < os.path.getmtime(SW):
     subprocess.run(["swiftc", "-O", SW, "-o", BIN], check=True)
 
-r = pypdf.PdfReader("book.pdf")
+r = pypdf.PdfReader(BOOK_PDF)
 man = json.load(open("manifest.json"))
 chapters = {c["n"] for c in man}
 
@@ -68,7 +72,7 @@ for i, pg in enumerate(r.pages):
         tasks.append({"page": i, "out": os.path.abspath(f"figures/{name}.png"), "x0": 0, "x1": x1, "y0": bottom, "y1": top})
         meta.append({"file": name + ".png", "page": i, "fig": f"{C}-{N}", "caption": caption, "cap_page": i})
 json.dump(tasks, open("/tmp/figtasks.json", "w"))
-res = subprocess.run([BIN, os.path.abspath("book.pdf"), "/tmp/figtasks.json", SCALE], capture_output=True, text=True)
+res = subprocess.run([BIN, os.path.abspath(BOOK_PDF), "/tmp/figtasks.json", SCALE], capture_output=True, text=True)
 sizes = {}
 for line in res.stdout.splitlines():
     p = line.rsplit(" ", 2)

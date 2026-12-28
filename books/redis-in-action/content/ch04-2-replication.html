@@ -1,0 +1,429 @@
+<h1>Replication</h1>
+<p class="lead">Replication keeps copies of your data on other servers. The copies can answer read queries, and they add safety. This section explains how Redis sets up replication and how it starts.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is replication, and why do systems use it?</li>
+<li>How do you configure a Redis slave?</li>
+<li>What steps happen when a slave connects to a master?</li>
+<li>How do chains of slaves spread the load?</li>
+<li>How can you check that a write reached the disk on a slave?</li>
+</ul></div>
+
+<h2 id="replication">Replication</h2>
+<div class="tldr"><p>Replication sends the master’s writes to other servers, called slaves. A slave keeps a live copy of the data and can answer read queries.</p></div>
+
+<h3 class="q" data-step="what">What is replication?</h3>
+<p><a data-ref="replication-master-slave">Replication</a> is a method where other servers receive a continuously updated copy of the data. The copy is updated as the data is written.</p>
+<p>A master is the main server that takes writes. A slave is a copy server. The book uses the word slave, and many people call it a replica.</p>
+<p>Relational databases, which store data in tables, often work this way. One master sends writes to many slaves, and the slaves handle the reads. Redis uses the same method to help it scale.</p>
+
+<h3 class="q" data-step="why">Why does one Redis server sometimes fall short?</h3>
+<p>Redis is fast, but one server is not always fast enough. Some set operations combine dozens of SETs or ZSETs.</p>
+<p>A SET is an unordered group of unique items. A ZSET is a sorted set, where each item has a score.</p>
+<p>These operations can involve tens of thousands or even millions of items. Then they can take seconds instead of milliseconds. Even a 10-millisecond command limits one server to 100 commands per second.</p>
+<div class="example book" data-title="SUNIONSTORE performance"><div class="example-head">Example from the book</div><div class="example-body"><p>On a 2.4 GHz Intel Core 2 Duo processor, Redis takes 7 to 8 milliseconds to run SUNIONSTORE on two 10,000-item SETs. The result is one 20,000-item SET.</p><p>GHz is a unit that measures processor speed. SUNIONSTORE combines SETs into one new SET.</p></div></div>
+<p>Extra slaves help when you need to scale out reads. They can also hold temporary data. Chapter 7 covers some of those uses.</p>
+
+<h3 class="q" data-step="how">How does a slave get its data?</h3>
+<p>A new slave first receives a copy of the data from the master. After that, the slave stays up to date in real time.</p>
+<p>Clients write to the master. They read from one of the slaves, usually chosen at random to balance the load.</p>
+
+<figure class="diagram" id="dg-replication-overview">
+<svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Replication overview. A writing client sends writes to the master. The master copies every write to Slave 1 and Slave 2. A reading client reads from the slaves.">
+  <rect class="b1" x="40" y="40" width="190" height="70" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="54" y="56" width="34" height="34"/>
+  <text class="t-b" x="98" y="80">Writing client</text><text class="t-sm t-mute" x="98" y="98">sends writes</text>
+  <rect class="b4" x="265" y="40" width="190" height="70" rx="10"/>
+  <use href="#ic-server" class="ic i4" x="279" y="56" width="34" height="34"/>
+  <text class="t-b" x="323" y="80">Master</text><text class="t-sm t-mute" x="323" y="98">takes all writes</text>
+  <path class="ln1 arr1" d="M230 75 H 265"/>
+  <path class="ln2 arr2" d="M300 110 V 150 H 150 V 190"/>
+  <text class="mid t-sm" x="225" y="142">copies every write</text>
+  <path class="ln2 arr2" d="M430 110 V 150 H 570 V 190"/>
+  <text class="mid t-sm" x="500" y="142">copies every write</text>
+  <rect class="b2" x="40" y="190" width="220" height="70" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="54" y="206" width="34" height="34"/>
+  <text class="t-b" x="98" y="230">Slave 1</text><text class="t-sm t-mute" x="98" y="248">copy, serves reads</text>
+  <rect class="b2" x="460" y="190" width="220" height="70" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="474" y="206" width="34" height="34"/>
+  <text class="t-b" x="518" y="230">Slave 2</text><text class="t-sm t-mute" x="518" y="248">copy, serves reads</text>
+  <rect class="b3" x="265" y="290" width="190" height="56" rx="10"/>
+  <use href="#ic-users" class="ic i3" x="279" y="302" width="30" height="30"/>
+  <text class="t-b" x="323" y="316">Reading clients</text><text class="t-sm t-mute" x="323" y="334">read from slaves</text>
+  <path class="ln3 arr3" d="M285 290 V 280 H 150 V 262"/>
+  <text class="mid t-sm" x="215" y="274">reads</text>
+  <path class="ln3 arr3" d="M435 290 V 280 H 570 V 262"/>
+  <text class="mid t-sm" x="505" y="274">reads</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Writes go to the master, and reads go to the slaves.</b> The master copies each write to its slaves. Clients read from the slaves to spread the load.</figcaption>
+<div class="legend"><span><i class="l1"></i>Writes</span><span><i class="l2"></i>Copies to slaves</span><span><i class="l3"></i>Reads</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does a read scale-out setup look like?</h3>
+<div class="example illustrative" data-title="One master and three slaves"><div class="example-head">Illustrative example</div><div class="example-body"><p>Suppose one master and three slaves. Client A writes a new order to the master.</p>
+<p>Client B reads from slave 2. Client C reads from slave 3. Both reads can run without loading the master.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of replication?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Read queries can spread across several slaves.</li>
+<li>Slaves hold a live copy, so the data exists on another machine.</li>
+<li>Combined with the AOF, data can reach the disk on several machines.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The network must have enough bandwidth to copy the data. Bandwidth is how much data a network can move each second.</li>
+<li>The master needs spare memory to fork and to keep a backlog of writes.</li>
+<li>Redis does not support master-master replication. <a href="#redis-replication-startup-process">See the startup section</a>.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to replication?</h3>
+<p>Choose the setup that matches how many copies and how many reads you need.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Master with slaves</td><td>One master takes writes. Slaves copy the writes and answer reads.</td><td>Reads far outnumber writes, or you need extra copies of the data.</td></tr>
+<tr><td>Single Redis server</td><td>One server holds all the data. No copies exist.</td><td>One server is fast enough, and you do not need copies.</td></tr>
+<tr><td>Master-master replication</td><td>Two instances copy each other. This does not work in Redis.</td><td>Not supported. Use one master with slaves instead.</td></tr>
+</tbody></table>
+
+<h2 id="configuring-redis-for-replication">Configuring Redis for replication</h2>
+<div class="tldr"><p>The master needs a writable snapshot path. A slave needs one setting, <code>slaveof</code>, to find its master. You can also change the master while Redis runs.</p></div>
+
+<h3 class="q" data-step="what">What must the master have?</h3>
+<p>When a slave connects, the master starts a <a data-ref="bgsave-command">BGSAVE</a> operation. So the master needs a place to write its snapshot.</p>
+<p>Check that the path and file name in the <code>dir</code> and <code>dbfilename</code> options are writable by the Redis process. These options appear in <a href="ch04-1-persistence-options.html#persistence-options">Listing 4.1</a>.</p>
+
+<h3 class="q" data-step="why">Why is one setting enough for a slave?</h3>
+<p>Many options control how a slave behaves. Only one option is really needed to turn on slaving. That option is <code>slaveof</code>.</p>
+<p>Without it, Redis does not connect to a master. With it, the slave knows which master to copy from.</p>
+
+<h3 class="q" data-step="how">How do you set the master?</h3>
+<p>Put the <code>slaveof</code> line in the configuration file. Replace <code>host</code> with the master’s address and <code>port</code> with its port number.</p>
+<p>The port is the network number that Redis listens on.</p>
+<pre><code class="lang-text">slaveof host port</code></pre>
+<p>You can also change the master while Redis runs. Use the <code>SLAVEOF</code> command for this.</p>
+<pre><code class="lang-text">SLAVEOF host port</code></pre>
+<p>To stop copying data from the master, send <code>SLAVEOF no one</code>.</p>
+<pre><code class="lang-text">SLAVEOF no one</code></pre>
+<p>The configuration line sets the master at startup. The first <code>SLAVEOF</code> line connects to a new master at run time. The last line stops the copying.</p>
+
+<figure class="diagram" id="dg-slaveof-ways">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Three ways to set the master. Config file: slaveof host port, read at startup. Running server: SLAVEOF host port, connects right away. Stop copying: SLAVEOF no one.">
+  <rect class="b1" x="20" y="30" width="210" height="180" rx="12"/>
+  <use href="#ic-file" class="ic i1" x="108" y="44" width="34" height="34"/>
+  <text class="mid t-b" x="125" y="104">Config file</text>
+  <rect class="b0" x="34" y="116" width="182" height="30" rx="6"/>
+  <text class="mid t-mono" x="125" y="136">slaveof host port</text>
+  <text class="mid t-sm t-mute" x="125" y="172">loads data, then connects</text>
+  <rect class="b2" x="255" y="30" width="210" height="180" rx="12"/>
+  <use href="#ic-server" class="ic i2" x="343" y="44" width="34" height="34"/>
+  <text class="mid t-b" x="360" y="104">Running server</text>
+  <rect class="b0" x="269" y="116" width="182" height="30" rx="6"/>
+  <text class="mid t-mono" x="360" y="136">SLAVEOF host port</text>
+  <text class="mid t-sm t-mute" x="360" y="172">connects right away</text>
+  <rect class="b3" x="490" y="30" width="210" height="180" rx="12"/>
+  <use href="#ic-power" class="ic i3" x="578" y="44" width="34" height="34"/>
+  <text class="mid t-b" x="595" y="104">Stop copying</text>
+  <rect class="b0" x="504" y="116" width="182" height="30" rx="6"/>
+  <text class="mid t-mono" x="595" y="136">SLAVEOF no one</text>
+  <text class="mid t-sm t-mute" x="595" y="172">stops updates from master</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three ways to set the master.</b> The config file sets it at startup. SLAVEOF sets or changes it while Redis runs. SLAVEOF no one stops the copying.</figcaption>
+<div class="legend"><span><i class="l1"></i>At startup</span><span><i class="l2"></i>While running</span><span><i class="l3"></i>Stop replication</span></div>
+</figure>
+
+<div class="block note" data-label="Not from the book"><p>Newer Redis versions also accept <code>REPLICAOF</code> as the name for <code>SLAVEOF</code>. They also accept <code>replicaof</code> in the configuration file. This note applies to Redis 5.0 and later.</p></div>
+
+<h3 class="q" data-step="example">What does a slave setting look like?</h3>
+<div class="example illustrative" data-title="Pointing a slave at a master"><div class="example-head">Illustrative example</div><div class="example-body"><p>Suppose the master runs at the example address 10.0.0.5 on port 6379. The slave’s configuration file holds this line.</p>
+<pre><code class="lang-text">slaveof 10.0.0.5 6379</code></pre>
+<p>When this slave starts, it copies data from 10.0.0.5 on port 6379.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this setup?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One setting is enough to turn on replication.</li>
+<li>You can change the master while Redis runs, without a restart.</li>
+<li><code>SLAVEOF no one</code> stops the copying at any time.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The master must write its snapshot to the <code>dir</code> path. This uses disk space and memory.</li>
+<li>If the path is not writable, the master cannot write its snapshot.</li>
+<li>A slave loses its old data when it syncs. <a href="#redis-replication-startup-process">See the startup process</a>.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to these settings?</h3>
+<p>Choose the way that fits when the master should be set.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td><code>slaveof</code> in the configuration file</td><td>The setting is read when Redis starts.</td><td>The slave should follow one master from its start.</td></tr>
+<tr><td><code>SLAVEOF</code> at run time</td><td>Redis connects right away. You can change or stop the master later.</td><td>You need to change the master without a restart.</td></tr>
+<tr><td>No replication</td><td>The server has no master. It keeps only its own data.</td><td>One server is enough, and you do not need copies.</td></tr>
+</tbody></table>
+
+<h2 id="redis-replication-startup-process">Redis replication startup process</h2>
+<div class="tldr"><p>When a slave connects, the master sends a snapshot, then a backlog of writes, then live writes. The slave discards its old data before it loads the snapshot.</p></div>
+
+<h3 class="q" data-step="what">What happens when a slave connects?</h3>
+<p>The simple version: the master starts a snapshot and sends it to the slave. The full process has more steps on both servers.</p>
+<p id="c-replication-startup-process" data-def="The replication startup process is the set of steps when a slave connects. It uses SYNC, a backlog of writes, a data transfer, and then live streaming of writes.">The full set of steps is the <dfn>replication startup process</dfn>. It uses the SYNC command, a backlog of writes, and a data transfer. Table 4.2 lists every step.</p>
+<p>For example, a slave that connects for the first time receives the whole snapshot from the master.</p>
+
+<h3 class="q" data-step="why">Why do these steps matter?</h3>
+<p>With these steps, Redis keeps up with most loads during replication. Problems start in two cases.</p>
+<p>The first is when network bandwidth between the master and the slave is too low. The second is when the master lacks memory to fork and keep a backlog.</p>
+<p>It is not required, but a common practice is to let the master use about 50 to 65 percent of system memory. That leaves about 30 to 45 percent free for BGSAVE and the backlog.</p>
+
+<h3 class="q" data-step="how">How do the master and slave take turns?</h3>
+<p>Table 4.2 shows what each server does at each step. Read the steps from the top row to the bottom row.</p>
+<p><b>Table 4.2</b> What happens when a slave connects to a master</p>
+<table><thead><tr><th>Step</th><th>Master operations</th><th>Slave operations</th></tr></thead><tbody>
+<tr><td>1</td><td>(waiting for a command)</td><td>(Re-)connects to the master; issues the SYNC command</td></tr>
+<tr><td>2</td><td>Starts BGSAVE operation; keeps a backlog of all write commands sent after BGSAVE</td><td>Serves old data (if any), or returns errors to commands (depending on configuration)</td></tr>
+<tr><td>3</td><td>Finishes BGSAVE; starts sending the snapshot to the slave; continues holding a backlog of write commands</td><td>Discards all old data (if any); starts loading the dump as it’s received</td></tr>
+<tr><td>4</td><td>Finishes sending the snapshot to the slave; starts sending the write command backlog to the slave</td><td>Finishes parsing the dump; starts responding to commands normally again</td></tr>
+<tr><td>5</td><td>Finishes sending the backlog; starts live streaming of write commands as they happen</td><td>Finishes executing backlog of write commands from the master; continues executing commands as they happen</td></tr>
+</tbody></table>
+
+<ol class="steps">
+<li><b>Step 1.</b> The slave connects to the master and sends SYNC. The master waits for a command.</li>
+<li><b>Step 2.</b> The master starts a BGSAVE and keeps a backlog of later writes. The slave serves old data, or returns errors, depending on its configuration.</li>
+<li><b>Step 3.</b> The master finishes the BGSAVE and sends the snapshot. It keeps the backlog. The slave discards its old data and loads the snapshot as it arrives.</li>
+<li><b>Step 4.</b> The master finishes the snapshot and sends the backlog. The slave finishes parsing the snapshot and answers commands again.</li>
+<li><b>Step 5.</b> The master finishes the backlog and streams new writes live. The slave runs the backlog, then runs new commands as they arrive.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-replication-startup" data-seq-why="The steps are a message exchange between two servers over time. The order of the messages is the whole startup process.">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Sequence of replication startup between a master and a slave. 1: the slave reconnects and sends SYNC. 2: the master starts BGSAVE and keeps a backlog. 3: the master sends the snapshot and the slave loads it. 4: the master sends the backlog. 5: the master streams live writes.">
+  <use href="#ic-server" class="ic i4" x="120" y="28" width="24" height="24"/>
+  <rect class="b4" x="110" y="20" width="160" height="44" rx="10"/><text class="mid t-b" x="190" y="47">Master</text>
+  <use href="#ic-replica" class="ic i1" x="460" y="28" width="24" height="24"/>
+  <rect class="b1" x="450" y="20" width="160" height="44" rx="10"/><text class="mid t-b" x="530" y="47">Slave</text>
+  <path class="life" d="M190 64 V 380"/><path class="life" d="M530 64 V 380"/>
+  <path class="ln1 arr1" d="M526 100 H 194"/><text class="mid t-sm" x="360" y="92">reconnect and send SYNC</text>
+  <text class="t-sm" x="206" y="150">start BGSAVE, keep backlog</text><text class="end t-sm" x="514" y="150">serves old data</text>
+  <path class="ln2 arr2" d="M194 196 H 526"/><text class="mid t-sm" x="360" y="188">send snapshot</text>
+  <text class="t-sm" x="206" y="222">finish BGSAVE</text><text class="end t-sm" x="514" y="222">discard old data, load dump</text>
+  <path class="ln2 arr2" d="M194 262 H 526"/><text class="mid t-sm" x="360" y="254">send write backlog</text>
+  <text class="t-sm" x="206" y="288">finish snapshot</text><text class="end t-sm" x="514" y="288">parse dump, answer commands</text>
+  <path class="ln2 arr2" d="M194 328 H 526"/><text class="mid t-sm" x="360" y="320">stream live writes</text>
+  <text class="end t-sm" x="514" y="354">run backlog, then live writes</text>
+  <circle class="step" cx="40" cy="100" r="11"/><text class="step-t" x="40" y="104">1</text>
+  <circle class="step" cx="40" cy="150" r="11"/><text class="step-t" x="40" y="154">2</text>
+  <circle class="step" cx="40" cy="196" r="11"/><text class="step-t" x="40" y="200">3</text>
+  <circle class="step" cx="40" cy="262" r="11"/><text class="step-t" x="40" y="266">4</text>
+  <circle class="step" cx="40" cy="328" r="11"/><text class="step-t" x="40" y="332">5</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>The startup steps in order.</b> The slave asks for a sync, the master sends a snapshot, then the backlog, then live writes. Each step follows Table 4.2.</figcaption>
+<div class="legend"><span><i class="l1"></i>Request</span><span><i class="l2"></i>Data sent to slave</span></div>
+</figure>
+
+<div class="block warn" data-label="During sync, the slave flushes all of its data"><p>Some users forget this the first time they use slaves. When a slave first connects to a master, any data in its memory is lost.</p>
+<p>The data sent by the master replaces it.</p></div>
+
+<p>How the slave starts the process depends on its setting. With <code>slaveof</code> in the configuration, Redis first loads any snapshot or AOF it has. Then it connects to the master.</p>
+<p>With the <code>SLAVEOF</code> command, Redis tries to connect to the master right away.</p>
+
+<h3 class="q" data-step="example">What happens when more slaves connect?</h3>
+<p>When a slave connects to an existing master, the master can sometimes reuse its dump file. Table 4.3 describes the two cases.</p>
+<p><b>Table 4.3</b> When a slave connects to an existing master, sometimes it can reuse an existing dump file.</p>
+<table><thead><tr><th>When additional slaves connect</th><th>Master operation</th></tr></thead><tbody>
+<tr><td>Before step 3 in table 4.2</td><td>All slaves will receive the same dump and same backlogged write commands.</td></tr>
+<tr><td>On or after step 3 in table 4.2</td><td>While the master is finishing up the five steps for earlier slaves, a new sequence of steps 1-5 will start for the new slave(s).</td></tr>
+</tbody></table>
+<div class="example book" data-title="Two cases for extra slaves"><div class="example-head">Example from the book</div><div class="example-body"><p>Case 1: the new slave connects before step 3 of Table 4.2. All slaves then get the same dump and the same backlog.</p><p>Case 2: the new slave connects on or after step 3. The master runs a new set of steps 1 to 5 for it, while it finishes the earlier slaves.</p></div></div>
+<p>For the most part, Redis avoids extra work. But slaves may connect at bad times and make the master do more work.</p>
+<p>If many slaves connect at once, the outgoing bandwidth for their initial sync can slow other commands. It can also slow other devices on the same network.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the startup process?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The process is automatic. The slave gets a full copy without a manual copy step.</li>
+<li>Redis keeps up with most loads during replication.</li>
+<li>After the sync, the slave receives new writes live.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The master needs memory to fork and to keep a backlog.</li>
+<li>A slave loses its old data during the sync.</li>
+<li>Many slaves connecting at once can slow the network.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a full sync?</h3>
+<p>A full sync is the normal path. The other options below cover special cases.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Full sync from the master</td><td>The master sends a snapshot, then the backlog, then live writes.</td><td>A slave needs the master’s full data.</td></tr>
+<tr><td>Reuse the same dump</td><td>A slave that connects before step 3 gets the same dump and backlog as the others.</td><td>Several slaves connect while an earlier sync is still running.</td></tr>
+<tr><td>Load local data first</td><td>With the configuration option, the slave loads its own snapshot or AOF before it connects.</td><td>You want the slave to start with its own data, then sync.</td></tr>
+</tbody></table>
+<div class="block warn" id="c-no-master-master" data-def="Redis does not support master-master replication, where two instances copy each other, because the data can become inconsistent." data-label="Warning: Redis does not support master-master replication"><p>Some people think two instances can be slaves of each other. This is called multi-master replication.</p>
+<p>The idea looks possible, because SLAVEOF works after startup. But it does not work.</p>
+<p>At best, the two instances use as much processor time as they can, and they keep talking back and forth. Depending on which server you read or write, you may get inconsistent data or no data. For example, two instances that are each slaves of the other fall into this trap.</p></div>
+
+<h2 id="master-slave-chains">Master/slave chains</h2>
+<div class="tldr"><p>A slave can have slaves of its own. This forms a chain or tree, so the master does not feed every copy directly.</p></div>
+
+<h3 class="q" data-step="what">What is a master/slave chain?</h3>
+<p id="c-master-slave-chains" data-def="A master/slave chain, also called a replica tree, is a set of slaves in which some slaves have their own slaves, so copies flow down in layers.">There is nothing special about being a master or a slave in Redis. So a slave can have its own slaves. This is <dfn>master/slave chaining</dfn>, and the layout is called a replica tree.</p>
+<p>For example, slave A can have slaves B and C. Each of those can have slaves of its own.</p>
+
+<h3 class="q" data-step="why">Why would you use a chain?</h3>
+<p>Some networks cannot keep up when a master has many slaves. This happens most often over the internet or between data centers.</p>
+<p>When reads far outnumber writes, teams add more slaves. Then the single master may not write to all of them fast enough. It can also get overloaded when many slaves reconnect and resync.</p>
+<p>A layer of intermediate master/slave nodes can share this work. <a data-ref="master-slave-scaling">Scaling reads with replicas</a> is covered in chapter 10.</p>
+
+<h3 class="q" data-step="how">How does a chain change the startup steps?</h3>
+<p>The steps are almost the same. One difference applies. If slave X has its own slave Y, then X disconnects Y when X reaches step 4 in Table 4.2.</p>
+<p>Slave Y then reconnects and resyncs. The figure below shows a small chain of two slaves.</p>
+
+<figure class="diagram html-dg" id="dg-replica-chain">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-server"/></svg>Master<small>takes writes</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-replica"/></svg>Slave X<small>copies the master</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-replica"/></svg>Slave Y<small>copies slave X</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>A chain of two slaves.</b> At step 4 of Table 4.2, slave X disconnects slave Y. Slave Y then reconnects and resyncs.</figcaption>
+</figure>
+
+<h3 class="q" data-step="example">What does a replica tree look like?</h3>
+<div class="example book" data-title="A replica tree with nine lowest-level slaves"><div class="example-head">Example from the book</div><div class="example-body"><p>Figure 4-1 shows a Redis master. It feeds three intermediate slaves, which the book calls replication helper servers. Those three feed nine lowest-level slaves.</p><p>The book notes that this layout need not be a strict tree. Still, such layouts are possible and reasonable for Redis replication.</p></div></div>
+
+<figure class="book-fig" id="fig-4-1"><div class="fig-frame"><img src="assets/figures/fig-4-1.png" alt="Tree diagram. A Redis master sits at the top and links to Slave-1, Slave-2 and Slave-3. Slave-1 links to Slave-a, Slave-b and Slave-c. Slave-2 links to Slave-d, Slave-e and Slave-f. Slave-3 links to Slave-g, Slave-h and Slave-i." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 4-1</span>A replica tree. One master feeds three middle slaves. Nine lowest-level slaves sit below them.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top box, Redis master. It is the root of the tree.</li>
+<li>The second row shows Slave-1, Slave-2 and Slave-3. Each copies directly from the master.</li>
+<li>The bottom row shows nine slaves, from Slave-a to Slave-i.</li>
+<li>Each group of three bottom slaves links to one middle slave. Slave-a, Slave-b and Slave-c link to Slave-1.</li>
+<li>The master has three direct links, not nine. Fewer direct links means less work for the master.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of chains?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The master feeds only a few direct slaves, so its load is lower.</li>
+<li>Chains suit many slaves over slow networks, such as the internet.</li>
+<li>Any slave can have slaves, so the tree can grow in layers.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>When a slave reaches step 4, it disconnects its own slaves. They must reconnect and resync.</li>
+<li>Writes pass through more servers before they reach the lowest slaves.</li>
+<li>A middle slave does two jobs: it copies data and feeds its own slaves.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a chain?</h3>
+<p>Choose a chain when one master cannot feed all of its slaves well. Other setups fit other limits.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Replica chain or tree</td><td>Slaves copy from other slaves, so the master feeds only a few.</td><td>Many slaves are needed, and the master or network cannot keep up.</td></tr>
+<tr><td>All slaves on one master</td><td>Every slave copies directly from the master.</td><td>There are few slaves, and the network handles them easily.</td></tr>
+<tr><td><a data-ref="scaling-writes">Sharding</a></td><td>The data is split across several masters, so writes spread out.</td><td>Writes, not reads, are the bottleneck.</td></tr>
+</tbody></table>
+
+<h2 id="verifying-disk-writes">Verifying disk writes</h2>
+<div class="tldr"><p>A write can reach a slave quickly, but reaching the slave’s disk takes longer. The <code>wait_for_sync()</code> function checks both steps.</p></div>
+
+<h3 class="q" data-step="what">How can you confirm that a write reached the disk?</h3>
+<p>Redis can copy data to other machines. But you must also check that the data reached the disk.</p>
+<p id="c-wait-for-sync" data-def="wait_for_sync() is a function that writes a marker to the master, waits until the slave has it, and then checks the slave’s INFO output to see whether the data is on disk. INFO is a Redis command that reports server status.">The book’s <dfn>wait_for_sync()</dfn> function does this check. It reads the output of the <code>INFO</code> command.</p>
+<p>For example, INFO can report the memory used, the number of connected clients, and the commands run since the last snapshot.</p>
+<pre><code class="lang-text">INFO</code></pre>
+
+<h3 class="q" data-step="why">Why is the disk check harder than the replica check?</h3>
+<p>Checking that a write reached a slave is simple. Write a unique dummy value after the important data. Then look for that value on the slave.</p>
+<p>Checking the disk is harder. If you wait at least one second, the data is on disk.</p>
+<p>A faster check reads <code>aof_pending_bio_fsync</code> from INFO. This value is 0 when all data known to the server is on disk.</p>
+
+<h3 class="q" data-step="how">How does wait_for_sync() work?</h3>
+<p>The function runs six steps. Each step matches a callout in Listing 4.3.</p>
+<figure class="diagram html-dg" id="dg-verify-disk-flow">
+<div class="flow">
+<div class="node n1"><svg class="ni"><use href="#ic-server"/></svg>Add token<small>to the master</small></div>
+<div class="arrow">→</div>
+<div class="node n2"><svg class="ni"><use href="#ic-replica"/></svg>Wait for slave<small>to sync, if needed</small></div>
+<div class="arrow">→</div>
+<div class="node n3"><svg class="ni"><use href="#ic-search"/></svg>Wait for data<small>slave receives it</small></div>
+<div class="arrow">→</div>
+<div class="node n4"><svg class="ni"><use href="#ic-clock"/></svg>Wait up to one second<small>deadline of 1.01 s</small></div>
+<div class="arrow">→</div>
+<div class="node n5"><svg class="ni"><use href="#ic-disk"/></svg>Check disk<small>data known on disk</small></div>
+<div class="arrow">→</div>
+<div class="node n6"><svg class="ni"><use href="#ic-check"/></svg>Clean up<small>remove old tokens</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The six steps of the check.</b> The token travels from the master to the slave. Then the function waits for the disk and cleans up.</figcaption>
+</figure>
+<ol class="steps">
+<li><b>Step 1, add the token.</b> The function adds a random token to the master’s <code>sync:wait</code> ZSET.</li>
+<li><b>Step 2, wait for the slave to sync.</b> It waits for the slave’s link to the master, if needed. The loop test is inverted in the book, so see the note below.</li>
+<li><b>Step 3, wait for the data.</b> It polls the slave until the token has arrived.</li>
+<li><b>Step 4, wait up to one second.</b> The code sets its deadline to 1.01 seconds from now.</li>
+<li><b>Step 5, check the disk.</b> It reads the slave’s pending disk syncs. It stops when the count is 0, or when the deadline passes.</li>
+<li><b>Step 6, clean up.</b> It removes its own token. It also removes tokens older than 900 seconds that were left behind.</li>
+</ol>
+
+<h3 class="q" data-step="example">What does the function look like in code?</h3>
+<p class="listing-cap"><b>Listing 4.3</b> The wait_for_sync() function</p>
+<pre><code class="lang-python">def wait_for_sync(mconn, sconn):
+    identifier = str(uuid.uuid4())
+    mconn.zadd('sync:wait', identifier, time.time())
+
+    while not sconn.info()['master_link_status'] != 'up':
+        time.sleep(.001)
+
+    while not sconn.zscore('sync:wait', identifier):
+        time.sleep(.001)
+
+    deadline = time.time() + 1.01
+    while time.time() &lt; deadline:
+        if sconn.info()['aof_pending_bio_fsync'] == 0:
+            break
+        time.sleep(.001)
+
+    mconn.zrem('sync:wait', identifier)
+    mconn.zremrangebyscore('sync:wait', 0, time.time()-900)</code></pre>
+<p>Line-by-line explanation of Listing 4.3:</p>
+<ol>
+<li><code>def wait_for_sync(mconn, sconn):</code> defines the function. <code>mconn</code> is the connection to the master. <code>sconn</code> is the connection to the slave.</li>
+<li><code>identifier = str(uuid.uuid4())</code> creates a random ID, called a token. UUID means universally unique identifier.</li>
+<li><code>mconn.zadd('sync:wait', identifier, time.time())</code> adds the token to the <code>sync:wait</code> ZSET on the master. Its score is the current time.</li>
+<li><code>while not sconn.info()['master_link_status'] != 'up':</code> is meant to wait while the slave syncs. As printed, this test is reversed. See the note below.</li>
+<li><code>time.sleep(.001)</code> pauses for 0.001 seconds, which is 1 millisecond, before the next check.</li>
+<li><code>while not sconn.zscore('sync:wait', identifier):</code> waits until the token is on the slave. <code>zscore</code> returns None while the token is missing.</li>
+<li><code>deadline = time.time() + 1.01</code> sets a limit of 1.01 seconds from now. The text says one second. See the note below.</li>
+<li><code>while time.time() &lt; deadline:</code> keeps checking until the limit passes.</li>
+<li><code>if sconn.info()['aof_pending_bio_fsync'] == 0:</code> checks how many writes still wait for the disk. When the count is 0, all known data is on disk.</li>
+<li><code>break</code> leaves the loop early, because the data is on disk.</li>
+<li><code>mconn.zrem('sync:wait', identifier)</code> removes this token from the master.</li>
+<li><code>mconn.zremrangebyscore('sync:wait', 0, time.time()-900)</code> removes tokens older than 900 seconds, which is 15 minutes.</li>
+</ol>
+<p>Input and output: the function takes two connections, one to the master and one to the slave. The book gives no return value. The function ends after the disk check, or after about one second.</p>
+<div class="block warn" data-label="Book errors in Listing 4.3"><p>Book error: the loop test <code>while not sconn.info()['master_link_status'] != 'up':</code> is inverted. Python applies <code>!=</code> before <code>not</code>, so the loop keeps waiting while the link is up. The intended test is probably “while the status is not up”.</p>
+<p>Book error: the text says one second, but the listing sets the deadline to 1.01 seconds. The code is kept exactly as printed.</p></div>
+<div class="block note" data-label="Other information from the INFO command"><p>The INFO command reports many facts about a Redis server. These include the memory used, the number of connected clients, and the keys in each database.</p>
+<p>It also reports the commands run since the last snapshot. Many online resources explain it further.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this check?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The check confirms the write reached the slave’s disk, not only its memory.</li>
+<li>It stops early once <code>aof_pending_bio_fsync</code> is 0.</li>
+<li>It removes its own token, so old markers do not pile up on the master.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It checks in a loop, about once every millisecond. This uses some CPU time.</li>
+<li>When writes are heavy, the wait can last the full one second.</li>
+<li>It needs AOF on the servers, which adds the costs described in the AOF section.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this check?</h3>
+<p>Choose the check that matches how sure you need to be about the disk.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td><code>wait_for_sync()</code> check</td><td>Waits for the slave, then checks disk status for up to about one second.</td><td>You need to know that a write reached the slave’s disk.</td></tr>
+<tr><td>Wait one second</td><td>Sleep for one second after the write. The book says the data is then on disk.</td><td>A fixed delay is acceptable, and you want simple code.</td></tr>
+<tr><td>Replica check only</td><td>Checks that the slave has the value. It does not check disk status.</td><td>The copy on the slave is enough for your needs.</td></tr>
+<tr><td>AOF with <code>appendfsync always</code></td><td>Every write is synced to disk when it happens.</td><td>You need every write on disk, and you accept slower writes.</td></tr>
+</tbody></table>
+<p>By combining replication and append-only files, we can configure Redis to be resilient against system failures.</p>
+
+<div class="takeaways"><ul>
+<li>Replication sends the master’s writes to slaves, which keep live copies of the data.</li>
+<li>Slaves can answer read queries, which helps Redis scale out reads.</li>
+<li>Set a master with <code>slaveof host port</code> in the configuration, or with <code>SLAVEOF</code> while Redis runs.</li>
+<li>A new slave loses its old data, then receives a snapshot, a backlog of writes and live writes.</li>
+<li>Redis does not support master-master replication. Two instances copying each other give unreliable data.</li>
+<li>Slaves can have their own slaves. This forms a chain that lowers the master’s load.</li>
+<li><code>wait_for_sync()</code> confirms that a write reached the slave’s disk, using INFO and a limit of about one second.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="replication-master-slave">Master/slave replication</a> · <a data-ref="replication-startup-process">Replication startup process</a> · <a data-ref="no-master-master">No master-master replication</a> · <a data-ref="master-slave-chains">Master/slave chains</a> · <a data-ref="wait-for-sync">Confirming writes reach disk</a> · <a data-ref="bgsave-command">BGSAVE</a> · <a data-ref="persistence-append-only-file">Append-only file persistence</a> · <a data-ref="master-slave-scaling">Scaling reads with read replicas</a> · <a data-ref="replace-failed-master">Replacing a failed master</a></p></div>

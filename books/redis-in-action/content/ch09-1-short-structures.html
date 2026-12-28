@@ -1,0 +1,440 @@
+<h1>Short structures</h1>
+<p class="lead">Redis can store small LISTs, SETs, HASHes and sorted sets in a compact form. The compact form uses less memory. This section explains the compact forms, how to check them, and why large compact forms slow Redis down.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a ziplist, and why does it use less memory?</li>
+<li>Which settings decide when Redis uses a ziplist?</li>
+<li>How does DEBUG OBJECT show the encoding of a key?</li>
+<li>When does a small SET of whole numbers become a hash table?</li>
+<li>Why do long ziplists and intsets slow Redis down?</li>
+</ul></div>
+
+<h2 id="the-ziplist-representation">The ziplist representation</h2>
+<div class="tldr"><p>A ziplist packs a short LIST, HASH or sorted set into one compact block. In the book's example, the overhead per entry drops from 21 bytes to about 2 bytes.</p></div>
+
+<h3 class="q" data-step="what" id="c-short-structures" data-def="Short structures are small LISTs, SETs, HASHes and sorted sets that Redis stores in a compact form to save memory.">What are short structures?</h3>
+<p><dfn>Short structures</dfn> are small LISTs, SETs, HASHes and sorted sets. Redis can store them in a compact form that uses less memory.</p>
+<ul class="points">
+<li><b>LIST</b>An ordered series of items.</li>
+<li><b>SET</b>A group of unique members, with no order.</li>
+<li><b>HASH</b>Pairs of field names and values.</li>
+<li><b>ZSET (sorted set)</b>Members that each have a score.</li>
+</ul>
+<p>For these four types, Redis offers a group of configuration options. A configuration option is a setting that controls how Redis behaves.</p>
+<div class="example illustrative" data-title="Small and large LISTs"><div class="example-head">Example (illustrative)</div><div class="example-body"><p>A LIST with four short items is small. A LIST with 100,000 items is not, so Redis would not store it as a ziplist.</p></div></div>
+<p>The first method in the book is the simplest: use short structures. This section covers the settings, how to check them, and their drawbacks.</p>
+
+<h3 class="q" id="c-ziplist-encoding" data-def="The ziplist encoding stores a short LIST, HASH or sorted set as one compact block of bytes, but only while it stays within its size limits.">What is a ziplist?</h3>
+<p>A ziplist is a compact storage method for short LISTs, HASHes and ZSETs. An <dfn>encoding</dfn> is the internal form Redis uses to store a value. The ziplist is one encoding.</p>
+<p>A ziplist keeps the values packed in one block of bytes. Redis must decode the block to read a value. Decode means unpacking bytes into values.</p>
+<p>For example, a LIST of three short words can be a ziplist. It stays a ziplist only while it meets the size limits.</p>
+<p>Normally, each structure is built from many small pieces. These pieces are joined by pointers. A pointer is a stored address that leads to another piece of data.</p>
+<ul class="points">
+<li><b>LIST</b>Usually a doubly linked list. Each item points to the item before it and the item after it.</li>
+<li><b>HASH</b>Usually a hash table. It finds each value by its key, using a hash function. A hash function turns a key into a number.</li>
+<li><b>ZSET</b>Usually a hash table plus a skiplist. A skiplist is a sorted list with extra shortcut links.</li>
+</ul>
+<p>A ziplist does not use these pieces. It stores the same data in one packed block, so it needs less memory.</p>
+<p>The block has costs. Redis must decode it to read a value, and re-encode part of it to change a value. Re-encode means packing values into bytes again.</p>
+
+<h3 class="q" data-step="why">Why does a linked list waste memory on short values?</h3>
+<p>The book uses the simplest structure, the LIST, to show this. In a doubly linked list, each value sits in a node. A node is a small record that holds a value and its pointers.</p>
+<p>Each string value takes three parts. These are a length, a count of free bytes, and the string itself. The string ends with a null character, written \0.</p>
+<p>The null character is a zero byte that marks the end of the text. Figure 9.1 shows three values inside a linked list: "one", "two" and "ten".</p>
+<figure class="book-fig" id="fig-9-1"><div class="fig-frame"><img src="assets/figures/fig-9-1.png" alt="Three linked-list nodes side by side, with arrows linking each node to the next and the previous one. Below each node sits a value box with the number 4, the number 0, and the strings one, two and ten, each ending in a null character." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 9-1</span><b>How long LISTs are stored in Redis.</b> Each value sits in a box below its node. The box shows a length, a count of free bytes, and the string.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the top row. Three boxes sit side by side. Each box is one node of the linked list.</li>
+<li>The arrows between the top boxes point both ways. Each node links to the node before it and the node after it.</li>
+<li>A down arrow leaves the middle cell of each node. It points to a value box below.</li>
+<li>Each value box has a number, a second number, and a string. The strings are "one\0", "two\0" and "ten\0".</li>
+<li>The text says the first number is the length and the second is the free bytes. In these boxes, the first number is 4 and the second is 0.</li>
+</ol></div></figure>
+<p>Ignoring a few details, each three-character string takes space for three pointers, two integers and the string. It also takes one extra byte.</p>
+<p>The two integers hold the length and the free bytes. On a 32-bit platform (a computer design with 32-bit pointers), that is 21 bytes of overhead to store 3 bytes of data.</p>
+<p><dfn>Overhead</dfn> means the extra bytes used for bookkeeping, not for the data. The book says the details it ignores would make linked lists look worse.</p>
+
+<h3 class="q" data-step="how">How does a ziplist store the same values?</h3>
+<p>A ziplist stores a sequence of three things for each entry. These are two lengths and then the string.</p>
+<ul class="points">
+<li><b>First length</b>The size of the previous entry. It helps Redis scan in both directions.</li>
+<li><b>Second length</b>The size of the current entry.</li>
+<li><b>The string</b>The stored data itself.</li>
+</ul>
+<p>The book says there are more details about these lengths. For this example, each length is 1 byte long. That gives 2 bytes of overhead per entry.</p>
+<p><dfn>Metadata</dfn> means extra information about the data. Because the ziplist stores no extra pointers or metadata, it cuts the overhead.</p>
+<div class="example book" data-title="Three short strings"><div class="example-head"><span class="src-badge book">From the book</span>Three short strings</div><div class="example-body">
+<p>The book uses three strings, "one", "two" and "ten". Each is three characters long.</p>
+<p>In a linked list, each string needs 21 bytes of overhead, on a 32-bit platform. In a ziplist, it needs roughly 2 bytes of overhead.</p>
+</div></div>
+<table><thead><tr><th>Structure</th><th>Overhead for one 3-byte string</th></tr></thead><tbody>
+<tr><td>Doubly linked list (book's 32-bit example)</td><td>21 bytes</td></tr>
+<tr><td>Ziplist (book's example)</td><td>Roughly 2 bytes</td></tr>
+</tbody></table>
+<figure class="diagram" id="dg-ziplist-overhead">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Memory cells. A linked list has 21 orange overhead cells and 3 green data cells. A ziplist has 2 orange overhead cells and 3 green data cells.">
+  <text class="t-b" x="20" y="62">Linked list</text>
+  <rect class="b3" x="150" y="40" width="20" height="36" rx="3"/><rect class="b3" x="172" y="40" width="20" height="36" rx="3"/><rect class="b3" x="194" y="40" width="20" height="36" rx="3"/><rect class="b3" x="216" y="40" width="20" height="36" rx="3"/><rect class="b3" x="238" y="40" width="20" height="36" rx="3"/><rect class="b3" x="260" y="40" width="20" height="36" rx="3"/><rect class="b3" x="282" y="40" width="20" height="36" rx="3"/><rect class="b3" x="304" y="40" width="20" height="36" rx="3"/><rect class="b3" x="326" y="40" width="20" height="36" rx="3"/><rect class="b3" x="348" y="40" width="20" height="36" rx="3"/><rect class="b3" x="370" y="40" width="20" height="36" rx="3"/><rect class="b3" x="392" y="40" width="20" height="36" rx="3"/><rect class="b3" x="414" y="40" width="20" height="36" rx="3"/><rect class="b3" x="436" y="40" width="20" height="36" rx="3"/><rect class="b3" x="458" y="40" width="20" height="36" rx="3"/><rect class="b3" x="480" y="40" width="20" height="36" rx="3"/><rect class="b3" x="502" y="40" width="20" height="36" rx="3"/><rect class="b3" x="524" y="40" width="20" height="36" rx="3"/><rect class="b3" x="546" y="40" width="20" height="36" rx="3"/><rect class="b3" x="568" y="40" width="20" height="36" rx="3"/><rect class="b3" x="590" y="40" width="20" height="36" rx="3"/><rect class="b2" x="612" y="40" width="20" height="36" rx="3"/><rect class="b2" x="634" y="40" width="20" height="36" rx="3"/><rect class="b2" x="656" y="40" width="20" height="36" rx="3"/>
+  <text class="t-sm" x="150" y="96">21 bytes of overhead, 3 bytes of data</text>
+  <text class="t-b" x="20" y="142">Ziplist</text>
+  <rect class="b3" x="150" y="120" width="20" height="36" rx="3"/><rect class="b3" x="172" y="120" width="20" height="36" rx="3"/><rect class="b2" x="194" y="120" width="20" height="36" rx="3"/><rect class="b2" x="216" y="120" width="20" height="36" rx="3"/><rect class="b2" x="238" y="120" width="20" height="36" rx="3"/>
+  <text class="t-sm" x="150" y="176">Roughly 2 bytes of overhead, 3 bytes of data</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Overhead compared with data.</b> Each small cell is one byte, drawn to scale. The linked list spends most of its cells on overhead.</figcaption>
+<div class="legend"><span><i class="l3"></i>Overhead (bookkeeping bytes)</span><span><i class="l2"></i>Data bytes</span></div>
+</figure>
+
+<h3 class="q" data-step="how" id="how-redis-chooses-the-ziplist-encoding">How does Redis choose the ziplist encoding?</h3>
+<p>Redis needs rules for when to use a ziplist. The book says Redis has six configuration options for this, covering LISTs, HASHes and ZSETs. The limits make sure these forms are used only when necessary to reduce memory.</p>
+<p>The book says a default Redis 2.6 setup should have the settings in Listing 9.1.</p>
+<p class="listing-cap"><b>Listing 9.1</b> Configuration options for the ziplist representation of different structures</p>
+<pre><code class="lang-text">list-max-ziplist-entries 512
+list-max-ziplist-value 64
+
+hash-max-ziplist-entries 512
+hash-max-ziplist-value 64
+
+zset-max-ziplist-entries 128
+zset-max-ziplist-value 64</code></pre>
+<p>These six lines are settings, not commands. The book gives no output for them. Line by line, they do this:</p>
+<ol class="steps">
+<li><b>list-max-ziplist-entries 512</b> sets the most items a LIST can hold as a ziplist.</li>
+<li><b>list-max-ziplist-value 64</b> sets the largest size, in bytes, of one LIST item.</li>
+<li><b>hash-max-ziplist-entries 512</b> and <b>hash-max-ziplist-value 64</b> set the same two limits for HASHes. The book says older Redis versions used another name and encoding for this.</li>
+<li><b>zset-max-ziplist-entries 128</b> and <b>zset-max-ziplist-value 64</b> set the same two limits for sorted sets.</li>
+</ol>
+<p>The "entries" setting limits the number of items. The "value" setting limits how large each entry can be, in bytes. The book says these settings work in essentially the same way for all three types.</p>
+<p>If either limit is exceeded, Redis converts the structure to the normal form. The normal form uses more memory.</p>
+
+<h3 class="q" data-step="how" id="c-debug-object" data-def="DEBUG OBJECT is a Redis command that shows details about one key, including its encoding, such as ziplist or linkedlist.">How can I check which encoding a key uses?</h3>
+<p>The DEBUG OBJECT command shows details about one key. Its reply includes an <dfn>encoding</dfn> field. This field names the form Redis uses, such as ziplist.</p>
+<p>The book's Python code calls this command as conn.debug_object('test'). The conn value is a connection to Redis from the <a data-ref="redis-py">redis-py</a> library.</p>
+<p>For example, the book's LIST named test reports 'encoding': 'ziplist' while it is short.</p>
+<div class="block tip" data-label="Tip"><p>The book says that finding out whether an object is a ziplist can help reduce memory use.</p></div>
+
+<h3 class="q" data-step="example">Example: one LIST changes its encoding</h3>
+<p>The book pushes items onto a LIST named test. After each step, it checks the encoding. Listing 9.2 shows the session.</p>
+<p class="listing-cap"><b>Listing 9.2</b> How to determine whether a structure is stored as a ziplist</p>
+<pre><code class="lang-python">&gt;&gt;&gt; conn.rpush('test', 'a', 'b', 'c', 'd')
+4
+&gt;&gt;&gt; conn.debug_object('test')
+{'encoding': 'ziplist', 'refcount': 1, 'lru_seconds_idle': 20,
+'lru': 274841, 'at': '0xb6c9f120', 'serializedlength': 24,
+'type': 'Value'}
+&gt;&gt;&gt; conn.rpush('test', 'e', 'f', 'g', 'h')
+8
+&gt;&gt;&gt; conn.debug_object('test')
+{'encoding': 'ziplist', 'refcount': 1, 'lru_seconds_idle': 0,
+'lru': 274846, 'at': '0xb6c9f120', 'serializedlength': 36,
+'type': 'Value'}
+&gt;&gt;&gt; conn.rpush('test', 65*'a')
+9
+&gt;&gt;&gt; conn.debug_object('test')
+{'encoding': 'linkedlist', 'refcount': 1, 'lru_seconds_idle': 10,
+'lru': 274851, 'at': '0xb6c9f120', 'serializedlength': 30,
+'type': 'Value'}
+&gt;&gt;&gt; conn.rpop('test')
+'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+&gt;&gt;&gt; conn.debug_object('test')
+{'encoding': 'linkedlist', 'refcount': 1, 'lru_seconds_idle': 0,
+'lru': 274853, 'at': '0xb6c9f120', 'serializedlength': 17,
+'type': 'Value'}</code></pre>
+<p>Line by line, the session does this:</p>
+<ol class="steps">
+<li><b>rpush('test', 'a', 'b', 'c', 'd')</b> adds four items. The reply 4 is the new length. The next line shows the encoding is ziplist, using 24 bytes.</li>
+<li><b>rpush('test', 'e', 'f', 'g', 'h')</b> adds four more items. The reply 8 is the new length. The encoding is still ziplist, now 36 bytes.</li>
+<li>Four new items added 12 bytes. The book says this is 2 bytes of overhead and 1 byte of data for each item.</li>
+<li><b>rpush('test', 65*'a')</b> adds one value of 65 letter a characters. The expression 65*'a' repeats the letter 65 times. The reply 9 is the new length.</li>
+<li>The encoding is now linkedlist. The new value is larger than the 64-byte limit, so Redis converted the LIST.</li>
+<li><b>rpop('test')</b> removes the 65-character value and returns it. The LIST still has eight items.</li>
+<li>The last check still shows linkedlist. A converted structure does not return to a ziplist, even when it is small again.</li>
+</ol>
+<p>Expected input: a LIST named test, with the pushes and pops shown. Expected output: the replies 4, 8 and 9, the 65-character string, and the encoding lines.</p>
+<div class="block note" data-label="Book note: serialized length"><p>The serializedlength value drops after the conversion. The book says this number is not the real memory use, for any non-ziplist encoding except the one for SETs.</p></div>
+<p>The book notes that, with DEBUG OBJECT, you can check whether an object is a ziplist. This helps you reduce memory use.</p>
+
+<figure class="diagram" id="dg-ziplist-timeline">
+<svg class="dg" viewBox="0 0 720 352" role="img" aria-label="Four steps for one LIST. Steps 1 and 2 stay ziplist, at 24 and 36 bytes. Steps 3 and 4 change to linkedlist and stay there.">
+  <rect class="b0" x="20" y="16" width="680" height="56" rx="10"/>
+  <circle class="step" cx="42" cy="44" r="11"/><text class="step-t" x="42" y="48">1</text>
+  <text class="t-b" x="64" y="40">Add 4 items</text><text class="t-sm t-mute" x="64" y="58">RPUSH adds a, b, c and d</text>
+  <rect class="b2" x="500" y="28" width="180" height="32" rx="16"/><text class="mid t-b" x="590" y="49">ziplist, 24 bytes</text>
+  <path class="ln arr" d="M590 72 V 104"/>
+  <rect class="b0" x="20" y="104" width="680" height="56" rx="10"/>
+  <circle class="step" cx="42" cy="132" r="11"/><text class="step-t" x="42" y="136">2</text>
+  <text class="t-b" x="64" y="128">Add 4 more items</text><text class="t-sm t-mute" x="64" y="146">Each new item adds 3 bytes</text>
+  <rect class="b2" x="500" y="116" width="180" height="32" rx="16"/><text class="mid t-b" x="590" y="137">ziplist, 36 bytes</text>
+  <path class="ln arr" d="M590 160 V 192"/>
+  <rect class="b0" x="20" y="192" width="680" height="56" rx="10"/>
+  <circle class="step" cx="42" cy="220" r="11"/><text class="step-t" x="42" y="224">3</text>
+  <text class="t-b" x="64" y="216">Add a 65-character value</text><text class="t-sm t-mute" x="64" y="234">The value is over the 64-byte limit</text>
+  <rect class="b3" x="500" y="204" width="180" height="32" rx="16"/><text class="mid t-b" x="590" y="225">linkedlist</text>
+  <path class="ln arr" d="M590 248 V 280"/>
+  <rect class="b0" x="20" y="280" width="680" height="56" rx="10"/>
+  <circle class="step" cx="42" cy="308" r="11"/><text class="step-t" x="42" y="312">4</text>
+  <text class="t-b" x="64" y="304">Remove that value with RPOP</text><text class="t-sm t-mute" x="64" y="322">The LIST does not go back to a ziplist</text>
+  <rect class="b3" x="500" y="292" width="180" height="32" rx="16"/><text class="mid t-b" x="590" y="313">linkedlist</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>How one LIST changes its encoding.</b> The steps follow Listing 9.2. The change from ziplist to linkedlist happens once, and it is not undone.</figcaption>
+<div class="legend"><span><i class="l2"></i>Ziplist (compact block)</span><span><i class="l3"></i>Linkedlist (normal form)</span></div>
+</figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of ziplists?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Very low overhead: about 2 bytes per entry in the book's example, instead of 21 bytes for a linked list.</li>
+<li>Small structures stay compact, so they use less memory.</li>
+<li>Your code keeps the same commands. Only the internal storage changes.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Redis may need to decode the whole block to read one value.</li>
+<li>A change may need re-encoding of part of the block, and data may move in memory.</li>
+<li>Once a structure passes a limit, it is converted and does not return to a ziplist.</li>
+<li>Long ziplists become slow. The last topic on this page covers this.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a ziplist?</h3>
+<p>Redis chooses the form for you, based on the limits. The table lists the normal forms and when Redis uses them.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Ziplist</td><td>One packed block of bytes. Low overhead, but decoded on each read.</td><td>The structure is short, and each value is under the size limit.</td></tr>
+<tr><td>Doubly linked list (LIST)</td><td>Each item is a node with pointers to the items next to it.</td><td>The LIST has more items than the limit, or a value is too large.</td></tr>
+<tr><td>Hash table (HASH)</td><td>Each field is found by its key, using a hash function.</td><td>The HASH has more entries than the limit, or a value is too large.</td></tr>
+<tr><td>Hash table plus skiplist (ZSET)</td><td>Members are found by key, and the skiplist keeps them in score order.</td><td>The sorted set has more members than the limit, or a value is too large.</td></tr>
+</tbody></table>
+<p>Choose the ziplist for small structures with small values. Redis converts it to the normal form when a limit is passed.</p>
+
+<h2 id="the-intset-encoding-for-sets">The intset encoding for SETs</h2>
+<div class="tldr"><p>A small SET of whole numbers can use an intset, which is a sorted array of integers. When the SET grows past its limit, Redis changes it to a hash table.</p></div>
+
+<h3 class="q" data-step="what" id="c-intset-encoding" data-def="The intset encoding stores a short SET of whole numbers as a sorted array of integers, while the SET stays under its size limit.">What is an intset?</h3>
+<p>SETs also have a compact form. It is called an <dfn>intset</dfn>. An intset is used for SETs whose members are whole numbers.</p>
+<p>An integer is a whole number, such as 7, 42 or -3. Each member must be a base-10 integer. Base-10 means ordinary decimal numbers.</p>
+<p>The number must also fit in the platform's signed long integer. That type holds whole numbers, positive or negative, within a fixed range.</p>
+<p>The SET must also be short enough. Redis then stores the members as a sorted array of integers. An array is a row of items stored one after another.</p>
+<div class="example illustrative" data-title="Which SETs can be intsets?"><div class="example-head">Example (illustrative)</div><div class="example-body"><p>A SET with the members 17, 42 and 905 can be an intset. All three members are whole numbers.</p><p>A SET with the members 17, joe and 905 cannot be an intset. The member joe is not an integer, so Redis uses the normal form.</p></div></div>
+
+<h3 class="q" data-step="why">Why is a sorted array good for small SETs?</h3>
+<p>The ziplist encoding does not cover SETs. The book says SETs have a compact form too. It has different rules and limits.</p>
+<p>A sorted array has low overhead. The book also says that all the standard SET operations can still run quickly.</p>
+<p>But how big is too big? Redis uses a configuration option to set the limit. Listing 9.3 shows this option.</p>
+<p class="listing-cap"><b>Listing 9.3</b> Configuring the maximum size of the intset encoding for SETs</p>
+<pre><code class="lang-text">set-max-intset-entries 512</code></pre>
+<p>This line is a setting, not a command, so it gives no output. Line by line, it does this:</p>
+<ol class="steps">
+<li><b>set-max-intset-entries</b> is the name of the setting. It sets the largest number of members an intset can hold.</li>
+<li><b>512</b> is the limit in this example. A SET with more than 512 members is no longer stored as an intset.</li>
+</ol>
+<p>While a SET stays under the limit, Redis keeps the intset form. The book says this reduces the data size.</p>
+
+<h3 class="q" data-step="how">How does an intset change to a hash table?</h3>
+<p>When the SET grows past the limit, Redis changes its form. The new form is a hash table. A hash table is the normal form for SETs.</p>
+<p>The book says that inserts and deletes in an intset move data around. This is why large intsets can be slow, as the last topic explains.</p>
+<figure class="diagram" id="dg-intset-change">
+<svg class="dg" viewBox="0 0 720 240" role="img" aria-label="An intset holds 500 sorted whole numbers as a compact array. Above 512 members it changes to a hash table, which holds 1000 members.">
+  <rect class="b2" x="20" y="36" width="260" height="170" rx="12"/>
+  <use href="#ic-table" class="ic i2" x="36" y="50" width="32" height="32"/>
+  <text class="t-b" x="80" y="72">intset</text><text class="t-sm t-mute" x="80" y="90">sorted array of integers</text>
+  <rect class="b2" x="36" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="49" y="130">0</text>
+  <rect class="b2" x="66" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="79" y="130">1</text>
+  <rect class="b2" x="96" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="109" y="130">2</text>
+  <rect class="b2" x="126" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="139" y="130">3</text>
+  <rect class="b2" x="156" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="169" y="130">4</text>
+  <rect class="b2" x="186" y="112" width="26" height="26" rx="4"/><text class="mid t-sm t-b" x="199" y="130">5</text>
+  <text class="t-b" x="222" y="131">...</text>
+  <text class="t-b" x="36" y="180">500 members</text><text class="t-sm t-mute" x="36" y="198">compact form</text>
+  <path class="ln3 arr3" d="M282 124 H 438"/>
+  <text class="mid t-sm" x="360" y="114">over 512 members</text>
+  <rect class="b3" x="440" y="36" width="260" height="170" rx="12"/>
+  <use href="#ic-hash" class="ic i3" x="456" y="50" width="32" height="32"/>
+  <text class="t-b" x="500" y="72">hash table</text><text class="t-sm t-mute" x="500" y="90">normal form for SETs</text>
+  <text class="t-b" x="456" y="180">1000 members</text><text class="t-sm t-mute" x="456" y="198">no longer compact</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>An intset becomes a hash table.</b> The SET keeps the compact form while it has 512 members or fewer. Past that limit, Redis uses a hash table.</figcaption>
+<div class="legend"><span><i class="l2"></i>Compact intset</span><span><i class="l3"></i>Normal hash table</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: a SET grows past 512 members</h3>
+<p>The book adds 500 numbers to a SET, and then 500 more. Listing 9.4 shows both steps and the encoding after each one.</p>
+<p class="listing-cap"><b>Listing 9.4</b> When an intset grows to be too large, it's represented as a hash table.</p>
+<pre><code class="lang-python">&gt;&gt;&gt; conn.sadd('set-object', *range(500))
+500
+&gt;&gt;&gt; conn.debug_object('set-object')
+{'encoding': 'intset', 'refcount': 1, 'lru_seconds_idle': 0,
+'lru': 283116, 'at': '0xb6d1a1c0', 'serializedlength': 1010,
+'type': 'Value'}
+&gt;&gt;&gt; conn.sadd('set-object', *range(500, 1000))
+500
+&gt;&gt;&gt; conn.debug_object('set-object')
+{'encoding': 'hashtable', 'refcount': 1, 'lru_seconds_idle': 0,
+'lru': 283118, 'at': '0xb6d1a1c0', 'serializedlength': 2874,
+'type': 'Value'}</code></pre>
+<p>Line by line, the session does this:</p>
+<ol class="steps">
+<li><b>sadd('set-object', *range(500))</b> adds the numbers 0 to 499. The star (*) turns the list of numbers into separate arguments. The reply 500 is the number added.</li>
+<li><b>debug_object('set-object')</b> shows the encoding is intset. The SET is still under the 512-member limit.</li>
+<li><b>sadd('set-object', *range(500, 1000))</b> adds the numbers 500 to 999. The SET now has 1000 members.</li>
+<li><b>debug_object('set-object')</b> shows the encoding is hashtable. The SET passed the limit, so Redis changed its form.</li>
+</ol>
+<p>Expected input: two calls that each add 500 numbers. Expected output: each sadd replies 500. The two debug lines show intset, then hashtable.</p>
+<div class="block note" data-label="Book note: serialized length"><p>The book says the serialized length is not real memory use for non-ziplist encodings. The intset is the exception to this rule.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of intsets?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Low overhead, because the members are stored as a sorted array.</li>
+<li>The standard SET operations can still run quickly.</li>
+<li>Small SETs of whole numbers use less memory.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Only whole numbers qualify. One other member, such as joe, moves the SET to the normal form.</li>
+<li>Inserts and deletes move data around, so large intsets slow down.</li>
+<li>Past the limit, the SET loses the compact form, and the memory saving is gone.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to an intset?</h3>
+<p>An intset fits only small SETs of whole numbers. The table shows other choices.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Intset</td><td>A sorted array of whole numbers. Inserts and deletes move data.</td><td>The SET holds only whole numbers and stays under the limit.</td></tr>
+<tr><td>Hash table (normal SET)</td><td>Members can be any text. They are not kept as a sorted array.</td><td>The SET holds text, or it passes the size limit.</td></tr>
+<tr><td><a href="ch09-2-sharded-structures.html#sets">Sharded SET</a></td><td>Splits one large SET into smaller SETs. Each one can be an intset.</td><td>The SET holds many whole numbers, such as unique visitor IDs.</td></tr>
+</tbody></table>
+
+<h2 id="performance-issues-for-long-ziplists-and-intsets">Performance issues for long ziplists and intsets</h2>
+<div class="tldr"><p>Compact forms are fast while they are short. When they grow long, each command must decode or move many entries. Keeping them under the limits keeps Redis fast.</p></div>
+
+<h3 class="q" data-step="what" id="c-long-ziplist-cost" data-def="The performance cost of long ziplists and intsets is the extra time each command takes, because Redis must decode or move many entries.">What is the cost of a long ziplist or intset?</h3>
+<p>When a structure passes its limit, Redis converts it to the normal form. The book says this happens mainly because compact forms become slow as they grow.</p>
+<p>For example, reading a long ziplist can mean decoding many entries. Changing it can mean moving data around in memory.</p>
+<p>Intsets have a similar problem. Redis does not decode them as much. The cost comes from moving data on each insert and delete.</p>
+
+<h3 class="q" data-step="why">Why does the book test very long ziplists?</h3>
+<p>The book wants the effect to be easy to see. It raises list-max-ziplist-entries to 110,000. The author says this is far more than anyone would use in practice.</p>
+<p>Redis is restarted after the change. Then a benchmark measures how fast Redis runs commands on LISTs of different sizes.</p>
+<p>The benchmark uses <a data-ref="rpoplpush">RPOPLPUSH</a>. This command removes the last item of a LIST and pushes it onto the front. Using the same key twice moves items inside one LIST.</p>
+<p>The result is a lower bound. A lower bound means the cost is at least this high.</p>
+
+<h3 class="q" data-step="how">How does the benchmark function work?</h3>
+<p>The benchmark function creates a LIST of a given size. It then runs RPOPLPUSH many times and measures the speed. Listing 9.5 shows the function.</p>
+<p class="listing-cap"><b>Listing 9.5</b> Our code to benchmark varying sizes of ziplist-encoded LISTs</p>
+<pre><code class="lang-python">def long_ziplist_performance(conn, key, length, passes, psize):
+    conn.delete(key)
+    conn.rpush(key, *range(length))
+    pipeline = conn.pipeline(False)
+
+    t = time.time()
+    for p in xrange(passes):
+        for pi in xrange(psize):
+            pipeline.rpoplpush(key, key)
+        pipeline.execute()
+
+    return (passes * psize) / (time.time() - t or .001)</code></pre>
+<p>Line by line, the function does this:</p>
+<ol class="steps">
+<li><b>def long_ziplist_performance(...)</b> takes a connection, a LIST name, a starting length, the number of passes, and the calls per pass (psize).</li>
+<li><b>conn.delete(key)</b> removes the old LIST. The test then starts from a clean state.</li>
+<li><b>conn.rpush(key, *range(length))</b> pushes the numbers 0 up to length minus 1 onto the right end.</li>
+<li><b>pipeline = conn.pipeline(False)</b> creates a <a data-ref="non-transactional-pipeline">non-transactional pipeline</a>. A pipeline sends many commands as one batch, so network waits matter less.</li>
+<li><b>t = time.time()</b> records the start time.</li>
+<li><b>The two for loops</b> run the number of passes. Each pass queues psize RPOPLPUSH calls in the pipeline.</li>
+<li><b>pipeline.execute()</b> sends each queued batch to Redis.</li>
+<li><b>return ...</b> divides the total number of calls by the seconds used. The part "or .001" avoids dividing by zero if no time passes.</li>
+</ol>
+<p>Expected input: a connection, a LIST name, a length, the passes and psize. For example, 'list', 1000, 1000, 100. Expected output: a number of operations per second.</p>
+<div class="block note" data-label="Not from the book"><p>The book's code is written for Python 2. Listing 9.5 uses xrange, which is named range in Python 3.</p></div>
+
+<h3 class="q" data-step="example">Example: results for growing LISTs</h3>
+<p>Listing 9.6 runs the function with growing list sizes. Each reply is the number of operations per second.</p>
+<p class="listing-cap"><b>Listing 9.6</b> As ziplist-encoded LISTs grow, we can see performance drop</p>
+<pre><code class="lang-python">&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 1, 1000, 100)
+52093.558416505381
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 100, 1000, 100)
+51501.154762768667
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 1000, 1000, 100)
+49732.490843316067
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 5000, 1000, 100)
+43424.056529592635
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 10000, 1000, 100)
+36727.062573334966
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 50000, 1000, 100)
+16695.140684975777
+&gt;&gt;&gt; long_ziplist_performance(conn, 'list', 100000, 500, 100)
+553.10821080054586</code></pre>
+<p>Line by line, the session does this:</p>
+<ol class="steps">
+<li><b>A list of 1 item</b> runs at about 52,094 operations per second.</li>
+<li><b>A list of 100 items</b> runs at about 51,501 operations per second.</li>
+<li><b>A list of 1,000 items</b> runs at about 49,732 operations per second.</li>
+<li><b>A list of 5,000 items</b> runs at about 43,424 operations per second.</li>
+<li><b>A list of 10,000 items</b> runs at about 36,727 operations per second.</li>
+<li><b>A list of 50,000 items</b> runs at about 16,695 operations per second.</li>
+<li><b>A list of 100,000 items</b> runs at about 553 operations per second. This run uses 500 passes, not 1000 like the others. The book prints it this way.</li>
+</ol>
+<p>The book reads these results this way. With ziplists of 1,000 entries or fewer, Redis still performs around 50,000 operations per second or better. Performance starts to drop off from about 5,000 entries, as memory copy costs grow.</p>
+<p>At 50,000 entries, performance has dropped significantly. At 100,000 entries, ziplists are effectively unusable.</p>
+<p>Expected output: one number for each call, in operations per second. The steps above round the numbers. The code block shows the full values.</p>
+
+<figure class="diagram" id="dg-bench-chart">
+<svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Bar chart of operations per second by list size. The bars stay near 50,000 up to 1,000 items, then fall to about 553 at 100,000 items.">
+  <path class="grid" d="M100 240 H 690"/><path class="grid" d="M100 160 H 690"/><path class="grid" d="M100 80 H 690"/>
+  <path class="ln" d="M100 80 V 320 H 690"/>
+  <text class="end t-sm t-mute" x="90" y="324">0</text><text class="end t-sm t-mute" x="90" y="244">20,000</text><text class="end t-sm t-mute" x="90" y="164">40,000</text><text class="end t-sm t-mute" x="90" y="84">60,000</text>
+  <text class="t-sm t-mute" x="100" y="60">Operations per second</text>
+  <rect class="b2" x="120" y="112" width="56" height="208" rx="4"/>
+  <rect class="b2" x="200" y="114" width="56" height="206" rx="4"/>
+  <rect class="b2" x="280" y="121" width="56" height="199" rx="4"/>
+  <rect class="b3" x="360" y="146" width="56" height="174" rx="4"/>
+  <rect class="b3" x="440" y="173" width="56" height="147" rx="4"/>
+  <rect class="b3" x="520" y="253" width="56" height="67" rx="4"/>
+  <rect class="b5" x="600" y="318" width="56" height="2" rx="2"/>
+  <text class="mid t-sm t-b" x="148" y="104">52,094</text><text class="mid t-sm t-b" x="228" y="106">51,501</text><text class="mid t-sm t-b" x="308" y="113">49,732</text>
+  <text class="mid t-sm t-b" x="388" y="138">43,424</text><text class="mid t-sm t-b" x="468" y="165">36,727</text><text class="mid t-sm t-b" x="548" y="245">16,695</text><text class="mid t-sm t-b" x="628" y="310">553</text>
+  <text class="mid t-sm" x="148" y="344">1</text><text class="mid t-sm" x="228" y="344">100</text><text class="mid t-sm" x="308" y="344">1,000</text><text class="mid t-sm" x="388" y="344">5,000</text><text class="mid t-sm" x="468" y="344">10,000</text><text class="mid t-sm" x="548" y="344">50,000</text><text class="mid t-sm" x="628" y="344">100,000*</text>
+  <text class="mid t-sm t-mute" x="395" y="370">List length (items)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Operations per second by list size.</b> The values come from Listing 9.6, rounded to whole numbers. The bar marked * used 500 passes, not 1000.</figcaption>
+<div class="legend"><span><i class="l2"></i>Fast</span><span><i class="l3"></i>Slower</span><span><i class="l5"></i>Very slow</span></div>
+</figure>
+
+<p>At first glance, a few thousand items may seem fine. But this test only moves items off the right end and onto the left end.</p>
+<p>The ziplist finds both ends quickly. Shifting items to make room is what slows it. The processor's fast memory, the CPU cache, also helps less when Redis must decode many entries.</p>
+<p>The book says the CPU cache helps less in two cases. One is when code scans a list for a value, as in the autocomplete example from section 6.1. The other is when code fetches or updates single HASH fields.</p>
+<p>The book replaces RPOPLPUSH with <a data-ref="list-push-pop">LINDEX</a>. LINDEX returns the item at a position in the middle of the LIST. With lists of at least 5,000 items, it runs at roughly half the speed, and the book invites you to try it yourself.</p>
+
+<h3 class="q" data-step="how">How long can a ziplist safely be?</h3>
+<p>Keep the max ziplist size in the 500 to 2,000 item range. Keep the max item size under about 128 bytes. The book says you should then get reasonable performance.</p>
+<p>The book's author personally keeps max ziplist sizes at 1,024 elements. The author keeps item sizes at 64 bytes or smaller.</p>
+<p>For many HASH uses, these limits keep memory use down and performance high.</p>
+<div class="block tip" data-label="Tip: keep key names short"><p>The book says short names save memory. This applies to keys, HASH fields, SET and ZSET members, and LIST entries.</p><p>Store user:joe instead of username:joe. Joe alone may be enough when user is implied.</p><p>The savings can be small. With millions or billions of entries, those extra megabytes or gigabytes may be useful later.</p></div>
+<p>If you keep your LIST, SET, HASH and ZSET sizes small, you can keep memory use low. That lets you use Redis for a wider range of problems.</p>
+<p>The <a href="ch09-2-sharded-structures.html">next section</a> shows how to split large structures into smaller pieces.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of keeping structures small?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Short structures use less memory, and they stay fast.</li>
+<li>The book says CPU caches work well for small lists.</li>
+<li>Smaller structures let you store more data in the same memory.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Long structures slow down, because Redis decodes or moves many entries.</li>
+<li>You must choose the limits with care.</li>
+<li>A structure that grows past a limit does not return to the compact form.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to keeping structures small?</h3>
+<p>Small structures are the best choice for most data. The table shows other approaches for larger data.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Keep ziplists and intsets short</td><td>Stay within about 500 to 2,000 items, with items under about 128 bytes.</td><td>Your data can be split into small structures.</td></tr>
+<tr><td>Let Redis use the normal form</td><td>Long structures stay as linked lists or hash tables.</td><td>The structure must be long, and the extra memory is acceptable.</td></tr>
+<tr><td><a href="ch09-2-sharded-structures.html">Shard the structure</a></td><td>Split a long structure into many small structures.</td><td>One structure would otherwise hold millions of entries.</td></tr>
+<tr><td>Raise the limit a lot</td><td>The book sets 110,000 only for its test.</td><td>Not for real use. The author says this is far larger than anyone would use in practice.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Short LISTs, HASHes and ZSETs can use a ziplist, a compact block of bytes.</li>
+<li>In the book's example, a ziplist cut the overhead from 21 bytes to roughly 2 bytes per entry.</li>
+<li>Pairs of settings, ending in -max-ziplist-entries and -max-ziplist-value, set the limits.</li>
+<li>DEBUG OBJECT shows the encoding of a key, such as ziplist, linkedlist, intset or hashtable.</li>
+<li>A SET of whole numbers can use an intset. The book's setting allows up to 512 members.</li>
+<li>A structure that passes a limit is converted, and it does not return to the compact form.</li>
+<li>Long ziplists and intsets are slow, because Redis decodes or moves many entries.</li>
+<li>Keep structures small, use short key names, and stay within the suggested item limits.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="short-structures">Short structures</a> · <a data-ref="ziplist-encoding">Ziplist encoding</a> · <a data-ref="intset-encoding">Intset encoding</a> · <a data-ref="debug-object">DEBUG OBJECT</a> · <a data-ref="long-ziplist-cost">Performance cost of long ziplists</a> · <a data-ref="sharded-hash">Sharded HASH</a> · <a data-ref="five-data-types">The five data types</a> · <a data-ref="pipelines">Pipelines</a></p></div>

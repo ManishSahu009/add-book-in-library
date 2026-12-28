@@ -3,19 +3,21 @@
 Project root: `/Users/m0s1a4v/code/add-book-in-library`. Run everything from the project root.
 
 1. **Create the book folder**
-   `mkdir -p books/<slug>` and copy the PDF into the project (`cp "/path/to/Book.pdf" ../pdfs/`) and symlink that copy: `ln -s "$PWD/../pdfs/Book.pdf" books/<slug>/book.pdf`. Every book's PDF stays in `pdfs/` for later reference.
+   `mkdir -p books/<slug>` and point the scripts at the original PDF: `export BOOK_PDF="/path/to/Book.pdf"`.
+   **Do not copy or symlink the PDF into the project** (no `pdfs/` folder, no `books/<slug>/book.pdf`): PDFs are not committed and are not needed by the site.
    Write `books/<slug>/book.json` (copy one from another book and edit: order, short, title, subtitle,
-   authors, edition, publisher, topic, hue 0-360 for the card colour, blurb).
-2. **Extract text and outline** — `cd books/<slug> && mkdir -p pages && python3 ../../scripts/extract.py book.pdf`
+   authors, edition, publisher, topic, hue 0-360 for the card colour, blurb, and `"mode": "full"` or `"short"`;
+   short mode = same topics, figures and code listings, with shorter theory, see `NEW_BOOK_PROMPT.md` section A0).
+2. **Extract text and outline** — `cd books/<slug> && mkdir -p pages && python3 ../../scripts/extract.py "$BOOK_PDF"`
    → `pages/NNNN.txt`, `outline.json`.
 3. **Manifest** — still inside `books/<slug>`: `python3 ../../scripts/manifest2.py` → `manifest.json`
    (chapters, sections, h2 ids, page ranges). Then `cd ../..`.
 4. **Figures + cover** — `cd books/<slug> && python3 ../../scripts/figs3.py && cd ../..`
-   → `figures/fig-C-N.*`, `figs.json`. Render a cover: `qlmanage -t -s 1000 -o /tmp book.pdf`, then
-   `sips -s format jpeg -Z 900 /tmp/book.pdf.png --out books/<slug>/cover.jpg`.
+   (reads `BOOK_PDF`) → `figures/fig-C-N.*`, `figs.json`, `cover.jpg`. To render a cover by hand: `qlmanage -t -s 1000 -o /tmp "$BOOK_PDF"`, then
+   `sips -s format jpeg -Z 900 "/tmp/$(basename "$BOOK_PDF").png" --out books/<slug>/cover.jpg`.
 5. **Concepts** — write `books/<slug>/concepts.txt` (`key | owner-section | label`, one per line).
-6. **Content** — add the book's jobs to `jobs/jobs.json`, generate briefs with
-   `python3 jobs/mkprompt.py <id> > jobs/p<id>.txt`, and have one agent write each brief
+6. **Content** — add the book's jobs with `python3 jobs/mknewbook.py <slug> --plan`, write the briefs with
+   `python3 jobs/mknewbook.py <slug>` (they carry the book's mode and the PDF path from `BOOK_PDF`), and have one agent write each brief
    (spec: `AUTHORING2.md` + `DIAGRAMS.md`). Each fragment must pass
    `python3 scripts/build.py --check books/<slug>/content/<file>.html`.
 7. **Build** — `python3 scripts/build.py` (all books) or `python3 scripts/build.py <slug>`.

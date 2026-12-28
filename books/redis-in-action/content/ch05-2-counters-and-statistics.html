@@ -1,0 +1,538 @@
+<h1>Counters and statistics</h1>
+<p class="lead">Counters count events over time, such as page hits. Statistics summarize groups of values, such as how long pages take to build. This section shows how Redis stores both, and how old data is cleaned up.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do time-series counters store hits in many time slices?</li>
+<li>How does a cleanup daemon remove old counter data?</li>
+<li>How can Redis store the minimum, maximum and average of many values?</li>
+<li>How does a context manager record the slowest pages?</li>
+</ul></div>
+
+<h2 id="counters-and-statistics">Counters and statistics</h2>
+<div class="tldr"><p>Counters and statistics show how a website behaves over time. They reveal sudden or gradual changes in traffic. They help you plan upgrades before an overload causes downtime.</p></div>
+
+<h3 class="q" data-step="what">What are counters and statistics?</h3>
+<p>A counter counts events, such as site hits, sales or database queries. A statistic summarizes many values. Examples are the minimum, the maximum and the average.</p>
+<p>Metrics are measured numbers about how a system performs. Counters and statistics are two kinds of metrics.</p>
+
+<h3 class="q" data-step="why">Why do we need counts over time?</h3>
+<p>A simple hit count can change the way we choose our caches. Real websites are more complex than one total, though.</p>
+<p>Counts over time show sudden or gradual changes in traffic. They help predict when servers need upgrades. They can save a site from downtime caused by an overloaded system.</p>
+<p>Code changes, new advertising campaigns and new users can all change how many pages load. Without metrics, you cannot tell whether the site is doing better or worse.</p>
+
+<figure class="diagram" id="dg-counter-examples">
+<svg class="dg" viewBox="0 0 720 230" role="img" aria-label="Three cards with numbers from the book. 10,000 site hits in the last 5 minutes. 200 database writes and 600 database reads in the last 5 seconds.">
+  <rect class="b1" x="30" y="30" width="200" height="170" rx="12"/>
+  <use href="#ic-chart" class="ic i1" x="50" y="50" width="40" height="40"/>
+  <text class="t-xl" x="50" y="130">10,000</text>
+  <text class="t-b" x="50" y="156">site hits</text>
+  <text class="t-sm t-mute" x="50" y="176">in the last 5 minutes</text>
+  <rect class="b2" x="260" y="30" width="200" height="170" rx="12"/>
+  <use href="#ic-database" class="ic i2" x="280" y="50" width="40" height="40"/>
+  <text class="t-xl" x="280" y="130">200</text>
+  <text class="t-b" x="280" y="156">database writes</text>
+  <text class="t-sm t-mute" x="280" y="176">in the last 5 seconds</text>
+  <rect class="b3" x="490" y="30" width="200" height="170" rx="12"/>
+  <use href="#ic-search" class="ic i3" x="510" y="50" width="40" height="40"/>
+  <text class="t-xl" x="510" y="130">600</text>
+  <text class="t-b" x="510" y="156">database reads</text>
+  <text class="t-sm t-mute" x="510" y="176">in the last 5 seconds</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Numbers that counters track.</b> These three cards use the book's own numbers. Each one is only useful when it has a time window.</figcaption>
+<div class="legend"><span><i class="l1"></i>Site traffic</span><span><i class="l2"></i>Database writes</span><span><i class="l3"></i>Database reads</span></div>
+</figure>
+
+<div class="example book"><div class="example-head"><span class="src-badge book">Book example</span>Site hits and database work</div><div class="example-body"><p>The book says the site received 10,000 hits in the last 5 minutes. It also says the database handled 200 writes and 600 reads in the last 5 seconds.</p><p>Both facts are useful. Seeing them over time shows whether the load is rising.</p></div></div>
+
+<h3 class="q" data-step="how">How does this section build the tools?</h3>
+<p>The section builds three tools, one after another:</p>
+<ol class="steps">
+<li>Time-series counters store a named count for each time slice.</li>
+<li>Statistics store the minimum, maximum, count, sum and sum of squares of many values.</li>
+<li>A context manager records how long a block of code takes to run.</li>
+</ol>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of counters and statistics?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Counts over time show trends, such as a slow rise in traffic.</li>
+<li>Old samples are removed, so the memory used stays limited.</li>
+<li>Statistics such as the average show which pages are slow.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Memory runs out unless old data is cleaned up.</li>
+<li>A cleanup job must keep running in the background.</li>
+<li>The book does not cover charts. You need a plotting tool for them.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this design?</h3>
+<p>Some teams use ready-made tools instead. The table compares the options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Counters and statistics in Redis (this section)</td><td>Stores time slices and statistics in Redis. A daemon cleans old data.</td><td>You want counts over time inside your own application.</td></tr>
+<tr><td>Dedicated tools, such as Graphite</td><td>Collects and plots counters and statistics. The book's author calls Graphite his favorite.</td><td>You want ready-made storage and graphs.</td></tr>
+<tr><td>Plotting libraries, such as jqplot, Highcharts, dygraphs and D3</td><td>Draw charts in a web page from your stored numbers.</td><td>You already store the numbers and want charts.</td></tr>
+</tbody></table>
+
+<h2 id="storing-counters-in-redis">Storing counters in Redis</h2>
+<div class="tldr"><p>Each counter keeps one HASH for each precision. A HASH is a set of field and value pairs, and each field is the start of a time slice. A sorted set (ZSET) lists every counter, so a cleanup daemon can find old data.</p></div>
+
+<h3 id="c-time-series-counters" class="q" data-step="what" data-def="Time-series counters store a count for each time slice of a named counter, so you can see how the count changes over time.">What are time-series counters?</h3>
+<p>A time-series counter keeps counts over time. A time slice is a fixed window of time, such as 5 seconds. Each slice has its own count.</p>
+<p>The book's tool keeps named counters, such as site hits, sales or database queries. A precision is the length of one time slice, such as 1 second or 1 minute.</p>
+<p>Each counter keeps the most recent 120 samples at several precisions. The number of samples and the precisions can be changed.</p>
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>One hit, seven time slices</div><div class="example-body"><p>Unix time counts the seconds since January 1, 1970. Take one hit at Unix time 1336376407, which is 07:40:07 UTC on May 7, 2012.</p><p>The 5-second slice starts at 1336376405. The 1-day slice starts at 1336348800, which is midnight UTC that day.</p></div></div>
+
+<h3 class="q" data-step="how">How are counters stored in Redis?</h3>
+<p>For each counter and precision, the book uses one HASH. A HASH is a Redis type that stores pairs of field names and values.</p>
+<p>For a counter named hits at 5-second precision, the key is count:5:hits. Its fields are the start times of the slices. Its values are the hit counts.</p>
+
+<figure class="book-fig" id="fig-5-1"><div class="fig-frame"><img src="assets/figures/fig-5-1.png" alt="A HASH named count:5:hits with two columns. The left column lists slice start times such as 1336376410. The right column lists hit counts such as 45. A note says 17 hits happened between 7:39:55 and 7:40:00 a.m. on May 7, 2012." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-1</span>A HASH that counts web page hits in 5-second time slices, around 7:40 a.m. on May 7, 2012.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the title first. The key name is count:5:hits, and the 5 means 5-second slices.</li>
+<li>The left column holds the start time of each slice, written as Unix time numbers.</li>
+<li>The right column holds the number of hits in that slice.</li>
+<li>The dashed line separates the times from the counts.</li>
+<li>The note points to 1336376395, which has 17 hits. The book reads it as 7:39:55 to 7:40:00 a.m.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Checked by calculation (not from the book)"><p>The figure does not name a time zone. The Unix times in it match UTC, which is the time standard used in these listings.</p></div>
+
+<h3 class="q" data-step="why">Why does the book keep a list of known counters?</h3>
+<p>Each counter needs cleanup later. So the code records every counter name in one sorted set, named known:. This lets the cleanup job visit every counter, one by one.</p>
+<p id="c-zset-equal-score-order" data-def="When many ZSET members have the same score, Redis sorts them by member name, which gives a fixed order.">A ZSET is a sorted set. Every member in known: has a score of 0.</p>
+<p>When scores are equal, Redis sorts the members by name. This gives a fixed order that is easy to scan.</p>
+
+<figure class="book-fig" id="fig-5-2"><div class="fig-frame"><img src="assets/figures/fig-5-2.png" alt="A ZSET named known: with three members, 1:hits, 5:hits and 60:hits. Each score is 0. Dots show that more members follow. A note says equal scores sort by member name." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-2</span>A ZSET of known counters. Every score is 0, so Redis sorts the names.</figcaption>
+<div class="fig-notes"><ol>
+<li>The key name known: is a ZSET.</li>
+<li>Each member joins a precision and a counter name, such as 5:hits.</li>
+<li>Every score is 0.</li>
+<li>Because the scores are equal, Redis sorts the members by name.</li>
+<li>The dots show that more members follow below.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="how">How does update_counter() record a hit?</h3>
+<p>The function updates every precision at once. For each precision, it adds the counter to known:. Then it adds the count to the right time slice.</p>
+<p>Each precision needs one ZADD and one HINCRBY. ZADD adds a member to a ZSET. HINCRBY adds a number to a field in a HASH.</p>
+<p class="listing-cap"><b>Listing 5.3</b> The update_counter() function</p>
+<pre><code class="lang-python">PRECISION = [1, 5, 60, 300, 3600, 18000, 86400]
+def update_counter(conn, name, count=1, now=None):
+    now = now or time.time()
+    pipe = conn.pipeline()
+    for prec in PRECISION:
+        pnow = int(now / prec) * prec
+        hash = '%s:%s'%(prec, name)
+        pipe.zadd('known:', hash, 0)
+        pipe.hincrby('count:' + hash, pnow, count)
+    pipe.execute()</code></pre>
+<ul>
+<li><code>PRECISION = [1, 5, 60, 300, 3600, 18000, 86400]</code> lists the precisions in seconds.</li>
+<li>The precisions are 1 second, 5 seconds, 1 minute, 5 minutes, 1 hour, 5 hours and 1 day. Side note: “The precision of the counters in seconds... adjust as necessary.”</li>
+<li><code>def update_counter(conn, name, count=1, now=None):</code> defines the function. The count defaults to 1, and the time defaults to now.</li>
+<li><code>now = now or time.time()</code> gets the current time in seconds. Side note: “Get the current time to know which time slice to increment.”</li>
+<li><code>pipe = conn.pipeline()</code> creates a pipeline. Side note: “Create a transactional pipeline so that later cleanup can work correctly.”</li>
+<li><code>for prec in PRECISION:</code> runs the next lines once for each precision.</li>
+<li><code>pnow = int(now / prec) * prec</code> finds the start of the current slice. Side note: “Get the start of the current time slice.”</li>
+<li><code>hash = '%s:%s'%(prec, name)</code> builds the name, such as 5:hits. Side note: “Add entries for all precisions that we record.”</li>
+<li><code>pipe.zadd('known:', hash, 0)</code> adds the name to known: with a score of 0. Side note: “Record a reference to the counters into a ZSET with the score 0 so we can clean up after ourselves.”</li>
+<li><code>pipe.hincrby('count:' + hash, pnow, count)</code> adds the count to the slice in the HASH. Side note: “Create the named hash where this data will be stored.” and “Update the counter for the given name and time precision.”</li>
+<li><code>pipe.execute()</code> sends all the commands together.</li>
+</ul>
+
+<div class="block note" data-label="Not from the book: newer Python and redis-py"><p>The book's code is Python 2 style. In Python 3, use items() in place of iteritems(), and wrap map() in list(). In redis-py 3.0 and later, zadd takes a dictionary, and zincrby takes the amount before the member.</p></div>
+
+<div class="io"><div><b>Input</b>A connection, a counter name such as <code>hits</code>, and an optional count and time.</div><div><b>Output</b>Nothing is returned. Redis is updated. The book gives no sample output.</div></div>
+
+<figure class="diagram" id="dg-one-hit-buckets">
+<svg class="dg" viewBox="0 0 720 420" role="img" aria-label="One hit at Unix time 1336376407 is added to seven HASH keys, one for each precision. Each key gets a field equal to the start of that precision's slice, and the count goes up by one.">
+  <text class="t-sm t-mute" x="30" y="34">Precision</text>
+  <text class="t-sm t-mute" x="250" y="34">HASH key</text>
+  <text class="t-sm t-mute" x="530" y="34">Slice start (field) +1</text>
+  <rect class="b1" x="30" y="44" width="180" height="40" rx="8"/><text class="t-b" x="44" y="69">1 second</text>
+  <rect class="b1" x="250" y="44" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="50" width="28" height="28"/><text class="t-mono" x="300" y="69">count:1:hits</text>
+  <rect class="b2" x="530" y="44" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="69">1336376407 +1</text>
+  <rect class="b1" x="30" y="92" width="180" height="40" rx="8"/><text class="t-b" x="44" y="117">5 seconds</text>
+  <rect class="b1" x="250" y="92" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="98" width="28" height="28"/><text class="t-mono" x="300" y="117">count:5:hits</text>
+  <rect class="b2" x="530" y="92" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="117">1336376405 +1</text>
+  <rect class="b1" x="30" y="140" width="180" height="40" rx="8"/><text class="t-b" x="44" y="165">1 minute</text>
+  <rect class="b1" x="250" y="140" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="146" width="28" height="28"/><text class="t-mono" x="300" y="165">count:60:hits</text>
+  <rect class="b2" x="530" y="140" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="165">1336376400 +1</text>
+  <rect class="b1" x="30" y="188" width="180" height="40" rx="8"/><text class="t-b" x="44" y="213">5 minutes</text>
+  <rect class="b1" x="250" y="188" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="194" width="28" height="28"/><text class="t-mono" x="300" y="213">count:300:hits</text>
+  <rect class="b2" x="530" y="188" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="213">1336376400 +1</text>
+  <rect class="b1" x="30" y="236" width="180" height="40" rx="8"/><text class="t-b" x="44" y="261">1 hour</text>
+  <rect class="b1" x="250" y="236" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="242" width="28" height="28"/><text class="t-mono" x="300" y="261">count:3600:hits</text>
+  <rect class="b2" x="530" y="236" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="261">1336374000 +1</text>
+  <rect class="b1" x="30" y="284" width="180" height="40" rx="8"/><text class="t-b" x="44" y="309">5 hours</text>
+  <rect class="b1" x="250" y="284" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="290" width="28" height="28"/><text class="t-mono" x="300" y="309">count:18000:hits</text>
+  <rect class="b2" x="530" y="284" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="309">1336374000 +1</text>
+  <rect class="b1" x="30" y="332" width="180" height="40" rx="8"/><text class="t-b" x="44" y="357">1 day</text>
+  <rect class="b1" x="250" y="332" width="240" height="40" rx="8"/><use href="#ic-hash" class="ic i1" x="262" y="338" width="28" height="28"/><text class="t-mono" x="300" y="357">count:86400:hits</text>
+  <rect class="b2" x="530" y="332" width="160" height="40" rx="8"/><text class="t-mono" x="546" y="357">1336348800 +1</text>
+  <text class="t-sm t-mute" x="30" y="400">Illustrative: one hit at Unix time 1336376407 (07:40:07 UTC)</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One hit updates seven slices.</b> The same hit goes to each precision. Each key gets the start of its own slice, so the counts line up with the time windows.</figcaption>
+<div class="legend"><span><i class="l1"></i>Precision and HASH key</span><span><i class="l2"></i>Slice field and count</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 5.4</b> The get_counter() function</p>
+<pre><code class="lang-python">def get_counter(conn, name, precision):
+    hash = '%s:%s'%(precision, name)
+    data = conn.hgetall('count:' + hash)
+    to_return = []
+    for key, value in data.iteritems():
+        to_return.append((int(key), int(value)))
+    to_return.sort()
+    return to_return</code></pre>
+<ul>
+<li><code>def get_counter(conn, name, precision):</code> defines the function. It takes a counter name and a precision.</li>
+<li><code>hash = '%s:%s'%(precision, name)</code> builds the name, such as 5:hits. Side note: “Get the name of the key where we'll be storing counter data.”</li>
+<li><code>data = conn.hgetall('count:' + hash)</code> fetches the whole HASH in one call. Side note: “Fetch the counter data from Redis.”</li>
+<li><code>for key, value in data.iteritems():</code> goes through each field and value pair. Redis returns them as text.</li>
+<li><code>to_return.append((int(key), int(value)))</code> converts the time and the count into numbers. Side note: “Convert the counter data into something more expected.”</li>
+<li><code>to_return.sort()</code> sorts the pairs so the oldest slice comes first. Side note: “Sort our data so that older samples are first.”</li>
+<li><code>return to_return</code> gives back the list of (time, count) pairs.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection, the name <code>hits</code>, and the precision <code>5</code>.</div><div><b>Output</b>A sorted list of (time, count) pairs, such as (1336376395, 17). The book gives no sample output. The pair is taken from Figure 5-1.</div></div>
+
+<h3 class="q" data-step="problem">Why do counters need cleanup?</h3>
+<p>Counters are written all the time. Without cleanup, the old time slices keep using memory until Redis runs out of it.</p>
+<div class="block note" data-label="Why not EXPIRE?"><p>The EXPIRE command only applies to whole keys. It cannot expire part of a key.</p><p>Each counter keeps all of its time slices in one key. So the old slices must be removed by code. The book suggests restructuring the data to use standard Redis expiration, if you want to try it.</p></div>
+<p>The cleanup code must handle a few cases:</p>
+<ul class="points">
+<li><b>New counters</b>New counters can be added at any time.</li>
+<li><b>Overlapping cleanups</b>Multiple cleanups may be running at the same time.</li>
+<li><b>Wasted work</b>Trying to clean up daily counters every minute is a waste of effort.</li>
+<li><b>Empty counters</b>If a counter has no more data, there is no need to clean it up again.</li>
+</ul>
+
+<h3 id="c-clean-counters" class="q" data-step="how" data-def="The clean_counters() daemon removes old time slices and removes counters that have no data left, because EXPIRE can only delete whole keys.">How does clean_counters() remove old data?</h3>
+<p>The cleanup code is a daemon. A daemon is a background loop that keeps running.</p>
+<p>Chapter 2 had daemons like it. This daemon repeats until it is told to quit.</p>
+<p>It tries to clean old counters roughly once per minute. A counter with 5-minute slices is checked about every 5 minutes. Counters with 1-second or 5-second slices are checked every minute.</p>
+<p>For each counter, it finds the samples before a cutoff, which is 120 samples ago. It removes those samples. If no data is left, it removes the counter from known:.</p>
+<div class="block warn" data-label="Missing definitions in the book"><p>The listing uses SAMPLE_COUNT and QUIT, but these pages do not define them. The text says the cutoff is 120 samples, so SAMPLE_COUNT is meant to be 120.</p></div>
+<p class="listing-cap"><b>Listing 5.5</b> The clean_counters() function</p>
+<pre><code class="lang-python">def clean_counters(conn):
+    pipe = conn.pipeline(True)
+    passes = 0
+    while not QUIT:
+        start = time.time()
+        index = 0
+        while index &lt; conn.zcard('known:'):
+            hash = conn.zrange('known:', index, index)
+            index += 1
+            if not hash:
+                break
+            hash = hash[0]
+            prec = int(hash.partition(':')[0])
+            bprec = int(prec // 60) or 1
+            if passes % bprec:
+                continue
+            hkey = 'count:' + hash
+            cutoff = time.time() - SAMPLE_COUNT * prec
+            samples = map(int, conn.hkeys(hkey))
+            samples.sort()
+            remove = bisect.bisect_right(samples, cutoff)
+            if remove:
+                conn.hdel(hkey, *samples[:remove])
+                if remove == len(samples):
+                    try:
+                        pipe.watch(hkey)
+                        if not pipe.hlen(hkey):
+                            pipe.multi()
+                            pipe.zrem('known:', hash)
+                            pipe.execute()
+                            index -= 1
+                        else:
+                            pipe.unwatch()
+                    except redis.exceptions.WatchError:
+                        pass
+        passes += 1
+        duration = min(int(time.time() - start) + 1, 60)
+        time.sleep(max(60 - duration, 1))</code></pre>
+<ul>
+<li><code>pipe = conn.pipeline(True)</code> creates a transaction pipeline. <code>passes = 0</code> counts the passes. Side note: “Keep a record of the number of passes so that we can balance cleaning out per-second vs. per-day counters.”</li>
+<li><code>while not QUIT:</code> repeats the cleanup until the program is told to stop. Side note: “Keep cleaning out counters until we're told to stop.” QUIT is not defined on these pages.</li>
+<li><code>start = time.time()</code> records when this pass began, so its length can be measured. Side note: “Get the start time of the pass to calculate the total duration.”</li>
+<li><code>index = 0</code> and <code>while index &lt; conn.zcard('known:'):</code> walk through the known counters by position. Side note: “Incrementally iterate over all known counters.”</li>
+<li><code>hash = conn.zrange('known:', index, index)</code> gets the counter at this position. <code>index += 1</code> moves to the next position. Side note: “Get the next counter to check.”</li>
+<li><code>if not hash:</code> and <code>break</code> stop the pass when there is no counter at this position.</li>
+<li><code>hash = hash[0]</code> takes the name from the result. <code>prec = int(hash.partition(':')[0])</code> reads the precision, such as 5 in 5:hits. Side note: “Get the precision of the counter.”</li>
+<li><code>bprec = int(prec // 60) or 1</code> sets how many passes to wait before checking this counter. A 1-second or 5-second counter is checked on every pass. A 5-minute counter is checked every 5 passes. Side note: “We'll take a pass every 60 seconds or so...”</li>
+<li><code>if passes % bprec:</code> and <code>continue</code> skip this counter when it is not its turn. Side note: “Try the next counter if we aren't supposed to check this one on this pass...”</li>
+<li><code>hkey = 'count:' + hash</code> builds the HASH key. <code>cutoff = time.time() - SAMPLE_COUNT * prec</code> finds the oldest time to keep. Side note: “Find the cutoff time for the earliest sample that we should keep...”</li>
+<li><code>samples = map(int, conn.hkeys(hkey))</code> gets every slice start time as a number. <code>samples.sort()</code> puts them in order, oldest first. Side note: “Fetch the times of the samples, and convert the strings to integers.”</li>
+<li><code>remove = bisect.bisect_right(samples, cutoff)</code> counts the samples at or before the cutoff. Side note: “Determine the number of samples that should be deleted.”</li>
+<li><code>conn.hdel(hkey, *samples[:remove])</code> deletes those old slices. Side note: “Remove the samples as necessary.”</li>
+<li><code>if remove == len(samples):</code> means every slice was old, so the HASH may now be empty. <code>pipe.watch(hkey)</code> watches the HASH. Side note: “Watch the counter hash for changes.”</li>
+<li><code>if not pipe.hlen(hkey):</code> checks that the HASH is still empty. Side note: “Verify that the counter hash is empty, and if so, remove it from the known counters.”</li>
+<li><code>pipe.zrem('known:', hash)</code> removes the counter from known:. <code>index -= 1</code> reuses the same position on the next step, because the list is now shorter. Side note: “If we deleted a counter, then we can use the same index next pass.”</li>
+<li><code>else: pipe.unwatch()</code> keeps the counter, because the HASH still has data. Side note: “The hash isn't empty; keep it in the list of known counters.”</li>
+<li><code>except redis.exceptions.WatchError: pass</code> ignores a change made by another client. That client added data, so the counter stays. Side note: “Someone else changed the counter hash by adding counters...”</li>
+<li><code>passes += 1</code> counts this pass. <code>duration = min(int(time.time() - start) + 1, 60)</code> measures the pass, up to 60 seconds. Side note: “Update our passes and duration variables for the next pass...”</li>
+<li><code>time.sleep(max(60 - duration, 1))</code> waits for the rest of the minute, and at least 1 second. Side note: “Sleep the remainder of the 60 seconds, or at least 1 second, just to offer a bit of a rest.”</li>
+</ul>
+<div class="io"><div><b>Input</b>A Redis connection. The known: ZSET and the counter HASHes must already exist.</div><div><b>Output</b>Nothing is returned. The loop keeps running until QUIT is set. The book gives no sample output.</div></div>
+
+<div class="block note" data-label="Not from the book: Python 3"><p>In Python 3, map() returns an iterator, and it has no sort() method. Wrap it in list(), as in list(map(int, conn.hkeys(hkey))).</p></div>
+
+<figure class="diagram html-dg" id="dg-clean-pass"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-table"/></svg>Next counter<small>from known:, by position</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-clock"/></svg>Due this pass?<small>passes % bprec is 0</small></div><div class="arrow">yes</div><div class="node n3"><svg class="ni"><use href="#ic-filter"/></svg>Delete old samples<small>HDEL before the cutoff</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-search"/></svg>Hash empty?<small>checked with WATCH</small></div></div>
+<div class="flow"><div class="node n5"><svg class="ni"><use href="#ic-cross"/></svg>Not due<small>skip, go to next counter</small></div><div class="node n6"><svg class="ni"><use href="#ic-check"/></svg>Empty<small>ZREM from known:</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>One counter in a cleanup pass.</b> A counter is skipped when it is not due. An empty counter is removed from known:. A counter with data stays in the list.</figcaption></figure>
+
+<div class="example illustrative"><div class="example-head"><span class="src-badge ill">Illustrative example</span>How far back a 5-second counter keeps data</div><div class="example-body"><p>A 5-second counter keeps 120 samples. Each sample covers 5 seconds, so the counter keeps 600 seconds, which is 10 minutes.</p><p>Samples older than 10 minutes are removed on a later pass.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of storing counters this way?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One HASH per precision keeps each counter's slices together.</li>
+<li>Cleanup stops memory from growing without limit.</li>
+<li>The known: ZSET gives the cleanup job a fixed order to follow.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each hit needs one ZADD and one HINCRBY for every precision.</li>
+<li>A cleanup daemon must keep running, and EXPIRE cannot clean part of a key.</li>
+<li>Old slices are removed about once a minute, not right away.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this counter layout?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>One HASH per precision, plus a cleanup daemon</td><td>Keeps many slices in one key per counter. A daemon removes old slices.</td><td>You want one key per counter and precision.</td></tr>
+<tr><td>One key per time slice, using <a data-ref="expire-command">EXPIRE</a></td><td>Each slice has its own key, so standard expiration removes it.</td><td>You want no cleanup daemon. The book suggests this as a challenge.</td></tr>
+</tbody></table>
+
+<h2 id="storing-statistics-in-redis">Storing statistics in Redis</h2>
+<div class="tldr"><p>A statistics sorted set (ZSET) keeps the minimum, maximum, count, sum and sum of squares of many values. Redis updates these fields with ZUNIONSTORE and ZINCRBY.</p></div>
+
+<h3 id="c-statistics-zset" class="q" data-step="what" data-def="A statistics ZSET keeps the min, max, count, sum and sum of squares of values for one named context and type, so averages and standard deviations can be calculated later.">What is a statistics ZSET?</h3>
+<p>For one named context and type, the book stores a group of values in one ZSET. A context is a name, such as a web page. A type is what is measured, such as AccessTime.</p>
+<p>The ZSET holds five members: min, max, count, sum and sumsq. The sumsq member is the sum of the squares of the values.</p>
+<p>From these members, the average and the standard deviation can be found. The standard deviation shows how far the values spread out from the average.</p>
+<p>The book uses the ZSET for its union feature, not for sorting. A union combines two ZSETs. When a member appears in both, the code keeps only the MIN or the MAX.</p>
+
+<figure class="book-fig" id="fig-5-3"><div class="fig-frame"><img src="assets/figures/fig-5-3.png" alt="A ZSET named stats:ProfilePage:AccessTime with five members. min is 0.035, max is 4.958, sumsq is 194.268, sum is 258.973 and count is 2323." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-3</span>Example access time stats for the profile page. The ZSET order looks odd, because Redis sorts by score.</figcaption>
+<div class="fig-notes"><ol>
+<li>The key name, stats:ProfilePage:AccessTime, shows the context and the type.</li>
+<li>Each row is one member. The members are min, max, sumsq, sum and count.</li>
+<li>The numbers on the right are the scores.</li>
+<li>The members look out of order, because a ZSET sorts members by score: 0.035, 4.958, 194.268, 258.973, 2323.</li>
+<li>From these values, the average and standard deviation can be calculated.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why store more than a counter?</h3>
+<p>The book records many values, because they are useful later. It says that if it is not recorded now, it will probably be needed later.</p>
+<p>A page that is hit thousands of times a day may be a good cache candidate. A page that takes a long time to build needs attention, even with less traffic.</p>
+<table><thead><tr><th>Page</th><th>Traffic</th><th>Time to render</th></tr></thead><tbody>
+<tr><td>First page</td><td>Hit thousands of times a day</td><td>2 milliseconds</td></tr>
+<tr><td>Second page</td><td>One tenth of the first page's traffic</td><td>2 seconds</td></tr>
+</tbody></table>
+<p>The second page is the slower page. The book says it deserves more attention.</p>
+
+<h3 class="q" data-step="how">How does update_stats() store a new value?</h3>
+<p>The function starts like log_common(). It checks the current hour, and it moves the old data to an archive when the hour changes.</p>
+<ol class="steps">
+<li>Check the hour. If it has changed, move the old stats to an archive.</li>
+<li>Create two temporary ZSETs. One holds the new value as min. The other holds it as max.</li>
+<li>Combine each temporary ZSET with the stats, using ZUNIONSTORE. Use the MIN aggregate for the min one, and MAX for the max one.</li>
+<li>Delete the two temporary ZSETs.</li>
+<li>Use ZINCRBY to add 1 to count, the value to sum, and the value squared to sumsq.</li>
+</ol>
+<p>The temporary ZSETs avoid WATCH on the stats key. The book says that key may be updated very often.</p>
+
+<h3 class="q" data-step="how">How do the MIN and MAX unions work?</h3>
+<p>ZUNIONSTORE combines ZSETs into a new one. When a member is in both inputs, the aggregate decides its score.</p>
+<p>MIN keeps the smaller score. MAX keeps the larger score. Members that are in only one input keep their score.</p>
+<figure class="diagram" id="dg-minmax-union">
+<svg class="dg" viewBox="0 0 720 310" role="img" aria-label="Two panels. The MIN panel combines the stats min of 0.035 with a temporary min of 0.020, and keeps 0.020. The MAX panel combines the stats max of 4.958 with a temporary max of 0.020, and keeps 4.958.">
+  <rect class="zone" x="20" y="16" width="330" height="278" rx="12"/>
+  <use href="#ic-filter" class="ic i4" x="36" y="28" width="32" height="32"/>
+  <text class="t-b" x="78" y="50">ZUNIONSTORE with MIN</text>
+  <rect class="b7" x="40" y="76" width="140" height="56" rx="8"/><text class="t-b" x="56" y="100">stats key</text><text class="t-mono" x="56" y="120">min = 0.035</text>
+  <rect class="b1" x="200" y="76" width="140" height="56" rx="8"/><text class="t-b" x="216" y="100">temp key 1</text><text class="t-mono" x="216" y="120">min = 0.020</text>
+  <path class="ln arr" d="M110 132 V 176"/>
+  <path class="ln arr" d="M270 132 V 176"/>
+  <rect class="b2" x="40" y="176" width="290" height="60" rx="8"/><text class="t-b" x="56" y="200">stats key, updated</text><text class="t-sm" x="56" y="221">min = 0.020, smaller value wins</text>
+  <text class="t-sm t-mute" x="56" y="270">count, sum and sumsq stay the same</text>
+  <rect class="zone" x="370" y="16" width="330" height="278" rx="12"/>
+  <use href="#ic-filter" class="ic i4" x="386" y="28" width="32" height="32"/>
+  <text class="t-b" x="428" y="50">ZUNIONSTORE with MAX</text>
+  <rect class="b7" x="390" y="76" width="140" height="56" rx="8"/><text class="t-b" x="406" y="100">stats key</text><text class="t-mono" x="406" y="120">max = 4.958</text>
+  <rect class="b1" x="550" y="76" width="140" height="56" rx="8"/><text class="t-b" x="566" y="100">temp key 2</text><text class="t-mono" x="566" y="120">max = 0.020</text>
+  <path class="ln arr" d="M460 132 V 176"/>
+  <path class="ln arr" d="M620 132 V 176"/>
+  <rect class="b2" x="390" y="176" width="290" height="60" rx="8"/><text class="t-b" x="406" y="200">stats key, updated</text><text class="t-sm" x="406" y="221">max = 4.958, larger value wins</text>
+  <text class="t-sm t-mute" x="406" y="270">count, sum and sumsq stay the same</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>MIN keeps the smaller value, and MAX keeps the larger.</b> The 0.035 and 4.958 values come from Figure 5-3. The 0.020 value is illustrative.</figcaption>
+<div class="legend"><span><i class="l7"></i>Stats key before</span><span><i class="l1"></i>Temporary key</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<p class="listing-cap"><b>Listing 5.6</b> The update_stats() function</p>
+<pre><code class="lang-python">def update_stats(conn, context, type, value, timeout=5):
+    destination = 'stats:%s:%s'%(context, type)
+    start_key = destination + ':start'
+    pipe = conn.pipeline(True)
+    end = time.time() + timeout
+    while time.time() &lt; end:
+        try:
+            pipe.watch(start_key)
+            now = datetime.utcnow().timetuple()
+            hour_start = datetime(*now[:4]).isoformat()
+            existing = pipe.get(start_key)
+            pipe.multi()
+            if existing and existing &lt; hour_start:
+                pipe.rename(destination, destination + ':last')
+                pipe.rename(start_key, destination + ':pstart')
+                pipe.set(start_key, hour_start)
+            tkey1 = str(uuid.uuid4())
+            tkey2 = str(uuid.uuid4())
+            pipe.zadd(tkey1, 'min', value)
+            pipe.zadd(tkey2, 'max', value)
+            pipe.zunionstore(destination,
+                [destination, tkey1], aggregate='min')
+            pipe.zunionstore(destination,
+                [destination, tkey2], aggregate='max')
+            pipe.delete(tkey1, tkey2)
+            pipe.zincrby(destination, 'count')
+            pipe.zincrby(destination, 'sum', value)
+            pipe.zincrby(destination, 'sumsq', value*value)
+            return pipe.execute()[-3:]
+        except redis.exceptions.WatchError:
+            continue</code></pre>
+<ul>
+<li><code>def update_stats(conn, context, type, value, timeout=5):</code> defines the function. It takes a context, a type and one value. The timeout is 5 seconds.</li>
+<li><code>destination = 'stats:%s:%s'%(context, type)</code> builds the stats key, such as stats:ProfilePage:AccessTime. Side note: “Set up the destination statistics key.”</li>
+<li><code>start_key = destination + ':start'</code> names the key that stores the start of the hour.</li>
+<li><code>pipe = conn.pipeline(True)</code> creates a transaction pipeline. <code>end = time.time() + timeout</code> sets the stop time.</li>
+<li><code>while time.time() &lt; end:</code> repeats the try block until the stop time.</li>
+<li>The lines from <code>pipe.watch(start_key)</code> to <code>pipe.set(start_key, hour_start)</code> are the same hour rollover as log_common(). Side note: “Handle the current hour/last hour like in common_log().” The side note names common_log(), but the function is log_common().</li>
+<li><code>tkey1 = str(uuid.uuid4())</code> and <code>tkey2 = str(uuid.uuid4())</code> make two unique names for the temporary keys.</li>
+<li>uuid is a Python module that makes unique IDs.</li>
+<li><code>pipe.zadd(tkey1, 'min', value)</code> and <code>pipe.zadd(tkey2, 'max', value)</code> store the value once as min and once as max. Side note: “Add the value to the temporary keys.”</li>
+<li><code>pipe.zunionstore(destination, [destination, tkey1], aggregate='min')</code> combines the stats with tkey1, and keeps the smaller min. Side note: “Union the temporary keys with the destination stats key, using the appropriate min/max aggregate.”</li>
+<li><code>pipe.zunionstore(destination, [destination, tkey2], aggregate='max')</code> combines the stats with tkey2, and keeps the larger max.</li>
+<li><code>pipe.delete(tkey1, tkey2)</code> removes the temporary keys. Side note: “Clean up the temporary keys.”</li>
+<li><code>pipe.zincrby(destination, 'count')</code> adds 1 to count. <code>pipe.zincrby(destination, 'sum', value)</code> adds the value to sum. <code>pipe.zincrby(destination, 'sumsq', value*value)</code> adds the squared value to sumsq. Side note: “Update the count, sum, and sum of squares members of the ZSET.”</li>
+<li><code>return pipe.execute()[-3:]</code> returns the results of the last three commands. These are the new count, sum and sumsq. Side note: “Return the base counter info so that the caller can do something interesting if necessary.”</li>
+<li><code>except redis.exceptions.WatchError: continue</code> tries again when the hour rolled over and the stats were already moved. Side note: “If the hour just turned over and the stats have already been shuffled over, try again.”</li>
+</ul>
+<p>The book says it can ignore most of the first half of this listing. That half is a copy of the rollover code in log_common(). The second half creates the temporary ZSETs, runs the unions, and adds the statistics.</p>
+<div class="io"><div><b>Input</b>A connection, the context <code>ProfilePage</code>, the type <code>AccessTime</code>, and one value, such as a time in seconds.</div><div><b>Output</b>The new count, sum and sumsq values, returned from the last three commands. The book gives no sample output.</div></div>
+
+<div class="block note" data-label="Reading the code (not from the book)"><p>If the five-second timeout ends first, the function returns nothing. The caller then receives None.</p><p>access_time() reads stats[1] from that result. Reading an index from None raises an error, so that case needs a check.</p></div>
+
+<p class="listing-cap"><b>Listing 5.7</b> The get_stats() function</p>
+<pre><code class="lang-python">def get_stats(conn, context, type):
+    key = 'stats:%s:%s'%(context, type)
+    data = dict(conn.zrange(key, 0, -1, withscores=True))
+    data['average'] = data['sum'] / data['count']
+    numerator = data['sumsq'] - data['sum'] ** 2 / data['count']
+    data['stddev'] = (numerator / (data['count'] - 1 or 1)) ** .5
+    return data</code></pre>
+<ul>
+<li><code>def get_stats(conn, context, type):</code> defines the function. It takes the same context and type as update_stats().</li>
+<li><code>key = 'stats:%s:%s'%(context, type)</code> builds the stats key. Side note: “Set up the key that we're fetching our statistics from.”</li>
+<li><code>data = dict(conn.zrange(key, 0, -1, withscores=True))</code> reads every member with its score, and stores them in a dictionary. Side note: “Fetch our basic statistics and package them as a dictionary.”</li>
+<li><code>data['average'] = data['sum'] / data['count']</code> calculates the average. Side note: “Calculate the average.”</li>
+<li><code>numerator = data['sumsq'] - data['sum'] ** 2 / data['count']</code> prepares the first part of the standard deviation. Side note: “Prepare the first part of the calculation of standard deviation.”</li>
+<li><code>data['stddev'] = (numerator / (data['count'] - 1 or 1)) ** .5</code> finishes the standard deviation. The <code>or 1</code> avoids dividing by zero when the count is 1. The <code>** .5</code> takes the square root. Side note: “Finish our calculation of standard deviation.”</li>
+<li><code>return data</code> gives back the dictionary with all the values.</li>
+</ul>
+<p>The book says the average is the sum divided by the count. It says the standard deviation is harder, and it does not explain the math.</p>
+<div class="io"><div><b>Input</b>A connection, the context <code>ProfilePage</code>, and the type <code>AccessTime</code>.</div><div><b>Output</b>A dictionary with min, max, sumsq, sum, count, average and stddev. The book gives no sample output.</div></div>
+
+<div class="example book"><div class="example-head"><span class="src-badge book">Book example</span>Access time stats for the profile page</div><div class="example-body"><p>Figure 5-3 shows the stats for the ProfilePage context and the AccessTime type. The values are min 0.035, max 4.958, sumsq 194.268, sum 258.973 and count 2323.</p><p>From these values, the average is 258.973 divided by 2323, which is about 0.111. The standard deviation is about 0.267. The book does not print these two results.</p></div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of storing statistics this way?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>A few stored numbers give the minimum, maximum, average and standard deviation.</li>
+<li>The union trick updates min and max without WATCH on the stats key.</li>
+<li>The hour rollover keeps the current and previous hour apart.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The standard deviation math is harder to follow.</li>
+<li>Each update makes several Redis calls, which adds work.</li>
+<li>Only the current hour and the previous hour are kept.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this statistics design?</h3>
+<p>The book's author has personally implemented five different methods of storing statistics in Redis. This design takes many of the good ideas from those methods.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Statistics ZSET (this design)</td><td>Keeps min, max, count, sum and sum of squares.</td><td>You need averages and spread from many values.</td></tr>
+<tr><td>Counts only, in time slices</td><td>Counts events in time slices, as in the counter section.</td><td>You only need to know how many events happened.</td></tr>
+<tr><td>Dedicated tools, such as Graphite</td><td>Collects and plots statistics for you.</td><td>You want ready-made graphs.</td></tr>
+</tbody></table>
+
+<h2 id="simplifying-our-statistics-recording-and-discovery">Simplifying our statistics recording and discovery</h2>
+<div class="tldr"><p>A context manager wraps a block of code and measures how long it takes. It saves the time with update_stats(), and it keeps a ZSET of the slowest pages.</p></div>
+
+<h3 class="q" data-step="why">Why do we need a helper for access times?</h3>
+<p>The book asks two questions. Which pages take a long time on average? And when does a page take much longer than it did before?</p>
+<p>We could add timing code in many places. One helper is simpler. It can also keep a list of the slowest pages, and report pages that are slower than usual.</p>
+
+<h3 id="c-access-time-context-manager" class="q" data-step="what" data-def="The access_time() context manager times the code inside a with block, records the time with update_stats(), and keeps the slowest pages in a ZSET.">What is the access_time() context manager?</h3>
+<p>A context manager is a specially defined function or class. Parts of it run before a block of code, and parts run after it. This allows, for example, the easy opening and automatic closing of files.</p>
+<p>The access_time() context manager gets the time before the block runs. It gets the time again after the block, and it records the difference. It also updates a ZSET of the slowest access times.</p>
+
+<h3 class="q" data-step="how">How does access_time() work?</h3>
+<figure class="diagram html-dg" id="dg-access-time-flow"><div class="flow"><div class="node n1"><svg class="ni"><use href="#ic-clock"/></svg>Record start time<small>time.time()</small></div><div class="arrow">→</div><div class="node n2"><svg class="ni"><use href="#ic-code"/></svg>Run the wrapped block<small>yield</small></div><div class="arrow">→</div><div class="node n3"><svg class="ni"><use href="#ic-chart"/></svg>Save the elapsed time<small>update_stats()</small></div><div class="arrow">→</div><div class="node n4"><svg class="ni"><use href="#ic-table"/></svg>Add the average<small>ZADD slowest:AccessTime</small></div><div class="arrow">→</div><div class="node n5"><svg class="ni"><use href="#ic-filter"/></svg>Keep the 100 slowest<small>ZREMRANGEBYRANK</small></div></div>
+<figcaption><span class="fig-tag new">New diagram</span><b>The steps of access_time().</b> The wrapped block runs between the start time and the saved elapsed time. The last step keeps the ZSET at 100 items.</figcaption></figure>
+
+<p class="listing-cap"><b>Listing 5.8</b> The access_time() context manager</p>
+<pre><code class="lang-python">@contextlib.contextmanager
+def access_time(conn, context):
+    start = time.time()
+    yield
+    delta = time.time() - start
+    stats = update_stats(conn, context, 'AccessTime', delta)
+    average = stats[1] / stats[0]
+    pipe = conn.pipeline(True)
+    pipe.zadd('slowest:AccessTime', context, average)
+    pipe.zremrangebyrank('slowest:AccessTime', 0, -101)
+    pipe.execute()</code></pre>
+<ul>
+<li><code>@contextlib.contextmanager</code> turns the function below into a context manager. Side note: “Make this Python generator into a context manager.”</li>
+<li><code>def access_time(conn, context):</code> defines the function. It takes the connection and a context name, such as a page path.</li>
+<li><code>start = time.time()</code> records the start time. Side note: “Record the start time.”</li>
+<li><code>yield</code> pauses here, and the wrapped block runs. Side note: “Let the block of code that we're wrapping run.”</li>
+<li><code>delta = time.time() - start</code> works out how long the block took. Side note: “Calculate the time that the block took to execute.”</li>
+<li><code>stats = update_stats(conn, context, 'AccessTime', delta)</code> saves the time in the statistics. Side note: “Update the stats for this context.”</li>
+<li><code>average = stats[1] / stats[0]</code> divides the sum by the count. These are the second and first values that update_stats() returns. Side note: “Calculate the average.”</li>
+<li><code>pipe = conn.pipeline(True)</code> creates a transaction pipeline.</li>
+<li><code>pipe.zadd('slowest:AccessTime', context, average)</code> adds the context to the slowest ZSET, with its average as the score. Side note: “Add the average to a ZSET that holds the slowest access times.”</li>
+<li><code>pipe.zremrangebyrank('slowest:AccessTime', 0, -101)</code> removes every item except the 100 with the highest scores. Side note: “Keep the slowest 100 items in the AccessTime ZSET.”</li>
+<li><code>pipe.execute()</code> runs the two commands.</li>
+</ul>
+<div class="io"><div><b>Input</b>A connection and a context name, such as a page path, around a block of code.</div><div><b>Output</b>Nothing is returned. The stats for the context and the slowest ZSET are updated. The book gives no sample output.</div></div>
+
+<div class="block note" data-label="Reading the code (not from the book)"><p>If the wrapped block raises an error, the code after yield does not run. That request is then not timed, and nothing is saved.</p></div>
+
+<div class="example book"><div class="example-head"><span class="src-badge book">Book example</span>Timing a web page view</div><div class="example-body"><p>The book shows access_time() used for web pages. The pages are served through a callback, as in the chapter 2 examples. This snippet has no listing number in the book.</p>
+<pre><code class="lang-python">def process_view(conn, callback):
+    with access_time(conn, request.path):
+        return callback()</code></pre>
+<ul>
+<li><code>def process_view(conn, callback):</code> takes the Redis connection and a callback that makes the page. Side note: “This web view takes the Redis connection as well as a callback to generate content.”</li>
+<li><code>with access_time(conn, request.path):</code> starts the timing for the page's path. Side note: “This is how we'd use the access time context manager to wrap a block of code.” The snippet does not define request. It comes from the web framework.</li>
+<li><code>return callback()</code> runs the callback inside the block. Side note: “This is executed when the yield statement is hit from within the context manager.”</li>
+</ul></div></div>
+
+<p>The same pattern can time other work. The book mentions a database query or the rendering of a template.</p>
+<div class="block quote"><p>The book's exercise: can you think of other context managers that would record useful statistics? Or can you add reporting of access times more than two standard deviations above average to the recent logs function? The book calls that function recent_log(), but section 5.1 names it log_recent().</p></div>
+
+<div class="block note" data-label="Gathering statistics in the real world"><p>The book says that software already exists for collecting and plotting counters and statistics. Its favorite is Graphite.</p><p>The author suggests installing a tool like Graphite before you build your own plotting library.</p></div>
+
+<div class="takeaways"><ul>
+<li>Time-series counters store a count for each time slice, such as 5 seconds.</li>
+<li>Each counter has one HASH per precision, and the known: ZSET lists every counter.</li>
+<li>The cleanup daemon removes old slices, and it removes counters that have no data left.</li>
+<li>EXPIRE only works on whole keys, so the book cleans old slices with code.</li>
+<li>A statistics ZSET stores min, max, count, sum and sum of squares.</li>
+<li>MIN and MAX unions keep the smallest and largest values, and the average and standard deviation come from the stored sums.</li>
+<li>The access_time() context manager times a block and keeps the 100 slowest pages.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="time-series-counters">Time-series counters</a> · <a data-ref="zset-equal-score-order">ZSET order when scores are equal</a> · <a data-ref="clean-counters">Cleaning old counter data</a> · <a data-ref="statistics-zset">Statistics</a> · <a data-ref="access-time-context-manager">access_time() context manager</a> · <a data-ref="hash-hset-hget">HASH commands</a> · <a data-ref="hash-keys-values">HKEYS and HLEN</a> · <a data-ref="sorted-set-remove-range">ZREMRANGEBYRANK</a> · <a data-ref="zunionstore-command">ZUNIONSTORE</a> · <a data-ref="zset-aggregate-weights">AGGREGATE MIN and MAX</a> · <a data-ref="expire-command">EXPIRE</a> · <a data-ref="multi-exec">MULTI/EXEC</a></p></div>
+
+

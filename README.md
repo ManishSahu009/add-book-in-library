@@ -4,7 +4,6 @@ Offline, illustrated, simple-English study library built from technical-book PDF
 
 | Folder | What |
 |---|---|
-| `pdfs/` | Source PDF of every book (kept for later reference) |
 | `books/<slug>/` | Per-book data: extracted pages, manifest, figures, `content/*.html`, `priority.json` |
 | `src/` | Site CSS, JS and the icon library (`icons.svg`) |
 | `scripts/` | Build, checks, figure colouring, extraction (`legacy/` = old unused versions) |
@@ -15,7 +14,8 @@ Offline, illustrated, simple-English study library built from technical-book PDF
 | `library/` | Built website (open `library/index.html`) |
 | `learning-library.zip` | The shipped zip of `library/` |
 
-Add a book with the Wibey command: `/add-book-in-library <pdf-path> <slug> <hue>`.
+Add a book with the Wibey command: `/add-book-in-library <pdf-path> <slug> <hue> [mode=short]` (default mode is `full`; `short` keeps every topic, figure and code listing but has shorter theory).
+PDFs are never copied into the project or committed; the scripts read the original through the `BOOK_PDF` environment variable. GitHub Pages publishes only `library/` (see `.github/workflows/static.yml`).
 Common commands (run from this folder): `python3 scripts/build.py`, `python3 scripts/vizcheck.py --all`,
 `python3 scripts/plaincheck.py --all`, `python3 scripts/qa.py`.
 

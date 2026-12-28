@@ -1,0 +1,147 @@
+<h1>Scripting Redis with Lua</h1>
+<p class="lead">Since Redis 2.6, you can run short Lua programs inside the Redis server. This chapter uses Lua to simplify code, speed up locks and semaphores, remove WATCH retry loops, and build a sharded LIST.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do you load a Lua script into Redis and run it?</li>
+<li>How does Lua make locks and semaphores faster?</li>
+<li>How does one script replace a WATCH, MULTI and EXEC retry loop?</li>
+<li>How does a LIST get split into shards that Lua can push to and pop from?</li>
+</ul></div>
+
+<h2 id="big-picture">The big picture</h2>
+<div class="tldr"><p>Redis can run short Lua programs inside the server. This keeps the work next to the data, which can simplify code and speed it up.</p></div>
+
+<h3 class="q">What is server-side scripting?</h3>
+<p>As of Redis 2.6, Redis includes server-side scripting with the Lua programming language. Lua is a small, fast programming language.</p>
+<p>Server-side scripting lets you perform many operations inside Redis. The book says this can simplify your code and increase performance.</p>
+
+<h3 class="q">What does this chapter cover?</h3>
+<p>The chapter starts with the advantages of Lua over doing the work on the client. Its example comes from the social network in chapter 8.</p>
+<ul class="points">
+<li><b>Adding functionality without writing C</b>Load Lua scripts into Redis, and post a status message with one script.</li>
+<li><b>Rewriting locks and semaphores with Lua</b>Use Lua for fair access by many clients, and for higher performance.</li>
+<li><b>Doing away with WATCH/MULTI/EXEC</b>Remove the retry loops from two earlier examples, from chapters 4 and 6.</li>
+<li><b>Sharding LISTs with Lua</b>Build a sharded LIST that supports many, but not all, standard LIST command equivalents.</li>
+</ul>
+<div class="block note"><p>Book note: the chapter opening lists the WATCH examples before the lock rewrite. The sections put locks first (11.2), then WATCH (11.3). This page follows the section order.</p></div>
+
+<h3 class="q">Where do you start?</h3>
+<p>The first step is to load Lua code into Redis. Section 11.1 starts with the loader that does this.</p>
+
+<figure class="diagram arch" id="dg-ch11-map">
+<svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Concept map of chapter 11. A Lua script runs inside Redis as one call. Four sections use it, and each one gains something. The limits at the bottom apply to all of them.">
+  <rect class="b1" x="160" y="14" width="400" height="70" rx="10"/>
+  <use href="#ic-code" class="ic i1" x="180" y="30" width="38" height="38"/>
+  <text class="t-b" x="232" y="46">A Lua script runs inside Redis</text>
+  <text class="t-sm" x="232" y="66">one call, no other command in between</text>
+  <path class="ln" d="M360 84 V106 M105 106 H615"/>
+  <path class="ln arr" d="M105 106 V126"/>
+  <path class="ln arr" d="M275 106 V126"/>
+  <path class="ln arr" d="M445 106 V126"/>
+  <path class="ln arr" d="M615 106 V126"/>
+  <rect class="b7" x="28" y="126" width="154" height="146" rx="10"/>
+  <use href="#ic-code" class="ic i7" x="87" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="105" y="194">Load scripts</text>
+  <text class="mid t-sm" x="105" y="214">SCRIPT LOAD, EVALSHA</text>
+  <text class="mid t-sm" x="105" y="232">KEYS and ARGV</text>
+  <text class="mid t-sm t-mute" x="105" y="256">Section 11.1</text>
+  <rect class="b2" x="38" y="290" width="134" height="36" rx="8"/>
+  <text class="mid t-sm" x="105" y="313">One trip, not two</text>
+  <rect class="b7" x="198" y="126" width="154" height="146" rx="10"/>
+  <use href="#ic-lock" class="ic i7" x="257" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="275" y="194">Locks, semaphores</text>
+  <text class="mid t-sm" x="275" y="214">One script per step</text>
+  <text class="mid t-sm" x="275" y="232">Fair client slots</text>
+  <text class="mid t-sm t-mute" x="275" y="256">Section 11.2</text>
+  <rect class="b2" x="208" y="290" width="134" height="36" rx="8"/>
+  <text class="mid t-sm" x="275" y="313">More lock acquires</text>
+  <rect class="b7" x="368" y="126" width="154" height="146" rx="10"/>
+  <use href="#ic-transaction" class="ic i7" x="427" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="445" y="194">WATCH removal</text>
+  <text class="mid t-sm" x="445" y="214">No retry loops</text>
+  <text class="mid t-sm" x="445" y="232">Autocomplete, market</text>
+  <text class="mid t-sm t-mute" x="445" y="256">Section 11.3</text>
+  <rect class="b2" x="378" y="290" width="134" height="36" rx="8"/>
+  <text class="mid t-sm" x="445" y="313">No WATCH retries</text>
+  <rect class="b7" x="538" y="126" width="154" height="146" rx="10"/>
+  <use href="#ic-queue" class="ic i7" x="597" y="138" width="36" height="36"/>
+  <text class="mid t-b" x="615" y="194">Sharded LISTs</text>
+  <text class="mid t-sm" x="615" y="214">Two end pointers</text>
+  <text class="mid t-sm" x="615" y="232">Push, pop, block</text>
+  <text class="mid t-sm t-mute" x="615" y="256">Section 11.4</text>
+  <rect class="b2" x="548" y="290" width="134" height="36" rx="8"/>
+  <text class="mid t-sm" x="615" y="313">Less memory use</text>
+  <rect class="b3" x="28" y="342" width="664" height="40" rx="10"/>
+  <use href="#ic-warning" class="ic i3" x="42" y="348" width="28" height="28"/>
+  <text x="82" y="367">Limits: list every key in KEYS, keep scripts short.</text>
+</svg>
+<figcaption><span class="fig-tag arch">Architecture</span><b>Chapter 11 concept map.</b> Read from top to bottom. One Lua script runs in Redis as one call. Each section gains something, and the limits at the bottom apply to all of them.</figcaption>
+<div class="legend"><span><i class="l1"></i>Core idea</span><span><i class="l7"></i>Section of this chapter</span><span><i class="l2"></i>Gain</span><span><i class="l3"></i>Limit to remember</span></div>
+</figure>
+
+<h2 id="sections">What’s in this chapter</h2>
+<div class="tldr"><p>The chapter has four sections, read in order. The first shows how to run Lua. The next three use it to improve earlier examples.</p></div>
+
+<div class="card-grid">
+  <a class="sec-card" href="ch11-1-adding-functionality-without-writing.html"><span class="num">11.1</span><span class="title">Adding functionality without writing C</span><span class="desc">Load Lua scripts with SCRIPT LOAD and EVALSHA, then post a status message in one script.</span><span class="subs">Loading Lua scripts into Redis · Creating a new status message</span></a>
+  <a class="sec-card" href="ch11-2-rewriting-locks-and-semaphores.html"><span class="num">11.2</span><span class="title">Rewriting locks and semaphores with Lua</span><span class="desc">Take and release a lock with Lua scripts. Run a fair counting semaphore in one script.</span><span class="subs">Why locks in Lua? · Rewriting our lock · Counting semaphores in Lua</span></a>
+  <a class="sec-card" href="ch11-3-doing-away-with-watch.html"><span class="num">11.3</span><span class="title">Doing away with WATCH/MULTI/EXEC</span><span class="desc">Replace retry loops with one script for group autocomplete and for the marketplace.</span><span class="subs">Revisiting group autocomplete · Improving the marketplace, again</span></a>
+  <a class="sec-card" href="ch11-4-sharding-lists-with-lua.html"><span class="num">11.4</span><span class="title">Sharding LISTs with Lua</span><span class="desc">Split a long LIST into shards tracked by two pointers. Push and pop with Lua, and support blocking pops.</span><span class="subs">Structuring a sharded LIST · Pushing items · Popping items · Blocking pops</span></a>
+</div>
+
+<h2 id="summary">Chapter summary</h2>
+<div class="tldr"><p>Lua scripting can greatly improve performance and simplify operations. It has limits across shards, so check them before you use it.</p></div>
+
+<h3 class="q">What is the main idea?</h3>
+<p>If you remember one idea, remember this: Lua scripting can greatly improve performance. It can also simplify the operations you need to perform.</p>
+<p>Redis scripting has some limitations across shards. Locks and WATCH/MULTI/EXEC transactions do not have these limits in some cases.</p>
+<p>Even so, Lua scripting is a significant win in most situations.</p>
+
+<h3 class="q">Which limits does the chapter show?</h3>
+<p>The summary does not list these limits. Each one comes from a section page.</p>
+<ul class="points">
+<li><b>Keys must be known</b>List every key a script uses in KEYS. Redis Cluster can then check the keys before the script runs.</li>
+<li><b>Sharded LISTs stay on one server</b>The script does not list every shard key in KEYS, so the sharded LIST cannot span many servers.</li>
+<li><b>Slow scripts block clients</b>No other command runs while a script runs. Keep scripts short.</li>
+<li><b>Stopping a script</b>SCRIPT KILL works only on a read-only script. After a write, only SHUTDOWN NOSAVE stops it, and it loses unsaved changes.</li>
+</ul>
+
+<h3 class="q">What comes next?</h3>
+<p>The book ends its chapters here. The appendixes follow with installation steps for three major platforms.</p>
+<p>The appendixes also list useful software, libraries and documentation, and an index. The book prints no exercise in this summary.</p>
+
+<section class="revision" id="revision">
+  <h2>Quick revision</h2>
+  <div class="tldr"><p>Use this list to check the main ideas. Each bullet gives one rule, one result or one limit.</p></div>
+  <ul>
+    <li>SCRIPT LOAD stores a Lua script and returns its SHA1 (Secure Hash Algorithm 1) hash, a 40-character code.</li>
+    <li>EVALSHA runs a stored script by its hash. If Redis has lost the script, the loader sends the full text with EVAL.</li>
+    <li>KEYS lists every key a script reads or writes. ARGV holds the other values, such as a message or a time.</li>
+    <li>Some Lua values change when Python receives them. True becomes 1, false becomes None, and a float loses its fraction.</li>
+    <li>One script call runs without other commands in between. This is what makes its steps atomic.</li>
+    <li>A Lua status post takes one round trip. The Python version takes two.</li>
+    <li>A lock needs two or three round trips in the best case. The Lua lock uses one script to take it and one to release it.</li>
+    <li>The release script deletes the lock only when the stored identifier matches the holder’s identifier.</li>
+    <li>Table 11.2 shows the Lua lock gets more successful acquires than the original lock, for 1, 2, 5 and 10 clients.</li>
+    <li>The Lua semaphore removes expired holders first. It adds a client only when a slot is free.</li>
+    <li>A holder that works for a long time must refresh its time, or the timeout removes it.</li>
+    <li>Table 11.3: with 10 clients, the Lua autocomplete finished 128,217 tries. The WATCH version finished 6,141.</li>
+    <li>Table 11.4: the Lua purchase had no retries. The book says it beats fine-grained locking by more than 4.25 times.</li>
+    <li>A sharded LIST stores its first and last shard IDs in two keys, named listname:first and listname:last.</li>
+    <li>A push fills the end shard up to a limit and keeps one slot free for a blocking pop. Then it moves to the next shard.</li>
+  </ul>
+  <h4>Key terms</h4>
+  <p><a data-ref="lua-scripting">Lua scripting</a> · <a data-ref="lua-script-eval">EVAL, EVALSHA and SCRIPT LOAD</a> · <a data-ref="lua-keys-and-args">KEYS and ARGV</a> · <a data-ref="lua-return-conversion">Lua-to-Python return conversion</a> · <a data-ref="script-atomicity">Script atomicity</a></p>
+  <p><a data-ref="lua-lock">Lua lock</a> · <a data-ref="lua-semaphore">Lua semaphore</a> · <a data-ref="counting-semaphore">Counting semaphore</a> · <a data-ref="distributed-lock">Distributed lock</a></p>
+  <p><a data-ref="replacing-watch-with-lua">Replacing WATCH with Lua</a> · <a data-ref="watch-multi-exec">WATCH, MULTI and EXEC</a> · <a data-ref="pipelines">Pipelines</a></p>
+  <p><a data-ref="sharded-list">Sharded LIST</a> · <a data-ref="sharded-list-push-pop">Pushing and popping a sharded LIST</a> · <a data-ref="sharded-blocking-pop">Blocking pops on a sharded LIST</a></p>
+
+  <h4>Check yourself</h4>
+  <div class="quiz">
+    <details class="deep"><summary>What does SCRIPT LOAD return, and how do you run the script later?</summary><div><p>SCRIPT LOAD stores the script and returns its SHA1 hash. Later, EVALSHA runs the script by that hash, with its keys and arguments (section 11.1).</p></div></details>
+    <details class="deep"><summary>What happens when Redis has lost a script?</summary><div><p>Redis sends the NOSCRIPT error. The loader then sends EVAL with the full script text, and Redis caches the script again (section 11.1).</p></div></details>
+    <details class="deep"><summary>Why must a lock key be listed in KEYS?</summary><div><p>Redis Cluster can check the listed keys before the script runs. A key left out of KEYS can break the code when the system moves to Redis Cluster (section 11.2).</p></div></details>
+    <details class="deep"><summary>Why does the Lua lock release check the identifier before it deletes the key?</summary><div><p>The release deletes the key only when it still holds this client’s identifier. Otherwise, a late client could delete a lock that another client now holds (section 11.2).</p></div></details>
+    <details class="deep"><summary>How can you stop a script that has already written data?</summary><div><p>SCRIPT KILL works only on read-only scripts. After a write, only SHUTDOWN NOSAVE stops the script, and it loses changes since the last snapshot and the last append-only file write (section 11.1).</p></div></details>
+    <details class="deep"><summary>Why can a sharded LIST live on only one Redis server?</summary><div><p>The shards are not known in advance, so the script does not list every shard key in KEYS. The book says this sharded LIST can only live on one Redis server (section 11.4).</p></div></details>
+  </div>
+</section>

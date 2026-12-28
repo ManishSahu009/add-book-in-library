@@ -1,0 +1,938 @@
+<h1>Scaling complex queries</h1>
+<p class="lead">Some Redis work needs more than one get or set. Search and social networks run queries that read and write many keys. This section shows how to scale those queries across several servers.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How do you add query replicas when one server cannot answer enough searches?</li>
+<li>Why must a search replica accept writes, and how is that set?</li>
+<li>How do you split a search index across shards and merge the results?</li>
+<li>How do you shard timelines and follower lists in a social network?</li>
+</ul></div>
+
+<h2 id="scaling-search-query-volume">Scaling search query volume</h2>
+<div class="tldr"><p>Add replicas when one server cannot answer enough searches each second. Searches write to Redis, so the replicas must allow writes.</p></div>
+
+<p>Sharding data is not always enough. Some queries need more work than a simple set or get.</p>
+<p>This section covers three problems. One is easy to scale out. The other two take more work.</p>
+<p>The first problem is the search engine from chapter 7. Each machine has enough memory for the index. But we need to run more queries than one server can handle.</p>
+
+<h3 class="q" data-step="what">What is search query volume?</h3>
+<p>Query volume is the number of searches a server must answer each second. The search engine from chapter 7 uses SORT and a sorted set (ZSET) to rank results.</p>
+<p>This section explains how to add query replicas. Query replicas answer more search requests.</p>
+<p>A sorted set stores members, and each member has a number called a score. Redis keeps the members in score order.</p>
+<p>The same problem can hit the ad-targeting search engine. It can also hit the job-search system from chapter 7. At some point, one server cannot handle the queries per second that you need.</p>
+
+<h3 class="q" data-step="why">Why do searches fail on a read replica?</h3>
+<p>Section 10.1 explained read replicas. A replica copies the data of a master server and answers reads. Read the section on <a data-ref="master-slave-scaling">scaling reads with read replicas</a> first.</p>
+<p>In Redis 2.6 and later, a search fails on a plain replica. A search runs commands that write, such as <code>SUNIONSTORE</code>, <code>SINTERSTORE</code>, <code>SDIFFSTORE</code>, <code>ZINTERSTORE</code> and <code>ZUNIONSTORE</code>.</p>
+<p>A replica refuses writes by default. So the search fails until you allow writes on the replica.</p>
+
+<figure class="diagram" id="dg-read-vs-store-commands">
+<svg class="dg" viewBox="0 0 720 280" role="img" aria-label="Two groups of Redis commands. Read commands work on a replica. Store commands that write are refused by default.">
+  <rect class="zone" x="20" y="20" width="330" height="240" rx="12"/>
+  <text class="t-b" x="40" y="50">Read commands</text>
+  <text class="t-sm t-mute" x="40" y="68">Only reads</text>
+  <rect class="b2" x="40" y="84" width="290" height="72" rx="10"/>
+  <text class="t-mono" x="56" y="114">ZREVRANGE  HGET  ZSCORE</text>
+  <use href="#ic-check" class="ic i2" x="40" y="182" width="32" height="32"/>
+  <text class="t-b" x="84" y="204">Replica answers</text>
+  <rect class="zone" x="370" y="20" width="330" height="240" rx="12"/>
+  <text class="t-b" x="390" y="50">Store commands</text>
+  <text class="t-sm t-mute" x="390" y="68">Writes a result</text>
+  <rect class="b5" x="390" y="84" width="290" height="72" rx="10"/>
+  <text class="t-mono" x="406" y="114">SUNIONSTORE  SINTERSTORE</text>
+  <text class="t-mono" x="406" y="136">ZINTERSTORE  ZUNIONSTORE</text>
+  <use href="#ic-cross" class="ic i5" x="390" y="182" width="32" height="32"/>
+  <text class="t-b" x="434" y="204">Replica refuses by default</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Read commands and store commands.</b> A replica can answer reads. Store commands write, so they fail unless writes are allowed.</figcaption>
+<div class="legend"><span><i class="l2"></i>Allowed</span><span><i class="l5"></i>Refused by default</span></div>
+</figure>
+
+<h3 class="q" data-step="how" id="c-slave-read-only" data-def="The slave-read-only setting decides whether a replica accepts writes, and its default value, yes, blocks them.">How do you let a search replica accept writes?</h3>
+<p>The setting is named <code>slave-read-only</code>. The book uses the word slave for what this guide calls a replica. Its default value is <code>yes</code>, which blocks writes.</p>
+<ol class="steps">
+<li>Open the Redis configuration file of each replica.</li>
+<li>Find the <code>slave-read-only</code> setting. Its default value is yes.</li>
+<li>Change the value to <code>no</code>.</li>
+<li>Restart each replica so the new value takes effect.</li>
+</ol>
+<p>The book describes this change in words. The line in the configuration file looks like this (illustrative form):</p>
+<pre><code class="lang-text">slave-read-only no</code></pre>
+<div class="block note" data-label="Not from the book"><p>Redis 5.0 and later use the name replica-read-only for this setting. Check the documentation for your Redis version before you edit the file.</p></div>
+<p>After the restart, the standard search queries can run against the replicas. The book says the server should now accept them.</p>
+
+<div class="example illustrative" data-title="Turning on writes for three replicas"><div class="example-head">Example</div><div class="example-body">
+<p>A team has three search replicas. It edits the file on each replica, sets <code>slave-read-only</code> to no, and restarts them. Then each replica can run searches (illustrative).</p>
+</div></div>
+
+<h3 class="q">Why must a client stay on one replica?</h3>
+<p>A search result is cached on the replica that ran the search. Other replicas do not have that cache. So the book suggests session persistence.</p>
+<p>Session persistence means repeated requests from one client go to the same web server. That web server always uses the same Redis server.</p>
+
+<figure class="diagram" id="dg-replica-cache">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Client A sends its searches to Replica 2. Replica 2 holds cached results. Replicas 1 and 3 hold no cache for this client.">
+  <rect class="b1" x="270" y="16" width="180" height="64" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="284" y="26" width="40" height="40"/>
+  <text class="t-b" x="332" y="46">Client A</text>
+  <text class="t-sm t-mute" x="332" y="64">same each time</text>
+  <path class="ln4 arr4" d="M360 80 V 136"/>
+  <text class="t-sm" x="372" y="114">same replica</text>
+  <path class="ln dash arr" d="M270 48 H 110 V 136"/>
+  <path class="ln dash arr" d="M450 48 H 610 V 136"/>
+  <text class="t-sm t-mute" x="120" y="36">other replicas</text>
+  <text class="t-sm t-mute" x="500" y="36">other replicas</text>
+  <rect class="b2" x="20" y="140" width="180" height="140" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="34" y="150" width="36" height="36"/>
+  <text class="t-b" x="80" y="174">Replica 1</text>
+  <rect class="b0" x="36" y="196" width="148" height="46" rx="8"/>
+  <text class="mid t-sm t-mute" x="110" y="224">no cached results</text>
+  <rect class="b2" x="270" y="140" width="180" height="140" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="284" y="150" width="36" height="36"/>
+  <text class="t-b" x="330" y="174">Replica 2</text>
+  <rect class="b4" x="286" y="196" width="148" height="46" rx="8"/>
+  <use href="#ic-cache" class="ic i4" x="296" y="206" width="26" height="26"/>
+  <text class="t-sm" x="330" y="224">cached results</text>
+  <rect class="b2" x="520" y="140" width="180" height="140" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="534" y="150" width="36" height="36"/>
+  <text class="t-b" x="580" y="174">Replica 3</text>
+  <rect class="b0" x="536" y="196" width="148" height="46" rx="8"/>
+  <text class="mid t-sm t-mute" x="610" y="224">no cached results</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Cached results stay on one replica.</b> Client A keeps using Replica 2, so it can reuse the cache there (illustrative).</figcaption>
+<div class="legend"><span><i class="l4"></i>Cached results</span><span><i class="l6"></i>Dashed: other replicas</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does this look like in practice?</h3>
+<div class="example book" data-title="Scaling an ad-targeting engine"><div class="example-head"><span class="src-badge book">From the book</span>An ad-targeting engine on replicas</div><div class="example-body">
+<p>The author writes that this method has been used to scale an ad-targeting engine quickly and easily.</p>
+<p>If you use this method for search, the book asks you to watch the resync issues from section 10.1.</p>
+</div></div>
+<div class="example illustrative" data-title="A shopper searches for red shoes"><div class="example-head">Example</div><div class="example-body">
+<p>A shopper searches for red shoes. The search runs on replica 2, and its result is cached there (illustrative).</p>
+<p>The shopper clicks the next page. The request goes to replica 2 again, so the cached result is used.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of query replicas?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each new replica can answer more search requests.</li>
+<li>It works well when one machine has enough memory for the index.</li>
+<li>The search code does not need a new design.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Cached results live on one replica only, so the client must stay on it.</li>
+<li>The resync issues from section 10.1 still apply.</li>
+<li>It does not help when the data is bigger than one machine's memory.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to query replicas?</h3>
+<p>Query replicas fit when one machine has enough memory. The other options solve different limits.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Query replicas (writable)</td><td>Replicas copy the index and accept the writes that searches make.</td><td>The index fits in one machine's memory, but the query volume does not.</td></tr>
+<tr><td>Plain read replicas</td><td>Replicas refuse writes, so searches fail there.</td><td>Your queries only read data.</td></tr>
+<tr><td>Sharded search</td><td>The index is split across shards, and results are merged.</td><td>The index is too big for one machine.</td></tr>
+</tbody></table>
+<p>Adding replicas helps when one machine has enough memory, and the operations are read-only or change little data. Use query replicas when one machine has enough memory but not enough speed.</p>
+<p>When the data is bigger than memory, the next topic applies.</p>
+
+<h2 id="scaling-search-index-size">Scaling search index size</h2>
+<div class="tldr"><p>Split the search index across shards. Run each query on every shard, then merge the results into one ordered list.</p></div>
+
+<h3 class="q" data-step="what">What is the problem with a growing index?</h3>
+<p>A search index grows as you add documents. The memory that the index uses grows too. Bigger computers can help for a while.</p>
+<p>For many teams, buying bigger and bigger computers is not possible. So the index must be split across several servers.</p>
+
+<h3 class="q" data-step="why">Why shard the index instead of adding replicas?</h3>
+<p>A replica holds a full copy of the data. If the index is too big for one machine, a replica is too big too.</p>
+<p>Sharding splits the index into parts. Each shard holds one part, so each machine needs less memory.</p>
+
+<h3 class="q" data-step="how" id="c-sharded-search" data-def="Sharded search runs the same query on every shard and then merges the results into one ordered list.">How does sharded search work?</h3>
+<p>Sharded search first splits the index. For each document, all of its data must sit on the same shard. The code runs against sharded masters, or against replicas of sharded masters from section 10.3.1.</p>
+<p>Chapter 7's <code>index_document()</code> takes a connection and a document ID (docid).</p>
+<p>You can pick the shard by hand, with the docid. Or you can use the <a data-ref="sharded-connection-decorator">automatic sharding decorator</a> from section 10.2, which does it for you.</p>
+
+<figure class="diagram" id="dg-shard-by-document">
+<svg class="dg" viewBox="0 0 720 270" role="img" aria-label="One document goes to one shard. Three shards each hold the index and HASH data of one document.">
+  <rect class="b1" x="250" y="16" width="220" height="64" rx="10"/>
+  <use href="#ic-file" class="ic i1" x="264" y="26" width="40" height="40"/>
+  <text class="t-b" x="316" y="46">One document</text>
+  <text class="t-sm t-mute" x="316" y="64">one docid</text>
+  <path class="ln1 arr1" d="M360 80 V 110 H 120 V 140"/>
+  <path class="ln1 arr1" d="M360 80 V 140"/>
+  <path class="ln1 arr1" d="M360 110 H 600 V 140"/>
+  <rect class="b2" x="20" y="140" width="200" height="110" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="34" y="150" width="32" height="32"/>
+  <text class="t-b" x="74" y="172">Shard 1</text>
+  <rect class="b0" x="36" y="186" width="168" height="48" rx="8"/>
+  <text class="mid t-sm" x="120" y="214">Doc A: index and HASH</text>
+  <rect class="b2" x="260" y="140" width="200" height="110" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="274" y="150" width="32" height="32"/>
+  <text class="t-b" x="314" y="172">Shard 2</text>
+  <rect class="b0" x="276" y="186" width="168" height="48" rx="8"/>
+  <text class="mid t-sm" x="360" y="214">Doc B: index and HASH</text>
+  <rect class="b2" x="500" y="140" width="200" height="110" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="514" y="150" width="32" height="32"/>
+  <text class="t-b" x="554" y="172">Shard 3</text>
+  <rect class="b0" x="516" y="186" width="168" height="48" rx="8"/>
+  <text class="mid t-sm" x="600" y="214">Doc C: index and HASH</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Each document stays on one shard.</b> The documents shown are examples (illustrative). All data for one document sits on the same shard.</figcaption>
+<div class="legend"><span><i class="l1"></i>Document</span><span><i class="l2"></i>Shard</span></div>
+</figure>
+
+<p>After the index is sharded, a query only has to ask the shards. How the query works depends on the index type. The book starts with the SORT-based index.</p>
+<ol class="steps">
+<li>Perform the search and fetch the values to sort on, against a single shard.</li>
+<li>Execute the search on all shards.</li>
+<li>Merge the results of the queries, and choose the subset that you want.</li>
+</ol>
+<p>The book builds on <code>search_and_sort()</code> from chapter 7. That function returns a total count and the document IDs for a query.</p>
+
+<h3 class="q">How do you search one SORT-based shard?</h3>
+<p>Pagination is hard across shards. A result from one search can come from any shard. So each shard must return enough results to cover the page you want.</p>
+<p>Listing 10.5 runs the search on one shard. Then it fetches the sort value for each result.</p>
+
+<p class="listing-cap"><b>Listing 10.5</b> SORT-based search that fetches the values that were sorted</p>
+<pre><code class="lang-python">def search_get_values(conn, query, id=None, ttl=300, sort="-updated",
+                      start=0, num=20):
+
+    count, docids, id = search_and_sort(
+        conn, query, id, ttl, sort, 0, start+num)
+
+    key = "kb:doc:%s"
+    sort = sort.lstrip('-')
+
+    pipe = conn.pipeline(False)
+    for docid in docids:
+        pipe.hget(key%docid, sort)
+    sort_column = pipe.execute()
+
+    data_pairs = zip(docids, sort_column)
+    return count, data_pairs, id</code></pre>
+
+<h4 class="q">What does Listing 10.5 do, line by line?</h4>
+<ul>
+<li><code>def search_get_values(...)</code> starts the function. It takes the same arguments as <code>search_and_sort()</code>. The <code>sort</code> value <code>"-updated"</code> starts with a minus sign, which means descending order.</li>
+<li><code>ttl=300</code> is the default time to live for the cached result. Time to live (TTL) is how long Redis keeps a key before it expires.</li>
+<li><code>start=0, num=20</code> choose the page. The start is the first result, and num is how many results to return.</li>
+<li><code>count, docids, id = search_and_sort(...)</code> runs the chapter 7 search on this one shard. It passes <code>0</code> and <code>start+num</code>, so it fetches all the results up to the end of the page.</li>
+<li><code>key = "kb:doc:%s"</code> is the pattern for each document's HASH. The <code>%s</code> is replaced by the document ID.</li>
+<li><code>sort = sort.lstrip('-')</code> removes the minus sign. The field name is now clean, for example <code>updated</code>.</li>
+<li><code>pipe = conn.pipeline(False)</code> starts a <a data-ref="pipelines">pipeline</a>. A pipeline sends many commands together. The <code>False</code> turns off the transaction wrapper.</li>
+<li><code>for docid in docids:</code> queues one <code>HGET</code> for each result. Each one reads the sort field from that document's HASH.</li>
+<li><code>sort_column = pipe.execute()</code> sends the queued commands. It returns the sort values in the same order.</li>
+<li><code>data_pairs = zip(docids, sort_column)</code> pairs each document ID with its sort value.</li>
+<li><code>return count, data_pairs, id</code> returns the total count, the pairs and the cache ID.</li>
+</ul>
+<p>The book gives no sample input or output for this listing.</p>
+
+<p>This function gets everything needed from a single shard. The next step runs the query on all shards.</p>
+<p>We could run the query on each shard one by one. We could also run them all at the same time. To keep it simple, the book runs them one by one.</p>
+
+<p class="listing-cap"><b>Listing 10.6</b> A function to perform queries against all shards</p>
+<pre><code class="lang-python">def get_shard_results(component, shards, query, ids=None, ttl=300,
+                  sort="-updated", start=0, num=20, wait=1):
+
+    count = 0
+    data = []
+    ids = ids or shards * [None]
+    for shard in xrange(shards):
+        conn = get_redis_connection('%s:%s'%(component, shard), wait)
+        c, d, i = search_get_values(
+            conn, query, ids[shard], ttl, sort, start, num)
+
+        count += c
+        data.extend(d)
+        ids[shard] = i
+
+    return count, data, ids</code></pre>
+
+<h4 class="q">What does Listing 10.6 do, line by line?</h4>
+<ul>
+<li><code>def get_shard_results(...)</code> takes the component name, the number of shards and the search arguments. The <code>wait</code> value is passed on to the configuration helper from chapter 5.</li>
+<li><code>count = 0</code> and <code>data = []</code> prepare the structures that hold all fetched data.</li>
+<li><code>ids = ids or shards * [None]</code> reuses cached result IDs if you have them. Otherwise it starts over with one <code>None</code> for each shard.</li>
+<li><code>for shard in xrange(shards):</code> loops over the shard numbers, from 0 to shards minus 1.</li>
+<li><code>conn = get_redis_connection(...)</code> gets a connection to the desired shard. The book assumes the shard details are in the standard configuration location.</li>
+<li><code>c, d, i = search_get_values(...)</code> runs Listing 10.5 on that shard. It gets the count, the data pairs and the cache ID.</li>
+<li><code>count += c</code>, <code>data.extend(d)</code> and <code>ids[shard] = i</code> add this shard's results to the totals.</li>
+<li><code>return count, data, ids</code> returns the raw results from all shards.</li>
+</ul>
+<p>The function works as explained. It runs the queries one shard at a time until it has results from all shards. You must pass the correct shard count, or some shards are missed.</p>
+
+<div class="block note" data-label="Exercise from the book"><p>Python includes ways to run calls against Redis servers in parallel. Most of the work in a query is waiting for Redis to answer, so threads can help.</p><p>Can you write a version of <code>get_shard_results()</code> that uses threads to fetch results from all shards in parallel? The book's threading and queue libraries are a good start.</p></div>
+
+<p>The results from all shards now need one final sort. The sort must handle numbers, text, missing values and bad values. Listing 10.7 does this merge.</p>
+
+<p class="listing-cap"><b>Listing 10.7</b> A function to merge sharded search results</p>
+<pre><code class="lang-python">def to_numeric_key(data):
+    try:
+        return Decimal(data[1] or '0')
+    except:
+        return Decimal('0')
+
+def to_string_key(data):
+    return data[1] or ''
+
+def search_shards(component, shards, query, ids=None, ttl=300,
+                  sort="-updated", start=0, num=20, wait=1):
+
+    count, data, ids = get_shard_results(
+        component, shards, query, ids, ttl, sort, start, num, wait)
+
+    reversed = sort.startswith('-')
+    sort = sort.strip('-')
+    key = to_numeric_key
+    if sort not in ('updated', 'id', 'created'):
+        key = to_string_key
+    data.sort(key=key, reverse=reversed)
+
+    results = []
+    for docid, score in data[start:start+num]:
+        results.append(docid)
+
+    return count, results, ids</code></pre>
+
+<h4 class="q">What does Listing 10.7 do, line by line?</h4>
+<ul>
+<li><code>to_numeric_key(data)</code> turns a sort value into a <code>Decimal</code> number. The book uses <code>Decimal</code> because it handles integers and floats well.</li>
+<li>If the value is missing or not a number, <code>to_numeric_key</code> returns <code>Decimal('0')</code> instead of failing.</li>
+<li><code>to_string_key(data)</code> is used for text sort fields. It returns an empty string when no value is stored.</li>
+<li><code>search_shards(...)</code> takes the sharding and search arguments. It passes most of them on to lower-level functions.</li>
+<li><code>get_shard_results(...)</code> fetches the unsorted results from all shards.</li>
+<li><code>reversed = sort.startswith('-')</code> checks for a minus sign. A minus sign means the results are sorted in descending order.</li>
+<li><code>sort = sort.strip('-')</code> removes the minus sign from the field name.</li>
+<li>The <code>if</code> line picks the sort key. Numeric fields use <code>to_numeric_key</code>. Other fields use <code>to_string_key</code>.</li>
+<li><code>data.sort(key=key, reverse=reversed)</code> sorts all results together. The book's listing is shown as printed; see the note below.</li>
+<li><code>for docid, score in data[start:start+num]</code> keeps only the page of results that you want. The score is not returned.</li>
+<li><code>return count, results, ids</code> returns the count, the document IDs and the cache IDs for each shard.</li>
+</ul>
+<div class="block warn" data-label="Note on the book's code"><p>The book's Listing 10.7 uses the keyword <code>reverse</code>, which is correct for Python's sort. Listing 10.9 uses <code>reversed</code>, which is a typo. See that listing for details.</p></div>
+<p>The book says the two sort helper functions convert Redis data into values that sort in a consistent way. Python's <code>Decimal</code> is used because it gives the same sorted results with less code.</p>
+<p>It also supports infinity correctly, which the book values.</p>
+<p>The book's text reads "we needed to write two function to convert data". It means two functions. The code is the same.</p>
+<p>The SORT-based search now works across sharded Redis servers. Next, the same steps apply to a ZSET-based index.</p>
+
+<h3 class="q">How do you shard a ZSET-based search?</h3>
+<p>A ZSET-based search also runs the query on every shard. It fetches the scores, merges the results, and sorts them by score.</p>
+<p>Listing 10.8 wraps the chapter 7 <code>search_and_zsort()</code> function. It fetches the results and their scores from the cached ZSET.</p>
+
+<p class="listing-cap"><b>Listing 10.8</b> ZSET-based search that returns scores for each result</p>
+<pre><code class="lang-python">def search_get_zset_values(conn, query, id=None, ttl=300, update=1,
+                    vote=0, start=0, num=20, desc=True):
+
+    count, r, id = search_and_zsort(
+        conn, query, id, ttl, update, vote, 0, 1, desc)
+
+    if desc:
+        data = conn.zrevrange(id, 0, start + num - 1, withscores=True)
+    else:
+        data = conn.zrange(id, 0, start + num - 1, withscores=True)
+
+    return count, data, id</code></pre>
+
+<h4 class="q">What does Listing 10.8 do, line by line?</h4>
+<ul>
+<li><code>def search_get_zset_values(...)</code> accepts all the standard arguments of <code>search_and_zsort()</code>, plus <code>start</code>, <code>num</code> and <code>desc</code>.</li>
+<li><code>count, r, id = search_and_zsort(...)</code> calls the chapter 7 function. It returns the cached result ID and the total number of results.</li>
+<li><code>if desc:</code> chooses the order. When <code>desc</code> is true, the code uses <code>zrevrange</code>, which returns the highest scores first.</li>
+<li><code>data = conn.zrevrange(...)</code> or <code>conn.zrange(...)</code> fetches the results you need, with their scores. The <code>withscores=True</code> part adds the score to each result.</li>
+<li><code>return count, data, id</code> returns the count, the results with scores, and the cache ID.</li>
+</ul>
+<p>This function is simpler than the SORT-based version. It fetches the results and scores straight from the cached ZSET. The scores are already numbers, so no conversion is needed.</p>
+
+<p>The next listing runs the query on each shard, one at a time. It then merges the scored results and returns one page.</p>
+
+<p class="listing-cap"><b>Listing 10.9</b> Sharded search query over ZSETs that returns paginated results</p>
+<pre><code class="lang-python">def search_shards_zset(component, shards, query, ids=None, ttl=300,
+                update=1, vote=0, start=0, num=20, desc=True, wait=1):
+
+    count = 0
+    data = []
+    ids = ids or shards * [None]
+    for shard in xrange(shards):
+        conn = get_redis_connection('%s:%s'%(component, shard), wait)
+        c, d, i = search_get_zset_values(conn, query, ids[shard],
+            ttl, update, vote, start, num, desc)
+
+        count += c
+        data.extend(d)
+        ids[shard] = i
+
+    def key(result):
+        return result[1]
+
+    data.sort(key=key, reversed=desc)
+    results = []
+    for docid, score in data[start:start+num]:
+        results.append(docid)
+
+    return count, results, ids</code></pre>
+
+<h4 class="q">What does Listing 10.9 do, line by line?</h4>
+<ul>
+<li><code>def search_shards_zset(...)</code> takes the sharding arguments and the search arguments.</li>
+<li><code>count = 0</code>, <code>data = []</code> and <code>ids = ids or shards * [None]</code> prepare the totals. They also reuse cached IDs when they exist.</li>
+<li><code>for shard in xrange(shards):</code> loops over the shards. Each pass gets a connection to one shard.</li>
+<li><code>c, d, i = search_get_zset_values(...)</code> runs Listing 10.8 on that shard. It adds the count, the scored results and the cache ID.</li>
+<li><code>def key(result): return result[1]</code> defines a small helper. It returns only the score of a result, so the sort uses the score.</li>
+<li><code>data.sort(key=key, reversed=desc)</code> sorts all the scored results together. The book's code uses <code>reversed</code>, which is a typo. Python's keyword is <code>reverse</code>.</li>
+<li><code>for docid, score in data[start:start+num]:</code> keeps only the page you want, and <code>results.append(docid)</code> removes the scores.</li>
+<li><code>return count, results, ids</code> returns the search results to the caller.</li>
+</ul>
+<div class="block warn" data-label="Book error"><p>Listing 10.9 calls <code>data.sort(key=key, reversed=desc)</code>. Python's keyword is <code>reverse</code>, not <code>reversed</code>.</p><p>With <code>reversed=</code>, the call raises an error. Use <code>reverse=desc</code> when you run this code.</p></div>
+
+<div class="block note" data-label="Not from the book"><p>The book's code is Python 2 code. It uses <code>xrange</code>, the <code>print</code> statement and <code>itervalues()</code>. In Python 3, use <code>range</code>, <code>print()</code> and <code>values()</code>.</p></div>
+
+<p>With this code, you have the main pieces of a sharded search. The book asks whether the extra work is worth it. The answer depends on your data.</p>
+<p>As the number of shards grows, each query fetches more data. At some point, fetching and merging may move to other processes. The merge may even become a tree of merges.</p>
+<p>At that point, the book suggests tools built for search. It names Lucene, Solr, Elastic Search and Amazon's Cloud Search.</p>
+
+<h3 class="q" data-step="example">What does a paged search look like across shards?</h3>
+<div class="example book" data-title="Items 91 to 100"><div class="example-head"><span class="src-badge book">From the book</span>Pagination across shards</div><div class="example-body">
+<p>To return items 91 to 100 correctly, fetch the first 100 search results from every shard. The book notes that we do not know which shard each result came from.</p>
+</div></div>
+<div class="example illustrative" data-title="Three shards, items 91 to 100"><div class="example-head">Example</div><div class="example-body">
+<p>Suppose the index has three shards (illustrative). Each shard returns its first 100 results. The merge then has 300 results to sort.</p>
+<p>After the sort, the code keeps only items 91 to 100 of the merged list.</p>
+</div></div>
+
+<figure class="diagram" id="dg-index-paging">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Three shards each return their first 100 results. A merge step sorts 300 results. The output keeps items 91 to 100.">
+  <rect class="b1" x="20" y="16" width="200" height="90" rx="10"/>
+  <use href="#ic-shard" class="ic i1" x="34" y="26" width="30" height="30"/>
+  <text class="t-b" x="72" y="46">Shard 1</text>
+  <rect class="b1" x="36" y="60" width="168" height="30" rx="6"/>
+  <text class="mid t-sm" x="120" y="80">first 100 results</text>
+  <rect class="b1" x="260" y="16" width="200" height="90" rx="10"/>
+  <use href="#ic-shard" class="ic i1" x="274" y="26" width="30" height="30"/>
+  <text class="t-b" x="312" y="46">Shard 2</text>
+  <rect class="b1" x="276" y="60" width="168" height="30" rx="6"/>
+  <text class="mid t-sm" x="360" y="80">first 100 results</text>
+  <rect class="b1" x="500" y="16" width="200" height="90" rx="10"/>
+  <use href="#ic-shard" class="ic i1" x="514" y="26" width="30" height="30"/>
+  <text class="t-b" x="552" y="46">Shard 3</text>
+  <rect class="b1" x="516" y="60" width="168" height="30" rx="6"/>
+  <text class="mid t-sm" x="600" y="80">first 100 results</text>
+  <path class="ln1 arr1" d="M120 106 V 126 H 300 V 150"/>
+  <path class="ln1 arr1" d="M360 106 V 150"/>
+  <path class="ln1 arr1" d="M600 106 V 126 H 420 V 150"/>
+  <rect class="b4" x="200" y="150" width="320" height="64" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="214" y="166" width="32" height="32"/>
+  <text class="t-b" x="256" y="184">Merge and sort</text>
+  <text class="t-sm t-mute" x="256" y="202">300 results (illustrative)</text>
+  <path class="ln2 arr2" d="M360 214 V 246"/>
+  <rect class="b2" x="200" y="246" width="320" height="54" rx="10"/>
+  <use href="#ic-filter" class="ic i2" x="214" y="258" width="30" height="30"/>
+  <text class="t-b" x="256" y="280">Keep items 91 to 100</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Paging across three shards.</b> Each shard sends its first 100 results. The merge keeps only items 91 to 100 of the sorted list.</figcaption>
+<div class="legend"><span><i class="l1"></i>Shard query</span><span><i class="l4"></i>Merge</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 class="q">What are the advantages and disadvantages of sharded search?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The index can grow past the memory of one server.</li>
+<li>The search code from chapter 7 is the starting point.</li>
+<li>Each shard holds only part of the index.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each query fetches more data as the number of shards grows.</li>
+<li>Paging needs the first results from every shard.</li>
+<li>Merging may need separate processes, or a tree of merges, at large sizes.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharded search?</h3>
+<p>Sharded search is a good fit when the index is too big for one server. Other approaches solve other limits.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Sharded search</td><td>The index is split. Each query runs on every shard, and the results are merged.</td><td>The index is too big for one machine.</td></tr>
+<tr><td>Query replicas</td><td>Each replica holds the whole index and answers queries.</td><td>The index fits in one machine, but the query volume is too high.</td></tr>
+<tr><td>Purpose-built search software</td><td>Tools such as Lucene, Solr, Elastic Search or Amazon's Cloud Search are built for search.</td><td>Merging across many shards becomes too much work.</td></tr>
+</tbody></table>
+
+<p>Now that you know how to scale a second type of search, one more problem remains. The social network from chapter 8 may need to scale too.</p>
+
+<h2 id="scaling-a-social-network">Scaling a social network</h2>
+<div class="tldr"><p>Shard timelines by their key names. Shard follower lists by a pair of user IDs, so both sides of a follow share one shard.</p></div>
+
+<h3 class="q" data-step="what">What data does a social network store?</h3>
+<p>Chapter 8 built a small social network. Its goal was to teach the structures and methods. It was not designed to match a network like Twitter.</p>
+<p>This section shows how sharding can scale the network much further. The book says the limit is mostly the budget.</p>
+<p>The network stores three kinds of data. Each kind needs its own sharding rule, as the figure shows.</p>
+
+<figure class="diagram" id="dg-social-data-kinds">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three kinds of social network data. Posted messages and timelines shard by key. Follower lists shard by a pair of IDs.">
+  <rect class="b1" x="20" y="16" width="250" height="76" rx="10"/>
+  <use href="#ic-message" class="ic i1" x="34" y="32" width="40" height="40"/>
+  <text class="t-b" x="84" y="50">Posted messages</text>
+  <text class="t-sm t-mute" x="84" y="70">one HASH per message</text>
+  <path class="ln arr" d="M270 54 H 320"/>
+  <rect class="b2" x="320" y="16" width="380" height="76" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="334" y="32" width="40" height="40"/>
+  <text class="t-b" x="388" y="50">Shard by key name</text>
+  <text class="t-sm t-mute" x="388" y="70">whole message per shard</text>
+  <rect class="b1" x="20" y="112" width="250" height="76" rx="10"/>
+  <use href="#ic-stream" class="ic i1" x="34" y="128" width="40" height="40"/>
+  <text class="t-b" x="84" y="146">Timelines</text>
+  <text class="t-sm t-mute" x="84" y="166">one ZSET per timeline</text>
+  <path class="ln arr" d="M270 150 H 320"/>
+  <rect class="b2" x="320" y="112" width="380" height="76" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="334" y="128" width="40" height="40"/>
+  <text class="t-b" x="388" y="146">Shard by key name</text>
+  <text class="t-sm t-mute" x="388" y="166">one shard per timeline</text>
+  <rect class="b1" x="20" y="208" width="250" height="76" rx="10"/>
+  <use href="#ic-users" class="ic i1" x="34" y="224" width="40" height="40"/>
+  <text class="t-b" x="84" y="242">Follower lists</text>
+  <text class="t-sm t-mute" x="84" y="262">ZSETs of user IDs</text>
+  <path class="ln arr" d="M270 246 H 320"/>
+  <rect class="b4" x="320" y="208" width="380" height="76" rx="10"/>
+  <use href="#ic-key" class="ic i4" x="334" y="224" width="40" height="40"/>
+  <text class="t-b" x="388" y="242">Shard by ID pair</text>
+  <text class="t-sm t-mute" x="388" y="262">both sides on one shard</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Three kinds of data.</b> Posted messages and timelines use key-based sharding. Follower lists use sharding by an ID pair.</figcaption>
+<div class="legend"><span><i class="l2"></i>Shard by key name</span><span><i class="l4"></i>Shard by ID pair</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why separate the data before you shard it?</h3>
+<p>The first step is to find which data is read often. Find which data is written often, too. Then you can split the often-used data from the rarely used data.</p>
+<p>Assume the posted messages already sit on their own Redis server. That server has read replicas for its reads. Two data types are left to scale: timelines, and follower or following lists.</p>
+
+<h4 class="q">Scaling the posted message database size</h4>
+<p>Posted messages may need more than read replicas. Each message is one HASH, so you can shard the messages by the key where each HASH is stored.</p>
+<p>You already learned how to fetch data from many shards in section 10.3.2. So this step should be straightforward.</p>
+<p>Another option is to use Redis as a cache. Keep recent messages in Redis. Store older, rarely read messages on a disk-based server, such as PostgreSQL, MySQL, Riak or MongoDB.</p>
+<div class="block note" data-label="Not from the book"><p>PostgreSQL, MySQL, Riak and MongoDB are database products. Each keeps data on disk. They are named here only as examples.</p></div>
+
+<h3 class="q" data-step="how">How do you shard timelines?</h3>
+<p>The book has three main timeline types: home, profile and list timelines. A timeline is an ordered list of status messages, which are the posts.</p>
+<p>Home and list timelines are limited to 1,000 items. Followers, following, list followers and list following work the same way. So the book handles them the same.</p>
+<p>When we say that we are sharding timelines, it is a bit of a bait-and-switch. Home and list timelines are short.</p>
+<p>So we do not need to shard the contents of their ZSETs.<sup>1</sup> We only place each timeline on a shard, based on its key name.</p>
+
+<div class="block note" data-label="Footnote 1 (from the book)"><p>Because of the way we add items to home and list timelines, they can grow to roughly 2,000 entries for a short time. A ziplist is a compact memory layout for small structures.</p><p>Redis does not turn structures back into ziplist-encoded forms when they get too large. Setting <code>zset-max-ziplist-size</code> to a little over 2,000 keeps these timelines encoded efficiently.</p></div>
+<div class="block warn" data-label="Book inconsistency"><p>The footnote and the text use the name <code>zset-max-ziplist-size</code>. Chapter 9 uses <code>zset-max-ziplist-entries</code> for the same kind of setting (see <a data-ref="ziplist-encoding">ziplist encoding</a>). The name in this section looks like a typo.</p></div>
+
+<p>Profile timelines are different. Their size has no fixed limit. Most users post only a few times a day, but some post much more often.</p>
+<p>The top 1,000 posters on Twitter have each posted more than 150,000 status messages. The top 15 have each posted more than a million messages.</p>
+<p>It would not be unreasonable to cap a profile timeline at 20,000 or so messages. The oldest messages would be hidden or deleted. The book says this would handle 99.999% of Twitter users.</p>
+<p>This section assumes that plan for profile timelines. If the plan changes, the follower-list technique later in this section can scale profile timelines instead.</p>
+
+<p>Sharding each timeline by key name needs many small functions. Each one would wrap ZADD, ZREM or ZRANGE.</p>
+<p>Instead, the book writes a class. The class uses Python dictionary lookups to create shard connections.</p>
+<p>The class first needs a clear API. An API, or application programming interface, is the set of calls that code uses. The next listing shows the API the book wants, using an updated <code>follow_user()</code> from chapter 8.</p>
+
+<p class="listing-cap"><b>Listing 10.10</b> An example of how we want our API for accessing shards to work</p>
+<pre><code class="lang-python">sharded_timelines = KeyShardedConnection('timelines', 8)
+
+def follow_user(conn, uid, other_uid):
+    fkey1 = 'following:%s'%uid
+    fkey2 = 'followers:%s'%other_uid
+
+    if conn.zscore(fkey1, other_uid):
+        print "already followed", uid, other_uid
+        return None
+
+    now = time.time()
+
+    pipeline = conn.pipeline(True)
+    pipeline.zadd(fkey1, other_uid, now)
+    pipeline.zadd(fkey2, uid, now)
+    pipeline.zcard(fkey1)
+    pipeline.zcard(fkey2)
+    following, followers = pipeline.execute()[-2:]
+    pipeline.hset('user:%s'%uid, 'following', following)
+    pipeline.hset('user:%s'%other_uid, 'followers', followers)
+    pipeline.execute()
+
+    pkey = 'profile:%s'%other_uid
+    status_and_score = sharded_timelines[pkey].zrevrange(
+        pkey, 0, HOME_TIMELINE_SIZE-1, withscores=True)
+
+    if status_and_score:
+        hkey = 'home:%s'%uid
+        pipe = sharded_timelines[hkey].pipeline(True)
+        pipe.zadd(hkey, **dict(status_and_score))
+        pipe.zremrangebyrank(hkey, 0, -HOME_TIMELINE_SIZE-1)
+        pipe.execute()
+
+    return True</code></pre>
+
+<h4 class="q">What does Listing 10.10 do, line by line?</h4>
+<ul>
+<li><code>sharded_timelines = KeyShardedConnection('timelines', 8)</code> makes a timeline object that spreads its keys over 8 shards. Its class is shown in Listing 10.11.</li>
+<li><code>def follow_user(conn, uid, other_uid):</code> takes the main connection, the user who follows (<code>uid</code>) and the user being followed (<code>other_uid</code>).</li>
+<li><code>fkey1</code> is the key of the following ZSET of <code>uid</code>. <code>fkey2</code> is the key of the followers ZSET of <code>other_uid</code>.</li>
+<li><code>if conn.zscore(fkey1, other_uid):</code> checks whether the follow already exists. If it does, the function prints a message and returns <code>None</code>.</li>
+<li><code>now = time.time()</code> gets the current time. The time becomes the score of each new member.</li>
+<li><code>pipeline.zadd(fkey1, other_uid, now)</code> adds the followed user to the following ZSET. The argument order is key, member, then score.</li>
+<li><code>pipeline.zadd(fkey2, uid, now)</code> adds the follower to the followers ZSET of the followed user.</li>
+<li><code>pipeline.zcard(fkey1)</code> and <code>pipeline.zcard(fkey2)</code> count the members of each ZSET.</li>
+<li><code>following, followers = pipeline.execute()[-2:]</code> keeps the last two results. These are the two counts.</li>
+<li>The two <code>hset</code> lines store each count in the user's HASH. The <code>pipeline.execute()</code> line sends them.</li>
+<li><code>pkey = 'profile:%s'%other_uid</code> is the profile timeline key of the followed user.</li>
+<li><code>status_and_score = sharded_timelines[pkey].zrevrange(...)</code> reads the newest posts and their scores. The lookup picks the shard for <code>pkey</code>.</li>
+<li><code>if status_and_score:</code> runs the copy only when there are posts to copy.</li>
+<li><code>pipe.zadd(hkey, **dict(status_and_score))</code> adds those posts to the home timeline of <code>uid</code>.</li>
+<li><code>pipe.zremrangebyrank(hkey, 0, -HOME_TIMELINE_SIZE-1)</code> removes the oldest entries. Only the newest <code>HOME_TIMELINE_SIZE</code> entries stay.</li>
+<li><code>return True</code> tells the caller that the follow worked.</li>
+</ul>
+<p>The book gives no sample input or output for this listing.</p>
+<div class="block note" data-label="Not from the book"><p>The book's code is Python 2 code. The <code>print</code> line needs parentheses in Python 3. Newer redis-py versions (3.0 and later) take a dictionary of members and scores in <code>zadd()</code>, not the key, member, score order shown here.</p></div>
+
+<p>Now the API is clear. Next, the class that makes it work.</p>
+
+<p class="listing-cap"><b>Listing 10.11</b> A class that implements sharded connection resolution based on key</p>
+<pre><code class="lang-python">class KeyShardedConnection(object):
+    def __init__(self, component, shards):
+        self.component = component
+        self.shards = shards
+    def __getitem__(self, key):
+        return get_sharded_connection(
+            self.component, key, self.shards)</code></pre>
+
+<h4 class="q">What does Listing 10.11 do, line by line?</h4>
+<ul>
+<li><code>class KeyShardedConnection(object):</code> defines a class that finds the right shard for a key.</li>
+<li><code>__init__</code> stores the component name, such as <code>timelines</code>, and the number of shards.</li>
+<li><code>__getitem__(self, key)</code> runs when code writes <code>sharded_timelines[key]</code>. The key that was asked for is passed in.</li>
+<li><code>return get_sharded_connection(...)</code> uses the key, the component and the shard count. It returns a connection to the shard that stores that key.</li>
+</ul>
+<p id="c-sharded-redis-routing" data-def="Sharded Redis routing by key uses a key name to pick the shard that stores it. KeyShardedConnection does this for each lookup.">The class routes each key to the shard that stores it. Code can then call normal Redis commands on the result. The book calls this sharded Redis routing by key.</p>
+<p>For simple key-based sharding, this class supports almost every call. The rest of the timeline functions still need updates. These are <code>unfollow_user()</code>, <code>refill_timeline()</code>, and the functions that use home and list timelines.</p>
+<p>If you plan to scale the network, update those functions yourself. The book continues with the rest of the work.</p>
+
+<div class="block note" data-label="Exercise from the book"><p>Home and list timelines are now stored in a new way. Can you update the list timeline syndication task from chapter 8 to support sharded profiles?</p><p>Can you keep it almost as fast as the original? Listing 10.15 includes a fully updated version that supports sharded follower lists.</p></div>
+
+<h3 class="q">How do you shard follower and following lists?</h3>
+<p>Scaling followers and following lists is harder than scaling timelines. Most of these ZSETs are short. The book notes that 99.99% of Twitter users have fewer than 1,000 followers.</p>
+<p>A few users follow many people, or have many followers. The book suggests a limit on how many users one account can follow. The limit could be 1,000, to match the timeline limits.</p>
+<p>But a limit does not solve everything when followers grow a lot.</p>
+<p>The answer is to shard these ZSETs. A user's followers are split into as many pieces as there are shards. The book says we only need sharded versions of ZADD, ZREM and ZRANGEBYSCORE.</p>
+<p>The class from Listing 10.11 cannot be used as it is. It shards by one key, but this data is split by two IDs.</p>
+<p>Also, both sides of a follow should sit on the same shard. That reduces the number of connections that code must open.</p>
+<p>So the book uses both IDs as part of the key that picks the shard. The next listing shows the updated <code>follow_user()</code> with the API that the book wants.</p>
+
+<p class="listing-cap"><b>Listing 10.12</b> Access follower/following ZSET shards</p>
+<pre><code class="lang-python">sharded_timelines = KeyShardedConnection('timelines', 8)
+sharded_followers = KeyDataShardedConnection('followers', 16)
+
+def follow_user(conn, uid, other_uid):
+    fkey1 = 'following:%s'%uid
+    fkey2 = 'followers:%s'%other_uid
+
+    sconn = sharded_followers[uid, other_uid]
+    if sconn.zscore(fkey1, other_uid):
+        return None
+
+    now = time.time()
+    spipe = sconn.pipeline(True)
+    spipe.zadd(fkey1, other_uid, now)
+    spipe.zadd(fkey2, uid, now)
+    following, followers = spipe.execute()
+
+    pipeline = conn.pipeline(True)
+    pipeline.hincrby('user:%s'%uid, 'following', int(following))
+    pipeline.hincrby('user:%s'%other_uid, 'followers', int(followers))
+    pipeline.execute()
+
+    pkey = 'profile:%s'%other_uid
+    status_and_score = sharded_timelines[pkey].zrevrange(
+        pkey, 0, HOME_TIMELINE_SIZE-1, withscores=True)
+
+    if status_and_score:
+        hkey = 'home:%s'%uid
+        pipe = sharded_timelines[hkey].pipeline(True)
+        pipe.zadd(hkey, **dict(status_and_score))
+        pipe.zremrangebyrank(hkey, 0, -HOME_TIMELINE_SIZE-1)
+        pipe.execute()
+    return True</code></pre>
+
+<h4 class="q">What does Listing 10.12 do, line by line?</h4>
+<ul>
+<li><code>sharded_timelines = KeyShardedConnection('timelines', 8)</code> is the same timeline object as in Listing 10.10.</li>
+<li><code>sharded_followers = KeyDataShardedConnection('followers', 16)</code> creates the follower object for 16 shards. It takes a pair of IDs instead of one key.</li>
+<li><code>sconn = sharded_followers[uid, other_uid]</code> picks the shard from the two IDs. Both follower ZSETs for this follow are written there.</li>
+<li><code>if sconn.zscore(fkey1, other_uid):</code> checks the follow on that shard. A repeat follow returns <code>None</code>.</li>
+<li><code>spipe = sconn.pipeline(True)</code> starts a pipeline on the follower shard.</li>
+<li><code>spipe.zadd(fkey1, ...)</code> and <code>spipe.zadd(fkey2, ...)</code> add the two sides of the follow.</li>
+<li><code>following, followers = spipe.execute()</code> gets the result of each ZADD. Each ZADD returns the number of members it added, so a new follow gives 1.</li>
+<li><code>pipeline.hincrby(...)</code> adds that number to the user's <code>following</code> count. The next line does the same for the followed user's <code>followers</code> count.</li>
+<li>The rest of the function is the same as Listing 10.10. It copies recent posts into the home timeline on the timeline shard.</li>
+</ul>
+<div class="block note" data-label="This guide's reading"><p>The book does not explain why the counts change from HSET to HINCRBY. This guide's reading: one shard's ZCARD counts only the members on that shard. Adding the ZADD results avoids that problem.</p></div>
+
+<p>Only one part of the earlier approach has changed. Before, the code passed one key to choose the shard. Now it passes a pair of IDs.</p>
+<p>The class that handles the pair comes next.</p>
+
+<p class="listing-cap"><b>Listing 10.13</b> Sharded connection resolution based on ID pairs</p>
+<pre><code class="lang-python">class KeyDataShardedConnection(object):
+    def __init__(self, component, shards):
+        self.component = component
+        self.shards = shards
+    def __getitem__(self, ids):
+        id1, id2 = map(int, ids)
+        if id2 &lt; id1:
+            id1, id2 = id2, id1
+        key = "%s:%s"%(id1, id2)
+        return get_sharded_connection(
+            self.component, key, self.shards)</code></pre>
+
+<h4 class="q">What does Listing 10.13 do, line by line?</h4>
+<ul>
+<li><code>class KeyDataShardedConnection(object):</code> defines a class that picks a shard from a pair of IDs.</li>
+<li><code>__init__</code> stores the component name and the shard count, as in Listing 10.11.</li>
+<li><code>__getitem__(self, ids)</code> runs for a lookup such as <code>sharded_followers[uid, other_uid]</code>. The pair of IDs is passed in as <code>ids</code>.</li>
+<li><code>id1, id2 = map(int, ids)</code> unpacks the pair and turns both values into integers.</li>
+<li><code>if id2 &lt; id1:</code> swaps the two values when needed. Afterwards, <code>id1</code> is the lower ID.</li>
+<li><code>key = "%s:%s"%(id1, id2)</code> builds a pair key, such as <code>3:7</code>. The pair key is used only to pick a shard. It is not stored in Redis.</li>
+<li><code>return get_sharded_connection(...)</code> returns the connection for the shard that the pair key chooses.</li>
+</ul>
+
+<p id="c-pair-key-sharding" data-def="ID-pair sharding picks one shard from two user IDs, sorted so the lower ID comes first, so both sides of a follow share a shard.">The only thing different for this sharded connection generator, compared to Listing 10.11, is that it takes a pair of IDs instead of a key. The two IDs produce a key where the lower ID comes first. So the same two IDs always end up on the same shard, in any order.</p>
+
+<figure class="diagram" id="dg-pair-key">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Two IDs, 7 and 3, sort into the pair key 3:7. The key picks one shard. That shard holds following:7 and followers:3.">
+  <rect class="b1" x="20" y="20" width="150" height="50" rx="10"/>
+  <text class="mid t-b" x="95" y="50">ID 7</text>
+  <rect class="b1" x="20" y="94" width="150" height="50" rx="10"/>
+  <text class="mid t-b" x="95" y="124">ID 3</text>
+  <path class="ln arr" d="M170 45 H 250"/>
+  <path class="ln arr" d="M170 119 H 210 V 92 H 250"/>
+  <rect class="b0" x="250" y="20" width="190" height="90" rx="10"/>
+  <text class="mid t-b" x="345" y="52">Sort the two IDs</text>
+  <text class="mid t-sm t-mute" x="345" y="72">lower ID first</text>
+  <path class="ln4 arr4" d="M440 65 H 480"/>
+  <rect class="b4" x="480" y="30" width="220" height="70" rx="10"/>
+  <use href="#ic-key" class="ic i4" x="492" y="45" width="30" height="30"/>
+  <text class="t-b" x="532" y="62">Pair key 3:7</text>
+  <text class="t-sm t-mute" x="532" y="82">chooses a shard</text>
+  <path class="ln4 arr4" d="M590 100 V 150"/>
+  <text class="t-sm" x="600" y="130">chooses</text>
+  <rect class="b2" x="400" y="150" width="300" height="120" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="414" y="162" width="32" height="32"/>
+  <text class="t-b" x="456" y="184">One shard</text>
+  <rect class="b0" x="416" y="200" width="124" height="48" rx="8"/>
+  <text class="mid t-mono" x="478" y="229">following:7</text>
+  <rect class="b0" x="556" y="200" width="124" height="48" rx="8"/>
+  <text class="mid t-mono" x="618" y="229">followers:3</text>
+  <text class="t-b" x="40" y="190">Reverse order</text>
+  <text class="t-sm" x="40" y="212">ID 3, then ID 7</text>
+  <text class="t-sm" x="40" y="232">still gives 3:7</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Pair key sharding (illustrative IDs).</b> The IDs 7 and 3 sort to the key 3:7. That key picks one shard for both follower ZSETs.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input IDs</span><span><i class="l4"></i>Pair key (not stored)</span><span><i class="l2"></i>Shard</span></div>
+</figure>
+
+<p>With this generator, almost all the follower and following ZSET operations can be updated. One operation is left. That is <code>ZRANGEBYSCORE</code>, which fetches a page of followers.</p>
+<p>The book uses that page of followers to syndicate posts to home and list timelines. When a post is made, the followers are read in pages. Then each timeline gets the post.</p>
+<p>Scanning one shard's ZSET, then the next, is one option. A better option passes through all the ZSETs at the same time. This gives a useful sharded ZRANGEBYSCORE that other code can use too.</p>
+<p>Section 10.3.2 showed the index-based version. To fetch items 100 to 109 from sharded ZSETs, you must fetch items 0 to 109 from all of them. Then you merge the results.</p>
+<p>The score-based version is simpler. To fetch the next 10 items with scores above X, fetch the next 10 items above X from every shard. Then merge. The figure shows this idea.</p>
+
+<figure class="diagram" id="dg-score-paging">
+<svg class="dg" viewBox="0 0 720 300" role="img" aria-label="Three shards each return the next 10 items above a score X. A merge step sorts them by score and keeps the first 10.">
+  <rect class="b1" x="20" y="16" width="200" height="104" rx="10"/>
+  <use href="#ic-table" class="ic i1" x="34" y="28" width="28" height="28"/>
+  <text class="t-b" x="72" y="48">Shard 1 ZSET</text>
+  <rect class="b0" x="36" y="62" width="168" height="40" rx="8"/>
+  <text class="mid t-sm" x="120" y="87">next 10 above X</text>
+  <rect class="b1" x="260" y="16" width="200" height="104" rx="10"/>
+  <use href="#ic-table" class="ic i1" x="274" y="28" width="28" height="28"/>
+  <text class="t-b" x="312" y="48">Shard 2 ZSET</text>
+  <rect class="b0" x="276" y="62" width="168" height="40" rx="8"/>
+  <text class="mid t-sm" x="360" y="87">next 10 above X</text>
+  <rect class="b1" x="500" y="16" width="200" height="104" rx="10"/>
+  <use href="#ic-table" class="ic i1" x="514" y="28" width="28" height="28"/>
+  <text class="t-b" x="552" y="48">Shard 3 ZSET</text>
+  <rect class="b0" x="516" y="62" width="168" height="40" rx="8"/>
+  <text class="mid t-sm" x="600" y="87">next 10 above X</text>
+  <path class="ln1 arr1" d="M120 120 V 146 H 300 V 170"/>
+  <path class="ln1 arr1" d="M360 120 V 170"/>
+  <path class="ln1 arr1" d="M600 120 V 146 H 420 V 170"/>
+  <rect class="b4" x="200" y="170" width="320" height="60" rx="10"/>
+  <use href="#ic-gear" class="ic i4" x="214" y="184" width="32" height="32"/>
+  <text class="t-b" x="256" y="206">Merge and sort by score</text>
+  <path class="ln2 arr2" d="M360 230 V 254"/>
+  <rect class="b2" x="200" y="254" width="320" height="38" rx="10"/>
+  <text class="mid t-b" x="360" y="278">Keep the first 10</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Paging by score.</b> Each shard returns the next items above the score X. The merge keeps the first 10. No skipped count is needed.</figcaption>
+<div class="legend"><span><i class="l1"></i>Shard query</span><span><i class="l4"></i>Merge</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<p>The next listing is the sharded version of ZRANGEBYSCORE. The book also explains how it works.</p>
+
+<p class="listing-cap"><b>Listing 10.14</b> A function that implements a sharded ZRANGEBYSCORE</p>
+<pre><code class="lang-python">def sharded_zrangebyscore(component, shards, key, min, max, num):
+    data = []
+    for shard in xrange(shards):
+        conn = get_redis_connection("%s:%s"%(component, shard))
+        data.extend(conn.zrangebyscore(
+            key, min, max, start=0, num=num, withscores=True))
+
+    def key(pair):
+        return pair[1], pair[0]
+    data.sort(key=key)
+    return data[:num]</code></pre>
+
+<h4 class="q">What does Listing 10.14 do, line by line?</h4>
+<ul>
+<li><code>def sharded_zrangebyscore(...)</code> takes the component name, the shard count, the ZSET key, a minimum score, a maximum score and the number of items.</li>
+<li><code>data = []</code> is the list that collects results from every shard.</li>
+<li><code>for shard in xrange(shards):</code> loops over the shard numbers.</li>
+<li><code>conn = get_redis_connection(...)</code> gets a connection to the current shard.</li>
+<li><code>data.extend(conn.zrangebyscore(...))</code> asks that shard for up to <code>num</code> items with scores between <code>min</code> and <code>max</code>. The <code>withscores=True</code> part returns each score too.</li>
+<li><code>def key(pair): return pair[1], pair[0]</code> is a sort helper. It sorts by score first, then by member.</li>
+<li><code>data.sort(key=key)</code> sorts the results from all shards together.</li>
+<li><code>return data[:num]</code> returns only the first <code>num</code> items.</li>
+</ul>
+<p>The name <code>key</code> is used twice in this function. The second use is a helper function. This works because the ZSET key is no longer needed at that point.</p>
+
+<p>This function works like the query and merge in section 10.3.2. The difference is that it can start in the middle of a ZSET. It uses scores instead of positions.</p>
+
+<div class="block note" data-label="Using this method for sharding profile timelines"><p>This section uses timestamps for follower and following lists. Timestamps avoid some of the paging problems from section 10.3.2.</p><p>To use this method for profile timelines, change the code to use timestamps instead of offsets. You would also need a ZREVRANGEBYSCORE version of Listing 10.14. The book says that version should be straightforward.</p></div>
+
+<p>Next, the syndication function. It uses the sharded ZRANGEBYSCORE to fetch followers.</p>
+
+<p class="listing-cap"><b>Listing 10.15</b> Updated syndicate status function</p>
+<pre><code class="lang-python">def syndicate_status(uid, post, start=0, on_lists=False):
+    root = 'followers'
+    key = 'followers:%s'%uid
+    base = 'home:%s'
+    if on_lists:
+        root = 'list:out'
+        key = 'list:out:%s'%uid
+        base = 'list:statuses:%s'
+
+    followers = sharded_zrangebyscore(root,
+        sharded_followers.shards, key, start, 'inf', POSTS_PER_PASS)
+
+    to_send = defaultdict(list)
+    for follower, start in followers:
+        timeline = base % follower
+        shard = shard_key('timelines',
+            timeline, sharded_timelines.shards, 2)
+        to_send[shard].append(timeline)
+
+    for timelines in to_send.itervalues():
+        pipe = sharded_timelines[timelines[0]].pipeline(False)
+        for timeline in timelines:
+            pipe.zadd(timeline, **post)
+            pipe.zremrangebyrank(
+                timeline, 0, -HOME_TIMELINE_SIZE-1)
+        pipe.execute()
+
+    conn = redis.Redis()
+    if len(followers) &gt;= POSTS_PER_PASS:
+        execute_later(conn, 'default', 'syndicate_status',
+            [uid, post, start, on_lists])
+
+    elif not on_lists:
+        execute_later(conn, 'default', 'syndicate_status',
+            [uid, post, 0, True])</code></pre>
+
+<h4 class="q">What does Listing 10.15 do, line by line?</h4>
+<ul>
+<li><code>def syndicate_status(uid, post, start=0, on_lists=False):</code> takes the poster's ID, the post, a start score, and a flag for list posts.</li>
+<li><code>root</code>, <code>key</code> and <code>base</code> hold the defaults for home timelines. They say which follower ZSET to read and how to name each timeline.</li>
+<li><code>if on_lists:</code> switches those three values to the list versions, such as <code>list:out:%s</code>.</li>
+<li><code>followers = sharded_zrangebyscore(...)</code> fetches the next group of followers. It fetches up to <code>POSTS_PER_PASS</code> followers, using the score <code>start</code> and no upper limit (<code>'inf'</code>).</li>
+<li><code>to_send = defaultdict(list)</code> creates a dictionary. Each shard number gets its own list of timelines.</li>
+<li><code>for follower, start in followers:</code> loops over the followers. The variable <code>start</code> takes each follower's score in turn. After the loop, it holds the score of the last follower.</li>
+<li><code>timeline = base % follower</code> builds the key of that follower's timeline.</li>
+<li><code>shard = shard_key(...)</code> computes the shard number for the timeline. The book notes a problem with this line; see the warning below.</li>
+<li><code>to_send[shard].append(timeline)</code> adds the timeline to the list for its shard.</li>
+<li><code>for timelines in to_send.itervalues():</code> loops over the shard groups.</li>
+<li><code>pipe = sharded_timelines[timelines[0]].pipeline(False)</code> gets one connection and a pipeline for the group.</li>
+<li><code>pipe.zadd(timeline, **post)</code> adds the post to each timeline in the group. <code>pipe.zremrangebyrank(...)</code> trims old posts from each timeline.</li>
+<li><code>pipe.execute()</code> sends all the commands for the group together.</li>
+<li><code>conn = redis.Redis()</code> makes a plain connection. It is used to queue the next pass.</li>
+<li><code>if len(followers) &gt;= POSTS_PER_PASS:</code> checks whether the page was full. A full page can mean more followers remain.</li>
+<li><code>execute_later(...)</code> queues the next pass. It starts from the last score, <code>start</code>.</li>
+<li><code>elif not on_lists:</code> handles the other case. If the page was not full, a home timeline post also starts a pass for list timelines.</li>
+<li><code>execute_later(..., [uid, post, 0, True])</code> queues that list pass from the beginning.</li>
+</ul>
+
+<div class="block warn" data-label="Book error: check before you use this listing"><p>Listing 10.15 groups timelines with <code>shard_key('timelines', timeline, ...)</code>. It does not add the <code>'x'</code> prefix. Listing 10.2 adds <code>'x'</code> before the key when it picks a shard.</p><p>The grouping can therefore pick a different shard from the one that <code>sharded_timelines[...]</code> uses. The group's writes then go through the first timeline's shard. Test this on a real setup before you copy the code.</p></div>
+
+<p>The syndication runs in passes. Each pass handles one page of followers. If the page is full, the next pass is queued.</p>
+
+<figure class="diagram seq" id="dg-seq-syndicate-passes" data-seq-why="Each pass reads a page, writes to shards, then queues the next pass. The order of these steps over time is the point.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: the worker reads the next followers from the follower shards, groups timelines by shard, writes the post to each timeline shard, then queues the next pass.">
+  <rect class="b1" x="85" y="12" width="130" height="56" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="93" y="24" width="28" height="28"/>
+  <text class="t-b" x="128" y="36">Worker</text>
+  <text class="t-sm t-mute" x="128" y="54">one pass</text>
+  <rect class="b2" x="255" y="12" width="130" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="263" y="24" width="28" height="28"/>
+  <text class="t-b" x="298" y="36">Follower</text>
+  <text class="t-sm t-mute" x="298" y="54">shards</text>
+  <rect class="b2" x="425" y="12" width="130" height="56" rx="10"/>
+  <use href="#ic-shard" class="ic i2" x="433" y="24" width="28" height="28"/>
+  <text class="t-b" x="468" y="36">Timeline</text>
+  <text class="t-sm t-mute" x="468" y="54">shards</text>
+  <rect class="b4" x="575" y="12" width="130" height="56" rx="10"/>
+  <use href="#ic-queue" class="ic i4" x="583" y="24" width="28" height="28"/>
+  <text class="t-b" x="618" y="36">Job queue</text>
+  <text class="t-sm t-mute" x="618" y="54">next pass</text>
+  <path class="life" d="M150 68 V 376"/><path class="life" d="M320 68 V 376"/><path class="life" d="M490 68 V 376"/><path class="life" d="M640 68 V 376"/>
+  <circle class="step" cx="40" cy="100" r="11"/><text class="step-t" x="40" y="104">1</text>
+  <path class="ln1 arr1" d="M150 100 H 320"/>
+  <text class="mid t-sm" x="235" y="94">ZRANGEBYSCORE</text>
+  <path class="ln dash arr" d="M320 124 H 150"/>
+  <text class="mid t-sm t-mute" x="235" y="142">next followers</text>
+  <circle class="step" cx="40" cy="176" r="11"/><text class="step-t" x="40" y="180">2</text>
+  <rect class="act" x="145" y="164" width="10" height="36" rx="3"/>
+  <text class="t-sm" x="164" y="186">group by shard</text>
+  <circle class="step" cx="40" cy="230" r="11"/><text class="step-t" x="40" y="234">3</text>
+  <path class="ln2 arr2" d="M150 230 H 490"/>
+  <text class="mid t-sm" x="320" y="222">pipeline: ZADD, trim</text>
+  <text class="mid t-sm t-mute" x="320" y="250">one pipeline per shard</text>
+  <circle class="step" cx="40" cy="300" r="11"/><text class="step-t" x="40" y="304">4</text>
+  <path class="ln4 arr4" d="M150 300 H 640"/>
+  <text class="mid t-sm" x="395" y="292">if the page was full</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>One syndication pass.</b> The worker reads a page of followers. It writes the post to each timeline shard, then queues the next pass.</figcaption>
+<div class="legend"><span><i class="l1"></i>Worker</span><span><i class="l2"></i>Data shards</span><span><i class="l4"></i>Queued work</span></div>
+</figure>
+
+<p>The sequence shows one pass. The code groups the writes by shard, so each shard gets one pipeline.</p>
+<p>The book notes a trade-off. This may be slower than the unsharded version. But it lets the social network scale much larger than before.</p>
+<p>All that remains is to update the rest of the functions for sharding. Feel free to do this if you plan to scale the network. If you have unsharded code, compare it with <code>syndicate_status()</code> from section 8.4.</p>
+
+<h3 class="q" data-step="example">What does one follow look like across shards?</h3>
+<div class="example illustrative" data-title="User 7 follows user 3"><div class="example-head">Example</div><div class="example-body">
+<p>User 7 follows user 3 (illustrative IDs). The pair key is <code>3:7</code>, because the lower ID comes first.</p>
+<p>The shard for <code>3:7</code> stores <code>following:7</code> and <code>followers:3</code>. The user HASH counts are updated on the main connection, not on that shard.</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of sharding a social network?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>The network can grow across many shards, mostly limited by budget.</li>
+<li>Timelines are simple to place: each one lives on one shard.</li>
+<li>Both sides of a follow share a shard, which means fewer connections.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Code is more complex, and every function must learn the sharding rules.</li>
+<li>A follower list is split across shards, so paging must query every shard.</li>
+<li>Syndication may be slower than the unsharded version.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to sharding a social network?</h3>
+<p>Sharding by key and by ID pair fit a large network. Other choices fit smaller networks or cheaper storage.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Shard timelines by key, and follower lists by ID pair</td><td>Each timeline lives on one shard. Each follow lives on the shard of its pair key.</td><td>Timelines and follower lists are too large for one server.</td></tr>
+<tr><td>Read replicas only</td><td>Replicas copy the data and answer reads. Writes still go to one master.</td><td>One server takes all the writes, but cannot serve all the reads.</td></tr>
+<tr><td>Redis as a cache over disk storage</td><td>Recent messages stay in Redis. Older messages sit on a disk-based database.</td><td>Most reads hit recent posts, and old posts are rarely read.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Query replicas must accept writes, because search commands write. The setting is <code>slave-read-only</code>.</li>
+<li>Cached search results stay on one replica. Keep each client on the same replica.</li>
+<li>Sharded search runs the query on every shard, then merges the results.</li>
+<li>Paging across shards needs the first results from every shard.</li>
+<li>Timelines are placed on shards by key name. Follower lists are placed by a pair of IDs.</li>
+<li>Score-based paging asks each shard for the items above a score, then merges them.</li>
+<li>Listing 10.9 has a <code>reversed=</code> typo, and Listing 10.15 skips the <code>'x'</code> prefix. Check both before you use them.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="master-slave-scaling">Scaling reads with read replicas</a> · <a data-ref="slave-read-only">slave-read-only setting</a> · <a data-ref="sharded-search">Sharded search</a> · <a data-ref="sharded-redis-routing">Sharded Redis routing by key</a> · <a data-ref="pair-key-sharding">ID-pair sharding</a> · <a data-ref="sharded-connection-decorator">Sharded connection decorator</a> · <a data-ref="scaling-writes">Scaling writes and memory with sharding</a> · <a data-ref="inverted-index">Inverted index</a> · <a data-ref="sorted-index-search">Sorted index search</a> · <a data-ref="follow-lists">Followers and following ZSETs</a> · <a data-ref="home-timeline">Home timeline</a> · <a data-ref="profile-timeline">Profile timeline</a> · <a data-ref="status-fanout">Status fan-out</a> · <a data-ref="pipelines">Pipelines</a></p></div>

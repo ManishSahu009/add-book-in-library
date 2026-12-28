@@ -1,0 +1,287 @@
+<h1>Scaling reads</h1>
+<p class="lead">One Redis server can only answer so many read queries each second. This section shows how read replicas add more read capacity. It also covers the problems that replicas bring, and how Redis Sentinel handles a failed master.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>When do you need more read capacity than one Redis server gives?</li>
+<li>How does a read replica copy data from its master?</li>
+<li>Why must you send writes only to the master?</li>
+<li>How do replica trees and compression reduce copy traffic?</li>
+<li>How does Redis Sentinel handle a failed master?</li>
+</ul></div>
+
+<h2 id="scaling-reads">Scaling reads</h2>
+<div class="tldr"><p>Read replicas copy the master's data. Each new replica adds read capacity. All writes still go to the master.</p></div>
+
+<p>In chapter 8, the book built a social network similar to Twitter. Users can view a home timeline and a profile timeline.</p>
+<div class="example book" data-title="Timeline fetches"><div class="example-head"><span class="src-badge book">From the book</span>Timeline fetches in the social network</div><div class="example-body">
+<p>Each timeline view fetches 30 posts at a time. If Redis did nothing else, a small network could support 3,000 to 10,000 users fetching timelines each second.</p>
+<p>A larger social network may need to serve many times that number of timeline fetches each second.</p>
+</div></div>
+<p>This section explains read replicas. They help you serve more read queries than one Redis server can handle.</p>
+
+<h3 class="q" data-step="what" id="c-master-slave-scaling" data-def="Scaling reads with read replicas means adding copies of the master server, which answer read queries so that one master can serve more reads.">What are read replicas?</h3>
+<p>A <dfn>read replica</dfn> is a Redis server that copies the data of another server, called the <dfn>master</dfn>. The master takes the writes. The book calls a replica a <i>slave</i>, but this guide uses the word replica.</p>
+<p>The replica connects to the master and receives a copy of its data. The copy stays up to date in near real time. The delay depends on network bandwidth, which is how much data a link carries each second.</p>
+<p>For example, one master with three replicas gives three extra servers that answer reads (illustrative).</p>
+
+<figure class="diagram" id="dg-read-replicas">
+<svg class="dg" viewBox="0 0 720 320" role="img" aria-label="One master takes writes. Copy lines send its data to three replicas. Reads can go to any replica.">
+  <rect class="b1" x="20" y="80" width="150" height="110" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="75" y="90" width="40" height="40"/>
+  <text class="mid t-b" x="95" y="156">Your app</text>
+  <text class="mid t-sm t-mute" x="95" y="174">reads and writes</text>
+  <path class="ln1 arr1" d="M95 80 V 63 H 330"/>
+  <text class="mid t-sm" x="190" y="56">write</text>
+  <rect class="b2" x="330" y="20" width="180" height="86" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="346" y="43" width="40" height="40"/>
+  <text class="t-b" x="398" y="60">Master</text>
+  <text class="t-sm t-mute" x="398" y="80">takes writes</text>
+  <path class="ln2 arr2" d="M420 106 V 230"/>
+  <path class="ln2 arr2" d="M420 150 H 230 V 230"/>
+  <path class="ln2 arr2" d="M420 150 H 610 V 230"/>
+  <text class="mid t-sm" x="325" y="142">copy</text>
+  <rect class="b2" x="145" y="230" width="170" height="76" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="157" y="250" width="36" height="36"/>
+  <text class="t-b" x="201" y="268">Replica 1</text>
+  <text class="t-sm t-mute" x="201" y="286">answers reads</text>
+  <rect class="b2" x="335" y="230" width="170" height="76" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="347" y="250" width="36" height="36"/>
+  <text class="t-b" x="391" y="268">Replica 2</text>
+  <text class="t-sm t-mute" x="391" y="286">answers reads</text>
+  <rect class="b2" x="525" y="230" width="170" height="76" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="537" y="250" width="36" height="36"/>
+  <text class="t-b" x="581" y="268">Replica 3</text>
+  <text class="t-sm t-mute" x="581" y="286">answers reads</text>
+  <path class="ln6 dash arr6" d="M95 190 V 268 H 145"/>
+  <text class="t-sm" x="103" y="246">reads</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>One master, many replicas.</b> The master takes the writes. Each replica holds a copy and can answer reads.</figcaption>
+<div class="legend"><span><i class="l1"></i>Write</span><span><i class="l2"></i>Copy of data</span><span><i class="l6"></i>Read</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need more read capacity?</h3>
+<p>One Redis server can only handle so many read queries each second. Check the cheaper fixes before you add replicas. The book lists these checks:</p>
+<ul class="points">
+<li><b>Small structures</b>Make sure the max ziplist size is not too large. A ziplist is a compact memory layout for small lists and hashes. A large ziplist can cause slowdowns. See <a data-ref="ziplist-encoding">ziplist encoding</a>.</li>
+<li><b>Right structure</b>Use a structure that suits the query. Do not treat a LIST like a SET. Do not fetch a whole HASH to sort it in your program. Use a sorted set (ZSET) instead.</li>
+<li><b>Compression</b>Consider compressing large objects before you cache them. This saves network bandwidth for reads and writes. Compare lz4, gzip and bzip2 to find the best balance of size and speed.</li>
+<li><b>Pipelining and pooling</b>Pipelining sends many commands in one batch. You can use it with or without transactions, depending on your needs. Connection pooling reuses open connections. Chapter 4 covers both. See <a data-ref="pipelines">pipelines</a>.</li>
+</ul>
+<p>When reads and writes are already fast, add replicas. The simplest way to raise read throughput is to add read-only replicas. Throughput is how many requests a server handles each second.</p>
+
+<h3 class="q" data-step="how">How do you add a read replica?</h3>
+<ol class="steps">
+<li>Run a second Redis server. It will become the replica.</li>
+<li>Name the master for it. Use a line in its configuration file, or the command in the next step.</li>
+<li>The replica connects. The master starts a snapshot, which is a saved copy of all its data.</li>
+<li>The replica receives the snapshot and stays up to date with the master.</li>
+<li>Send reads to the replicas. Send writes to the master only.</li>
+</ol>
+<p>Chapter 4 has the full details on replication. It covers the setup, how replication works, and ideas for scaling to many read replicas.</p>
+<p>Add this line to the replica's configuration file. Replace host and port with the master's host and port.</p>
+<pre><code class="lang-text">slaveof host port</code></pre>
+<p>The line <code>slaveof</code> names the master. The word <code>host</code> is the master's address. The word <code>port</code> is the master's port number.</p>
+<p>You can also run this command on a server that is already running:</p>
+<pre><code class="lang-text">SLAVEOF host port</code></pre>
+<p>The command <code>SLAVEOF</code> does the same job as the configuration line. Replace <code>host</code> and <code>port</code> with the master's values.</p>
+<div class="block note" data-label="Not from the book"><p>Redis 5.0 and later add a command called REPLICAOF, with the same meaning as SLAVEOF. Check the documentation for your Redis version before you choose a name.</p></div>
+<p>To stop a replica from copying the master, run this command:</p>
+<pre><code class="lang-text">SLAVEOF no one</code></pre>
+<p>The words <code>no one</code> tell the server to stop copying the master. When a replica connects to a master, it discards the data it had before. Keep this in mind before you connect.</p>
+
+<div class="block warn" data-label="Remember: write to the master"><p>Write only to the master server. By default, a write sent to a replica returns an error. This is true even when that replica is also a master.</p><p>Keep writes to replicas disabled. Writing to replicas is usually a mistake.</p><p>The book explains a configuration option that allows such writes in section 10.3.1. It advises running with replica writes disabled. See <a data-ref="slave-read-only">the slave-read-only setting</a>.</p></div>
+
+<figure class="diagram" id="dg-write-to-master">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Left panel: an app writes to the master and the write is accepted. Right panel: an app writes to a replica and gets an error.">
+  <rect class="zone" x="20" y="20" width="330" height="220" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="44">CORRECT</text>
+  <rect class="b1" x="40" y="70" width="110" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="75" y="78" width="40" height="40"/>
+  <text class="mid t-b" x="95" y="138">Your app</text>
+  <path class="ln1 arr1" d="M150 110 H 230"/>
+  <text class="mid t-sm" x="190" y="100">write</text>
+  <rect class="b2" x="230" y="70" width="100" height="80" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="260" y="78" width="40" height="40"/>
+  <text class="mid t-b" x="280" y="138">Master</text>
+  <use href="#ic-check" class="ic i2" x="262" y="164" width="36" height="36"/>
+  <text class="mid t-sm" x="195" y="222">Write accepted</text>
+  <rect class="zone" x="370" y="20" width="330" height="220" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="44">WRONG</text>
+  <rect class="b1" x="390" y="70" width="110" height="80" rx="10"/>
+  <use href="#ic-user" class="ic i1" x="425" y="78" width="40" height="40"/>
+  <text class="mid t-b" x="445" y="138">Your app</text>
+  <path class="ln5 dash arr5" d="M500 110 H 580"/>
+  <text class="mid t-sm" x="540" y="100">write</text>
+  <rect class="b2" x="580" y="70" width="100" height="80" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="610" y="78" width="40" height="40"/>
+  <text class="mid t-b" x="630" y="138">Replica</text>
+  <use href="#ic-cross" class="ic i5" x="612" y="164" width="36" height="36"/>
+  <text class="mid t-sm" x="535" y="222">Error by default</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Write to the master, not to a replica.</b> A replica returns an error for a write, by default. Reads can still go to the replica.</figcaption>
+<div class="legend"><span><i class="l1"></i>Your app</span><span><i class="l2"></i>Accepted</span><span><i class="l5"></i>Error</span></div>
+</figure>
+
+<h3 class="q" data-step="problem">What is the problem with many replicas?</h3>
+<p>One of the biggest issues is what happens when a master goes down. The master may be down for a short time, or for good.</p>
+<p>When a replica connects, the master starts a snapshot. If several replicas connect before it finishes, they all receive the same snapshot.</p>
+<p>Sending many copies at once can use most of the master's network bandwidth. This can cause high latency, which means long delays before replies. It can also disconnect replicas that were already connected.</p>
+<p>The book calls this the resync issue. A resync means a replica copies the data again.</p>
+
+<h3 class="q" data-step="solution">How do replica trees and compression help?</h3>
+<p>One method reduces the data sent from the master. Set up intermediate replicas in a tree shape, as Figure 10-1 shows. The book borrows that figure from chapter 4.</p>
+
+<figure class="book-fig" id="fig-10-1"><div class="fig-frame"><img src="assets/figures/fig-10-1.png" alt="Tree diagram. The Redis master at the top links to Slave-1, Slave-2 and Slave-3. Each of these links to three servers at the bottom, from Slave-a to Slave-i." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 10-1</span>A replica tree. The master feeds three helper replicas. Each helper feeds three more, so nine servers sit at the bottom.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top label, Redis master. Arrows lead from it to the three servers in the middle row.</li>
+<li>The middle row shows Slave-1, Slave-2 and Slave-3. The book calls them intermediate replication helper servers.</li>
+<li>Each middle server has three arrows down to the bottom row, from Slave-a to Slave-i.</li>
+<li>The master has only three direct arrows. The nine bottom servers get their copies through the middle row.</li>
+</ol></div></figure>
+
+<p>Trees can be necessary when you copy data to another data center. A copy across a slow wide area network (WAN) uses many resources. That copy should go to an intermediate replica, not to the root master.</p>
+<p>Trees are complex, though. Their network layout makes failover hard, by hand or automatically. Failover means switching service to a new master.</p>
+<p>Another method compresses the data on the network link. Some users found that Secure Shell (SSH) tunnels with compression cut bandwidth use a lot. A tunnel is a secure path that carries another connection.</p>
+<p>SSH connections can drop. Use a tool that reconnects them automatically. Several such tools exist.</p>
+
+<h4 class="q">How much does encryption and compression cost?</h4>
+<p>The book gives these numbers for a 2.6 GHz Intel Core 2 processor. GHz (gigahertz) is a measure of processor speed. Encryption and compression both use processor time.</p>
+<p>Encryption overhead for SSH tunnels should not be a huge burden on your server. Compression is where you may run into issues.</p>
+<p>You can configure SSH to use a specific compression level. The book points to the SSH man pages (the built-in manual) for how to do this.</p>
+<ul class="points">
+<li><b>Encryption</b>AES-128, the Advanced Encryption Standard with 128-bit keys, encrypts around 180 megabytes per second on one core. RC4, another method, encrypts about 350 megabytes per second on the same machine.</li>
+<li><b>Gigabit link</b>A gigabit link carries one billion bits per second. The book says roughly one moderately powerful core can max out such a link with encryption.</li>
+<li><b>Compression</b>SSH compression uses gzip by default. At level 1, the processor compresses 24 to 52 megabytes per second of Redis dumps (the initial sync). It compresses 60 to 80 megabytes per second of append-only files, which are logs of writes (streaming replication).</li>
+<li><b>Higher levels</b>Higher levels may compress more, but they use more processor time. This can be a problem on a machine that moves a lot of data but has a weak processor. Keep the level below 5 when you can. Level 5 gives 10 to 20 percent less data than level 1, for roughly 2 to 3 times the processing time.</li>
+<li><b>Level 9</b>Level 9 typically takes 5 to 10 times the time of level 1. It compresses only 1 to 5 percent better than level 5.</li>
+<li><b>The author's choice</b>The author uses level 1 for any reasonably fast network connection.</li>
+</ul>
+<p>Compression trades processor time for less data sent. Check your processor before you pick a high level.</p>
+
+<h4 class="q">Is OpenVPN a simpler option?</h4>
+<p>OpenVPN is a program that makes a virtual private network (VPN). A VPN is a secure link between machines. It supports AES encryption and lzo compression, which is another compression method.</p>
+<p>OpenVPN can look like one tool for reconnects, compression and encryption. But the gains look limited. Most of the information the author found says lzo compression gives up to roughly 25 to 30 percent on 10 megabit connections.</p>
+<p>On faster connections, that information says lzo gives effectively zero improvement.</p>
+
+<h3 class="q" id="c-redis-sentinel" data-def="Redis Sentinel is a mode of the Redis server program that watches masters and replicas, and moves service to a replica when a master fails.">What is Redis Sentinel?</h3>
+<p><dfn>Redis Sentinel</dfn> is a mode of the Redis server program. In this mode, the program does not act like a normal Redis server. It watches the health of masters and their replicas.</p>
+<p>The book calls Sentinel a recent addition to the tools for replication and failover.</p>
+<p>Sentinels use PUBLISH and SUBSCRIBE, the message commands, with the masters. They also send PING to masters and replicas. A PING is a short check that asks a server to reply.</p>
+<p>Several Sentinel processes work together. Each one finds the available replicas and the other Sentinels on its own.</p>
+<p>Sentinel offers automatic failover from a master to one of its replicas. It can notify people about a failover. It can also call user scripts that update configurations.</p>
+<div class="example illustrative" data-title="One master fails"><div class="example-head">Example</div><div class="example-body">
+<p>Imagine one master and three replicas, all watched by Sentinels. The master fails, so the Sentinels choose one Sentinel to act.</p>
+<p>That Sentinel picks Replica 2 and makes it the new master. Replica 1 and Replica 3 then move to Replica 2 (illustrative).</p>
+</div></div>
+
+<h4 class="q">What happens during a failover?</h4>
+<ol class="steps">
+<li>The Sentinels keep checking the master and its replicas.</li>
+<li>The master fails.</li>
+<li>One Sentinel is chosen. The choice uses information that all Sentinels have.</li>
+<li>That Sentinel chooses one of the existing replicas and makes it the new master.</li>
+<li>The Sentinel moves the other replicas to the new master. By default it moves them one at a time. You can set a higher number.</li>
+</ol>
+
+<figure class="diagram seq" id="dg-seq-sentinel-failover" data-seq-why="Failover is a series of events in order: the master fails, one Sentinel acts, then the replicas move. The order is the point.">
+<svg class="dg" viewBox="0 0 720 390" role="img" aria-label="Sequence: Sentinels ping the master and Replica A. The master fails. One Sentinel is chosen and makes Replica A the master. Replica B moves to the new master.">
+  <rect class="b4" x="40" y="18" width="130" height="44" rx="10"/>
+  <use href="#ic-shield" class="ic i4" x="52" y="28" width="24" height="24"/>
+  <text class="t-b" x="84" y="45">Sentinels</text>
+  <rect class="b2" x="220" y="18" width="130" height="44" rx="10"/>
+  <use href="#ic-server" class="ic i2" x="232" y="28" width="24" height="24"/>
+  <text class="t-b" x="264" y="45">Master</text>
+  <rect class="b2" x="400" y="18" width="130" height="44" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="412" y="28" width="24" height="24"/>
+  <text class="t-b" x="444" y="45">Replica A</text>
+  <rect class="b2" x="580" y="18" width="130" height="44" rx="10"/>
+  <use href="#ic-replica" class="ic i2" x="592" y="28" width="24" height="24"/>
+  <text class="t-b" x="624" y="45">Replica B</text>
+  <path class="life" d="M105 62 V 380"/><path class="life" d="M285 62 V 380"/><path class="life" d="M465 62 V 380"/><path class="life" d="M645 62 V 380"/>
+  <circle class="step" cx="26" cy="100" r="11"/><text class="step-t" x="26" y="104">1</text>
+  <path class="ln1 arr1" d="M105 100 H 285"/>
+  <text class="mid t-sm" x="195" y="94">PING</text>
+  <circle class="step" cx="26" cy="140" r="11"/><text class="step-t" x="26" y="144">1</text>
+  <path class="ln1 arr1" d="M105 140 H 465"/>
+  <text class="mid t-sm" x="375" y="134">PING</text>
+  <circle class="step" cx="26" cy="190" r="11"/><text class="step-t" x="26" y="194">2</text>
+  <use href="#ic-crash" class="ic i5" x="273" y="176" width="24" height="24"/>
+  <text class="t-sm" x="306" y="194">Master fails</text>
+  <circle class="step" cx="26" cy="256" r="11"/><text class="step-t" x="26" y="260">3</text>
+  <rect class="act" x="99" y="236" width="12" height="40" rx="3"/>
+  <text class="t-sm" x="120" y="262">One Sentinel is chosen</text>
+  <circle class="step" cx="26" cy="300" r="11"/><text class="step-t" x="26" y="304">4</text>
+  <path class="ln4 arr4" d="M111 300 H 459"/>
+  <text class="mid t-sm" x="375" y="294">make it master</text>
+  <rect class="act" x="459" y="318" width="12" height="28" rx="3"/>
+  <text class="t-sm" x="478" y="336">now the master</text>
+  <circle class="step" cx="26" cy="350" r="11"/><text class="step-t" x="26" y="354">5</text>
+  <path class="ln4 arr4" d="M111 350 H 639"/>
+  <text class="mid t-sm" x="375" y="344">move to new master</text>
+</svg>
+<figcaption><span class="fig-tag seq">Sequence</span><b>A Sentinel failover.</b> The Sentinels watch the master. When it fails, one Sentinel makes a replica the new master. Then the other replicas move to it.</figcaption>
+<div class="legend"><span><i class="l1"></i>Health check</span><span><i class="l4"></i>Sentinel action</span><span><i class="l5"></i>Failure</span></div>
+</figure>
+
+<h3 class="q" data-step="example">What does this look like in practice?</h3>
+<div class="example book" data-title="Compression on a replication link"><div class="example-head"><span class="src-badge book">From the book</span>Bandwidth before and after SSH compression</div><div class="example-body">
+<p>One company used 21 megabits of network bandwidth to replicate to a single replica. After it used SSH compression, the company used about 1.8 megabits.</p>
+<p>The book gives this source for the case: http://mng.bz/2ivv</p>
+</div></div>
+
+<figure class="diagram" id="dg-compression-bandwidth">
+<svg class="dg" viewBox="0 0 720 200" role="img" aria-label="Two bars drawn to scale. The first bar is 21 megabits without compression. The second bar is about 1.8 megabits with SSH compression.">
+  <text class="t-b" x="20" y="36">Without compression</text>
+  <rect class="b3" x="20" y="46" width="420" height="40" rx="8"/>
+  <text class="t-b" x="452" y="72">21 megabits</text>
+  <text class="t-b" x="20" y="126">With SSH compression</text>
+  <rect class="b2" x="20" y="136" width="36" height="40" rx="8"/>
+  <text class="t-b" x="68" y="162">about 1.8 megabits</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Bandwidth for one replica.</b> The bars use the book's numbers and are drawn to scale. Compression cut the bandwidth sharply.</figcaption>
+<div class="legend"><span><i class="l3"></i>Without compression</span><span><i class="l2"></i>With SSH compression</span></div>
+</figure>
+
+<div class="example illustrative" data-title="Replicas in a social network"><div class="example-head">Example</div><div class="example-body">
+<p>A user posts a new status update. The write goes to the master. Timeline reads from many users go to the replicas (illustrative).</p>
+<p>If the master fails, Sentinels make one replica the new master. The social network can then keep writing to the new master (illustrative).</p>
+</div></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of read replicas?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each new replica adds read capacity.</li>
+<li>Replicas stay up to date in near real time.</li>
+<li>Each replica is a separate server that can answer reads.</li>
+<li>Sentinel can move service to a new master automatically.</li>
+<li>Compression can cut the bandwidth needed between sites.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>All writes still go to one master.</li>
+<li>Many replicas connecting at once can use most of the master's bandwidth and add latency.</li>
+<li>Replica trees have a complex network layout, which makes failover hard.</li>
+<li>Compression uses processor time, and lzo gives little gain on fast links.</li>
+<li>A write sent to a replica is an error by default.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to read replicas?</h3>
+<p>Read replicas fit when one server can still take all the writes. The other options solve different parts of the problem.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Read replicas</td><td>Copies of the master answer reads. The master takes all writes.</td><td>One server can take the writes, but cannot serve all the reads.</td></tr>
+<tr><td>Tune first</td><td>Use smaller structures, the right types, compression and pipelining.</td><td>Reads and writes are not yet as fast as they can be.</td></tr>
+<tr><td>Replica trees</td><td>Intermediate replicas share the copy work from the master.</td><td>Many replicas copy from one master, or you copy to another data center.</td></tr>
+<tr><td>Compressed links</td><td>Compress the data on the network link, using SSH or OpenVPN.</td><td>Bandwidth between the master and a replica is the limit.</td></tr>
+</tbody></table>
+<p>Use read replicas after you tune Redis. Add them when one server still cannot handle all the reads.</p>
+
+<p>Now that read capacity can scale, the next limit is writes. Next section: <a href="ch10-2-scaling-writes-and-memory.html">Scaling writes and memory capacity</a>.</p>
+
+<div class="takeaways"><ul>
+<li>A read replica copies a master's data. Each replica adds read capacity.</li>
+<li>Check the cheaper fixes first: small structures, compression, pipelining and pooling.</li>
+<li>Send writes to the master only. A replica returns an error for writes by default.</li>
+<li>Many replicas connecting at once can use most of the master's bandwidth.</li>
+<li>Replica trees and compressed links reduce copy load, but add complexity or processor cost.</li>
+<li>Redis Sentinel watches masters and replicas. It moves service to a replica when a master fails.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="master-slave-scaling">Scaling reads with read replicas</a> · <a data-ref="replication-master-slave">Master/slave replication</a> · <a data-ref="master-slave-chains">Master/slave chains (replica trees)</a> · <a data-ref="replace-failed-master">Replacing a failed master</a> · <a data-ref="redis-sentinel">Redis Sentinel</a> · <a data-ref="slave-read-only">slave-read-only setting</a> · <a data-ref="pipelines">Pipelines</a> · <a data-ref="connection-reuse">Connection pooling</a></p></div>
