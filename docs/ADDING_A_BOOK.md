@@ -5,7 +5,7 @@ Project root: `/Users/m0s1a4v/code/add-book-in-library`. Run everything from the
 1. **Create the book folder**
    `mkdir -p books/<slug>` and point the scripts at the original PDF: `export BOOK_PDF="/path/to/Book.pdf"`.
    **Do not copy or symlink the PDF into the project** (no `pdfs/` folder, no `books/<slug>/book.pdf`): PDFs are not committed and are not needed by the site.
-   Write `books/<slug>/book.json` (copy one from another book and edit: order, short, title, subtitle,
+   Write `books/<slug>/book.json` (copy one from another book and edit: group (shelf theme), order (recommended reading order across the library), short, title, subtitle,
    authors, edition, publisher, topic, hue 0-360 for the card colour, blurb, and `"mode": "full"` or `"short"`;
    short mode = same topics, figures and code listings, with shorter theory, see `NEW_BOOK_PROMPT.md` section A0).
 2. **Extract text and outline** — `cd books/<slug> && mkdir -p pages && python3 ../../scripts/extract.py "$BOOK_PDF"`

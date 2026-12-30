@@ -271,7 +271,6 @@ def build_home(existing):
 <p>{html.escape(BOOK.get('blurb',''))} Every chapter of {html.escape(BOOK['authors'])}’s book, explained in simple language with colour diagrams, practical examples and quick-revision notes.</p>
 <div class="hero-actions"><a class="btn primary" href="{first['file']}">Start with Chapter {first['n']} →</a><button class="btn" type="button" onclick="DDIA_search()">Search the book <kbd>/</kbd></button><a class="btn" href="revision.html">Quick revision</a><a class="btn" href="glossary.html">Glossary</a></div>
 </div></div>
-<div class="stats"><div><b>{len(MAN)}</b><span>chapters</span></div><div><b>{nsec}</b><span>section pages</span></div><div><b>{nsub}</b><span>sub-topics</span></div><div><b>{len(VOCAB)}</b><span>linked concepts</span></div><div><b>{len(FIGS)}</b><span>book figures</span></div></div>
 </section>
 <div class="continue" id="continue"><span>Continue where you left off:</span><a href="{first['file']}">Chapter {first['n']}</a></div>
 <div class="card" style="margin-bottom:10px"><b style="font-family:var(--font-sans)">Your progress</b><div class="meter" id="overall-progress"><i></i></div><small id="progress-label" style="color:var(--muted);font-family:var(--font-sans)"></small></div>
@@ -536,17 +535,20 @@ var last=g('lib:'+id+':last',null);if(last&&last.file){c.href=id+'/'+last.file+'
 
 def build_library(stats):
     os.makedirs(LIB, exist_ok=True)
-    cards = ""
+    groups, gnum = {}, {}
     for st in stats:
         b = st["book"]
-        cards += (f'<a class="book-card" href="{b["id"]}/index.html" data-book="{b["id"]}" data-pages=\'{json.dumps(st["pages"])}\' style="--bh:{b.get("hue",243)}">'
-                  f'<span class="resume"></span><div class="cover"><img src="{b["id"]}/assets/cover.jpg" alt="Cover of {html.escape(b["title"])}" loading="lazy"></div>'
+        g = b.get("group") or b.get("topic") or "Books"
+        gnum[g] = gnum.get(g, 0) + 1
+        groups.setdefault(g, "")
+        groups[g] += (f'<a class="book-card" href="{b["id"]}/index.html" data-book="{b["id"]}" data-pages=\'{json.dumps(st["pages"])}\' style="--bh:{b.get("hue",243)}">'
+                  f'<span class="resume"></span><span class="read-no" title="Suggested reading order">{gnum[g]}</span><div class="cover"><img src="{b["id"]}/assets/cover.jpg" alt="Cover of {html.escape(b["title"])}" loading="lazy"></div>'
                   f'<div class="info"><span class="topic">{html.escape(b.get("topic",""))}</span><h2>{html.escape(b["title"])}</h2>'
                   f'<span class="by">{html.escape(b["authors"])} · {html.escape(b.get("edition",""))}</span>'
                   f'<p class="blurb">{html.escape(b.get("blurb",""))}</p>'
-                  f'<div class="meta"><span>{st["chapters"]} chapters</span><span>{st["sections"]} sections</span><span>{st["figures"]} figures</span><span>{st["concepts"]} concepts</span></div>'
                   f'<div class="bar"><i></i></div><span class="prog">Not started yet</span></div></a>')
-    nb = len(stats); nch = sum(s["chapters"] for s in stats); nsec = sum(s["sections"] for s in stats); nfig = sum(s["figures"] for s in stats)
+    cards = "".join(f'<section class="shelf-group"><h2 class="group-title">{html.escape(g)}<small>Read in this order</small></h2><div class="shelf">{c}</div></section>' for g, c in groups.items())
+    nb = len(stats)
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Learning Library · Illustrated study editions</title>
@@ -556,8 +558,7 @@ def build_library(stats):
 <div class="lib-top"><div class="lib-brand"><span class="brand-mark">LIB</span>Learning Library</div><button class="icon-btn" id="theme-btn" type="button" aria-label="Toggle dark mode">☾</button></div>
 <section class="lib-hero"><h1>Learn the books, <em>one picture at a time</em>.</h1>
 <p>Each book here is rewritten as a simple, visual study guide: short sections that each answer a clear question, colour diagrams, practical examples, a glossary and quick-revision notes. Pick a book to open it.</p></section>
-<div class="lib-stats"><span><b>{nb}</b> books</span><span><b>{nch}</b> chapters</span><span><b>{nsec}</b> section pages</span><span><b>{nfig}</b> book figures</span><span>Works offline</span></div>
-<div class="shelf">{cards}</div>
+{cards}
 <div class="lib-foot">Study companions based on the original books. Your reading progress and appearance settings are stored only in this browser.</div>
 </div><script>{LIB_JS}</script></body></html>"""
     open(os.path.join(LIB, "index.html"), "w").write(page)

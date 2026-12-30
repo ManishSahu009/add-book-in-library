@@ -122,6 +122,8 @@ Use question headings `<h3 class="q" data-step="…">`, in this order:
 - Each section page ends with takeaways and related-concept links.
 - Each chapter gets an overview page with a concept map, section cards, a summary and quick revision with a quiz.
 - h2 ids come from the manifest, and the `data-ref` cross-links come from `concepts.txt`. There must be no broken links.
+- **No count tags.** Do not add tags, chips or stats that show numbers of chapters, sections, figures or concepts, on the library index, the book cards or the book home page. The build script no longer makes them. Do not add them back by hand.
+- **Book order and groups.** The library shelf groups books by theme and numbers them in one recommended reading order. In `book.json` set `group` (a short theme name such as "Software architecture", "Data and databases" or "AI and LLMs"; reuse an existing group when the book fits, otherwise add a new one) and `order` (the recommended reading order across the whole library: more basic books first). Decide where the new book fits in its group. Renumber `order` in the other books' `book.json` only as much as needed to keep one clean 1..N sequence, back those files up first, and say so in the report. Do not change a book's group or order otherwise.
 
 ### 7. Priority tags
 - Give every h2 topic a priority of high, medium or low, using `PRIORITY.md`. Save it in `books/<slug>/priority.json`.
@@ -158,6 +160,7 @@ The library sits inside the home-folder git repo, so there is no useful git hist
      Do not create or use a `pdfs/` folder or a `books/<slug>/book.pdf`, and put no other PDF under the project root.
      Put the path in an environment variable for the scripts that need it: `export BOOK_PDF="<the path I gave>"` (quote it; it may contain spaces).
    - Create `books/<slug>/book.json` (include `"mode": "full"` or `"short"`). Make the cover as well (`figs3.py` writes `cover.jpg`).
+   - **Put the book in its category.** Read `group` and `order` in every `books/*/book.json`. Pick the existing group whose theme the new book matches (same subject area, e.g. software architecture, data and databases, AI and LLMs). Only if none fits, create a new group with a short theme name. Set `"group"` and `"order"` in the new `book.json` so the book sits inside its category group, in recommended reading order (more basic first). Keep each group's books next to each other in `order`, so the numbers stay one clean 1..N sequence. If you must renumber other books, back up their `book.json` first.
      Make sure the cover and every figure are PNG/JPG files inside `books/<slug>/`, never PDF links.
    - Run `extract.py "$BOOK_PDF"`, `manifest2.py` and `figs3.py` (it reads `BOOK_PDF`; `figs_vector.py` and `pageimg.py` do the same).
    - Write `concepts.txt`.
@@ -186,7 +189,7 @@ The library sits inside the home-folder git repo, so there is no useful git hist
    - **Do not create or update `learning-library.zip`.** Only if I explicitly ask for a zip, run from the root `rm -f learning-library.zip && zip -qr learning-library.zip library` (back up the old zip first, rule A.8).
    - Back up the old `library/` first (rule A.8), and take a final snapshot of `books/<slug>`.
 9. **Report:** list the pages and topics written, the figures used and colour-filled, the new diagrams and sequence
-   diagrams kept, the priority counts, the issues found in the book, and any check that is not clean.
+   diagrams kept, the priority counts, the issues found in the book, and any check that is not clean. Also say which category group the book went into and its reading-order position.
 
 10. **Clean up the backups (always ask, never delete on your own):** after the report, ask me this question and wait for my answer:
     "Does everything look good? Shall I clear the backups made in this run?" Show how many backup files there are and their total size.
