@@ -19,7 +19,7 @@ Project root: `/Users/m0s1a4v/code/add-book-in-library`. Run everything from the
 6. **Content** — add the book's jobs with `python3 jobs/mknewbook.py <slug> --plan`, write the briefs with
    `python3 jobs/mknewbook.py <slug>` (they carry the book's mode and the PDF path from `BOOK_PDF`), and have one agent write each brief
    (spec: `AUTHORING2.md` + `DIAGRAMS.md`). Each fragment must pass
-   `python3 scripts/build.py --check books/<slug>/content/<file>.html`.
+   `python3 scripts/build.py --check books/<slug>/content/<file>.html`. To run all three page checks on many pages at once: `python3 scripts/checkpages.py --book <slug>`.
 7. **Build** — `python3 scripts/build.py` (all books) or `python3 scripts/build.py <slug>`.
    Must report `report items: 0  link problems: 0`. `python3 scripts/qa.py` checks figure coverage and duplicates.
 8. **Ship** — `library/index.html` lists every book automatically. Zip the `library/` folder.

@@ -1,0 +1,534 @@
+<h1>Hiding future words with causal attention</h1>
+<p class="lead">A language model writes text one word at a time. It must not peek at the words that come later. This section shows how causal attention hides those future words, and how the code builds one reusable class for it.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is causal attention, and why does a language model need it?</li>
+<li>How does a mask hide the words that come later?</li>
+<li>Why does setting a score to negative infinity hide it?</li>
+<li>How does dropout help attention avoid overfitting?</li>
+<li>How does the compact CausalAttention class put these ideas together?</li>
+</ul></div>
+
+<h2 id="hiding-future-words-with-causal-attention">Hiding future words with causal attention</h2>
+<div class="tldr"><p>Causal attention lets each token use only itself and the tokens before it. It is self-attention with a rule that blocks the future.</p></div>
+
+<h3 id="c-causal-attention" class="q" data-step="what" data-def="Causal attention, also called masked attention, is self-attention that lets each token use only itself and the earlier tokens when it computes attention scores.">What is causal attention?</h3>
+<p><dfn>Causal attention</dfn>, also called <i>masked attention</i>, is a special form of <a data-ref="self-attention">self-attention</a>. It lets a token use only the tokens before it and the token itself.</p>
+<p>Standard self-attention lets each token see the whole input at once. Causal attention blocks the tokens that come after the current token. For example, "journey" can use "Your" but cannot use "step".</p>
+
+<h3 class="q" data-step="why">Why do we need causal attention?</h3>
+<p>A model that does <a data-ref="next-word-prediction">next-word prediction</a> uses only the words before the current one. If it could see the later words, it could copy the answer instead of learning the pattern. When it writes new text, those later words do not exist yet.</p>
+<p>The book says each word prediction should depend only on the previous words. This rule is essential for the GPT-style LLMs in the later chapters.</p>
+
+<h3 class="q" data-step="how">How does causal attention work?</h3>
+<p>For each token, the model hides the tokens after it. The book does this in three steps, starting from the <a data-ref="attention-weight">attention weights</a> of standard self-attention.</p>
+<ol class="steps">
+<li>Compute the attention weights for every pair of tokens, as in standard self-attention.</li>
+<li>Mask out the weights above the diagonal. The diagonal runs from the top left to the bottom right of the grid.</li>
+<li>Normalize the remaining weights in each row, so that each row adds up to 1.</li>
+</ol>
+<p>A cell above the diagonal means the column word comes after the row word. Those cells are the future words, so they must be hidden.</p>
+<figure class="book-fig" id="fig-3-19"><div class="fig-frame"><img src="assets/figures/fig-3-19.png" alt="Left: a full 6 by 6 grid of attention weights for the words Your, journey, starts, with, one and step. Right: the same grid after causal masking, with every cell above the diagonal shaded grey." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 3-19</span><b>Masking the future.</b> Causal attention hides the weights above the diagonal. Each word keeps only itself and the words before it. For "journey", only "Your" and "journey" are kept.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start with the left grid. It holds the full attention weights, with a value in every cell.</li>
+<li>Each row is one word being processed. Each column is a word that row can look at.</li>
+<li>The arrow points to the right grid. The grey cells above the diagonal are masked out.</li>
+<li>The top row, for "Your", keeps only 1.0. "Your" can look only at itself.</li>
+<li>The "journey" row keeps 0.55 and 0.44, which add up to 1. The figure shows values cut to two decimals, so they look slightly smaller.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: what can the word "journey" see?</h3>
+<div class="example book" data-title="Figure 3.19: the word journey"><p>The book's six tokens are Your, journey, starts, with, one and step. For "journey", the masked row keeps only "Your" and "journey". Its weights are 0.55 and 0.44, and the other four weights are zero.</p></div>
+<p>The words "starts", "with", "one" and "step" come later in the sentence. The word "journey" cannot use them, so they cannot change its <a data-ref="context-vector">context vector</a>. That vector is a weighted mix of the value vectors.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of causal attention?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It blocks future words, which matches how a model writes text one word at a time.</li>
+<li>The book uses it in GPT-like LLMs, which predict the next word.</li>
+<li>It keeps the same steps as self-attention. Only a mask is added.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each token sees fewer words. The first token can see only itself.</li>
+<li>In the book's code, all scores are computed first. The mask then hides some of them, so it saves no work.</li>
+<li>The book lists no other drawbacks for this idea.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to causal attention?</h3>
+<p>The right choice depends on the task. The table compares the two options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Causal (masked) attention</td><td>Each token uses itself and the tokens before it.</td><td>The model writes text one word after another, as GPT-like LLMs do.</td></tr>
+<tr><td>Standard self-attention</td><td>Each token uses the whole input, including later tokens.</td><td>All tokens are known at once, and no token must stay hidden.</td></tr>
+</tbody></table>
+<p>This book uses causal attention for the GPT-style models. The next parts add the mask in code.</p>
+
+<h2 id="applying-a-causal-attention-mask">Applying a causal attention mask</h2>
+<div class="tldr"><p>A causal attention mask is a grid that hides the future. It can be applied after softmax, or before softmax with negative infinity. The book's example gives the same result both ways.</p></div>
+
+<h3 id="c-causal-mask" class="q" data-step="what" data-def="A causal attention mask is a grid that hides the attention weights or scores of all future tokens.">What is a causal attention mask?</h3>
+<p>A <dfn>causal attention mask</dfn> is a grid of values. It marks which cells belong to future tokens, so the model can ignore them.</p>
+<p>The book builds its mask with 1s on and below the diagonal, and 0s above it. For example, the row for "journey" is 1, 1, 0, 0, 0, 0. That row keeps the first two tokens only.</p>
+
+<h3 class="q" data-step="why">Why do we need a mask in code?</h3>
+<p>The code first computes scores for all pairs of tokens. The mask then removes the future pairs before their weights are used.</p>
+<p>Without the mask, the model would use later words while it learns. The mask keeps the book's rule: each word depends only on the previous words.</p>
+
+<h3 class="q" data-step="how">How do we apply the mask, step by step?</h3>
+<p>The code reuses the <a data-ref="query-key-value">query and key</a> weights of the SelfAttention_v2 object from section 3.4. It applies three steps, shown in the figure below.</p>
+<ol class="steps">
+<li>Apply <a data-ref="softmax">softmax</a> to the <a data-ref="attention-score">attention scores</a>. Softmax turns each row into weights that add up to 1.</li>
+<li>Multiply by a mask with 0s above the diagonal. This sets those values to zero.</li>
+<li>Normalize each row, so its values sum to 1 again.</li>
+</ol>
+<figure class="book-fig" id="fig-3-20"><div class="fig-frame"><img src="assets/figures/fig-3-20.png" alt="Four boxes in a row: attention scores, attention weights, masked attention scores and masked attention weights. Arrows are labelled 1) Apply softmax, 2) Mask with 0s above diagonal and 3) Normalize rows." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 3-20</span><b>Softmax, mask, then normalize.</b> The scores become weights with softmax. The cells above the diagonal are set to 0. Each row is then divided by its sum.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the four boxes from left to right. Each box is one stage of the matrix.</li>
+<li>Step 1, "Apply softmax", turns the scores into attention weights.</li>
+<li>Step 2, "Mask with 0's above diagonal", zeroes the upper cells. The box after it says "scores", but its values are already weights.</li>
+<li>Step 3, "Normalize rows", divides each row by its sum. The last box holds the masked attention weights.</li>
+<li>The note under the second box says that "normalized" means each row sums to 1.</li>
+</ol></div></figure>
+
+<p>The first step computes the weights with softmax, as in the previous section. The query and key layers give the queries and keys, and the scores are their products.</p>
+<pre><code class="lang-python">queries = sa_v2.W_query(inputs)
+keys = sa_v2.W_key(inputs)
+attn_scores = queries @ keys.T
+attn_weights = torch.softmax(attn_scores / keys.shape[-1]**0.5, dim=-1)
+print(attn_weights)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>queries</code> and <code>keys</code> come from the query and key layers. The book reuses them for convenience.</li>
+<li>The printed result is a <i>tensor</i>. A tensor is PyTorch's name for a grid of numbers.</li>
+<li><code>attn_scores</code> holds the dot products of every query with every key. A dot product multiplies matching numbers and adds the results.</li>
+<li>The softmax line divides by the square root of the key size, as in <a data-ref="scaled-dot-product-attention">scaled dot-product attention</a>. The code is <code>keys.shape[-1]**0.5</code>. Then it turns each row into weights.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[0.1921, 0.1646, 0.1652, 0.1550, 0.1721, 0.1510],
+        [0.2041, 0.1659, 0.1662, 0.1496, 0.1665, 0.1477],
+        [0.2036, 0.1659, 0.1662, 0.1498, 0.1664, 0.1480],
+        [0.1869, 0.1667, 0.1668, 0.1571, 0.1661, 0.1564],
+        [0.1830, 0.1669, 0.1670, 0.1588, 0.1658, 0.1585],
+        [0.1935, 0.1663, 0.1666, 0.1542, 0.1666, 0.1529]],
+       grad_fn=&lt;SoftmaxBackward0&gt;)</code></pre>
+
+<p>The second step builds the mask with <code>torch.tril</code>. This function keeps the lower triangle, which is the cells on and below the diagonal. It sets the rest to 0.</p>
+<pre><code class="lang-python">context_length = attn_scores.shape[0]
+mask_simple = torch.tril(torch.ones(context_length, context_length))
+print(mask_simple)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><a data-ref="context-length"><code>context_length</code></a> is the number of tokens. It is 6 in this example.</li>
+<li><code>torch.ones</code> makes a 6 by 6 grid of 1s.</li>
+<li><code>torch.tril</code> keeps the 1s on and below the diagonal, and sets the cells above it to 0.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[1., 0., 0., 0., 0., 0.],
+        [1., 1., 0., 0., 0., 0.],
+        [1., 1., 1., 0., 0., 0.],
+        [1., 1., 1., 1., 0., 0.],
+        [1., 1., 1., 1., 1., 0.],
+        [1., 1., 1., 1., 1., 1.]])</code></pre>
+
+<p>Next, the code multiplies the weights by this mask. Each weight is multiplied by 1 or by 0.</p>
+<pre><code class="lang-python">masked_simple = attn_weights*mask_simple
+print(masked_simple)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[0.1921, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.2041, 0.1659, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.2036, 0.1659, 0.1662, 0.0000, 0.0000, 0.0000],
+        [0.1869, 0.1667, 0.1668, 0.1571, 0.0000, 0.0000],
+        [0.1830, 0.1669, 0.1670, 0.1588, 0.1658, 0.0000],
+        [0.1935, 0.1663, 0.1666, 0.1542, 0.1666, 0.1529]],
+       grad_fn=&lt;MulBackward0&gt;)</code></pre>
+
+<p>The third step makes each row add up to 1 again. It divides each value by the sum of its row.</p>
+<pre><code class="lang-python">row_sums = masked_simple.sum(dim=-1, keepdim=True)
+masked_simple_norm = masked_simple / row_sums
+print(masked_simple_norm)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>row_sums</code> adds up each row. <code>keepdim=True</code> keeps the result as a column, so each row divides by its own sum.</li>
+<li><code>masked_simple / row_sums</code> divides every value by its row sum.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[1.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.5517, 0.4483, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.3800, 0.3097, 0.3103, 0.0000, 0.0000, 0.0000],
+        [0.2758, 0.2460, 0.2462, 0.2319, 0.0000, 0.0000],
+        [0.2175, 0.1983, 0.1984, 0.1888, 0.1971, 0.0000],
+        [0.1935, 0.1663, 0.1666, 0.1542, 0.1666, 0.1529]],
+       grad_fn=&lt;DivBackward0&gt;)</code></pre>
+
+<div class="block note" data-label="Information leakage"><p>A reader may ask: do the masked values still affect the result? The softmax first uses all the values, including the future ones.</p><p>After masking and renormalizing, the masked positions have no effect. The result matches a softmax over only the unmasked positions, so no future word leaks in.</p></div>
+
+
+<h3 class="q" data-step="how">How does the faster -inf method work?</h3>
+<p>The faster route uses a property of softmax. The softmax function treats negative infinity (−∞) as zero probability. So the code can set the future scores to −∞ and apply softmax once.</p>
+<p>Mathematically, this works because e raised to the power −∞ approaches 0. The figure below shows two steps instead of three.</p>
+<figure class="book-fig" id="fig-3-21"><div class="fig-frame"><img src="assets/figures/fig-3-21.png" alt="Three boxes: attention scores, masked attention scores and masked attention weights. The first arrow is labelled 1) Mask with negative infinity above diagonal. The second arrow is labelled 2) Apply softmax." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 3-21</span><b>The shorter route.</b> Mask the scores with negative infinity first. Then apply softmax once to get the masked weights.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start from the left box, which holds the attention scores before normalization.</li>
+<li>Step 1 writes negative infinity above the diagonal.</li>
+<li>Step 2 applies softmax to the masked scores.</li>
+<li>The last box holds the masked attention weights. They are already normalized, so no extra step is needed.</li>
+</ol></div></figure>
+
+<p>The code builds this mask with <code>torch.triu</code>. This function keeps the upper triangle. Setting <code>diagonal=1</code> starts the ones just above the diagonal, so each token can still see itself.</p>
+<pre><code class="lang-python">mask = torch.triu(torch.ones(context_length, context_length), diagonal=1)
+masked = attn_scores.masked_fill(mask.bool(), -torch.inf)
+print(masked)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>mask</code> has 1s in the cells above the diagonal. These are the future positions.</li>
+<li><code>mask.bool()</code> turns the 1s into True values.</li>
+<li><code>masked_fill</code> puts <code>-torch.inf</code> into the score at every True position.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[0.2899,   -inf,   -inf,   -inf,   -inf,   -inf],
+        [0.4656, 0.1723,   -inf,   -inf,   -inf,   -inf],
+        [0.4594, 0.1703, 0.1731,   -inf,   -inf,   -inf],
+        [0.2642, 0.1024, 0.1036, 0.0186,   -inf,   -inf],
+        [0.2183, 0.0874, 0.0882, 0.0177, 0.0786,   -inf],
+        [0.3408, 0.1270, 0.1290, 0.0198, 0.1290, 0.0078]],
+       grad_fn=&lt;MaskedFillBackward0&gt;)</code></pre>
+
+<div class="block note" data-label="Note"><p>The book says "the following mask" before the output above. That output holds the masked scores, not a mask.</p></div>
+<p>Now one softmax call gives the masked weights. The code divides by the square root of the key size first, as before.</p>
+<pre><code class="lang-python">attn_weights = torch.softmax(masked / keys.shape[-1]**0.5, dim=1)
+print(attn_weights)</code></pre>
+<p>The book uses <code>dim=1</code> here and <code>dim=-1</code> in Listing 3.3. Both work for this two-dimensional matrix.</p>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[1.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.5517, 0.4483, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.3800, 0.3097, 0.3103, 0.0000, 0.0000, 0.0000],
+        [0.2758, 0.2460, 0.2462, 0.2319, 0.0000, 0.0000],
+        [0.2175, 0.1983, 0.1984, 0.1888, 0.1971, 0.0000],
+        [0.1935, 0.1663, 0.1666, 0.1542, 0.1666, 0.1529]],
+       grad_fn=&lt;SoftmaxBackward0&gt;)</code></pre>
+<p>Each row adds up to 1, so no extra normalization is needed. These weights match the three-step result.</p>
+<p>The next step would be <code>context_vec = attn_weights @ values</code>. The book first adds one more tweak, dropout, which is the next topic.</p>
+
+<h3 class="q" data-step="example">Example: the journey row, both ways</h3>
+<div class="example book" data-title="The journey row"><p>In the three-step route, the "journey" row keeps 0.2041 and 0.1659 after masking. Their sum is 0.3700. Dividing by 0.3700 gives about 0.5516 and 0.4484.</p><p>The book prints 0.5517 and 0.4483, because the printed inputs are rounded to four decimals.</p></div>
+<p>The -inf route gives the same row. The scores are 0.4656 and 0.1723, and the rest are -inf. After scaling and softmax, the row becomes 0.5517 and 0.4483, followed by zeros.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of these masking methods?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Future tokens get a weight of exactly 0, so they cannot influence the result.</li>
+<li>The -inf method uses fewer steps and gives the same result as the three-step method.</li>
+<li>Each row adds up to 1, so the weights stay a proper distribution.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The three-step method does extra work: a multiplication, a row sum and a division.</li>
+<li>The -inf method depends on softmax giving zero for -inf. A reader must know this trick to follow it.</li>
+<li>Both methods compute the full score table before they hide anything.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to each masking method?</h3>
+<p>The table compares the two ways to apply the mask. The book's final code uses the second row.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr><td>Zero the weights after softmax</td><td>Apply softmax first. Set the upper cells to 0, then divide each row by its sum.</td><td>You want the most direct method, which the book shows first.</td></tr>
+<tr class="this"><td>Mask the scores with -inf</td><td>Set the upper scores to -inf. Then apply softmax once.</td><td>You want the fewest steps, as in the book's final code.</td></tr>
+</tbody></table>
+<p>Both methods give the same weights in the book's example. The -inf method is the one the class uses later in this section.</p>
+
+<h2 id="masking-additional-attention-weights-with-dropout">Masking additional attention weights with dropout</h2>
+<div class="tldr"><p>Dropout randomly sets some attention weights to zero during training. This helps the model avoid overfitting.</p></div>
+
+<h3 id="c-attention-dropout" class="q" data-step="what" data-def="Dropout in attention is a technique that randomly sets some attention weights to zero during training and scales up the rest.">What is dropout in attention?</h3>
+<p>In deep learning, <dfn>dropout</dfn> is a technique that ignores randomly chosen hidden units during training. Those units are "dropped out" for that training step.</p>
+<p>Dropout in attention applies the same idea to the attention weights. For example, with a rate of 50%, about half of the weights are masked out in a training step.</p>
+
+<h3 class="q" data-step="why">Why do we need dropout?</h3>
+<p>Overfitting happens when a model learns its training data too closely. Then it performs poorly on new data. Dropout helps prevent <a data-ref="overfitting">overfitting</a>.</p>
+<p>Dropout keeps the model from relying too much on any one set of units. Dropout is used only during training, and it is turned off afterward.</p>
+<p>In transformers such as GPT, attention dropout can be placed at one of two points. It can follow the attention weights, or it can follow the multiplication of the weights with the value vectors. This section uses the first option, because it is the more common variant in practice.</p>
+
+<h3 class="q" data-step="how">How does dropout work, step by step?</h3>
+<ol class="steps">
+<li>Choose a dropout rate. The example uses 50%. Later, when the book trains GPT, it uses a lower rate, such as 0.1 or 0.2.</li>
+<li>Pick random positions in the weight matrix to drop.</li>
+<li>Set the values at those positions to zero.</li>
+<li>Scale up the remaining values. At a 50% rate, each kept value is multiplied by 2, because 1 / 0.5 = 2.</li>
+</ol>
+<p>The scaling keeps the average influence of attention steady. Inference means using the trained model, and the average stays the same then too.</p>
+<figure class="book-fig" id="fig-3-22"><div class="fig-frame"><img src="assets/figures/fig-3-22.png" alt="Top left: causal-masked attention weights, with grey cells above the diagonal. Top right: a random dropout mask on a 6 by 6 grid, with dark cells to drop. Bottom: the weights after both masks, with dark grey cells dropped." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 3-22</span><b>Causal mask plus dropout.</b> The causal mask (top left) and a random dropout mask (top right) are applied together. The result (bottom) has extra zeros, which reduce overfitting during training.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top left grid holds the causal-masked weights from figure 3.19. The light grey cells are hidden by the causal mask.</li>
+<li>The top right box is the dropout mask. Each dark cell marks a random position to drop.</li>
+<li>The arrow combines the two masks into the bottom grid.</li>
+<li>In the bottom grid, the dark grey cells are dropped. The light grey cells are still hidden by the causal mask.</li>
+<li>The figure keeps the kept values unchanged. The code then doubles them, as the output below shows.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="example">Example: dropout on a matrix of ones</h3>
+<div class="example book" data-title="Dropout on a 6 by 6 matrix of ones"><p>The book applies a dropout rate of 50% to a 6 by 6 matrix of ones. Each kept value becomes 2, and each dropped value becomes 0. About half of the values are zeroed out.</p></div>
+<p>The code below shows this. Each line is explained after it.</p>
+<pre><code class="lang-python">torch.manual_seed(123)
+dropout = torch.nn.Dropout(0.5)
+example = torch.ones(6, 6)
+print(dropout(example))</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>torch.manual_seed(123)</code> sets the random seed. The same seed gives the same random pattern again.</li>
+<li><code>torch.nn.Dropout(0.5)</code> creates a dropout layer with a rate of 50%.</li>
+<li><code>torch.ones(6, 6)</code> creates a 6 by 6 matrix of 1s, so the result is easy to read.</li>
+<li><code>print(dropout(example))</code> applies the layer and prints the result.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[2., 2., 0., 2., 2., 0.],
+        [0., 0., 0., 2., 0., 2.],
+        [2., 2., 2., 2., 0., 2.],
+        [0., 2., 2., 0., 0., 2.],
+        [0., 2., 0., 2., 0., 2.],
+        [0., 2., 2., 2., 2., 0.]])</code></pre>
+<p>About half of the values are 0. The kept values are 2, because 1 divided by 0.5 is 2.</p>
+
+<p>Next, the same kind of layer is applied to the attention weights from the -inf method.</p>
+<pre><code class="lang-python">torch.manual_seed(123)
+print(dropout(attn_weights))</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>torch.manual_seed(123)</code> is set again, so this random pattern can be repeated.</li>
+<li><code>dropout(attn_weights)</code> applies the 50% layer to the masked attention weights.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[2.0000, 0.0000, 0 .0000, 0.0000, 0.0000, 0.0000],
+        [0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000],
+        [0.7599, 0.6194, 0.6206, 0.0000, 0.0000, 0.0000],
+        [0.0000, 0.4921, 0.4925, 0.0000, 0.0000, 0.0000],
+        [0.0000, 0.3966, 0.0000, 0.3775, 0.0000, 0.0000],
+        [0.0000, 0.3327, 0.3331, 0.3084, 0.3331, 0.0000]],
+       grad_fn=&lt;MulBackward0&gt;</code></pre>
+<p>Row 2 is all zeros, because both of its non-zero weights were dropped. Row 1 keeps one weight, which doubles from 1.0 to 2.0. The value 0.3800 becomes about 0.76.</p>
+<div class="block note" data-label="Note"><p>The output can look different on other operating systems. The book links to a PyTorch issue about this.</p><p>The book's printout has two small typos: a space in "0 .0000" and no closing bracket after the grad_fn text.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of attention dropout?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It reduces overfitting, so the model relies less on any one set of units.</li>
+<li>It is off after training, so it adds no randomness when the model is used.</li>
+<li>The scaling keeps the average attention influence steady in training and inference.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each training step drops random values, so results can vary from run to run.</li>
+<li>The output can look different on other operating systems, as the book warns.</li>
+<li>The rate is a setting to choose. The book uses 50% for the example and 0.1 or 0.2 for GPT training.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to dropout on the attention weights?</h3>
+<p>The table lists three choices. Each one changes where dropout is applied, or whether it is used.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Dropout after the attention weights</td><td>Zeroes some weights before they multiply the values.</td><td>You want the more common variant, as the book does.</td></tr>
+<tr><td>Dropout after the value step</td><td>Applies dropout to the result of multiplying the weights with the value vectors.</td><td>You want dropout on the output of the attention step, the other option the book names.</td></tr>
+<tr><td>No dropout (rate 0.0)</td><td>Keeps every weight and scales nothing.</td><td>You do not need dropout, as in the book's class example, which uses 0.0.</td></tr>
+</tbody></table>
+
+<h2 id="implementing-a-compact-causal-attention-class">Implementing a compact causal attention class</h2>
+<div class="tldr"><p>A compact class puts the query, key and value layers, the causal mask and dropout into one PyTorch module. It also handles batches of inputs.</p></div>
+
+<h3 class="q" data-step="what">What is the CausalAttention class?</h3>
+<p>The <code>CausalAttention</code> class is a PyTorch module. It is the <a data-ref="self-attention-class">self-attention class</a> from section 3.4, with two additions: a dropout layer and a causal mask.</p>
+<p>A PyTorch module is a building block that holds layers and weights. The class inherits from <code>nn.Module</code>, the base class for PyTorch layers and models.</p>
+<p>The book uses this class as a template for multi-head attention. That is the final attention class of this chapter.</p>
+<div class="block note" data-label="Naming note"><p>The text calls the earlier class SelfAttention. The callout beside Listing 3.3 calls it SelfAttention_v1, but the listing's layers use nn.Linear, as SelfAttention_v2 does.</p><p>The book's names for this class are not fully consistent.</p></div>
+
+<h3 class="q" data-step="why">Why must the class handle batches?</h3>
+<p>A batch is a group of inputs that the model processes together. The <a data-ref="data-loader">data loader</a> from chapter 2 produces batches, so the class must accept them.</p>
+<p>To simulate a batch, the book copies the input text. The result is two texts of six tokens each.</p>
+
+<h3 id="c-register-buffer" class="q" data-def="A buffer is a tensor that belongs to a PyTorch module, moves with the model to its device, and is not a trainable weight.">What is a buffer in PyTorch?</h3>
+<p>A <dfn>buffer</dfn> is a tensor that belongs to a PyTorch module. The book stores the causal mask as a buffer with <code>self.register_buffer()</code>.</p>
+<p>A buffer is not a trainable weight. That means training does not change it.</p>
+<p>A buffer moves with the model to the CPU or GPU. A GPU is a chip that runs many calculations at once. So the mask and the scores stay on the same device.</p>
+<div class="example illustrative" data-title="A mask left behind on the CPU"><p>For example, suppose the model moves to a GPU, but the mask stays on the CPU. The mask and the attention scores are then on different devices. This can cause a device mismatch error, which the book warns about.</p><p>A buffer avoids this, because it moves with the model.</p></div>
+<figure class="diagram" id="dg-buffer-device">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="Two panels. Without a buffer, the plain mask stays on the CPU and a device mismatch error appears. With register_buffer, the mask buffer moves with the model and no error appears.">
+  <rect class="zone" x="20" y="20" width="330" height="290" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="46">WITHOUT A BUFFER</text>
+  <rect class="b4" x="40" y="62" width="290" height="56" rx="10"/>
+  <use href="#ic-model" class="ic i4" x="54" y="72" width="36" height="36"/>
+  <text class="t-b" x="104" y="90">Model</text><text class="t-sm t-mute" x="104" y="108">weights move to the GPU</text>
+  <path class="ln arr" d="M185 118 V 142"/>
+  <rect class="b3" x="40" y="144" width="290" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i3" x="54" y="154" width="36" height="36"/>
+  <text class="t-b" x="104" y="172">Plain mask tensor</text><text class="t-sm t-mute" x="104" y="190">stays on the CPU</text>
+  <path class="ln arr" d="M185 200 V 222"/>
+  <rect class="b5" x="40" y="224" width="290" height="56" rx="10"/>
+  <use href="#ic-crash" class="ic i5" x="54" y="234" width="36" height="36"/>
+  <text class="t-b" x="104" y="252">Device mismatch error</text><text class="t-sm" x="104" y="270">mask and scores differ</text>
+  <rect class="zone" x="370" y="20" width="330" height="290" rx="12"/>
+  <text class="t-sm t-mute t-b" x="386" y="46">WITH register_buffer</text>
+  <rect class="b4" x="390" y="62" width="290" height="56" rx="10"/>
+  <use href="#ic-model" class="ic i4" x="404" y="72" width="36" height="36"/>
+  <text class="t-b" x="454" y="90">Model</text><text class="t-sm t-mute" x="454" y="108">weights move to the GPU</text>
+  <path class="ln arr" d="M535 118 V 142"/>
+  <rect class="b2" x="390" y="144" width="290" height="56" rx="10"/>
+  <use href="#ic-table" class="ic i2" x="404" y="154" width="36" height="36"/>
+  <text class="t-b" x="454" y="172">Mask buffer</text><text class="t-sm t-mute" x="454" y="190">moves with the model</text>
+  <path class="ln arr" d="M535 200 V 222"/>
+  <rect class="b2" x="390" y="224" width="290" height="56" rx="10"/>
+  <use href="#ic-check" class="ic i2" x="404" y="234" width="36" height="36"/>
+  <text class="t-b" x="454" y="252">Same device</text><text class="t-sm t-mute" x="454" y="270">no mismatch error</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Why a buffer helps.</b> The left panel keeps the mask as a plain tensor, so it stays on the CPU and causes an error. The right panel moves the mask with the model.</figcaption>
+<div class="legend"><span><i class="l4"></i>Model</span><span><i class="l3"></i>Plain tensor</span><span><i class="l5"></i>Error</span><span><i class="l2"></i>No error</span></div>
+</figure>
+
+<h3 class="q" data-step="how">How does the class work, step by step?</h3>
+<p>The class has two main parts. The <code>__init__</code> method sets up the layers and the mask.</p>
+<p>The <code>forward</code> method runs the attention steps on each input. Listing 3.3 shows the whole class.</p>
+<p class="listing-cap"><b>Listing 3.3</b> A compact causal attention class</p>
+<pre><code class="lang-python">class CausalAttention(nn.Module):
+    def __init__(self, d_in, d_out, context_length,
+                dropout, qkv_bias=False):
+        super().__init__()
+        self.d_out = d_out
+        self.W_query = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.W_key   = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.W_value = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.dropout = nn.Dropout(dropout)
+        self.register_buffer(
+           'mask',
+           torch.triu(torch.ones(context_length, context_length),
+           diagonal=1)
+        )
+
+    def forward(self, x):
+        b, num_tokens, d_in = x.shape
+        keys = self.W_key(x)
+        queries = self.W_query(x)
+        values = self.W_value(x)
+
+        attn_scores = queries @ keys.transpose(1, 2)
+        attn_scores.masked_fill_(
+            self.mask.bool()[:num_tokens, :num_tokens], -torch.inf)
+        attn_weights = torch.softmax(
+            attn_scores / keys.shape[-1]**0.5, dim=-1
+        )
+        attn_weights = self.dropout(attn_weights)
+
+        context_vec = attn_weights @ values
+        return context_vec</code></pre>
+<p>Line by line, the key parts of the class do this:</p>
+<ul>
+<li><code>class CausalAttention(nn.Module)</code> creates a PyTorch module. It builds on the base class <code>nn.Module</code>.</li>
+<li><code>d_in</code> is the input size. <code>d_out</code> is the output size. <code>context_length</code> is the number of tokens the mask is built for.</li>
+<li><code>dropout</code> is the dropout rate. <code>qkv_bias=False</code> means the three layers below have no bias term by default.</li>
+<li><code>self.W_query</code>, <code>self.W_key</code> and <code>self.W_value</code> are three <a data-ref="trainable-weight-matrices">trainable</a> linear layers. Each one turns an input token into a query, a key or a value.</li>
+<li><code>self.dropout = nn.Dropout(dropout)</code> adds the dropout layer. This line is new compared with the self-attention class.</li>
+<li><code>self.register_buffer(...)</code> stores the mask as a buffer. The mask has 1s above the diagonal, which mark the future positions.</li>
+<li><code>forward(self, x)</code> runs for each input batch <code>x</code>.</li>
+<li><code>b, num_tokens, d_in = x.shape</code> reads the batch size, the number of tokens and the input size.</li>
+<li><code>keys</code>, <code>queries</code> and <code>values</code> come from the three linear layers.</li>
+<li><code>queries @ keys.transpose(1, 2)</code> computes the scores. <code>transpose(1, 2)</code> swaps dimensions 1 and 2 and keeps the batch dimension first.</li>
+<li><code>masked_fill_</code> puts <code>-torch.inf</code> into the future positions. The trailing underscore means the change happens in place, which avoids an extra copy in memory.</li>
+<li>The slice <code>[:num_tokens, :num_tokens]</code> cuts the mask to the length of the input, so shorter inputs fit.</li>
+<li>The softmax line divides the scores by the square root of the key size, then turns each row into weights. Values at -inf become zero.</li>
+<li><code>self.dropout(attn_weights)</code> applies dropout to the weights during training.</li>
+<li><code>attn_weights @ values</code> builds the context vectors, and <code>return</code> sends them back.</li>
+</ul>
+<p>The <code>register_buffer</code> call is the new part in <code>__init__</code>. The book says it is not strictly necessary in every case. Here it helps, because the buffer moves to the CPU or GPU with the model.</p>
+<figure class="diagram" id="dg-causal-forward">
+<svg class="dg" viewBox="0 0 720 570" role="img" aria-label="Seven steps of the CausalAttention forward method, from the input batch to the context vectors.">
+  <rect class="b1" x="100" y="30" width="560" height="52" rx="10"/>
+  <use href="#ic-batch" class="ic i1" x="114" y="38" width="36" height="36"/>
+  <text class="t-b" x="166" y="52">Input batch x</text><text class="t-sm t-mute" x="166" y="70">shape 2 × 6 × 3</text>
+  <circle class="step" cx="80" cy="56" r="13"/><text class="step-t" x="80" y="60">1</text>
+  <path class="ln arr" d="M380 82 V 108"/>
+  <rect class="b4" x="100" y="108" width="560" height="52" rx="10"/>
+  <use href="#ic-embedding" class="ic i4" x="114" y="116" width="36" height="36"/>
+  <text class="t-b" x="166" y="130">Make queries, keys and values</text><text class="t-sm t-mute" x="166" y="148">three linear layers: W_query, W_key, W_value</text>
+  <circle class="step" cx="80" cy="134" r="13"/><text class="step-t" x="80" y="138">2</text>
+  <path class="ln arr" d="M380 160 V 186"/>
+  <rect class="b4" x="100" y="186" width="560" height="52" rx="10"/>
+  <use href="#ic-search" class="ic i4" x="114" y="194" width="36" height="36"/>
+  <text class="t-b" x="166" y="208">Score every pair of tokens</text><text class="t-sm t-mute" x="166" y="226">queries @ keys, transposed</text>
+  <circle class="step" cx="80" cy="212" r="13"/><text class="step-t" x="80" y="216">3</text>
+  <path class="ln arr" d="M380 238 V 264"/>
+  <rect class="b3" x="100" y="264" width="560" height="52" rx="10"/>
+  <use href="#ic-filter" class="ic i3" x="114" y="272" width="36" height="36"/>
+  <text class="t-b" x="166" y="286">Hide the future</text><text class="t-sm t-mute" x="166" y="304">masked_fill_ with -inf</text>
+  <circle class="step" cx="80" cy="290" r="13"/><text class="step-t" x="80" y="294">4</text>
+  <path class="ln arr" d="M380 316 V 342"/>
+  <rect class="b4" x="100" y="342" width="560" height="52" rx="10"/>
+  <use href="#ic-chart" class="ic i4" x="114" y="350" width="36" height="36"/>
+  <text class="t-b" x="166" y="364">Turn scores into weights</text><text class="t-sm t-mute" x="166" y="382">divide by square root of key size, then softmax</text>
+  <circle class="step" cx="80" cy="368" r="13"/><text class="step-t" x="80" y="372">5</text>
+  <path class="ln arr" d="M380 394 V 420"/>
+  <rect class="b3" x="100" y="420" width="560" height="52" rx="10"/>
+  <use href="#ic-cross" class="ic i3" x="114" y="428" width="36" height="36"/>
+  <text class="t-b" x="166" y="442">Drop some weights</text><text class="t-sm t-mute" x="166" y="460">dropout layer, used in training only</text>
+  <circle class="step" cx="80" cy="446" r="13"/><text class="step-t" x="80" y="450">6</text>
+  <path class="ln arr" d="M380 472 V 498"/>
+  <rect class="b2" x="100" y="498" width="560" height="52" rx="10"/>
+  <use href="#ic-vector" class="ic i2" x="114" y="506" width="36" height="36"/>
+  <text class="t-b" x="166" y="520">Build context vectors</text><text class="t-sm t-mute" x="166" y="538">weights @ values</text>
+  <circle class="step" cx="80" cy="524" r="13"/><text class="step-t" x="80" y="528">7</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>The forward method in seven steps.</b> The steps run from top to bottom. Steps 4 and 6 hide or drop values, and the other steps compute the result.</figcaption>
+<div class="legend"><span><i class="l1"></i>Input</span><span><i class="l4"></i>Computed</span><span><i class="l3"></i>Masks or drops values</span><span><i class="l2"></i>Result</span></div>
+</figure>
+
+<h3 class="q" data-step="example">Example: running the class on a batch</h3>
+<p>The book copies the input text, so the batch holds two texts of six tokens each. Each token has three numbers. The code below builds that batch.</p>
+<pre><code class="lang-python">batch = torch.stack((inputs, inputs), dim=0)
+print(batch.shape)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>torch.stack</code> joins the two copies of <code>inputs</code> into one tensor.</li>
+<li><code>dim=0</code> puts the new batch dimension first.</li>
+<li><code>print(batch.shape)</code> shows the size of the result.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">torch.Size([2, 6, 3])</code></pre>
+<p>The code below runs the class on this batch.</p>
+<pre><code class="lang-python">torch.manual_seed(123)
+context_length = batch.shape[1]
+ca = CausalAttention(d_in, d_out, context_length, 0.0)
+context_vecs = ca(batch)
+print("context_vecs.shape:", context_vecs.shape)</code></pre>
+<p>Line by line, the code does this:</p>
+<ul>
+<li><code>context_length = batch.shape[1]</code> takes the number of tokens, which is 6.</li>
+<li><code>CausalAttention(d_in, d_out, context_length, 0.0)</code> creates the class with inputs of size 3 and outputs of size 2. The dropout rate is 0.0, so no dropout happens.</li>
+<li><code>ca(batch)</code> runs the forward method on the batch.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">context_vecs.shape: torch.Size([2, 6, 2])</code></pre>
+<p>The output has two texts, six tokens each, and a two-number context vector for each token.</p>
+<p>Figure 3.23, just before <a href="ch03-6-extending-single-head-attention.html">the next section</a>, sums up the steps so far. The next section builds multi-head attention, which runs several causal attention modules in parallel.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of the CausalAttention class?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It puts the query, key and value layers, the mask and dropout in one reusable module.</li>
+<li>It accepts batches, so it works with the output of the chapter 2 data loader.</li>
+<li>The mask buffer moves with the model, which lowers the risk of device mismatch errors.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The mask is built for <code>context_length</code> tokens. A longer input does not fit the mask as written.</li>
+<li>The class handles one attention head only. Multi-head attention comes in the next section.</li>
+<li>The book does not list other drawbacks for this class.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this class design?</h3>
+<p>The table compares this design with two simpler options.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>CausalAttention class with a buffer mask</td><td>Query, key and value layers, the mask buffer and dropout in one module.</td><td>You need a causal attention block that handles batches, as a base for multi-head attention.</td></tr>
+<tr><td>Plain mask tensor</td><td>The mask is a normal attribute, not a buffer, so moving the model does not move it.</td><td>The model stays on one device, and the mask never moves.</td></tr>
+<tr><td>SelfAttention class from section 3.4</td><td>No mask and no dropout.</td><td>You want to see the basic idea before adding the causal rule.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>Causal attention lets each token use only itself and the tokens before it.</li>
+<li>The causal mask hides the weights above the diagonal, so future words have no effect.</li>
+<li>Setting future scores to -inf before softmax gives the same weights in fewer steps.</li>
+<li>Softmax gives -inf a weight of zero, which is why the trick works.</li>
+<li>Dropout randomly zeroes attention weights during training, then scales up the kept values.</li>
+<li>At a 50% rate, the kept values are multiplied by 2.</li>
+<li>The CausalAttention class combines the query, key and value layers, the mask buffer and dropout.</li>
+<li>The class handles batches, such as the output of the chapter 2 data loader.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="causal-attention">Causal attention</a> · <a data-ref="causal-mask">Causal attention mask</a> · <a data-ref="attention-dropout">Dropout in attention</a> · <a data-ref="register-buffer">Buffers in PyTorch modules</a> · <a data-ref="self-attention">Self-attention</a> · <a data-ref="softmax">Softmax normalization</a> · <a data-ref="multi-head-attention">Multi-head attention</a> · <a href="ch03-6-extending-single-head-attention.html">Next: extending to multi-head attention</a></p></div>

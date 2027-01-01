@@ -1,0 +1,458 @@
+<h1>Organizing data into training batches</h1>
+<p class="lead">This section builds the training batches for instruction fine-tuning. A batch is a group of examples that the model processes together in one training step. We write a custom collate function that pads the examples and creates their target token IDs.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a custom collate function, and why do we need one?</li>
+<li>How do we pad examples so that a batch has equal lengths?</li>
+<li>How are the target token IDs created from the input IDs?</li>
+<li>Why does the loss skip the value -100?</li>
+<li>Can we also hide the instruction from the loss?</li>
+</ul></div>
+
+<h2 id="organizing-data-into-training-batches">Organizing data into training batches</h2>
+<div class="tldr"><p>A custom collate function turns formatted instruction examples into padded inputs and targets. Padding makes the rows the same length. The value -100 then hides the extra padding from the loss.</p></div>
+
+<h3 class="q" data-step="what">What is a collate function?</h3>
+<p>A collate function takes a list of single samples. It merges them into one batch. The model then processes the whole batch in one training step.</p>
+<p>In the previous chapter, the PyTorch <a data-ref="data-loader">DataLoader</a> built batches with its default collate function. Instruction data needs more work, so we write our own.</p>
+<p id="c-custom-collate-function" data-def="A custom collate function is your own function that merges a list of samples into one batch, with the padding and targets your data needs.">A <dfn>custom collate function</dfn> is our own function that merges samples into a batch. It also pads the samples and builds their targets. We plug it into the DataLoader later.</p>
+
+<figure class="book-fig" id="fig-7-5"><div class="fig-frame"><img src="assets/figures/fig-7-5.png" alt="Flow chart of the nine steps to fine-tune an LLM in three stages. Step 2, Batching the dataset, is highlighted in blue between the download step and the data loaders step." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-5</span><b>Where batching fits.</b> This is the three-stage process for instruction fine-tuning. We are at step 2 of stage 1: assembling the training batches.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the blue box, “2) Batching the dataset.” That is the topic of this section.</li>
+<li>Step 1 has a check mark, so the dataset is already downloaded and formatted.</li>
+<li>Step 3, “Creating data loaders,” comes next, after the batches are built.</li>
+<li>Stages 2 and 3 train and evaluate the model later in the chapter.</li>
+</ol></div></figure>
+
+<div class="example book" data-title="Three inputs that make one batch (from the book)"><p>The book tests the batching code on three short lists of token IDs. Each list will become one row of a batch.</p><ul class="points"><li><b>Input 1</b>[0, 1, 2, 3, 4], with five IDs.</li><li><b>Input 2</b>[5, 6], with two IDs.</li><li><b>Input 3</b>[7, 8, 9], with three IDs.</li></ul><p>Padding makes all three rows five IDs long. The padding token is 50256.</p></div>
+
+<h3 class="q" data-step="why">Why do we need a custom collate function?</h3>
+<p>Instruction examples do not all have the same length. The default collate function does not pad them, so the rows cannot join into one batch.</p>
+<p>Training goes faster when one batch holds several examples. To do that, the examples must be padded to the same length. Our function also builds the targets and hides the padding from the loss.</p>
+<ul class="points">
+<li><b>Same length</b>Short examples get padding tokens, so all rows match.</li>
+<li><b>Targets</b>The function also builds the answers the model must predict.</li>
+<li><b>Hidden padding</b>Extra padding in the targets is set to -100, so the loss skips it.</li>
+</ul>
+
+<h3 class="q" data-step="how">How does the batching process work, step by step?</h3>
+<p>The book splits the work into five substeps. Figure 7-6 shows each substep with an example.</p>
+<ol class="steps">
+<li><b>Step 2.1, format.</b> Put each entry into the prompt template.</li>
+<li><b>Step 2.2, tokenize.</b> Turn the formatted text into token IDs.</li>
+<li><b>Step 2.3, pad.</b> Add the end-of-text token (ID 50256) so that the rows match.</li>
+<li><b>Step 2.4, create targets.</b> Build the list of target IDs the model must predict.</li>
+<li><b>Step 2.5, replace.</b> Change the extra padding tokens in the targets to -100.</li>
+</ol>
+
+<figure class="book-fig" id="fig-7-6"><div class="fig-frame"><img src="assets/figures/fig-7-6.png" alt="Five boxes in a column, labelled 2.1 to 2.5, with an example beside each. The right side shows formatted text, token IDs, padding with 50256, the shifted target list, and -100 placeholders." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-6</span><b>The five substeps.</b> The steps are: format, tokenize, pad, create targets, and replace padding with -100. Each box shows what the data looks like after that step.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read the five boxes from top to bottom, from 2.1 to 2.5.</li>
+<li>The text beside each box shows the data after that step.</li>
+<li>In step 2.3, the rows end with 50256 padding tokens.</li>
+<li>In step 2.4, the target list starts one ID later and ends with an extra 50256.</li>
+<li>In step 2.5, the padding in the target list turns into -100.</li>
+</ol></div></figure>
+
+<p>Steps 2.1 and 2.2 happen in the dataset class. Steps 2.3 to 2.5 happen in the collate function. The next parts explain each step.</p>
+<h4 class="q">How are the entries formatted and tokenized? (steps 2.1 and 2.2)</h4>
+<p>We write an <code>InstructionDataset</code> class. Its constructor formats and tokenizes every entry. It uses <code>format_input</code> from the <a href="ch07-2-preparing-a-dataset-for.html">previous section</a>, like the <a data-ref="spam-dataset">SpamDataset</a> in chapter 6.</p>
+<p class="listing-cap"><b>Listing 7.4</b> Implementing an instruction dataset class</p>
+<pre><code class="lang-python">import torch
+from torch.utils.data import Dataset
+
+class InstructionDataset(Dataset):
+    def __init__(self, data, tokenizer):
+        self.data = data
+        self.encoded_texts = []
+        for entry in data:
+            instruction_plus_input = format_input(entry)
+            response_text = f"\n\n### Response:\n{entry['output']}"
+            full_text = instruction_plus_input + response_text
+            self.encoded_texts.append(
+                tokenizer.encode(full_text)
+            )
+
+    def __getitem__(self, index):
+        return self.encoded_texts[index]
+
+    def __len__(self):
+        return len(self.data)</code></pre>
+<p>The book's callout next to the loop says this code pretokenizes the texts. Here is what each key line does:</p>
+<ul>
+<li><code>class InstructionDataset(Dataset)</code> creates a dataset class. It builds on PyTorch's <code>Dataset</code> class, so a DataLoader can read it.</li>
+<li><code>__init__</code> runs once, when the dataset is created. It does the work for every entry.</li>
+<li><code>self.encoded_texts = []</code> makes an empty list that holds the token IDs.</li>
+<li><code>for entry in data:</code> repeats the steps for each entry.</li>
+<li><code>format_input(entry)</code> is step 2.1. It puts the instruction and the input into the prompt template.</li>
+<li><code>response_text</code> adds the response after a “### Response:” heading.</li>
+<li><code>full_text</code> joins both parts into one text.</li>
+<li><code>tokenizer.encode(full_text)</code> is step 2.2. It turns the text into token IDs and stores them.</li>
+<li><code>__getitem__</code> returns the stored token IDs for one index.</li>
+<li><code>__len__</code> returns the number of entries.</li>
+</ul>
+
+<p>Figure 7-7 follows one entry through steps 2.1 and 2.2.</p>
+<figure class="book-fig" id="fig-7-7"><div class="fig-frame"><img src="assets/figures/fig-7-7.png" alt="Two rows. Each row has a dataset entry in JSON on the left, the formatted prompt text in the middle, and a list of token IDs on the right." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-7</span><b>Steps 2.1 and 2.2.</b> Each entry is formatted with the prompt template. Then it is tokenized into token IDs that the model can process.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start on the left with one JSON entry: instruction, input, and output.</li>
+<li>Step 2.1, the arrow in the middle, formats the entry into the prompt template.</li>
+<li>Step 2.2, the arrow on the right, turns the text into token IDs.</li>
+<li>The second row shows the same steps for “Convert 45 kilometers to meters.”</li>
+</ol></div></figure>
+
+<p>The two entries from the figure, as the book writes them:</p>
+<pre><code class="lang-json">{
+    "instruction": "Identify the correct spelling of the following word.",
+    "input": "Ocassion",
+    "output": "The correct spelling is 'Occasion.'"
+}
+{
+    "instruction": "Convert 45 kilometers to meters.",
+    "input": "Ocassion",
+    "output": "45 kilometers is 45000 meters.'"
+}</code></pre>
+<p><b>Output</b>, the formatted prompt for the first entry:</p>
+<pre><code class="lang-text">Below is an instruction that describes a task. Write a response that appropriately completes the request.
+
+### Instruction:
+Identify the correct spelling of the following word.
+
+### Input:
+Ocassion
+
+### Response:
+The correct spelling is 'Occasion'.</code></pre>
+<pre><code class="lang-text">[21106, 318, 281, 12064, 326, 8477, 257, 4876, 13, 19430, ..., 29223, 4247, 4458]</code></pre>
+<p><b>Output</b>, the formatted prompt for the second entry:</p>
+<pre><code class="lang-text">Below is an instruction that describes a task. Write a response that appropriately completes the request.
+
+### Instruction:
+Convert 45 kilometers to meters.
+
+### Response:
+45 kilometers is 45000 meters.</code></pre>
+<pre><code class="lang-text">[21106, 318, 281, 12064, 326, 8477, 257, 4876, 13, 19430, ... , 830, 10700, 13]</code></pre>
+<div class="block note" data-label="Book note"><p>The second entry in Figure 7-7 says “input”: “Ocassion”, but its formatted prompt has no Input section. Its output also ends with a stray quote.</p><p>The first entry puts the period inside the quotes in its JSON output, but not in its formatted prompt.</p></div>
+
+<h4 class="q">How do we pad the inputs to the same length? (step 2.3)</h4>
+<p>Padding lets us put several examples in one batch. As in classification, we use a <a data-ref="padding-token">padding token</a>. Here it is the <a data-ref="endoftext-token">end-of-text token</a>, with token ID 50256.</p>
+<p>Instead of adding the text, we add the token ID to the pretokenized lists directly. The <a data-ref="tiktoken">tiktoken</a> tokenizer shows the ID:</p>
+<pre><code class="lang-python">import tiktoken
+tokenizer = tiktoken.get_encoding("gpt2")
+print(tokenizer.encode("&lt;|endoftext|&gt;", allowed_special={"&lt;|endoftext|&gt;"}))</code></pre>
+<p>The book says the resulting token ID is 50256.</p>
+<p>The custom collate function pads each batch to its own longest row, not to the longest row in the whole dataset. This keeps the extra padding small.</p>
+<p>Figure 7-8 shows the idea.</p>
+<figure class="book-fig" id="fig-7-8"><div class="fig-frame"><img src="assets/figures/fig-7-8.png" alt="Six rows of token IDs in two batches. On the left the rows have different lengths. On the right each batch is padded with 50256 to the length of its longest row." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-8</span><b>Padding per batch.</b> Each batch pads its rows to its own longest row. So the two batches can have different lengths.</figcaption>
+<div class="fig-notes"><ol>
+<li>The top block is the first batch. Its longest row, Input 1, has five IDs.</li>
+<li>Inputs 2 and 3 get 50256 padding tokens, so each has five IDs.</li>
+<li>The bottom block is the second batch. Its longest rows have four IDs.</li>
+<li>Input 4 gets two padding tokens. The second batch is padded only to four IDs.</li>
+</ol></div></figure>
+
+<p>The book first shows a draft of the padding function. It is not numbered in the book, so it is shown as printed.</p>
+<pre><code class="lang-python">def custom_collate_draft_1(
+    batch,
+    pad_token_id=50256,
+    device="cpu"
+):
+    batch_max_length = max(len(item)+1 for item in batch)
+    inputs_lst = []
+    for item in batch:
+        new_item = item.copy()
+        new_item += [pad_token_id]
+
+        padded = (
+            new_item + [pad_token_id] *
+            (batch_max_length - len(new_item))
+        )
+        inputs = torch.tensor(padded[:-1])
+        inputs_lst.append(inputs)
+    inputs_tensor = torch.stack(inputs_lst).to(device)
+    return inputs_tensor</code></pre>
+<ul>
+<li><code>batch</code> is the list of samples. <code>pad_token_id=50256</code> is the padding token.</li>
+<li><code>batch_max_length = max(len(item)+1 ...)</code> finds the longest sample in the batch. It adds 1 for the extra token added below.</li>
+<li><code>for item in batch:</code> handles one sample at a time.</li>
+<li><code>new_item = item.copy()</code> makes a copy, so the original list does not change.</li>
+<li><code>new_item += [pad_token_id]</code> adds one padding token at the end.</li>
+<li><code>padded = (...)</code> adds more padding tokens until the row has <code>batch_max_length</code> values.</li>
+<li><code>inputs = torch.tensor(padded[:-1])</code> drops the last value, the extra one. It then makes a <a data-ref="tensor">tensor</a>, a grid of numbers that PyTorch uses.</li>
+<li><code>inputs_lst.append(inputs)</code> saves the padded row.</li>
+<li><code>torch.stack(...).to(device)</code> joins the rows into one tensor. It then moves the tensor to the chosen device, such as the CPU or a GPU.</li>
+</ul>
+<p>We test the function on the three lists from the example above.</p>
+<pre><code class="lang-python">inputs_1 = [0, 1, 2, 3, 4]
+inputs_2 = [5, 6]
+inputs_3 = [7, 8, 9]
+batch = (
+    inputs_1,
+    inputs_2,
+    inputs_3
+)
+print(custom_collate_draft_1(batch))</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[    0,     1,     2,     3,     4],
+        [    5,     6, 50256, 50256, 50256],
+        [    7,     8,     9, 50256, 50256]])</code></pre>
+<p>All three rows now have five values. That is the length of <code>inputs_1</code>, the longest list.</p>
+<h4 class="q">How are the target token IDs created? (step 2.4)</h4>
+<p>The model must learn which token comes next. So each batch also needs targets, not only inputs. Each target position holds the token that follows in the input.</p>
+<p>The book calls this a shift of one position to the right. Figure 7-9 marks step 2.4 in the process. Figure 7-10 shows how the inputs and targets line up.</p>
+<figure class="book-fig" id="fig-7-9"><div class="fig-frame"><img src="assets/figures/fig-7-9.png" alt="Five-step process with step 2.4, create target token IDs, highlighted. Beside it, an input list and a target list of token IDs. The target list starts one ID later and ends with an extra 50256." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-9</span><b>Step 2.4.</b> This step creates the targets that the model must learn to predict. It is what lets the model learn to generate the next tokens.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the highlighted box, step 2.4, in the left column.</li>
+<li>The top list is the padded input, with 50256 padding at the end.</li>
+<li>The second list is the target. It starts at the second input ID, 318.</li>
+<li>The target ends with one more 50256 than the input.</li>
+</ol></div></figure>
+
+<figure class="book-fig" id="fig-7-10"><div class="fig-frame"><img src="assets/figures/fig-7-10.png" alt="Two input and target pairs. Input 1 is 0, 1, 2, 3, 4. Target 1 is 1, 2, 3, 4, 50256. Input 2 is 5, 6, 50256, 50256, 50256. Target 2 is 6, 50256, 50256, 50256, 50256. Arrows show each target starting one place later." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-10</span><b>Input and target alignment.</b> The target is the input without its first ID. One end-of-text token is added at the end.</figcaption>
+<div class="fig-notes"><ol>
+<li>Read each pair from top to bottom: the input first, then the target.</li>
+<li>The arrow shows the shift. The first input ID, 0, is left out of Target 1.</li>
+<li>Target 1 ends with 50256, the padding token added at the end.</li>
+<li>Input 2 and Target 2 follow the same pattern, with more padding.</li>
+</ol></div></figure>
+
+<p>The next draft of the function returns the targets as well as the inputs.</p>
+<pre><code class="lang-python">def custom_collate_draft_2(
+    batch,
+    pad_token_id=50256,
+    device="cpu"
+):
+    batch_max_length = max(len(item)+1 for item in batch)
+    inputs_lst, targets_lst = [], []
+
+    for item in batch:
+        new_item = item.copy()
+        new_item += [pad_token_id]
+        padded = (
+            new_item + [pad_token_id] *
+            (batch_max_length - len(new_item))
+        )
+        inputs = torch.tensor(padded[:-1])
+        targets = torch.tensor(padded[1:])
+        inputs_lst.append(inputs)
+        targets_lst.append(targets)
+    inputs_tensor = torch.stack(inputs_lst).to(device)
+    targets_tensor = torch.stack(targets_lst).to(device)
+    return inputs_tensor, targets_tensor</code></pre>
+<ul>
+<li><code>inputs_lst, targets_lst = [], []</code> creates two lists, one for the inputs and one for the targets.</li>
+<li><code>inputs = torch.tensor(padded[:-1])</code> keeps every value except the last one. This is the input row.</li>
+<li><code>targets = torch.tensor(padded[1:])</code> keeps every value except the first one. This is the target row, shifted by one place.</li>
+<li>The function returns two tensors: the inputs first, then the targets.</li>
+</ul>
+<pre><code class="lang-python">inputs, targets = custom_collate_draft_2(batch)
+print(inputs)
+print(targets)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[    0,     1,     2,     3,     4],
+        [    5,     6, 50256, 50256, 50256],
+        [    7,     8,     9, 50256, 50256]])
+tensor([[    1,     2,     3,     4, 50256],
+        [    6, 50256, 50256, 50256, 50256],
+        [    8,     9, 50256, 50256, 50256]])</code></pre>
+<p>The first tensor holds the inputs. The second holds the targets. Each target drops the first input ID and ends with 50256.</p>
+
+<h4 class="q">How are padding tokens replaced with -100? (step 2.5)</h4>
+<p>Not every padding token should count in the loss. The loss measures how wrong the model's predictions are. We need the extra padding to be left out.</p>
+<p id="c-ignore-index" data-def="The ignore index is the target value -100. The cross-entropy loss skips every target with this value, so those positions do not change training.">The value -100 is the <dfn>ignore index</dfn>. The loss function skips every target with this value. So those padding tokens do not change training.</p>
+<p>We keep one 50256 in each target. This teaches the model to write the end-of-text token. We use that token as a sign that a response is complete.</p>
+<p>Classification did not need this step. That model trained only on its <a data-ref="last-token-output">last output token</a>.</p>
+
+<figure class="book-fig" id="fig-7-11"><div class="fig-frame"><img src="assets/figures/fig-7-11.png" alt="Five-step process with step 2.5, replace padding tokens with placeholders, highlighted at the bottom. The last target row shows 50256 followed by three -100 values in a dashed box." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-11</span><b>Step 2.5.</b> After the targets are built, the extra end-of-text padding tokens become the placeholder -100.</figcaption>
+<div class="fig-notes"><ol>
+<li>Find the highlighted box, step 2.5, at the bottom of the left column.</li>
+<li>The input rows stay the same.</li>
+<li>The 50256 before the dashed box stays in the target.</li>
+<li>The other padding tokens in that target become -100.</li>
+</ol></div></figure>
+
+<figure class="book-fig" id="fig-7-12"><div class="fig-frame"><img src="assets/figures/fig-7-12.png" alt="Three target rows before and after the change. Target 1 stays the same. In Target 2 and Target 3, each padding token after the first 50256 becomes -100." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-12</span><b>Keep the first end-of-text token.</b> Only the extra padding tokens in each target become -100. The first 50256 stays in every target.</figcaption>
+<div class="fig-notes"><ol>
+<li>The left side shows the three target rows before the change. The right side shows them after it.</li>
+<li>The orange dashed box marks the first 50256 in each row. It does not change.</li>
+<li>The blue boxes mark the extra padding tokens. They become -100.</li>
+<li>Target 1 has no extra padding, so it stays the same.</li>
+</ol></div></figure>
+<div class="block note" data-label="Book note"><p>The caption of Figure 7-12 calls this change “step 2.4.” Figure 7-11 shows it as step 2.5, which is the step this part describes.</p></div>
+
+<p>The final version of the function is Listing 7.5. It adds the ignore index and an optional length limit.</p>
+<p class="listing-cap"><b>Listing 7.5</b> Implementing a custom batch collate function</p>
+<pre><code class="lang-python">def custom_collate_fn(
+    batch,
+    pad_token_id=50256,
+    ignore_index=-100,
+    allowed_max_length=None,
+    device="cpu"
+):
+    batch_max_length = max(len(item)+1 for item in batch)
+    inputs_lst, targets_lst = [], []
+
+    for item in batch:
+        new_item = item.copy()
+        new_item += [pad_token_id]
+
+        padded = (
+            new_item + [pad_token_id] *
+            (batch_max_length - len(new_item))
+        )
+        inputs = torch.tensor(padded[:-1])
+        targets = torch.tensor(padded[1:])
+        mask = targets == pad_token_id
+        indices = torch.nonzero(mask).squeeze()
+        if indices.numel() &gt; 1:
+            targets[indices[1:]] = ignore_index
+        if allowed_max_length is not None:
+            inputs = inputs[:allowed_max_length]
+            targets = targets[:allowed_max_length]
+        inputs_lst.append(inputs)
+        targets_lst.append(targets)
+    inputs_tensor = torch.stack(inputs_lst).to(device)
+    targets_tensor = torch.stack(targets_lst).to(device)
+    return inputs_tensor, targets_tensor</code></pre>
+<ul>
+<li><code>ignore_index=-100</code> is the value that marks targets the loss must skip.</li>
+<li><code>allowed_max_length=None</code> is an optional limit on the length of each sample. It is off by default.</li>
+<li><code>padded[:-1]</code> and <code>padded[1:]</code> make the input row and the target row, as in draft 2.</li>
+<li><code>mask = targets == pad_token_id</code> marks every target position that holds 50256.</li>
+<li><code>indices = torch.nonzero(mask).squeeze()</code> lists the positions of those 50256 values.</li>
+<li><code>if indices.numel() &gt; 1:</code> checks whether a target has more than one 50256. If it has only one, nothing changes.</li>
+<li><code>targets[indices[1:]] = ignore_index</code> sets every 50256 except the first one to -100.</li>
+<li>The two <code>allowed_max_length</code> lines cut both rows to that length, when a limit is set. The book says this helps with datasets that exceed the <a data-ref="context-length">1,024-token context</a> of GPT-2.</li>
+<li>The function returns two tensors, the inputs and the targets.</li>
+</ul>
+<p>Again, we test the function on the sample batch from before.</p>
+<pre><code class="lang-python">inputs, targets = custom_collate_fn(batch)
+print(inputs)
+print(targets)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([[    0,     1,     2,     3,     4],
+        [    5,     6, 50256, 50256, 50256],
+        [    7,     8,     9, 50256, 50256]])
+tensor([[    1,     2,     3,     4, 50256],
+        [    6, 50256,  -100,  -100,  -100],
+        [    8,     9, 50256,  -100,  -100]])</code></pre>
+<p>The targets now show -100 in place of the extra padding tokens. Each target keeps its first 50256.</p>
+
+<h4 class="q">Why does the loss skip the value -100?</h4>
+<p>The book uses a small example to show the effect. Each row of <a data-ref="logits">logits</a> holds the model's scores for the possible tokens. The example uses the <a data-ref="cross-entropy-loss">cross entropy loss</a> from chapter 5.</p>
+<pre><code class="lang-python">logits_1 = torch.tensor(
+    [[-1.0, 1.0],
+     [-0.5, 1.5]]
+)
+targets_1 = torch.tensor([0, 1]) # Correct token indices to generate
+loss_1 = torch.nn.functional.cross_entropy(logits_1, targets_1)
+print(loss_1)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor(1.1269)</code></pre>
+<p>Next, we add a third token ID. The loss changes, as we would expect.</p>
+<pre><code class="lang-python">logits_2 = torch.tensor(
+    [[-1.0, 1.0],
+     [-0.5, 1.5],
+     [-0.5, 1.5]]
+)
+targets_2 = torch.tensor([0, 1, 1])
+loss_2 = torch.nn.functional.cross_entropy(logits_2, targets_2)
+print(loss_2)</code></pre>
+<p>With the third token added, the loss value is 0.7936.</p>
+<p>Now we replace the third target ID with -100.</p>
+<pre><code class="lang-python">targets_3 = torch.tensor([0, 1, -100])
+loss_3 = torch.nn.functional.cross_entropy(logits_2, targets_3)
+print(loss_3)
+print("loss_1 == loss_3:", loss_1 == loss_3)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor(1.1269)
+loss_1 == loss_3: tensor(True)</code></pre>
+<p>The loss on these three values equals the loss on the two values. So the cross entropy loss ignored the -100 target.</p>
+<p>Interested readers can replace -100 with another token ID that is not 0 or 1. The code then gives an error.</p>
+<p>So what makes -100 special? The default setting in PyTorch is <code>cross_entropy(..., ignore_index=-100)</code>. This means the loss ignores any target labelled -100.</p>
+<p>We use this ignore index to skip the extra padding tokens. We still keep one 50256 in each target, so the model learns where a response ends.</p>
+<figure class="diagram" id="dg-ignore-index-chips">
+<svg class="dg" viewBox="0 0 720 250" role="img" aria-label="Five target IDs from one target row. The first two, 6 and 50256, are counted in the loss. The last three, each -100, are skipped.">
+  <text class="mid t-b" x="360" y="34">Target 2 from the book's batch</text>
+  <text class="mid t-sm t-mute" x="360" y="54">one box = one target token ID</text>
+  <rect class="b2" x="45" y="72" width="110" height="56" rx="10"/><text class="mid t-b" x="100" y="106">6</text>
+  <rect class="b2" x="175" y="72" width="110" height="56" rx="10"/><text class="mid t-b" x="230" y="106">50256</text>
+  <rect class="b7" x="305" y="72" width="110" height="56" rx="10"/><text class="mid t-b" x="360" y="106">-100</text>
+  <rect class="b7" x="435" y="72" width="110" height="56" rx="10"/><text class="mid t-b" x="490" y="106">-100</text>
+  <rect class="b7" x="565" y="72" width="110" height="56" rx="10"/><text class="mid t-b" x="620" y="106">-100</text>
+  <path class="ln2" d="M45 146 V 158 H 285 V 146"/>
+  <text class="mid t-b" x="165" y="184">Counted in the loss</text>
+  <path class="ln dash" d="M305 146 V 158 H 675 V 146"/>
+  <text class="mid t-b" x="490" y="184">Skipped by the loss</text>
+  <text class="mid t-mono t-sm t-mute" x="360" y="226">ignore_index = -100</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Which targets count.</b> The loss uses the green IDs, 6 and 50256. It skips the three -100 IDs in the same target row.</figcaption>
+<div class="legend"><span><i class="l2"></i>Counted in the loss</span><span><i class="l7"></i>Skipped (-100)</span></div>
+</figure>
+
+<h4 class="q">Can we also hide the instruction from the loss?</h4>
+<p>It is also common to hide the instruction tokens in the targets. Then the loss is computed only for the response tokens.</p>
+<p>The model then focuses on writing good responses. It does not spend effort memorizing the instructions. This can help reduce <a data-ref="overfitting">overfitting</a>, which means learning the training data too closely.</p>
+<figure class="book-fig" id="fig-7-13"><div class="fig-frame"><img src="assets/figures/fig-7-13.png" alt="Left: a formatted prompt in dark text with its token IDs below, starting 21106, 318. Right: the same prompt as target text, with the instruction lines highlighted, and the token IDs for those lines replaced by -100. The list ends with 13 and 50256." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 7-13</span><b>Optional instruction masking.</b> The input is tokenized as usual. In the target, the instruction tokens become -100, so the loss skips them.</figcaption>
+<div class="fig-notes"><ol>
+<li>Left: the full formatted text that the model reads during training.</li>
+<li>Right: the target text. The highlighted instruction lines are the ones to hide.</li>
+<li>The target starts at the word “is,” because the target is shifted by one position, as in Figure 7-10.</li>
+<li>The instruction tokens become -100. The response keeps its IDs and ends with 13 and 50256.</li>
+</ol></div></figure>
+<p>Researchers do not agree on whether masking the instruction always helps. A 2024 paper by Shi et al., “Instruction Tuning With Loss Over Instructions,” found that not masking helped.</p>
+<p>This chapter does not apply masking. It leaves masking as an exercise.</p>
+<div class="block tip" data-label="Exercise 7.2: Instruction and input masking"><p>After you finish the chapter and fine-tune the model with InstructionDataset, replace the instruction and input tokens with the -100 mask. Use the method shown in Figure 7-13. Then evaluate whether this has a positive effect on model performance.</p></div>
+<h3 class="q" data-step="example">Example: one batch from start to end</h3>
+<div class="example book" data-title="The three rows before and after the -100 change (from the book's outputs)"><p>This table gathers the book's outputs for the three rows of the sample batch.</p>
+<table><thead><tr><th>Row</th><th>Input IDs</th><th>Targets before -100</th><th>Targets after -100</th></tr></thead><tbody>
+<tr><td>1</td><td>0, 1, 2, 3, 4</td><td>1, 2, 3, 4, 50256</td><td>1, 2, 3, 4, 50256</td></tr>
+<tr><td>2</td><td>5, 6, 50256, 50256, 50256</td><td>6, 50256, 50256, 50256, 50256</td><td>6, 50256, -100, -100, -100</td></tr>
+<tr><td>3</td><td>7, 8, 9, 50256, 50256</td><td>8, 9, 50256, 50256, 50256</td><td>8, 9, 50256, -100, -100</td></tr>
+</tbody></table>
+<p>Row 1 has no extra padding, so its targets do not change. Rows 2 and 3 keep their first 50256 and hide the rest.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this batching method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Padding stops at the longest example in each batch, so less padding is added.</li>
+<li>The loss skips the padding, so padding does not change what the model learns.</li>
+<li>One function returns both the inputs and the targets, ready for training.</li>
+<li>The optional <code>allowed_max_length</code> cuts samples that are longer than the context size.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The custom code is harder to write and test than the default collate function.</li>
+<li>The model still processes the padding tokens. They only leave the loss.</li>
+<li>Masking the instruction is optional, and researchers do not agree on it.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this approach?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Custom collate function (this section)</td><td>Pads each batch to its longest row, builds shifted targets, and sets extra padding targets to -100.</td><td>Your examples have different lengths and you train on instruction data.</td></tr>
+<tr><td>Default collate function</td><td>Builds batches automatically. It does not pad the rows or create targets.</td><td>All samples already have the same length and need no extra targets.</td></tr>
+<tr><td>Pad the whole dataset</td><td>Every example is padded to the longest example in the whole dataset, not just in its batch.</td><td>You want the simplest code and the extra padding matters little.</td></tr>
+<tr><td>Mask the instruction too</td><td>Also sets the instruction targets to -100, so the loss covers only the response.</td><td>You want the model to learn responses, not instructions (optional).</td></tr>
+<tr><td>Keep the instruction in the loss</td><td>The loss covers the instruction and the response. This chapter uses this choice.</td><td>You follow the book's default. Shi et al. (2024) report that not masking can help.</td></tr>
+</tbody></table>
+<p>For the book's instruction data, the custom collate function is the right choice. The padding and targets it builds are needed in the next steps.</p>
+
+<div class="takeaways"><ul>
+<li>A collate function merges samples into one batch. Our custom version also handles instruction-specific work.</li>
+<li>Step 2.3 pads each batch with token ID 50256, up to its longest row.</li>
+<li>Step 2.4 builds the targets: the inputs without their first ID, plus one extra 50256.</li>
+<li>Step 2.5 changes the extra padding in the targets to -100.</li>
+<li>PyTorch's cross entropy loss skips -100 targets by default.</li>
+<li>One 50256 stays in each target, so the model learns where a response ends.</li>
+<li>Hiding the instruction from the loss is optional. The book leaves it as Exercise 7.2.</li>
+<li>The optional <code>allowed_max_length</code> limit cuts samples that are longer than the context size.</li>
+</ul></div>
+<div class="related"><h3>Related concepts</h3><p><a data-ref="custom-collate-function">Custom collate function</a> · <a data-ref="ignore-index">Ignore index (-100) and target masking</a> · <a data-ref="data-loader">Data loader</a> · <a data-ref="instruction-dataset">Instruction dataset</a> · <a data-ref="endoftext-token">End-of-text token</a> · <a data-ref="padding-token">Padding token</a> · <a data-ref="input-target-pairs">Input-target pairs</a> · <a data-ref="cross-entropy-loss">Cross-entropy loss</a> · <a data-ref="context-length">Context length</a></p></div>

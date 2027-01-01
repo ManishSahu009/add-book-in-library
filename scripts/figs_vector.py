@@ -39,12 +39,12 @@ def frags(pg):
 tasks = []; meta = []; os.makedirs("figures", exist_ok=True)
 for i, pg in enumerate(r.pages):
     txt = open(f"pages/{i:04d}.txt").read()
-    if not re.search(r"Figure \d+\.\d+ +[A-Z0-9“\"(]", txt): continue
+    if not re.search(r"Figure (?:\d+|[A-E])\.\d+ +[A-Z0-9“\"(]", txt): continue
     H = float(pg.mediabox.height); W = float(pg.mediabox.width)
     fr = frags(pg)
-    caps = [(y, x, t) for y, x, f, t in fr if CAPFONT in f and re.match(r"Figure (\d+)\.(\d+)\b", t)]
+    caps = [(y, x, t) for y, x, f, t in fr if CAPFONT in f and re.match(r"Figure (\d+|[A-E])\.(\d+)\b", t)]
     for y, x, t in sorted(caps, reverse=True):
-        m = re.match(r"Figure (\d+)\.(\d+)\b", t); C, N = int(m.group(1)), int(m.group(2))
+        m = re.match(r"Figure (\d+|[A-E])\.(\d+)\b", t); C, N = (int(m.group(1)) if m.group(1).isdigit() else 8 + ord(m.group(1)) - 65), int(m.group(2))   # appendix A..E -> chapters 8..12 (books whose manifest numbers appendices after the chapters)
         if C not in chapters: continue
         # caption text = this line + following caption-font lines with ~12pt spacing
         lines = sorted([(yy, tt) for yy, xx, ff, tt in fr if CAPFONT in ff and yy <= y + 1 and abs(xx - x) < 40], reverse=True)
@@ -53,10 +53,10 @@ for i, pg in enumerate(r.pages):
             if yy > y + 1: continue
             if last - yy > 14: break
             cap.append(tt); last = yy
-        caption = re.sub(r"\s+", " ", " ".join(cap)); caption = re.sub(r"^Figure \d+\.\d+\s*", "", caption).replace("- ", "")
+        caption = re.sub(r"\s+", " ", " ".join(cap)); caption = re.sub(r"^Figure (?:\d+|[A-E])\.\d+\s*", "", caption).replace("- ", "")
         # text that is NOT part of the figure (prose, headings, other captions)
         capset = {id(1)}
-        def is_block(ff, tt): return any(b in ff for b in BODY) and not re.match(r"Figure \d+\.\d+\b", tt)
+        def is_block(ff, tt): return any(b in ff for b in BODY) and not re.match(r"Figure (?:\d+|[A-E])\.\d+\b", tt)
         capy = {yy for yy, tt in lines if last <= yy <= y + 1} | {y}
         above = [yy for yy, xx, ff, tt in fr if yy > y + 12 and yy < H - HEADER_Y and is_block(ff, tt)]
         top = (min(above) - 6) if above else H - HEADER_Y
@@ -83,5 +83,5 @@ for m in meta:
     if m["file"] in sizes: m["w"], m["h"] = sizes[m["file"]]; final.append(m)
 final.sort(key=lambda m: [int(x) for x in m["fig"].split("-")])
 json.dump(final, open("figs.json", "w"), indent=1)
-caps_total = sum(len(re.findall(r"Figure \d+\.\d+ +[A-Z0-9“\"(]", open(f"pages/{i:04d}.txt").read())) for i in range(len(r.pages)))
+caps_total = sum(len(re.findall(r"Figure (?:\d+|[A-E])\.\d+ +[A-Z0-9“\"(]", open(f"pages/{i:04d}.txt").read())) for i in range(len(r.pages)))
 print(f"figures rendered: {len(final)} (caption-like lines in text: {caps_total})")

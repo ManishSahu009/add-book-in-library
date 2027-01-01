@@ -136,21 +136,23 @@ Use question headings `<h3 class="q" data-step="…">`, in this order:
 ### 8. Back up before every change, so it is easy to roll back
 The library sits inside the home-folder git repo, so there is no useful git history. Make your own backups:
 - **Before any step that changes files** (setup, colour filling, priorities, each wave of content jobs, any fix pass,
-  build), take a timestamped snapshot of what that step can touch. Always run `tar` **from the root**, with
-  root-relative paths, so a restore lands in the right place:
-  `tar czf backups/<slug>-<step>-$(date +%Y%m%d-%H%M%S).tgz <paths>`.
+  build), take a timestamped snapshot of what that step can touch. Use the snapshot script **from the root**, with
+  root-relative paths. It makes an instant copy-on-write clone (no compression, almost no extra disk), so it is fast even for `library/`,
+  and it writes the `backups/BACKUPS.md` line for you:
+  `python3 scripts/snapshot.py make <slug> <step> "<reason>" <paths>` (the snapshot lands in `backups/snap/<slug>-<step>-<timestamp>/`).
   - Content and book data: `books/<slug>`.
   - Shared files, if you change them: `src`, `scripts`, `docs/*.md`, `jobs/jobs.json`.
-  - The built site, before a rebuild: `library`. (Only if I explicitly ask for a zip: also `learning-library.zip`, before re-zipping.)
+  - The built site: `library`. It is generated from `books/`, so snapshot it once, before the first build of the run (not at every step). (Only if I explicitly ask for a zip: also `learning-library.zip`, before re-zipping.)
 - **Never change another book's files.** If a shared file such as `site.css`, `build.py` or `icons.svg` must change,
   back it up first and say so in your report.
 - **Before editing a single file by hand**, copy it to `backups/files/<name>.<timestamp>.bak`.
 - Keep a log in `backups/BACKUPS.md`. Add one line per backup: time, file name, what it covers, and the reason
-  (e.g. "before wave 3 of the content jobs").
+  (e.g. "before wave 3 of the content jobs"). `snapshot.py make` adds this line itself; add the line by hand only for the `backups/files/*.bak` copies.
 - Never delete or overwrite an existing backup. The only exception is step B.10: after I confirm, delete the backups made in this run.
 - Keep a list of the backup files made in this run (the `backups/BACKUPS.md` lines you added), so step B.10 can delete exactly those and nothing else.
-- **Roll back a snapshot:** `tar xzf backups/<file>.tgz` from the root. It restores the paths it holds to the
-  state when the backup was taken. Before rolling back, take a fresh backup of the current state.
+- **Roll back a snapshot:** `python3 scripts/snapshot.py restore backups/snap/<dir>` from the root. It first takes a fresh snapshot of the
+  current state, then restores the paths the snapshot holds to the state when it was taken. (Old `.tgz` backups of earlier runs still restore with
+  `tar xzf backups/<file>.tgz` from the root.)
 - In your final report, list the backups you made and the command to roll back to the state before you started.
 - Remember the mode: every book has `"mode": "full"` or `"short"` in its `book.json`. Books made before modes existed are `full`.
 
@@ -165,35 +167,39 @@ The library sits inside the home-folder git repo, so there is no useful git hist
    - Run `extract.py "$BOOK_PDF"`, `manifest2.py` and `figs3.py` (it reads `BOOK_PDF`; `figs_vector.py` and `pageimg.py` do the same).
    - Write `concepts.txt`.
 2. **Colour-fill the figures:** run `node scripts/colorize.mjs --book <slug>` and review the results. Remove colour
-   versions that spoil charts.
+   versions that spoil charts. It colours the figures in parallel and skips figures that are already done (`--force` redoes all),
+   so it takes seconds. Start it as a background shell command and do step 3 while it runs; look at the results before step 4.
 3. **Priorities:** run `scripts/topiclist.py <slug>`, rate each topic, and save `priority.json`. Priority sets which
    steps each topic must have, so do this before writing.
 4. **Write the content:**
    - Add the jobs with `python3 jobs/mknewbook.py <slug> --plan`, then write the briefs with `python3 jobs/mknewbook.py <slug>` (they land in `jobs/new/<slug>/`).
      Do not use the old `jobs/mkprompt.py`: its rules are out of date and it ignores the mode.
-   - One agent per job, in waves of up to 10. Agents use effort xhigh and run blocking.
+   - One agent per job, in waves of up to 10. Agents use effort xhigh and run blocking. A wave ends when its slowest job ends, so put the
+     biggest jobs (most pages) in the first wave and keep the jobs in one wave about the same size (`--plan --pages N --sections M` sets the size).
+   - Each agent runs the page checks on its own files before it reports (the brief says so), so a finished job should already be clean.
    - Each brief must point to this prompt's rules: AUTHORING2 + DIAGRAMS for writing, PLAIN_PASS for language,
      VISUAL_PASS for figures, icons, sequence diagrams and steps. Generate the briefs with `BOOK_PDF` set, so each brief carries the PDF path (read-only, for `pageimg.py`) and the mode.
-5. **Check every page.** Each of these must print OK:
+5. **Check every page.** Run `python3 scripts/checkpages.py --book <slug>` (or list files). It runs the three checks for all pages at once; every page must print OK:
    - `python3 scripts/build.py --check <file>`
    - `python3 scripts/plaincheck.py <file>`
    - `python3 scripts/vizcheck.py <file>` (it checks for NOFIG, REDRAW, SEQWHY, NOICON, BADICON and STEPS problems)
-   Fix the problems, or re-run the job, until all three are OK.
+   Fix the problems, or re-run the job, until all three are OK. (Running the three scripts one file at a time gives the same result, only slower.)
 6. **Check the whole book:**
-   - `python3 scripts/plaincheck.py --all` and `python3 scripts/vizcheck.py --all` must show 0 issues.
-   - `python3 scripts/qa.py` must show no missing or duplicate figures.
-   - `python3 scripts/build.py` must print `report items: 0  link problems: 0`.
+   - `python3 scripts/plaincheck.py --all` and `python3 scripts/vizcheck.py --all` must show 0 issues, and `python3 scripts/qa.py` must show no missing or duplicate figures.
+     `python3 scripts/checkpages.py --whole` runs these three at once.
+   - `python3 scripts/build.py <slug>` (snapshot `library/` first, rule A.8) must print `report items: 0  link problems: 0`.
+     Build only the new book: the other books are not rebuilt, and the library index is still refreshed. Run a full `python3 scripts/build.py` only if a shared file (`build.py`, `site.css`, `icons.svg`) changed.
 7. **Check in the browser:** use the in-app browser on `library/index.html` and the new book. Look at the cover, the
    colour book figures, the icons, the step chips, pros/cons, the alternatives tables, the priority badges and dark mode.
 8. **Ship:**
    - **Do not create or update `learning-library.zip`.** Only if I explicitly ask for a zip, run from the root `rm -f learning-library.zip && zip -qr learning-library.zip library` (back up the old zip first, rule A.8).
-   - Back up the old `library/` first (rule A.8), and take a final snapshot of `books/<slug>`.
+   - `library/` was snapshotted before the first build (step B.6). Take a final snapshot of `books/<slug>`.
 9. **Report:** list the pages and topics written, the figures used and colour-filled, the new diagrams and sequence
    diagrams kept, the priority counts, the issues found in the book, and any check that is not clean. Also say which category group the book went into and its reading-order position.
 
 10. **Clean up the backups (always ask, never delete on your own):** after the report, ask me this question and wait for my answer:
     "Does everything look good? Shall I clear the backups made in this run?" Show how many backup files there are and their total size.
-    - Only after I say yes: delete exactly the backup files made in this run (the `.tgz` snapshots and the `backups/files/*.bak` copies you made).
+    - Only after I say yes: delete exactly the backup files made in this run (the `backups/snap/*` snapshot folders, any `.tgz` files and the `backups/files/*.bak` copies you made).
       Never touch the backups of earlier runs or of other books. Mark those lines in `backups/BACKUPS.md` as `cleared <date>`, and say that rolling back is no longer possible.
     - If I say no or do not answer, keep them and say where they are and how to roll back.
 

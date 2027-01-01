@@ -1,0 +1,410 @@
+<h1>Parameter-efficient fine-tuning with LoRA</h1>
+<p class="lead">This section adds LoRA layers to the GPT model and fine-tunes it. LoRA freezes the original weights and trains only a few small matrices. Each step shows the book's code, its output and its figures.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>What is a LoRA layer, and what do its rank and alpha settings control?</li>
+<li>How does a LoRA layer work next to an existing Linear layer?</li>
+<li>How do we freeze the model and replace its Linear layers?</li>
+<li>How many trainable numbers does LoRA remove?</li>
+<li>How well does the LoRA model learn and classify after training?</li>
+</ul></div>
+
+<h2 id="parameter-efficient-fine-tuning-with-lora">Parameter-efficient fine-tuning with LoRA</h2>
+<div class="tldr"><p>LoRA freezes the pretrained weights and adds two small trainable matrices, A and B, beside each Linear layer. Only these small matrices are trained. In the book's model, the trainable numbers drop from 124 million to about 2.7 million.</p></div>
+
+<p>Fine-tuning means training an existing model a little more on a new task. This section uses <a data-ref="lora">LoRA</a>, which was introduced in <a href="ch12-1-introduction-to-lora.html#introduction-to-lora">section E.1</a>.</p>
+<p>LoRA is one form of <a data-ref="peft">parameter-efficient fine-tuning (PEFT)</a>. A parameter is one learned number in the model. Parameter-efficient means that only a small part of the model's parameters are trained.</p>
+
+<h3 class="q" data-step="what" id="c-lora-layer" data-def="A LoRA layer is a small module with two trainable matrices, A and B. Their product approximates the weight update matrix for a layer, and the layer adds that result to the layer's output.">What is a LoRA layer?</h3>
+<p>A <dfn>LoRA layer</dfn> is a small module with two matrices, called A and B. A matrix is a grid of numbers. Both matrices are trainable, so training changes them.</p>
+<p>Together, A and B approximate a <dfn>weight update matrix</dfn>, written ΔW (delta W). This matrix holds the changes that training would make to the original weights.</p>
+<p>Figure E.2 shows the idea. The input goes through A, then through B. The result is the output.</p>
+<p>For example, with rank 16, one 768 by 768 layer gets 24,576 trainable numbers in its LoRA layer. The example further down shows how this is counted.</p>
+<figure class="book-fig" id="fig-12-2"><div class="fig-frame"><img src="assets/figures/fig-12-2.png" alt="Diagram of a LoRA layer. The input x enters at the bottom, passes through matrix A and then matrix B, and reaches the Outputs box at the top. A bracket labelled r between A and B marks the inner dimension." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure E.2</span><b>The LoRA matrices A and B.</b> The matrices are applied to the layer inputs and help compute the outputs. The inner dimension r is a setting. It changes the number of trainable parameters by changing the sizes of A and B.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the bottom. The box labelled Inputs x is where the layer's input enters.</li>
+<li>The arrow moves up into matrix A, the lower blue shape.</li>
+<li>Matrix B, the upper blue shape, receives the result from A.</li>
+<li>The bracket labelled r sits between A and B. It marks the inner dimension.</li>
+<li>The arrow at the top leads to the Outputs box.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="why">Why do we need a LoRA layer?</h3>
+<p>A full model has many weights. Training every weight takes a lot of memory and time. LoRA trains far fewer numbers and keeps the original weights fixed.</p>
+<p>The book's model has 124 million parameters. After LoRA is added, only about 2.7 million numbers are trainable. The counts appear in the steps below.</p>
+<p>Each LoRA layer adds only a few trainable numbers. The rank setting decides how many.</p>
+
+<h3 class="q" data-step="how">How does a LoRA layer compute its output?</h3>
+<p>The book builds the layer in code. The code uses <a data-ref="pytorch">PyTorch</a>, a Python library for building neural networks. Read the listing below, then the explanation.</p>
+<p class="listing-cap"><b>Listing E.5</b> Implementing a LoRA layer</p>
+<pre><code class="lang-python">import math
+
+class LoRALayer(torch.nn.Module):
+    def __init__(self, in_dim, out_dim, rank, alpha):
+        super().__init__()
+        self.A = torch.nn.Parameter(torch.empty(in_dim, rank))
+        torch.nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+        self.B = torch.nn.Parameter(torch.zeros(rank, out_dim))
+        self.alpha = alpha
+
+    def forward(self, x):
+        x = self.alpha * (x @ self.A @ self.B)
+        return x</code></pre>
+<p>The code works like this, line by line:</p>
+<ul>
+<li><code>import math</code> loads Python's math module. The code uses it for the square root in <code>math.sqrt(5)</code>.</li>
+<li><code>class LoRALayer(torch.nn.Module):</code> creates a PyTorch module. A module is a reusable building block.</li>
+<li><code>__init__</code> runs when the layer is created. It takes the input size, the output size, the rank and the alpha.</li>
+<li><code>self.A = torch.nn.Parameter(torch.empty(in_dim, rank))</code> creates matrix A. Its shape is input size by rank. <code>torch.nn.Parameter</code> tells PyTorch to train it.</li>
+<li><code>torch.nn.init.kaiming_uniform_(...)</code> fills A with random starting values. The book says this is the same setup PyTorch uses for Linear layers.</li>
+<li><code>self.B = torch.nn.Parameter(torch.zeros(rank, out_dim))</code> creates matrix B. Its shape is rank by output size. It starts with only zeros.</li>
+<li><code>self.alpha = alpha</code> saves the alpha scaling factor.</li>
+<li><code>forward(self, x)</code> runs when the layer receives an input x.</li>
+<li><code>x @ self.A @ self.B</code> multiplies the input by A, then by B. The <code>@</code> sign means matrix multiplication.</li>
+<li><code>self.alpha * (...)</code> scales the result by alpha. <code>return x</code> gives the output.</li>
+</ul>
+
+<h4 class="q">What do the rank and alpha settings control?</h4>
+<p><b>Rank (r)</b> sets the inner size of A and B. It decides how many extra numbers LoRA adds. The book says rank balances adaptability against efficiency.</p>
+<p><b>Alpha</b> is a scaling factor. It sets how much the LoRA output can change the original layer's output.</p>
+<p>The book uses rank 16 and alpha 16 as good default choices.</p>
+
+<h3 class="q" data-step="example">Example: how many numbers does one LoRA layer hold?</h3>
+<div class="example illustrative" data-title="One 768 by 768 layer with rank 16"><p>This example is illustrative. The book does not print these numbers. It uses the 768 by 768 layers in the book's GPT model.</p><p>Matrix A has 768 rows and 16 columns. It holds 768 × 16 = 12,288 numbers.</p><p>Matrix B has 16 rows and 768 columns. It holds 16 × 768 = 12,288 numbers.</p><p>Together, the LoRA layer holds 24,576 trainable numbers. The original 768 by 768 weight matrix holds 589,824 numbers.</p></div>
+
+<h3 class="q" data-step="how">How is a LoRA layer added next to a Linear layer?</h3>
+<p>A <dfn>Linear layer</dfn> multiplies its input by a weight matrix and adds a bias. The GPT model uses Linear layers in many places.</p>
+<p>So far, the LoRA layer only transforms the input of a layer. The typical goal is to replace existing Linear layers. That way, the weight updates apply to the pretrained weights.</p>
+<p>The book keeps each original Linear layer. It adds a LoRA layer beside it.</p>
+<p>The combined layer is called <code>LinearWithLoRA</code>. Figure E.3 shows how the two paths join.</p>
+<figure class="book-fig" id="fig-12-3"><div class="fig-frame"><img src="assets/figures/fig-12-3.png" alt="Diagram of LinearWithLoRA. The input goes to the pretrained weights W on the left and to the LoRA matrices A and B on the right. The two results are added at a plus sign and form the Outputs box at the top." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure E.3</span><b>LoRA inside one model layer.</b> The original pretrained weights W are combined with the outputs of the LoRA matrices A and B. These matrices approximate the weight update ΔW. The adapted output is the sum of the original output and the LoRA output.</figcaption>
+<div class="fig-notes"><ol>
+<li>The grey box on the left is the pretrained weight matrix W. It holds the layer's original weights.</li>
+<li>The input x goes to both paths: the pretrained weights and the LoRA matrices.</li>
+<li>The blue matrices are A (bottom) and B (top). The bracket r marks their inner size.</li>
+<li>The two paths meet at the plus sign, and their results are added.</li>
+<li>The Outputs box at the top holds the final result.</li>
+</ol></div></figure>
+
+<p class="listing-cap"><b>Listing E.6</b> Replacing a LinearWithLora layer with Linear layers</p>
+<pre><code class="lang-python">class LinearWithLoRA(torch.nn.Module):
+    def __init__(self, linear, rank, alpha):
+        super().__init__()
+        self.linear = linear
+        self.lora = LoRALayer(
+            linear.in_features, linear.out_features, rank, alpha
+        )
+
+    def forward(self, x):
+        return self.linear(x) + self.lora(x)
+
+def replace_linear_with_lora(model, rank, alpha):
+    for name, module in model.named_children():
+        if isinstance(module, torch.nn.Linear):
+            setattr(model, name, LinearWithLoRA(module, rank, alpha))
+        else:
+            replace_linear_with_lora(module, rank, alpha)</code></pre>
+<p>The code works like this, line by line:</p>
+<ul>
+<li><code>class LinearWithLoRA</code> wraps one existing Linear layer. It stores that layer in <code>self.linear</code>, so the original weights are kept.</li>
+<li><code>self.lora = LoRALayer(...)</code> creates a LoRA layer. Its input and output sizes match the original layer, through <code>in_features</code> and <code>out_features</code>.</li>
+<li><code>forward</code> returns the original output plus the LoRA output: <code>self.linear(x) + self.lora(x)</code>.</li>
+<li><code>replace_linear_with_lora</code> loops over the direct parts of the model. <code>model.named_children()</code> gives each part and its name.</li>
+<li>If a part is a Linear layer, <code>setattr</code> puts a new LinearWithLoRA layer in its place.</li>
+<li>If a part is not a Linear layer, the function calls itself on that part. This is called recursion. It reaches Linear layers inside nested parts.</li>
+</ul>
+<div class="block note" data-label="Note from the book"><p>The caption spells the class "LinearWithLora". The code and the text use "LinearWithLoRA".</p></div>
+
+<h4 class="q">Why does the model not change at the start?</h4>
+<p>Matrix B starts with all zeros. So the product of A and B is a zero matrix. Adding zero does not change the original output.</p>
+<p>The model therefore starts with the same behaviour as the pretrained model. Training then changes A and B.</p>
+
+<h3 class="q" data-step="how">How does LoRA change the whole GPT model?</h3>
+<p>The book applies LinearWithLoRA to every Linear layer in the <a data-ref="multi-head-attention">multihead attention</a>, the <a data-ref="feed-forward-network">feed forward modules</a> and the output layer. These parts belong to the <a data-ref="gpt-model">GPT model</a>. Figure E.4 highlights them.</p>
+<figure class="book-fig" id="fig-12-4"><div class="fig-frame"><img src="assets/figures/fig-12-4.png" alt="Diagram of the GPT model. The Transformer block repeats 12 times. Arrows point to the Masked multihead attention box, the Feed forward box and the Linear output layer, and they are labelled as the layers updated to LinearWithLoRA." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure E.4</span><b>The GPT model with LoRA upgrades.</b> The arrows point to the parts where Linear layers become LinearWithLoRA layers. These are the masked multihead attention, the feed forward module and the linear output layer.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the bottom. The text "Every effort moves you" enters as Tokenized text.</li>
+<li>The token embedding layer and the positional embedding layer come next, then a Dropout layer.</li>
+<li>The Transformer block repeats 12 times. The 12× brace marks this.</li>
+<li>The arrows labelled "We update the Linear layers" point to three parts: masked multihead attention, feed forward and the linear output layer.</li>
+<li>The note on the left says this is the GPT model from the earlier chapters.</li>
+</ol></div></figure>
+
+<h4 class="q">How do we freeze the original weights?</h4>
+<p>Before the upgrade, the book freezes the original parameters. A frozen parameter is not trained. The code first counts the trainable numbers, then turns off training for every parameter.</p>
+<p>Here is the code:</p>
+<pre><code class="lang-python">total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"Total trainable parameters before: {total_params:,}")
+
+for param in model.parameters():
+    param.requires_grad = False</code></pre>
+<ul>
+<li><code>p.numel()</code> counts the numbers in one parameter. <code>sum(...)</code> adds the counts for all parameters.</li>
+<li><code>if p.requires_grad</code> keeps only the parameters that are trainable.</li>
+<li><code>{total_params:,}</code> prints the total with commas between groups of three digits.</li>
+<li>The <code>for</code> loop sets <code>requires_grad = False</code> for every parameter. PyTorch then does not compute gradients for these weights, so they do not change.</li>
+</ul>
+<p>The next snippet counts the trainable numbers again. Its output shows the result after freezing.</p>
+<pre><code class="lang-python">total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"Total trainable parameters after: {total_params:,}")</code></pre>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">Total trainable parameters before: 124,441,346
+Total trainable parameters after: 0</code></pre>
+<p>None of the 124 million model parameters are trainable now.</p>
+
+<h4 class="q">How do we replace the Linear layers?</h4>
+<p>Next, the code calls <code>replace_linear_with_lora</code>. It swaps every Linear layer for a LinearWithLoRA layer, with rank 16 and alpha 16. Then it counts the trainable numbers again.</p>
+<pre><code class="lang-python">replace_linear_with_lora(model, rank=16, alpha=16)
+total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"Total trainable LoRA parameters: {total_params:,}")</code></pre>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">Total trainable LoRA parameters: 2,666,528</code></pre>
+<p>The trainable count falls by almost 50 times when LoRA is used. The exact ratio is 124,441,346 ÷ 2,666,528, which is about 46.7. The book's "almost 50 times" is a rounded figure.</p>
+<p>Rank and alpha of 16 are good default choices. It is also common to increase the rank. A higher rank adds more trainable numbers, and alpha is usually half, double or equal to the rank.</p>
+
+<figure class="diagram" id="dg-trainable-count">
+<svg class="dg" viewBox="0 0 720 370" role="img" aria-label="Three bars drawn to scale. The full model has 124,441,346 trainable numbers. Frozen weights have 0. The LoRA matrices have 2,666,528, a very thin bar.">
+  <use href="#ic-model" class="ic i1" x="24" y="30" width="46" height="46"/>
+  <text class="t-b" x="88" y="50">Full model before freezing</text>
+  <text class="t-sm t-mute" x="88" y="68">124,441,346 trainable numbers</text>
+  <rect class="b1" x="88" y="80" width="600" height="26" rx="6"/>
+  <use href="#ic-lock" class="ic i7" x="24" y="150" width="46" height="46"/>
+  <text class="t-b" x="88" y="170">Original weights frozen</text>
+  <text class="t-sm t-mute" x="88" y="188">0 trainable numbers</text>
+  <rect class="zone" x="88" y="200" width="600" height="26" rx="6"/>
+  <text class="end t-sm t-mute" x="676" y="218">0</text>
+  <use href="#ic-sync" class="ic i2" x="24" y="270" width="46" height="46"/>
+  <text class="t-b" x="88" y="290">LoRA matrices A and B</text>
+  <text class="t-sm t-mute" x="88" y="308">2,666,528 trainable numbers</text>
+  <rect class="b2" x="88" y="320" width="13" height="26" rx="3"/>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Trainable numbers at three stages.</b> The full model has 124,441,346 trainable numbers. Freezing leaves none. The LoRA matrices add 2,666,528. Bars are drawn to scale.</figcaption>
+<div class="legend"><span><i class="l1"></i>Full model</span><span><i class="l7"></i>Frozen weights</span><span><i class="l2"></i>Trainable LoRA numbers</span></div>
+</figure>
+
+<h4 class="q">What does the model look like now?</h4>
+<p>The code moves the model to a GPU if one is available. Otherwise, it uses the CPU. The name <code>cuda</code> refers to an NVIDIA GPU.</p>
+<pre><code class="lang-python">device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model.to(device)
+print(model)</code></pre>
+<p>The printed output shows the structure of the model. The book writes <code>...</code> where the output for blocks 0 to 10 is left out. Block 11 is the last one shown.</p>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">GPTModel(
+  (tok_emb): Embedding(50257, 768)
+  (pos_emb): Embedding(1024, 768)
+  (drop_emb): Dropout(p=0.0, inplace=False)
+  (trf_blocks): Sequential(
+    ...
+    (11): TransformerBlock(
+      (att): MultiHeadAttention(
+        (W_query): LinearWithLoRA(
+          (linear): Linear(in_features=768, out_features=768, bias=True)
+          (lora): LoRALayer()
+        )
+        (W_key): LinearWithLoRA(
+          (linear): Linear(in_features=768, out_features=768, bias=True)
+          (lora): LoRALayer()
+        )
+        (W_value): LinearWithLoRA(
+          (linear): Linear(in_features=768, out_features=768, bias=True)
+          (lora): LoRALayer()
+        )
+        (out_proj): LinearWithLoRA(
+          (linear): Linear(in_features=768, out_features=768, bias=True)
+          (lora): LoRALayer()
+        )
+        (dropout): Dropout(p=0.0, inplace=False)
+      )
+      (ff): FeedForward(
+        (layers): Sequential(
+          (0): LinearWithLoRA(
+            (linear): Linear(in_features=768, out_features=3072, bias=True)
+            (lora): LoRALayer()
+          )
+          (1): GELU()
+          (2): LinearWithLoRA(
+            (linear): Linear(in_features=3072, out_features=768, bias=True)
+            (lora): LoRALayer()
+          )
+        )
+      )
+      (norm1): LayerNorm()
+      (norm2): LayerNorm()
+      (drop_resid): Dropout(p=0.0, inplace=False)
+    )
+  )
+  (final_norm): LayerNorm()
+  (out_head): LinearWithLoRA(
+    (linear): Linear(in_features=768, out_features=2, bias=True)
+    (lora): LoRALayer()
+  )
+)</code></pre>
+<p>Each new LinearWithLoRA layer has two parts. The <code>linear</code> part is the original layer, set to nontrainable. The <code>lora</code> part is the new LoRA layer, which the book fine-tunes.</p>
+
+<h3 class="q" data-step="how">How do we train the LoRA model?</h3>
+<p>Before training, the book measures the starting accuracy. A <a data-ref="classification-accuracy">classification accuracy</a> is the share of predictions that are correct.</p>
+<p>The code uses the accuracy helper from chapter 6 on 10 batches. A batch is a small group of examples that the model processes at once.</p>
+<pre><code class="lang-python">torch.manual_seed(123)
+
+train_accuracy = calc_accuracy_loader(
+    train_loader, model, device, num_batches=10
+)
+val_accuracy = calc_accuracy_loader(
+    val_loader, model, device, num_batches=10
+)
+test_accuracy = calc_accuracy_loader(
+    test_loader, model, device, num_batches=10
+)
+
+print(f"Training accuracy: {train_accuracy*100:.2f}%")
+print(f"Validation accuracy: {val_accuracy*100:.2f}%")
+print(f"Test accuracy: {test_accuracy*100:.2f}%")</code></pre>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">Training accuracy: 46.25%
+Validation accuracy: 45.00%
+Test accuracy: 48.75%</code></pre>
+<p>These starting values match chapter 6. The reason is that B starts with zeros, so the LoRA layers do not change the output yet.</p>
+<p>Next, the book trains the model with the <a data-ref="supervised-fine-tuning-loop">training function</a> from chapter 6. The text says this takes about 15 minutes on an M3 MacBook Air laptop. On a V100 or A100 GPU, it takes less than half a minute.</p>
+<p class="listing-cap"><b>Listing E.7</b> Fine-tuning a model with LoRA layers</p>
+<pre><code class="lang-python">import time
+from chapter06 import train_classifier_simple
+
+start_time = time.time()
+torch.manual_seed(123)
+optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5, weight_decay=0.1)
+
+num_epochs = 5
+train_losses, val_losses, train_accs, val_accs, examples_seen = \
+    train_classifier_simple(
+        model, train_loader, val_loader, optimizer, device,
+        num_epochs=num_epochs, eval_freq=50, eval_iter=5,
+        tokenizer=tokenizer
+    )
+
+end_time = time.time()
+execution_time_minutes = (end_time - start_time) / 60
+print(f"Training completed in {execution_time_minutes:.2f} minutes.")</code></pre>
+<p>The code works like this, line by line:</p>
+<ul>
+<li><code>import time</code> loads the timing module. <code>from chapter06 import train_classifier_simple</code> loads the chapter 6 training function.</li>
+<li><code>start_time = time.time()</code> records the start time in seconds.</li>
+<li><code>torch.manual_seed(123)</code> sets the random seed. The seed makes random choices repeat on each run.</li>
+<li><code>torch.optim.AdamW(...)</code> creates the <a data-ref="adamw">AdamW</a> optimizer, which updates the trainable parameters. Frozen parameters get no gradient, which is the signal that says how to change a weight. So they stay the same.</li>
+<li><code>lr=5e-5</code> sets the learning rate to 0.00005. The learning rate is the size of each update.</li>
+<li><code>weight_decay=0.1</code> adds a penalty that keeps the weights from growing too large.</li>
+<li><code>num_epochs = 5</code> sets five epochs. One epoch is one full pass over the training data.</li>
+<li><code>train_classifier_simple(...)</code> trains the model. It returns the loss and accuracy history.</li>
+<li><code>eval_freq=50</code> checks the loss every 50 steps. <code>eval_iter=5</code> uses 5 batches for each check, so those accuracies are estimates.</li>
+<li><code>end_time</code> and <code>execution_time_minutes</code> measure the total time in minutes. The last line prints it with two decimal places.</li>
+</ul>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">Ep 1 (Step 000000): Train loss 3.820, Val loss 3.462
+Ep 1 (Step 000050): Train loss 0.396, Val loss 0.364
+Ep 1 (Step 000100): Train loss 0.111, Val loss 0.229
+Training accuracy: 97.50% | Validation accuracy: 95.00%
+Ep 2 (Step 000150): Train loss 0.135, Val loss 0.073
+Ep 2 (Step 000200): Train loss 0.008, Val loss 0.052
+Ep 2 (Step 000250): Train loss 0.021, Val loss 0.179
+Training accuracy: 97.50% | Validation accuracy: 97.50%
+Ep 3 (Step 000300): Train loss 0.096, Val loss 0.080
+Ep 3 (Step 000350): Train loss 0.010, Val loss 0.116
+Training accuracy: 97.50% | Validation accuracy: 95.00%
+Ep 4 (Step 000400): Train loss 0.003, Val loss 0.151
+Ep 4 (Step 000450): Train loss 0.008, Val loss 0.077
+Ep 4 (Step 000500): Train loss 0.001, Val loss 0.147
+Training accuracy: 100.00% | Validation accuracy: 97.50%
+Ep 5 (Step 000550): Train loss 0.007, Val loss 0.094
+Ep 5 (Step 000600): Train loss 0.000, Val loss 0.056
+Training accuracy: 100.00% | Validation accuracy: 97.50%
+
+Training completed in 12.10 minutes.</code></pre>
+<p>The loss falls quickly in the first epoch. The training accuracy reaches 100.00% in epoch 4 and stays there in epoch 5.</p>
+<p>The run took 12.10 minutes. The book says LoRA training takes longer than training without LoRA, as chapter 6 shows.</p>
+<p>The reason is the extra work in each LoRA layer during the <dfn>forward pass</dfn>, which is the calculation from input to output. For larger models, <a data-ref="backpropagation">backpropagation</a> costs more, so LoRA models usually train faster.</p>
+<div class="block note" data-label="Note from the book"><p>The text says training takes about 15 minutes on an M3 MacBook Air. The printed run shows 12.10 minutes. The book does not say which machine printed this output.</p></div>
+
+<h3 class="q" data-step="how">How do we check the loss curves?</h3>
+<p>A loss curve shows how the loss changes during training. When the curve levels off, training has converged. Converged means more training is not expected to help much.</p>
+<p>A loss is a score for how wrong the model's predictions are. Lower loss means better predictions.</p>
+<p>The code below plots the training and validation losses. It uses a plotting helper from chapter 6.</p>
+<pre><code class="lang-python">from chapter06 import plot_values
+
+epochs_tensor = torch.linspace(0, num_epochs, len(train_losses))
+examples_seen_tensor = torch.linspace(0, examples_seen, len(train_losses))
+
+plot_values(
+    epochs_tensor, examples_seen_tensor,
+    train_losses, val_losses, label="loss"
+)</code></pre>
+<ul>
+<li><code>from chapter06 import plot_values</code> loads the chapter 6 plotting helper.</li>
+<li><code>torch.linspace(0, num_epochs, len(train_losses))</code> creates evenly spaced numbers from 0 to 5. There is one number for each recorded loss. These are the epoch positions.</li>
+<li><code>examples_seen_tensor</code> does the same for the number of examples seen. It gives the positions for the top axis.</li>
+<li><code>plot_values(...)</code> draws the training and validation losses. <code>label="loss"</code> names the vertical axis.</li>
+</ul>
+<p>Figure E.5 plots the results.</p>
+<figure class="book-fig" id="fig-12-5"><div class="fig-frame"><img src="assets/figures/fig-12-5.png" alt="Line chart of loss against epochs from 0 to 5. A top axis shows examples seen, with labels from 0 to 5000. The solid blue training loss and the orange dash-dot validation loss start near 3.8 and 3.5, fall sharply, and then level off close to zero." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure E.5</span><b>Training and validation loss curves.</b> Both losses fall sharply at the start. Then they level off close to zero. The book says this means the model is converging.</figcaption>
+<div class="fig-notes"><ol>
+
+<li>The bottom axis shows epochs, from 0 to 5.</li>
+<li>The top axis shows examples seen, with labels from 0 to 5000.</li>
+<li>The solid blue line is the training loss. The orange dash-dot line is the validation loss.</li>
+<li>Both lines fall sharply at the start, then flatten out close to zero.</li>
+</ol></div></figure>
+<div class="block note" data-label="Note from the book"><p>The figure caption says the curves cover six epochs. The code sets num_epochs = 5, and the log shows Ep 1 to Ep 5.</p></div>
+
+<h3 class="q" data-step="example">Example: what accuracy does the trained model reach?</h3>
+<p>The book now measures accuracy on the full training, validation and test sets. The validation and test sets are data the model does not train on. The validation set checks progress, and the test set gives a final check.</p>
+<p>During training, the book used only 5 batches for each estimate. This final check uses the full sets, as the book says.</p>
+<pre><code class="lang-python">train_accuracy = calc_accuracy_loader(train_loader, model, device)
+val_accuracy = calc_accuracy_loader(val_loader, model, device)
+test_accuracy = calc_accuracy_loader(test_loader, model, device)
+
+print(f"Training accuracy: {train_accuracy*100:.2f}%")
+print(f"Validation accuracy: {val_accuracy*100:.2f}%")
+print(f"Test accuracy: {test_accuracy*100:.2f}%")</code></pre>
+<p><b>Output:</b></p>
+<pre><code class="lang-text">Training accuracy: 100.00%
+Validation accuracy: 96.64%
+Test accuracy: 98.00%</code></pre>
+<div class="example book" data-title="Results of the LoRA model"><p>The book reports these results after five epochs of LoRA fine-tuning.</p><p>Training accuracy is 100.00%. Validation accuracy is 96.64%. Test accuracy is 98.00%.</p></div>
+<p>The model has learned the training data perfectly. Its validation and test accuracies are a little lower. This small gap is a sign of <a data-ref="overfitting">overfitting</a>.</p>
+<p>Overfitting means the model fits its training data too closely. It then does less well on new data. The book calls the results very impressive, since only about 2.7 million LoRA weights were trained.</p>
+<div class="block note" data-label="Typo in the book"><p>The text gives 97.33% for the test accuracy. The printed output shows 98.00%. This page uses the printed output.</p></div>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of LoRA?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It trains about 2.7 million numbers instead of 124 million. The book calls this almost 50 times fewer.</li>
+<li>The original weights stay frozen, so training does not change them.</li>
+<li>Rank controls the balance between adaptability and efficiency.</li>
+<li>For larger models, LoRA usually trains faster, because backpropagation costs more there.</li>
+<li>The model reached 98.00% test accuracy while training only the LoRA weights.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>Each LoRA layer adds extra work in the forward pass. The book says LoRA training took longer than training without LoRA, as chapter 6 shows.</li>
+<li>The model can overfit. Training accuracy (100.00%) is higher than validation accuracy (96.64%).</li>
+<li>A higher rank adds more trainable numbers, so the saving gets smaller.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to LoRA?</h3>
+<p>LoRA is one option for fine-tuning. The table compares it with training without LoRA, and with a higher rank.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>LoRA (this section)</td><td>Freezes the original weights. Trains two small matrices beside each Linear layer.</td><td>The model is large, and training every weight costs too much.</td></tr>
+<tr><td>Training without LoRA (chapter 6)</td><td>Trains the model without adding LoRA layers. The book says this run was faster.</td><td>Training time matters most for your model.</td></tr>
+<tr><td>LoRA with a higher rank</td><td>Uses a larger inner size for A and B. Adds more trainable numbers.</td><td>You need more adaptability and can afford more trainable numbers.</td></tr>
+</tbody></table>
+
+<div class="takeaways"><ul>
+<li>A LoRA layer holds two small trainable matrices, A and B. Together they approximate the weight update ΔW.</li>
+<li>Rank sets the inner size of A and B. Alpha scales how much the LoRA output changes the original output.</li>
+<li>B starts with zeros, so the model's output does not change at the start.</li>
+<li>Freezing the original weights leaves 0 trainable numbers. The LoRA layers add 2,666,528 trainable numbers.</li>
+<li>The trainable count is almost 50 times smaller than the original 124,441,346.</li>
+<li>In the book's run, test accuracy reached 98.00%, and training accuracy reached 100.00%.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="lora-layer">LoRA layer</a> · <a data-ref="lora">LoRA</a> · <a data-ref="peft">Parameter-efficient fine-tuning</a> · <a data-ref="freezing-layers">Freezing layers</a> · <a data-ref="classification-head">Classification head</a> · <a data-ref="adamw">AdamW optimizer</a> · <a data-ref="overfitting">Overfitting</a> · <a data-ref="classification-accuracy">Classification accuracy</a> · <a data-ref="fine-tuning">Fine-tuning</a> · <a href="ch12-3-initializing-the-model.html#initializing-the-model">Previous section: initializing the model</a></p></div>
+

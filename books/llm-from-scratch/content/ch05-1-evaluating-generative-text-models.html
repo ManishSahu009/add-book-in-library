@@ -1,0 +1,762 @@
+<h1>Evaluating generative text models</h1>
+<p class="lead">An untrained large language model (LLM) does not write coherent text. This section shows how to score the text that a model generates. It then calculates the training and validation losses, which guide the training.</p>
+<div class="block key" data-label="What you will learn"><ul>
+<li>How does GPT generate text from a starting text?</li>
+<li>What are logits, and how do they become probabilities?</li>
+<li>How is the cross entropy loss calculated, step by step?</li>
+<li>What does perplexity tell us about a model?</li>
+<li>How do we split the data, and how are the training and validation losses calculated?</li>
+</ul></div>
+
+<h2 id="evaluating-generative-text-models">Evaluating generative text models</h2>
+<div class="tldr"><p>We need a number to judge generated text. That number is the loss, and a lower loss means better predictions.</p></div>
+
+<h3 class="q" data-step="what">What does it mean to evaluate generated text?</h3>
+<p>Evaluating a model means measuring how good its output is. A <a data-ref="token">token</a> is a small piece of text, such as a word or part of a word.</p>
+<p>A language model learns <a data-ref="next-word-prediction">next-word prediction</a>. We compare each predicted token with the correct next token in the text. The gap between them is measured by a loss, and a lower loss means better predictions.</p>
+<p>This section first recaps text generation from chapter 4. It then sets up the model for generation and discusses basic ways to evaluate the output. Finally, it calculates the training and validation losses.</p>
+
+<div class="block definition" data-label="Weight parameters"><p>Weights are the trainable numbers that the learning process adjusts. They are also called weight parameters, or simply parameters.</p><p>In PyTorch, weights are stored in linear layers. The book used these layers in chapter 3 for multi-head attention and in chapter 4 for the GPTModel.</p></div>
+
+<figure class="diagram" id="dg-weights-layer">
+<svg class="dg" viewBox="0 0 720 330" role="img" aria-label="A linear layer holds a grid of weights. Its weight attribute reads that grid. model.parameters() returns all trainable values of the whole model.">
+  <rect class="b1" x="20" y="30" width="300" height="110" rx="10"/>
+  <use href="#ic-gear" class="ic i1" x="36" y="46" width="36" height="36"/>
+  <text class="t-b" x="84" y="70">Linear layer</text><text class="t-sm t-mute" x="84" y="90">a PyTorch linear layer</text><text class="t-sm t-mute" x="84" y="110">keeps its weights</text>
+  <path class="ln arr" d="M320 85 H 450"/>
+  <text class="mid t-mono" x="385" y="76">new_layer.weight</text>
+  <rect class="b3" x="470" y="30" width="230" height="110" rx="10"/>
+  <text class="t-b" x="486" y="56">Weight grid</text>
+  <rect class="b0" x="486" y="70" width="40" height="24" rx="4"/><text class="mid t-mono" x="506" y="87">w</text>
+  <rect class="b0" x="534" y="70" width="40" height="24" rx="4"/><text class="mid t-mono" x="554" y="87">w</text>
+  <rect class="b0" x="582" y="70" width="40" height="24" rx="4"/><text class="mid t-mono" x="602" y="87">w</text>
+  <rect class="b0" x="630" y="70" width="40" height="24" rx="4"/><text class="mid t-mono" x="650" y="87">w</text>
+  <rect class="b0" x="486" y="102" width="40" height="24" rx="4"/><text class="mid t-mono" x="506" y="119">w</text>
+  <rect class="b0" x="534" y="102" width="40" height="24" rx="4"/><text class="mid t-mono" x="554" y="119">w</text>
+  <rect class="b0" x="582" y="102" width="40" height="24" rx="4"/><text class="mid t-mono" x="602" y="119">w</text>
+  <rect class="b0" x="630" y="102" width="40" height="24" rx="4"/><text class="mid t-mono" x="650" y="119">w</text>
+  <path class="ln dash" d="M170 140 V 200"/>
+  <text class="t-sm t-mute" x="184" y="174">one of many layers</text>
+  <rect class="b4" x="20" y="200" width="300" height="96" rx="10"/>
+  <use href="#ic-model" class="ic i4" x="36" y="216" width="36" height="36"/>
+  <text class="t-b" x="84" y="240">GPT model</text><text class="t-sm t-mute" x="84" y="260">many linear layers</text><text class="t-sm t-mute" x="84" y="278">each with its own weights</text>
+  <path class="ln arr" d="M320 248 H 466"/>
+  <text class="mid t-mono" x="393" y="238">model.parameters()</text>
+  <rect class="b2" x="470" y="200" width="230" height="96" rx="10"/>
+  <text class="t-b" x="486" y="238">All trainable parameters</text><text class="t-sm t-mute" x="486" y="260">weights and biases</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Where the weights live.</b> A linear layer keeps a grid of weights. The .weight attribute reads one layer. model.parameters() returns every trainable value in the model.</figcaption>
+<div class="legend"><span><i class="l1"></i>Layer</span><span><i class="l3"></i>Weights</span><span><i class="l4"></i>Whole model</span><span><i class="l2"></i>All parameters</span></div>
+</figure>
+
+<h3 class="q" data-step="why">Why do we need a number for the text?</h3>
+<p>An untrained model writes text that makes no sense. We need a measure that shows how far the output is from good text.</p>
+<p>The same number shows progress during training. The book calls the loss a progress and success indicator of training.</p>
+<p>Training uses this number to adjust the weights. The output then moves closer to the target text.</p>
+
+<h3 class="q" data-step="how">How does this chapter proceed?</h3>
+<ol class="steps">
+<li>Recap how GPT generates text from a starting text.</li>
+<li>Evaluate the generated text with a loss.</li>
+<li>Calculate the loss on the training and validation data.</li>
+</ol>
+<p>Later sections train the model and save its weights. Figure 5-2, in the next part, shows this plan.</p>
+
+<h3 class="q" data-step="example">Example: reading weights in code</h3>
+<p>The book names three calls that show where the weights are. The code below is not a full program.</p>
+<pre><code class="lang-python">new_layer = torch.nn.Linear(...)
+new_layer.weight
+model.parameters()</code></pre>
+<ul>
+<li><code>new_layer = torch.nn.Linear(...)</code> creates one linear layer. The dots stand for its settings, which the text does not list.</li>
+<li><code>new_layer.weight</code> reads the weights of that one layer.</li>
+<li><code>model.parameters()</code> returns all trainable parameters of the model. These include the weights and the biases. Training uses them later.</li>
+</ul>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of a loss score?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>It gives one number that is easy to track during training.</li>
+<li>Training uses the same number to adjust the weights.</li>
+<li>It can be calculated on any batch of text, as the later parts of this section show.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>It scores only the next token. It does not judge meaning or style directly.</li>
+<li>A low loss does not, by itself, prove that the text is coherent. The book adds other ways to assess quality in later chapters.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to a loss score?</h3>
+<p>The loss suits training. Other methods suit the final check of the output.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Loss on the next tokens (this chapter)</td><td>One number, calculated from predicted and correct tokens.</td><td>You need a number to track during training.</td></tr>
+<tr><td>Reading the output by hand</td><td>A person judges the meaning and style directly.</td><td>You check a few samples at the end. It is slow for many samples.</td></tr>
+<tr><td>Task measures in later chapters</td><td>The book adds measures for specific tasks, such as <a data-ref="classification-accuracy">classification accuracy</a>.</td><td>You fine-tune the model for a task with a clear right answer.</td></tr>
+</tbody></table>
+<p>Use the loss during training. Use the other methods to judge the final output.</p>
+
+<h2 id="using-gpt-to-generate-text">Using GPT to generate text</h2>
+<div class="tldr"><p>Text generation turns a starting text into new tokens. The untrained model gives random output, which shows why we need a loss.</p></div>
+
+<figure class="book-fig" id="fig-5-2"><div class="fig-frame"><img src="assets/figures/fig-5-2.png" alt="Chart of the seven steps for building an LLM. Steps 1 to 3, text generation, text evaluation and training and validation losses, are blue. Steps 4 to 7 are pink." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-2</span>The plan for this chapter. Steps 1 to 3 are covered in this first part. Steps 4 to 7 come later.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the top left with step 1, text generation.</li>
+<li>Step 2, text evaluation, measures how well the model performs.</li>
+<li>Step 3, training and validation losses, applies the evaluation to the full data.</li>
+<li>Steps 4 to 7 (training, text generation strategies, saving weights and loading pretrained weights) follow.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what">What is text generation with GPT?</h3>
+<p>Text generation means the model adds new tokens to a starting text. We reuse the GPTModel class and the <a data-ref="gpt-config">GPT_CONFIG_124M</a> settings from chapter 4. GPT stands for generative pre-trained transformer, a decoder-only model.</p>
+<p>We also adopt the <code>generate_text_simple</code> function from chapter 4. We add two helper functions, <code>text_to_token_ids</code> and <code>token_ids_to_text</code>, to convert between text and token IDs.</p>
+<p>The model reads the starting text and predicts the next tokens. The code in this part adds 10 new tokens to the text "Every effort moves you".</p>
+
+<h3 class="q" data-step="why">Why do we start with an untrained model?</h3>
+<p>The untrained model shows the problem clearly. Its output is not coherent, so we need a way to measure quality.</p>
+<p>The first output also gives a starting point. After training, we can compare the new output with it.</p>
+
+<h3 class="q" data-step="how">How does GPT turn text into new text?</h3>
+<ol class="steps">
+<li>The tokenizer converts the input text into <a data-ref="token-id">token IDs</a>. A token ID is the number that stands for one token.</li>
+<li>The model receives the token IDs and produces logits.</li>
+<li>The logits become token IDs again. The tokenizer decodes them into text.</li>
+</ol>
+
+<figure class="book-fig" id="fig-5-3"><div class="fig-frame"><img src="assets/figures/fig-5-3.png" alt="Three-step flow. The text Every effort moves you becomes four token IDs. A GPTModel box turns them into a tensor of logits. The tokenizer then decodes the result into text." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-3</span>Text goes in as token IDs, and logits come out. The logits are then turned back into token IDs and text.</figcaption>
+<div class="fig-notes"><ol>
+<li>Start at the left with the input text, "Every effort moves you".</li>
+<li>The first arrow, <code>text_to_token_ids()</code>, turns the text into token IDs. The tokenizer does this work.</li>
+<li>The GPTModel box turns the token IDs into a tensor of logits. The figure shows four rows, one for each input token.</li>
+<li>The last arrow, <code>token_ids_to_text()</code>, decodes the result. The text at the right is only an example. The code below gives different text.</li>
+</ol></div></figure>
+
+<h4 class="q" id="c-logits" data-def="Logits are the raw scores a model gives each token in its vocabulary, before softmax turns them into probabilities.">What are logits?</h4>
+<p><dfn>Logits</dfn> are the raw scores that the model gives each token in its <a data-ref="vocabulary">vocabulary</a>. The vocabulary is the list of all tokens that the model knows.</p>
+<p>The logits are not yet probabilities. The softmax function turns them into probabilities that add up to 1.</p>
+<div class="example book" data-title="Four input tokens, four logit vectors"><p>Figure 5-3 shows four input token IDs. The model returns four logit vectors, one per row. Each row has 50,257 numbers, one for each token in the vocabulary.</p></div>
+<div class="block note" data-label="Note on the book"><p>On book page 131, logits are called vectors that represent a probability distribution. On book page 139, the book calls them unscaled outputs before softmax. This section uses the second description.</p></div>
+
+<h3 class="q" data-step="example">Example: generate 10 tokens with the untrained model</h3>
+<p>The setup code below loads the model. It is shown in full, as the book prints it.</p>
+<pre><code class="lang-python">import torch
+from chapter04 import GPTModel
+
+GPT_CONFIG_124M = {
+    "vocab_size": 50257,
+    "context_length": 256,
+    "emb_dim": 768,
+    "n_heads": 12,
+    "n_layers": 12,
+    "drop_rate": 0.1,
+    "qkv_bias": False
+}
+torch.manual_seed(123)
+model = GPTModel(GPT_CONFIG_124M)
+model.eval()</code></pre>
+<ul>
+<li><code>import torch</code> and <code>from chapter04 import GPTModel</code> load PyTorch and the model class from chapter 4.</li>
+<li><code>vocab_size</code> is 50,257. The book's callout says <code>context_length</code> is shortened from 1,024 to 256 tokens.</li>
+<li>A shorter context lowers the compute needed. This makes training possible on a standard laptop.</li>
+<li><code>drop_rate</code> sets dropout to 0.1. Dropout switches off some values at random during training. The book notes that setting it to 0 is possible and common.</li>
+<li><code>torch.manual_seed(123)</code> fixes the random numbers, so the results repeat.</li>
+<li><code>model.eval()</code> puts the model in evaluation mode, so it is not training.</li>
+</ul>
+<p>The original GPT-2 model with 124 million parameters handles up to 1,024 tokens. After training, the book changes the context size back to 1,024 when it loads pretrained weights.</p>
+
+<p class="listing-cap"><b>Listing 5.1</b> Utility functions for text to token ID conversion</p>
+<pre><code class="lang-python">import tiktoken
+from chapter04 import generate_text_simple
+
+def text_to_token_ids(text, tokenizer):
+    encoded = tokenizer.encode(text, allowed_special={'&lt;|endoftext|&gt;'})
+    encoded_tensor = torch.tensor(encoded).unsqueeze(0)
+    return encoded_tensor
+
+def token_ids_to_text(token_ids, tokenizer):
+    flat = token_ids.squeeze(0)
+    return tokenizer.decode(flat.tolist())
+
+start_context = "Every effort moves you"
+tokenizer = tiktoken.get_encoding("gpt2")
+
+token_ids = generate_text_simple(
+    model=model,
+    idx=text_to_token_ids(start_context, tokenizer),
+    max_new_tokens=10,
+    context_size=GPT_CONFIG_124M["context_length"]
+)
+print("Output text:\n", token_ids_to_text(token_ids, tokenizer))</code></pre>
+<ul>
+<li><code>text_to_token_ids</code> turns text into token IDs with <code>tokenizer.encode</code>. The <code>allowed_special</code> argument lets the special end-of-text token pass through.</li>
+<li><code>.unsqueeze(0)</code> adds the batch dimension. The book's callout says it adds the batch dimension.</li>
+<li><code>token_ids_to_text</code> does the reverse. <code>.squeeze(0)</code> removes the batch dimension, and <code>tokenizer.decode</code> turns the IDs back into text.</li>
+<li><code>start_context</code> holds the starting text. <code>tiktoken.get_encoding("gpt2")</code> loads the GPT-2 tokenizer.</li>
+<li><code>max_new_tokens=10</code> asks for 10 new tokens. <code>context_size</code> gives the context length of 256.</li>
+<li>The last line prints the generated text.</li>
+</ul>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Output text:
+ Every effort moves you rentingetic wasn? refres RexMeCHicular stren</code></pre>
+<p>The text is not coherent, because the model is not trained. To judge coherence, we need a numerical method. That method also lets us track progress during training.</p>
+<p>Next, we calculate a loss for the generated outputs. The loss is a progress and success indicator for training. Later chapters review other ways to assess quality too.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this generation method?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Each step has one job: encode the text, predict tokens, or decode the IDs.</li>
+<li>The same code works for any starting text. Only <code>start_context</code> changes.</li>
+<li>A shorter context length of 256 lowers the compute needed.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The output is random until the model is trained.</li>
+<li>The model can only use up to 256 tokens of context.</li>
+<li>Each new token needs another run of the model.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this way of choosing tokens?</h3>
+<p>The code in this part picks the most likely next token each time. Other strategies add variety, and the book adds them later to reduce memorization.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Most likely token (<a data-ref="greedy-decoding">greedy decoding</a>)</td><td>Picks the token with the highest probability at each step.</td><td>You want the same output each time for the same start text.</td></tr>
+<tr><td><a data-ref="probabilistic-sampling">Probabilistic sampling</a></td><td>Picks tokens at random, so likely tokens are picked more often.</td><td>You want more varied text.</td></tr>
+<tr><td><a data-ref="temperature-scaling">Temperature scaling</a> and <a data-ref="top-k-sampling">top-k sampling</a></td><td>Change the probabilities before sampling.</td><td>You want to control how random the text is.</td></tr>
+</tbody></table>
+
+<h2 id="calculating-the-text-generation-loss">Calculating the text generation loss</h2>
+<div class="tldr"><p>The loss scores how well the model predicts the correct next tokens. We take the probability of each correct token, apply a logarithm, average the results, and flip the sign.</p></div>
+
+<figure class="book-fig" id="fig-5-5"><div class="fig-frame"><img src="assets/figures/fig-5-5.png" alt="Chart of the seven LLM steps. Step 1, text generation, has a check mark. Step 2, text evaluation, is highlighted. Steps 3 to 7 follow." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-5</span>Step 1 is done. This topic builds step 2, text evaluation, which is the loss computation.</figcaption>
+<div class="fig-notes"><ol>
+<li>Step 1, text generation, has a check mark. It is complete.</li>
+<li>Step 2, text evaluation, is highlighted. This topic implements it.</li>
+<li>The note on the left says: implement the loss computation to evaluate how well the model performs.</li>
+<li>Step 3 applies the same loss to the full dataset. It is the last part of this section.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what" id="c-cross-entropy-loss" data-def="Cross entropy loss measures how far the model's predicted token probabilities are from the correct tokens. A lower value means better predictions.">What is the cross entropy loss?</h3>
+<p><dfn>Cross entropy loss</dfn> measures the difference between two probability distributions. One is the true labels, which are the correct tokens. The other is the model's predicted probabilities.</p>
+<p>A lower cross entropy loss means the model gives the correct tokens higher probabilities.</p>
+<div class="example illustrative" data-title="One correct token"><p>Suppose the model gives the correct next token a probability of 0.5. Its loss is the negative natural logarithm of 0.5, which is about 0.69. These values are illustrative and not from the book.</p></div>
+
+<h3 class="q" data-step="why">Why do we need a loss for training?</h3>
+<p>Training must know how far the output is from the target text. The loss gives that distance as one number.</p>
+<p>Training aims to raise the probability of the correct token IDs. The loss measures how far the model is from that goal.</p>
+<div class="block note" data-label="Backpropagation"><p>Training changes the weights with <a data-ref="backpropagation">backpropagation</a>, a standard way to train deep neural networks.</p><p>Backpropagation needs a loss function. The loss function measures how far the predictions are from the desired output. Appendix A covers this in more detail.</p></div>
+
+<h3 class="q" data-step="how">How does the model pick the next token?</h3>
+<p>Figure 5-4 shows five steps from input text to generated text. These are the same steps that <code>generate_text_simple</code> runs inside.</p>
+<p>We need these steps before we can compute a loss. The figure uses a small seven-token vocabulary, so it fits on one page.</p>
+<p>The real GPT-2 vocabulary has 50,257 tokens. Its token IDs therefore run from 0 to 50,256. The code uses two input texts, "every effort moves" and "I really like".</p>
+<p>The code first defines the inputs. <code>torch.tensor</code> creates a tensor, which is a grid of numbers with one or more dimensions. These token IDs are the two input texts.</p>
+<pre><code class="lang-python">inputs = torch.tensor([[16833, 3626, 6100],   # ["every effort moves",
+                       [40,    1107, 588]])   #  "I really like"]</code></pre>
+<p>The book then lists the targets. These are the token IDs the model should produce.</p>
+<pre><code class="lang-python">targets = torch.tensor([[3626, 6100, 345  ],  # [" effort moves you",
+                        [1107, 588, 11311]])  #  " really like chocolate"]</code></pre>
+<ul>
+<li><code>inputs</code> has one row per input text, with three token IDs per row.</li>
+<li><code>targets</code> has the correct next tokens. Each target row is the input row shifted one position forward.</li>
+</ul>
+<p>This shift teaches the model to predict the next token. The idea comes from <a data-ref="input-target-pairs">input-target pairs</a> in chapter 2.</p>
+<p>Figure 5-4 also shows the vocabulary and its reverse mapping.</p>
+<pre><code class="lang-python">vocabulary = {
+"a":       0,
+"effort":  1,
+"every":   2,
+"forward": 3,
+"moves":   4,
+"you":     5,
+"zoo":     6
+}
+
+inverse_vocabulary = {
+0: "a",
+1: "effort",
+2: "every",
+3: "forward",
+4: "moves",
+5: "you",
+6: "zoo"
+}</code></pre>
+<ul>
+<li><code>vocabulary</code> maps each word to its token ID. This is step 1 in Figure 5-4.</li>
+<li><code>inverse_vocabulary</code> maps each token ID back to its word. This is step 5.</li>
+</ul>
+
+<figure class="book-fig" id="fig-5-4"><div class="fig-frame"><img src="assets/figures/fig-5-4.png" alt="Five steps with a seven-token vocabulary. The inputs every, effort and moves become IDs 2, 1 and 4. Each input gets seven probabilities. The highest values, 0.60, 0.35 and 0.34, give the output effort, moves and you." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-4</span>For each input token, the model gives a row of probabilities over the vocabulary. The highest probability in each row gives the next token ID. Those IDs are mapped back to text.</figcaption>
+<div class="fig-notes"><ol>
+<li>Step 1: the vocabulary maps the words "every", "effort" and "moves" to token IDs 2, 1 and 4.</li>
+<li>Step 2: <code>softmax</code> gives each input a row of seven probabilities.</li>
+<li>Step 3: <code>argmax</code> finds the highest value in each row. The highlighted values are 0.60, 0.35 and 0.34.</li>
+<li>Step 4: the index positions of those values are the predicted token IDs 1, 4 and 5.</li>
+<li>Step 5: the inverse vocabulary maps these IDs back to "effort", "moves" and "you".</li>
+</ol></div></figure>
+
+<p>Next, the model turns the logits into probabilities with <a data-ref="softmax">softmax</a>. The two inputs go through the model first.</p>
+<pre><code class="lang-python">with torch.no_grad():
+    logits = model(inputs)
+probas = torch.softmax(logits, dim=-1)
+print(probas.shape)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">torch.Size([2, 3, 50257])</code></pre>
+<ul>
+<li><code>torch.no_grad()</code> turns off gradient tracking. Gradients are needed only for learning, and the model is not training yet.</li>
+<li><code>model(inputs)</code> returns the logits for the two inputs.</li>
+<li><code>torch.softmax(logits, dim=-1)</code> turns the logits into probability scores, called <code>probas</code>.</li>
+<li>The shape has three numbers. The 2 is the batch size (two texts). The 3 is the number of tokens in each text. The 50,257 is the vocabulary size.</li>
+</ul>
+<div class="block note" data-label="Note on the book"><p>On book page 134, the book calls the last number the embedding dimensionality. Here it equals the vocabulary size, not the embedding size.</p></div>
+
+<p>Steps 3 and 4 pick the most likely token in each row, using <code>argmax</code>.</p>
+<pre><code class="lang-python">token_ids = torch.argmax(probas, dim=-1, keepdim=True)
+print("Token IDs:\n", token_ids)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Token IDs:
+ tensor([[[16657],
+         [  339],
+         [42826]],
+        [[49906],
+         [29669],
+         [41751]]])</code></pre>
+<ul>
+<li><code>torch.argmax</code> returns the index of the largest value in each row. That index is the predicted token ID.</li>
+<li><code>dim=-1</code> works along the vocabulary dimension. <code>keepdim=True</code> keeps one ID per row in the output shape.</li>
+<li>The output has two batches. Each batch holds three predicted token IDs.</li>
+</ul>
+<p>Step 5 converts the token IDs back into text.</p>
+<pre><code class="lang-python">print(f"Targets batch 1: {token_ids_to_text(targets[0], tokenizer)}")
+print(f"Outputs batch 1:"
+      f" {token_ids_to_text(token_ids[0].flatten(), tokenizer)}")</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Targets batch 1:  effort moves you
+Outputs batch 1:  Armed heNetflix</code></pre>
+<p>The model's output differs from the targets. The model is not trained yet, so it produces random text.</p>
+
+<h3 class="q" data-step="example">Example: the untrained model's probabilities</h3>
+<p>Before training, the model gives each vocabulary position a random probability. Figure 5-6 shows this for the three inputs "every", "effort" and "moves".</p>
+
+<figure class="book-fig" id="fig-5-6"><div class="fig-frame"><img src="assets/figures/fig-5-6.png" alt="Three rows of random probabilities over seven vocabulary positions, for the inputs every, effort and moves. Highlighted values sit at the target positions effort, moves and you." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-6</span>Before training, the model gives random next-token probabilities. Training should raise the probabilities of the highlighted target tokens.</figcaption>
+<div class="fig-notes"><ol>
+<li>The three inputs on the left are "every", "effort" and "moves".</li>
+<li>Each row has seven values. Each position matches one word in the vocabulary.</li>
+<li>The untrained values are random. They hover around 1/7, which is about 0.14.</li>
+<li>The highlighted positions are the targets "effort", "moves" and "you", with IDs 1, 4 and 5.</li>
+<li>Training aims to raise these highlighted values.</li>
+</ol></div></figure>
+
+<p>The figure has seven positions, so the values start near 1/7. The real vocabulary has 50,257 tokens. There, the starting values are near 0.00002 (1/50,257).</p>
+<p>The code below prints the untrained probabilities of the correct target tokens, for each input text.</p>
+<pre><code class="lang-python">text_idx = 0
+target_probas_1 = probas[text_idx, [0, 1, 2], targets[text_idx]]
+print("Text 1:", target_probas_1)
+
+text_idx = 1
+target_probas_2 = probas[text_idx, [0, 1, 2], targets[text_idx]]
+print("Text 2:", target_probas_2)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Text 1: tensor([7.4541e-05, 3.1061e-05, 1.1563e-05])
+Text 2: tensor([1.0337e-05, 5.6776e-05, 4.7559e-06])</code></pre>
+<ul>
+<li><code>text_idx</code> chooses one of the two input texts.</li>
+<li><code>probas[text_idx, [0, 1, 2], targets[text_idx]]</code> picks, for each of the three positions, the probability of the correct target token.</li>
+<li>All six values are far below 0.001. The model has not learned the targets yet.</li>
+</ul>
+<p>Training aims to maximize the likelihood of the correct token, relative to the other tokens. The higher the probability at the correct positions, the better the model. The model should then pick the correct next token more often.</p>
+
+<h3 class="q">How do we calculate the loss step by step?</h3>
+<p>Figure 5-7 shows the six steps of the loss. Steps 1 to 3 are done, because they produce the target probabilities above.</p>
+
+<figure class="book-fig" id="fig-5-7"><div class="fig-frame"><img src="assets/figures/fig-5-7.png" alt="Six-step chart with values. Logits are step 1, probabilities step 2 and target probabilities step 3. Log probabilities are step 4, the average log probability is step 5, and the negative average log probability, 10.7940, is step 6." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-7</span>The loss has six steps. Steps 1 to 3 give the target probabilities. Steps 4 to 6 turn them into the loss.</figcaption>
+<div class="fig-notes"><ol>
+<li>Steps 1 to 3 (logits, probabilities and target probabilities) are already done in the code above.</li>
+<li>Step 4 takes the logarithm of each target probability. These are the log probabilities.</li>
+<li>Step 5 averages the log probabilities into one value, -10.7940 in the book's example.</li>
+<li>Step 6 multiplies the average by -1. The result, 10.7940, is the loss that we want to compute.</li>
+</ol></div></figure>
+
+<p>Step 4 applies the logarithm to the target probabilities. A logarithm of a small probability is a large negative number, so the values below are negative.</p>
+<p>The book says logarithms are easier to handle in optimization. Appendix B gives a lecture on this topic.</p>
+<pre><code class="lang-python">log_probas = torch.log(torch.cat((target_probas_1, target_probas_2)))
+print(log_probas)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor([ -9.5042, -10.3796, -11.3677, -11.4798,  -9.7764, -12.2561])</code></pre>
+<ul>
+<li><code>torch.cat</code> joins the two tensors of target probabilities into one tensor of six values.</li>
+<li><code>torch.log</code> takes the logarithm of each value. All results are below zero, because each probability is below 1.</li>
+</ul>
+
+<p>Step 5 averages the six log probabilities into one score.</p>
+<pre><code class="lang-python">avg_log_probas = torch.mean(log_probas)
+print(avg_log_probas)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor(-10.7940)</code></pre>
+<p>Training aims to bring the average log probability toward 0. In deep learning, the common practice is to bring the negative average down to 0. So step 6 multiplies the average by -1.</p>
+<pre><code class="lang-python">neg_avg_log_probas = avg_log_probas * -1
+print(neg_avg_log_probas)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor(10.7940)</code></pre>
+<p>Turning -10.7940 into 10.7940 gives the cross entropy loss. The two terms are often used for the same value.</p>
+<div class="block note" data-label="Cross entropy loss"><p>Cross entropy loss is a popular measure in machine learning. It compares the true distribution of labels with the model's predicted distribution.</p><p>PyTorch's <code>cross_entropy</code> function computes this measure. It is similar to the negative average log probability of the target tokens.</p></div>
+
+<h3 class="q">How does PyTorch calculate the loss in one call?</h3>
+<p>PyTorch's cross entropy function does all six steps for us. First, we check the shapes of the logits and the targets.</p>
+<pre><code class="lang-python">print("Logits shape:", logits.shape)
+print("Targets shape:", targets.shape)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Logits shape: torch.Size([2, 3, 50257])
+Targets shape: torch.Size([2, 3])</code></pre>
+<p>The logits have three dimensions: batch size, number of tokens, and vocabulary size. The targets have two: batch size and number of tokens.</p>
+<p>The cross entropy function expects one row per token. So we merge the batch and token dimensions into one.</p>
+<pre><code class="lang-python">logits_flat = logits.flatten(0, 1)
+targets_flat = targets.flatten()
+print("Flattened logits:", logits_flat.shape)
+print("Flattened targets:", targets_flat.shape)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Flattened logits: torch.Size([6, 50257])
+Flattened targets: torch.Size([6])</code></pre>
+
+<figure class="diagram" id="dg-tensor-shapes">
+<svg class="dg" viewBox="0 0 720 520" role="img" aria-label="Logits with shape 2 by 3 by 50257 are flattened into 6 rows of 50257 scores. Targets with shape 2 by 3 are flattened into 6 values.">
+  <text class="t-b" x="20" y="28">Logits: shape [2, 3, 50257]</text>
+  <rect class="zone" x="20" y="40" width="420" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="62">BATCH 1</text>
+  <rect class="b1" x="36" y="72" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="88">token 1: 50,257 scores</text>
+  <rect class="b1" x="36" y="100" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="116">token 2: 50,257 scores</text>
+  <rect class="b1" x="36" y="128" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="144">token 3: 50,257 scores</text>
+  <rect class="zone" x="20" y="176" width="420" height="120" rx="12"/>
+  <text class="t-sm t-mute t-b" x="36" y="198">BATCH 2</text>
+  <rect class="b1" x="36" y="208" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="224">token 1: 50,257 scores</text>
+  <rect class="b1" x="36" y="236" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="252">token 2: 50,257 scores</text>
+  <rect class="b1" x="36" y="264" width="392" height="22" rx="6"/><text class="mid t-sm" x="232" y="280">token 3: 50,257 scores</text>
+  <path class="ln arr" d="M230 300 V 334"/>
+  <text class="t-mono" x="244" y="322">flatten(0, 1)</text>
+  <text class="t-b" x="20" y="358">Flattened logits: shape [6, 50257]</text>
+  <rect class="b1" x="36" y="370" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="383">row 1</text>
+  <rect class="b1" x="36" y="394" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="407">row 2</text>
+  <rect class="b1" x="36" y="418" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="431">row 3</text>
+  <rect class="b1" x="36" y="442" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="455">row 4</text>
+  <rect class="b1" x="36" y="466" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="479">row 5</text>
+  <rect class="b1" x="36" y="490" width="404" height="18" rx="5"/><text class="mid t-sm" x="238" y="503">row 6</text>
+  <text class="t-b" x="480" y="28">Targets: shape [2, 3]</text>
+  <rect class="b2" x="480" y="40" width="60" height="30" rx="6"/><text class="mid t-sm" x="510" y="60">3626</text>
+  <rect class="b2" x="548" y="40" width="60" height="30" rx="6"/><text class="mid t-sm" x="578" y="60">6100</text>
+  <rect class="b2" x="616" y="40" width="60" height="30" rx="6"/><text class="mid t-sm" x="646" y="60">345</text>
+  <rect class="b2" x="480" y="78" width="60" height="30" rx="6"/><text class="mid t-sm" x="510" y="98">1107</text>
+  <rect class="b2" x="548" y="78" width="60" height="30" rx="6"/><text class="mid t-sm" x="578" y="98">588</text>
+  <rect class="b2" x="616" y="78" width="60" height="30" rx="6"/><text class="mid t-sm" x="646" y="98">11311</text>
+  <path class="ln arr" d="M578 114 V 140"/>
+  <text class="t-mono" x="592" y="132">flatten()</text>
+  <text class="t-b" x="480" y="170">Targets: shape [6]</text>
+  <rect class="b2" x="480" y="182" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="199">3626</text>
+  <rect class="b2" x="480" y="212" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="229">6100</text>
+  <rect class="b2" x="480" y="242" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="259">345</text>
+  <rect class="b2" x="480" y="272" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="289">1107</text>
+  <rect class="b2" x="480" y="302" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="319">588</text>
+  <rect class="b2" x="480" y="332" width="120" height="24" rx="6"/><text class="mid t-sm" x="540" y="349">11311</text>
+</svg>
+<figcaption><span class="fig-tag new">New diagram</span><b>Flattening the tensors.</b> The batch and token dimensions merge into one row dimension. Logits go from 2 by 3 rows to 6 rows. Targets go from 2 by 3 values to 6.</figcaption>
+<div class="legend"><span><i class="l1"></i>Logit scores</span><span><i class="l2"></i>Target token IDs</span></div>
+</figure>
+
+<pre><code class="lang-python">loss = torch.nn.functional.cross_entropy(logits_flat, targets_flat)
+print(loss)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">tensor(10.7940)</code></pre>
+<p>The result is the same as the manual steps in Figure 5-7.</p>
+<ul>
+<li><code>logits_flat</code> has 6 rows, one per token across both batches. Each row has 50,257 scores.</li>
+<li><code>targets_flat</code> holds the 6 correct token IDs, in the same order.</li>
+<li><code>torch.nn.functional.cross_entropy</code> computes the loss in one call.</li>
+</ul>
+
+<h3 class="q" id="c-perplexity" data-def="Perplexity is the exponential of the loss. It can be read as how many tokens the model is unsure between.">What is perplexity?</h3>
+<div class="block definition" data-label="Perplexity"><p>Perplexity is often used with cross entropy loss to evaluate language models. It gives a more readable view of the model's uncertainty about the next token.</p><p>A lower perplexity means the predictions are closer to the actual distribution of words.</p></div>
+<p>Perplexity is the exponential of the loss. PyTorch computes it with <code>torch.exp</code>.</p>
+<pre><code class="lang-python">perplexity = torch.exp(loss)</code></pre>
+<p>The book reports this result:</p>
+<pre><code class="lang-text">tensor(48725.8203)</code></pre>
+<ul>
+<li><code>torch.exp(loss)</code> raises the number e to the power of the loss.</li>
+<li>The loss here is 10.7940. The perplexity is 48,725.8203.</li>
+</ul>
+<div class="example illustrative" data-title="A loss of 0"><p>For example, a loss of 0 gives a perplexity of 1, because e to the power of 0 is 1. This is an illustrative value, not from the book.</p></div>
+<p>Perplexity is easier to interpret than the raw loss. It shows the effective number of tokens the model is unsure about at each step.</p>
+<p>Here, the model is unsure which of 48,725 tokens to generate next. That is the book's reading of this value.</p>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of cross entropy loss?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>One built-in PyTorch function does all six steps.</li>
+<li>It equals the negative average log probability, so both describe the same result.</li>
+<li>Training uses it with backpropagation to adjust the weights.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The raw value is hard to read. Perplexity is easier to interpret.</li>
+<li>Each target is one exact token ID. Another word that also fits the text counts as a miss.</li>
+<li>The one-line function hides the six steps. Checking them by hand, as the book does, helps learners see what happens.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to cross entropy loss?</h3>
+<p>The book calls cross entropy a popular measure for this kind of training. The other rows below show the same value or a related score.</p>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Cross entropy loss (<code>cross_entropy</code>)</td><td>One call computes all six steps.</td><td>You train a model on next-token targets.</td></tr>
+<tr><td>Negative average log probability</td><td>The same value, calculated step by step.</td><td>You want to see each step, as in Figure 5-7.</td></tr>
+<tr><td><a href="#c-perplexity">Perplexity</a></td><td>The exponential of the loss. It is easier to read as a count of tokens.</td><td>You want to explain how unsure the model is.</td></tr>
+</tbody></table>
+
+<h2 id="calculating-the-training-and-validation-set-losses">Calculating the training and validation set losses</h2>
+<div class="tldr"><p>We split the text into a training set and a validation set. Then we calculate the loss on both sets, using batches from data loaders.</p></div>
+
+<figure class="book-fig" id="fig-5-8"><div class="fig-frame"><img src="assets/figures/fig-5-8.png" alt="Chart of the seven LLM steps. Steps 1 and 2 have check marks. Step 3, training and validation losses, is highlighted, with a note to apply the loss to the entire dataset, split into training and validation portions." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-8</span>Steps 1 and 2 are done, including the cross entropy loss. This topic applies that loss to the whole text dataset.</figcaption>
+<div class="fig-notes"><ol>
+<li>Steps 1 and 2 have check marks. The cross entropy loss from the last topic belongs to step 2.</li>
+<li>Step 3, training and validation losses, is highlighted.</li>
+<li>The note below step 3 says to apply the loss to the entire dataset, split into training and validation portions.</li>
+<li>Step 4, the training function, uses these losses. It is covered in the next section.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="what" id="c-train-validation-split" data-def="A train-validation split divides the data into a training set, which teaches the model, and a validation set, which checks the model on text it does not train on.">What are the training and validation sets?</h3>
+<p>The <dfn>training set</dfn> is the part of the data that the model learns from. The <dfn>validation set</dfn> is a separate part that checks the model during training.</p>
+<p>The model does not learn from the validation text. Its loss on that text shows how well the model handles text it has not trained on.</p>
+<div class="example book" data-title="The Verdict, split 90 and 10"><p>The book uses "The Verdict", a short story by Edith Wharton, which chapter 2 also used. It is in the public domain, so there are no usage-rights concerns.</p><p>The code puts 90% of the characters in the training set and 10% in the validation set. The text is small, so the code runs in minutes on a standard laptop, even without a high-end GPU.</p></div>
+
+<h3 class="q" data-step="why">Why do we check the validation loss?</h3>
+<p>The training loss alone does not show how the model does on new text. The validation loss gives a second view of progress.</p>
+<p>Later, the gap between the two losses helps us spot <a data-ref="overfitting">overfitting</a>. Overfitting means the model learns the training text too closely and does worse on other text.</p>
+
+<h3 class="q" data-step="how">How do we prepare the data?</h3>
+<ol class="steps">
+<li>Load the text file and count its characters and tokens.</li>
+<li>Split the text: 90% for training and 10% for validation.</li>
+<li>Create a <a data-ref="data-loader">data loader</a> for each set, with batches of two samples.</li>
+<li>Check the shape of the batches.</li>
+</ol>
+<p>Figure 5-9 shows the pipeline. For clarity, it uses a max length of 6. The real code uses the context length of 256.</p>
+
+<figure class="book-fig" id="fig-5-9"><div class="fig-frame"><img src="assets/figures/fig-5-9.png" alt="Pipeline from left to right. The input text is split into a large training part and a small validation part. The training text is tokenized, cut into chunks of length 6, and shuffled into batches of size 2." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-9</span>The data loader pipeline. The text is split, tokenized, cut into chunks of length 6, and grouped into batches of 2. Only the training part is shown in the tokenizing steps.</figcaption>
+<div class="fig-notes"><ol>
+<li>Step 1, on the left: the input text. Most of it is used for training, and a small part for validation.</li>
+<li>Step 2: the tokenizer turns the training text into token IDs. The figure shows this only for the training part.</li>
+<li>Step 3: the token IDs are cut into chunks of length 6. The second sample starts 6 tokens later, so samples do not overlap.</li>
+<li>Step 4: the chunks are shuffled and grouped into batches of 2. The figure ends with the last batch.</li>
+<li>The example text is placeholder text for this figure only.</li>
+</ol></div></figure>
+
+<div class="block note" data-label="Note"><p>The training data is split into chunks of similar size, for simplicity and efficiency. In practice, training on inputs of different lengths can help the LLM generalize.</p></div>
+
+<h3 class="q" data-step="example">Example: the data preparation code for The Verdict</h3>
+<div class="block note" data-label="Note"><p>Readers can also build a larger dataset. The book notes more than 60,000 public domain books from Project Gutenberg, with details in appendix D.</p></div>
+<div class="block note" data-label="The cost of pretraining LLMs"><p>The book gives a rough estimate for the Llama 2 model, which has 7 billion parameters. It needed 184,320 hours on A100 GPUs (graphics processing units), and it processed 2 trillion tokens.</p><p>An 8 × A100 cloud server on AWS (Amazon Web Services) costs around $30 per hour. The book estimates the training cost at around $690,000, calculated as 184,320 hours divided by 8, then multiplied by $30.</p><p>Note: 184,320 divided by 8 is 23,040 hours, and 23,040 hours at $30 is $691,200. The book's figure of around $690,000 is a rounded estimate.</p></div>
+<p>The code below loads the text file, "the-verdict.txt". It then counts the characters and tokens.</p>
+<pre><code class="lang-python">file_path = "the-verdict.txt"
+with open(file_path, "r", encoding="utf-8") as file:
+    text_data = file.read()</code></pre>
+<pre><code class="lang-python">total_characters = len(text_data)
+total_tokens = len(tokenizer.encode(text_data))
+print("Characters:", total_characters)
+print("Tokens:", total_tokens)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Characters: 20479
+Tokens: 5145</code></pre>
+<ul>
+<li><code>open(file_path, "r", encoding="utf-8")</code> opens the file for reading. <code>file.read()</code> stores the whole text in <code>text_data</code>.</li>
+<li><code>len(text_data)</code> counts the characters.</li>
+<li><code>tokenizer.encode(text_data)</code> turns the text into token IDs, and <code>len</code> counts them.</li>
+</ul>
+<p>With only 5,145 tokens, the text is small for training an LLM. The book uses it for learning, so the code runs in minutes instead of weeks. Later, the book loads pretrained weights from OpenAI.</p>
+
+<p>Next, the code splits the data. The training set gets 90% of the characters.</p>
+<pre><code class="lang-python">train_ratio = 0.90
+split_idx = int(train_ratio * len(text_data))
+train_data = text_data[:split_idx]
+val_data = text_data[split_idx:]</code></pre>
+<ul>
+<li><code>train_ratio = 0.90</code> sets the training share to 90%.</li>
+<li><code>split_idx</code> is the character position where the split happens.</li>
+<li><code>train_data</code> holds the first 90% of the characters. <code>val_data</code> holds the rest.</li>
+</ul>
+
+<p>Next, the code creates the data loaders. It reuses <code>create_dataloader_v1</code> from chapter 2.</p>
+<pre><code class="lang-python">from chapter02 import create_dataloader_v1
+torch.manual_seed(123)
+
+train_loader = create_dataloader_v1(
+    train_data,
+    batch_size=2,
+    max_length=GPT_CONFIG_124M["context_length"],
+    stride=GPT_CONFIG_124M["context_length"],
+    drop_last=True,
+    shuffle=True,
+    num_workers=0
+)
+val_loader = create_dataloader_v1(
+    val_data,
+    batch_size=2,
+    max_length=GPT_CONFIG_124M["context_length"],
+    stride=GPT_CONFIG_124M["context_length"],
+    drop_last=False,
+    shuffle=False,
+    num_workers=0
+)</code></pre>
+<ul>
+<li><code>batch_size=2</code> puts two samples in each batch.</li>
+<li><code>max_length</code> sets the length of each chunk of tokens. <code>max_length</code> and <code>stride</code> both use the context length of 256. A stride equal to the length means the samples do not overlap.</li>
+<li>The training loader uses <code>shuffle=True</code> and <code>drop_last=True</code>. It mixes the samples and drops an incomplete last batch.</li>
+<li>The validation loader keeps the order and keeps the last batch, so <code>shuffle=False</code> and <code>drop_last=False</code>.</li>
+<li><code>num_workers=0</code> loads the data in the main process.</li>
+</ul>
+<p>The book uses a small batch size, because the dataset is small. In practice, LLM training often uses batch sizes of 1,024 or larger.</p>
+
+<p>The code below checks the loaders. It prints the shape of each batch.</p>
+<pre><code class="lang-python">print("Train loader:")
+for x, y in train_loader:
+    print(x.shape, y.shape)
+
+print("\nValidation loader:")
+for x, y in val_loader:
+    print(x.shape, y.shape)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Train loader:
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+torch.Size([2, 256]) torch.Size([2, 256])
+Validation loader:
+torch.Size([2, 256]) torch.Size([2, 256])</code></pre>
+<ul>
+<li>Each line shows the shape of the inputs <code>x</code> and the targets <code>y</code>. Both have the same shape, because the targets are the inputs shifted by one position.</li>
+<li>The output shows nine training batches, with two samples of 256 tokens each.</li>
+<li>Only 10% of the data is for validation, so there is one validation batch.</li>
+<li>The <code>\n</code> in the code adds a blank line before the validation label.</li>
+</ul>
+
+<h3 class="q">How do we calculate the loss for one batch?</h3>
+<p>The function <code>calc_loss_batch</code> computes the cross entropy loss for one batch from a loader.</p>
+<pre><code class="lang-python">def calc_loss_batch(input_batch, target_batch, model, device):
+    input_batch = input_batch.to(device)
+    target_batch = target_batch.to(device)
+    logits = model(input_batch)
+    loss = torch.nn.functional.cross_entropy(
+        logits.flatten(0, 1), target_batch.flatten()
+    )
+    return loss</code></pre>
+<ul>
+<li><code>.to(device)</code> moves the data to the chosen device. The book's callout says this lets the data move to a GPU.</li>
+<li><code>model(input_batch)</code> returns the logits for the batch.</li>
+<li><code>logits.flatten(0, 1)</code> and <code>target_batch.flatten()</code> merge the batch and token dimensions, as before.</li>
+<li><code>cross_entropy</code> returns the loss for this batch.</li>
+</ul>
+<p>The next function applies <code>calc_loss_batch</code> to every batch in a loader and averages the results.</p>
+<p class="listing-cap"><b>Listing 5.2</b> Function to compute the training and validation loss</p>
+<pre><code class="lang-python">def calc_loss_loader(data_loader, model, device, num_batches=None):
+    total_loss = 0.
+    if len(data_loader) == 0:
+        return float("nan")
+    elif num_batches is None:
+        num_batches = len(data_loader)
+    else:
+        num_batches = min(num_batches, len(data_loader))
+    for i, (input_batch, target_batch) in enumerate(data_loader):
+        if i &lt; num_batches:
+            loss = calc_loss_batch(
+                input_batch, target_batch, model, device
+            )
+            total_loss += loss.item()
+        else:
+            break
+    return total_loss / num_batches</code></pre>
+<ul>
+<li><code>total_loss = 0.</code> starts the running sum.</li>
+<li><code>if len(data_loader) == 0</code> returns NaN, which means "not a number", for an empty loader.</li>
+<li><code>num_batches=None</code> means all batches are used. A number limits how many batches are used.</li>
+<li><code>min(num_batches, len(data_loader))</code> stops <code>num_batches</code> from going above the number of batches. The book's callout explains this.</li>
+<li>The loop goes over the batches. <code>calc_loss_batch</code> gives the loss of each batch.</li>
+<li><code>loss.item()</code> turns the one-value tensor into a plain number. That number is added to <code>total_loss</code>.</li>
+<li><code>total_loss / num_batches</code> averages the losses over the batches.</li>
+<li>The book's callout reads "Iteratives". This is a typo for "Iterates".</li>
+</ul>
+<p>By default, the function uses all batches. Setting <code>num_batches</code> speeds up the evaluation during training.</p>
+
+<figure class="diagram html-dg" id="dg-loss-loader-flow"><div class="flow">
+<div class="node n1">Data loader<small>batches of inputs and targets</small></div>
+<div class="arrow">→</div>
+<div class="node n2">calc_loss_batch<small>loss for one batch</small></div>
+<div class="arrow">→</div>
+<div class="node n3">total_loss<small>add each batch loss</small></div>
+<div class="arrow">→</div>
+<div class="node n4">Average<small>divide by num_batches</small></div>
+</div>
+<figcaption><span class="fig-tag new">New diagram</span><b>How calc_loss_loader works.</b> It adds the loss of each batch, then divides by the number of batches. A smaller num_batches stops the loop early.</figcaption>
+</figure>
+
+<h3 class="q">What are the training and validation losses?</h3>
+<p>Now we apply the function to both loaders. The data must be on the same device as the model.</p>
+<pre><code class="lang-python">device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model.to(device)
+with torch.no_grad():
+    train_loss = calc_loss_loader(train_loader, model, device)
+    val_loss = calc_loss_loader(val_loader, model, device)
+print("Training loss:", train_loss)
+print("Validation loss:", val_loss)</code></pre>
+<p><b>Output</b></p>
+<pre><code class="lang-text">Training loss: 10.98758347829183
+Validation loss: 10.98110580444336</code></pre>
+<ul>
+<li><code>device</code> is a CUDA GPU if one is available, and the CPU otherwise. On a GPU machine, the code runs on the GPU without changes.</li>
+<li><code>model.to(device)</code> moves the model to that device.</li>
+<li><code>with torch.no_grad()</code> turns off gradient tracking, because the model is not training yet.</li>
+<li><code>calc_loss_loader</code> returns the average loss over all batches of each loader.</li>
+</ul>
+<p>The loss values are high because the model is not trained yet. The loss gets close to 0 when the model learns to predict the next tokens in these sets.</p>
+<p>The next step is to train the model to lower this loss. Figure 5-10 shows where we are.</p>
+
+<figure class="book-fig" id="fig-5-10"><div class="fig-frame"><img src="assets/figures/fig-5-10.png" alt="Chart of the seven LLM steps. Steps 1, 2 and 3 have check marks. Step 4, the LLM training function, is highlighted." loading="lazy"></div>
+<figcaption><span class="fig-tag book">Book figure 5-10</span>Steps 1 to 3 are done. The next part trains the model, which is step 4.</figcaption>
+<div class="fig-notes"><ol>
+<li>Steps 1, 2 and 3 have check marks. The text generation, the evaluation and the losses are done.</li>
+<li>Step 4, the LLM training function, is highlighted. It trains the model to generate human-like text.</li>
+<li>Steps 5 to 7 come after training: text generation strategies, saving and loading weights, and pretrained weights from OpenAI.</li>
+</ol></div></figure>
+
+<h3 class="q" data-step="proscons">What are the advantages and disadvantages of this loss setup?</h3>
+<div class="proscons"><div class="pros"><h4>Advantages</h4><ul>
+<li>Averaging over all batches gives one loss value for each set.</li>
+<li>The <code>num_batches</code> setting speeds up the evaluation during training.</li>
+<li>The same function works for the training loader and the validation loader.</li>
+</ul></div>
+<div class="cons"><h4>Disadvantages</h4><ul>
+<li>The dataset is tiny, with 5,145 tokens. The book uses it for learning only.</li>
+<li>Using fewer batches saves time, but it gives a rougher estimate of the loss.</li>
+<li>Evaluating all batches takes longer when the dataset grows.</li>
+</ul></div></div>
+
+<h3 class="q" data-step="alternatives">What are the alternatives to this loss setup?</h3>
+<table class="alts"><thead><tr><th>Approach</th><th>How it differs</th><th>Choose it when</th></tr></thead><tbody>
+<tr class="this"><td>Average over all batches (default)</td><td>Uses every batch in the loader.</td><td>You want the most complete loss value.</td></tr>
+<tr><td>Average over a fixed number of batches</td><td>Sets <code>num_batches</code> to stop early.</td><td>You want a quick check during training.</td></tr>
+<tr><td>A larger dataset</td><td>Uses many more books, such as the Project Gutenberg set in appendix D.</td><td>You want to train on more text.</td></tr>
+</tbody></table>
+<p>Use the full average for a careful check. Use a fixed number of batches for quick checks during training.</p>
+
+<div class="takeaways"><ul>
+<li>Text generation turns a starting text into tokens in three steps: encode, predict and decode.</li>
+<li>Logits are raw scores. Softmax turns them into probabilities, and argmax picks the most likely token.</li>
+<li>The untrained model gives random output, and its probabilities for the correct tokens are far below 0.001.</li>
+<li>Cross entropy loss is the negative average log probability of the correct tokens.</li>
+<li>PyTorch's <code>cross_entropy</code> does all six steps, after the logits and targets are flattened.</li>
+<li>Perplexity is the exponential of the loss. It is easier to read.</li>
+<li>The text is split 90% for training and 10% for validation, counted in characters.</li>
+<li><code>calc_loss_loader</code> averages the loss over the batches of each data loader.</li>
+<li>The untrained losses are about 10.99. Training aims to lower them.</li>
+</ul></div>
+
+<div class="related"><h3>Related concepts</h3><p><a data-ref="logits">Logits</a> · <a data-ref="softmax">Softmax</a> · <a data-ref="greedy-decoding">Greedy decoding</a> · <a data-ref="cross-entropy-loss">Cross entropy loss</a> · <a data-ref="perplexity">Perplexity</a> · <a data-ref="train-validation-split">Training and validation sets</a> · <a data-ref="data-loader">Data loader</a> · <a data-ref="next-word-prediction">Next-word prediction</a> · <a data-ref="backpropagation">Backpropagation</a> · <a data-ref="overfitting">Overfitting</a> · <a data-ref="pretraining-loop">Pretraining loop</a></p></div>
+<p>Next section: <a href="ch05-2-training-an-llm.html">Training an LLM</a>, which uses these losses in a training loop.</p>

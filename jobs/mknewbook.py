@@ -69,7 +69,14 @@ HINTS["redis-in-action"] = (
  "Code: this is a CODE-HEAVY book. Almost every section has Python listings (redis-py client, the book's own helper functions and API style, e.g. conn.zadd(key, member, score) in the old argument order), plus redis-cli style sessions (lines starting with '>>>' or the Python console), Lua scripts (chapter 11) and a few shell commands (appendix A). Put every code listing, console session, snippet, configuration line and command in `<pre><code class=\"lang-python\">` (or lang-lua, lang-bash, lang-text), reproduced exactly with its indentation and the caption 'Listing N.M ...'. After EACH listing add a line-by-line plain-English explanation and the expected input and output where the book gives them. Keep the book's identifiers, key names (e.g. 'article:92617', 'score:', 'inv:273') and numbers exactly. If a short 'modern note' about a newer redis-py or Redis version is genuinely useful, label it 'Not from the book' and keep it factual; never replace the book's code.\nIMPORTANT: the extracted page text LOSES THE INDENTATION of code and the margin annotations (the book puts small bold side notes next to code lines). Before you write any code listing, look at its page as an image to get the real layout and line breaks: `python3 scripts/pageimg.py @SLUG@ <page> [<page>...]` writes /tmp/pageimg/@SLUG@-NNNN.png (0-based PDF page, same numbers as pages/NNNN.txt); open it with the Read tool. Copy the code exactly as printed (indentation, line breaks, the book's own typos too, with a short note on the page where the book has an obvious error). Include the side notes in your explanation. The book also has tables of commands (chapter 3, e.g. 'Table 3.1 ...'): reproduce each as a real HTML table with every row and command. The page-number printed on a page is not the PDF page number; always use the 0-based PDF numbers given here."
 )
 
+HINTS["llm-from-scratch"] = (
+ "This book's diagrams are clear Manning-style vector drawings (boxes, arrows, token rows, matrices, loss curves); each is saved as a PNG. Use the book's own image for every book figure (never redraw, crop or rearrange it). About 73 have a colour-filled copy in books/@SLUG@/figures-color/ that the build uses automatically; you still reference assets/figures/fig-C-N.png. Figures of the appendices are named by chapter number: appendix A = chapter 8 (fig-8-N = 'Figure A.N'), B = 9, C = 10, D = 11 (fig-11-N = 'Figure D.N'), E = 12 (fig-12-N = 'Figure E.N'). Add new icon diagrams only where the book explains something in words or code with no picture (for example a token-to-ID pipeline, the attention steps or the training loop), and for chapter concept maps.",
+ "Code: this is a CODE-HEAVY PyTorch book (Python 3, PyTorch, tiktoken, TensorFlow/OpenAI weights loading, pandas, urllib, matplotlib). Captioned 'Listing N.M' (appendices: 'Listing A.N', 'Listing D.N', 'Listing E.N') AND many uncaptioned snippets, Python-console sessions ('>>>' lines and their printed output), tensor printouts, shell commands and JSON/text examples. Put every one in `<pre><code class=\"lang-python\">` (or lang-bash, lang-json, lang-text for printed output), reproduced exactly with its indentation, the book's listing number and caption, and a plain-English explanation after it (line by line for the key lines), plus the expected output shown by the book (put printed output in a separate `lang-text` block labelled 'Output'). Keep the book's names (GPTModel, TransformerBlock, MultiHeadAttention, SelfAttention_v2, GPTDatasetV1, create_dataloader_v1, generate_text_simple, SimpleTokenizerV1/V2, calc_loss_batch, train_model_simple, SpamDataset, InstructionDataset, LoRALayer, and so on) exactly.\nIMPORTANT: the extracted page text LOSES THE INDENTATION of code and may merge lines. Before you write any code listing, look at its page as an image to get the real layout and line breaks: `python3 scripts/pageimg.py llm-from-scratch <page> [<page>…]` (with env BOOK_PDF set as given below) writes /tmp/pageimg/llm-from-scratch-NNNN.png (0-based PDF page, same numbers as pages/NNNN.txt); open it with the Read tool. Copy the code exactly as printed (the book's own typos too, with a short note on the page where the book has an obvious error). Tensor printouts such as `tensor([[0.43, 0.15, 0.89], ...])` must keep every number.\nThe code in this book is built up step by step across sections: say in one line what each snippet adds to the model so far, and link to the related section with data-ref where a concept was defined earlier."
+)
+
 PARTNOTE = {
+ ("llm-from-scratch", 8): "This overview covers Appendix A (PyTorch). In this manifest the book appendices A..E are chapters 8..12 (see the figure naming rule above); appendix pages are part of the study edition, not optional.",
+ ("llm-from-scratch", 1): "Front matter (pages 12-21: preface, about this book with the roadmap, about the code, about the author) sits before Chapter 1. Summarise the roadmap (which chapter builds what) and the link to the code repository in the 'big picture' of THIS overview page in a short block; keep it accurate to pages/0016.txt-0019.txt.",
  ("software-architecture-hard-parts", 2): "Part I intro: PDF pages 40-41 ('Part I: Pulling Things Apart', with its epigraph and the Part I overview) sit between Chapter 1 and Chapter 2 in the PDF. Cover that text in the 'big picture' of THIS overview page (it introduces the part that Chapters 2-7 belong to). Also note that chapter-01.html must not repeat it.",
  ("software-architecture-hard-parts", 8): "Part II intro: PDF page 234 ('Part II: Putting Things Back Together', with its epigraph) and the Chapter 8 opening pages 236-237 (DRY/WET, 'reuse is abuse', 'share nothing') belong in the 'big picture' of THIS overview page. The section pages already use some of the 236-237 ideas; keep your text short and point to them.",
  ("software-architecture-hard-parts", 9): "The chapter opening page 266 has a Sysops Squad dialogue; the section page ch09-1 already covers it inside its example. Do not repeat it in detail; summarise it in one or two sentences and link to ch09-1.",
@@ -102,7 +109,7 @@ def section_block(d, s, c):
     for f in d["figs"]:
         cn, nn = f["fig"].split("-")
         if int(cn) != c["n"]: continue
-        ref = first_page(d, rf"[Ff]igure {cn}[-.]{nn}\b", c["start"], f["page"]) or f["page"]
+        ref = first_page(d, rf"[Ff]igure (?:{cn}|{chr(65 + int(cn) - 8) if int(cn) >= 8 else cn})[-.]{nn}\b", c["start"], f["page"]) or f["page"]
         if s["start"] <= ref < s["end"] or (s is c["sections"][-1] and ref == s["end"]): figs.append(f)
     if figs:
         out.append(f"Book figures to include (each exactly once, on this page; first mentioned on the listed page): " + "; ".join(f'fig-{f["fig"]} ({f["file"]}, p{f["page"]}: {f["caption"][:70]})' for f in figs))
@@ -124,11 +131,11 @@ def section_block(d, s, c):
     lst = []; tb = []
     for p in range(s["start"], s["end"] + 1):
         for n, l in enumerate(d["pages"].get(p, "").split("\n")):
-            m = re.match(r"^(Listing|Example) (\d+[-.]\d+)\b", l)
+            m = re.match(r"^(Listing|Example) ((?:\d+|[A-E])[-.]\d+)\b", l)
             if m and owned(p, n):
                 k = m.group(1) + " " + m.group(2)
                 if k not in lst: lst.append(k)
-            m = re.match(r"^Table (\d+[-.]\d+)\b", l)
+            m = re.match(r"^Table ((?:\d+|[A-E])[-.]\d+)\b", l)
             if m and owned(p, n) and "Table " + m.group(1) not in tb: tb.append("Table " + m.group(1))
     if tb: out.append("Tables with a caption in your pages (reproduce each as a real HTML table with every row): " + ", ".join(tb) + ".")
     out.append("Code listings with a caption in your pages (include EVERY one in full, with its number): " + (", ".join(lst) if lst else "none captioned") + ". Also include every uncaptioned snippet, command, configuration, SQL and pseudo-code block in the text.")
@@ -164,14 +171,14 @@ THE READER'S RULES (all apply):
             for f in d["figs"]:
                 cn, nn = f["fig"].split("-")
                 if int(cn) != n: continue
-                ref = first_page(d, rf"[Ff]igure {cn}[-.]{nn}\b", c["start"], f["page"]) or f["page"]
+                ref = first_page(d, rf"[Ff]igure (?:{cn}|{chr(65 + int(cn) - 8) if int(cn) >= 8 else cn})[-.]{nn}\b", c["start"], f["page"]) or f["page"]
                 if ref < first: opening.append(f)
             body.append(f'### {c["file"]} — Chapter {n} "{c["title"]}", PDF pages {c["start"]}–{c["end"]}; the chapter opening ("big picture") is pages {c["start"]}–{first}; the chapter summary page is {c.get("summary_page", "near " + str(c["end"]))}. Sections (manifest order): ' + "; ".join(f'{s["file"]} "{s["title"]}"' for s in c["sections"]) + ". The overview page has its own h2 ids (big-picture, sections, summary, revision); it carries no priority tags.")
             body.append(PARTNOTE.get((d["B"].split("/")[-1], n), ""))
             if opening:
                 body.append(f"Book figures on the chapter opening pages (put each exactly once in the 'big picture' part of the overview page, as a book figure with caption, alt text and fig-notes): " + "; ".join(f'fig-{f["fig"]} ({f["file"]}, p{f["page"]}: {f["caption"][:70]})' for f in opening))
     tail = f"""
-CHECKS (all must print OK for every one of your files; fix and repeat):
+CHECKS (all must print OK for every one of your files; fix and repeat). Fastest: `python3 scripts/checkpages.py <file> [<file> ...]` runs all three at once; the three scripts below give the same result one by one:
   python3 scripts/build.py --check {B}/content/<file>.html
   python3 scripts/plaincheck.py {B}/content/<file>.html
   python3 scripts/vizcheck.py {B}/content/<file>.html        (section pages only: NOFIG / REDRAW / SEQWHY / NOICON / BADICON / STEPS)

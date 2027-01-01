@@ -2,7 +2,10 @@
 // Enclosed light regions (box interiors) are tinted; ink (lines, text) and the outer background stay as they are.
 // Usage: node scripts/colorize.mjs <in.png> <out.png> [--info]
 import fs from "node:fs";
+import os from "node:os";
 import zlib from "node:zlib";
+import { Worker, isMainThread, parentPort } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
 
 const PALETTE = [
   [219, 234, 254], // blue
@@ -129,18 +132,54 @@ export function colorize({ w, h, rgb }, offset = 0) {
 }
 
 const hash = s => [...s].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
-if (process.argv[2] === "--book") {
-  // node scripts/colorize.mjs --book <slug>  -> books/<slug>/figures-color/*.png (+ report.json)
-  const slug = process.argv[3], src = `books/${slug}/figures`, dst = `books/${slug}/figures-color`, rep = [];
+export { decode, encode };
+const SELF = fileURLToPath(import.meta.url);
+
+function processFigure(src, dst, f) {
+  const img = decode(fs.readFileSync(`${src}/${f}`)), info = colorize(img, hash(f) % PALETTE.length);
+  const out = `${dst}/${f}`;
+  if (info.filled > 0) fs.writeFileSync(out, encode(img.w, img.h, img.rgb)); else if (fs.existsSync(out)) fs.unlinkSync(out);
+  return { f, ...info };
+}
+
+if (!isMainThread) {
+  // worker: colour one figure per message, send the report row back
+  parentPort.on("message", m => parentPort.postMessage({ i: m.i, row: processFigure(m.src, m.dst, m.f) }));
+} else if (process.argv[2] === "--book") {
+  // node scripts/colorize.mjs --book <slug> [--force]  -> books/<slug>/figures-color/*.png (+ report.json)
+  // Figures run in parallel (one worker per core). A figure is skipped when its result is newer than the source image
+  // and this script; use --force to redo everything. Pixels are identical to a sequential run.
+  const slug = process.argv[3], force = process.argv.includes("--force"), src = `books/${slug}/figures`, dst = `books/${slug}/figures-color`;
   fs.mkdirSync(dst, { recursive: true });
-  for (const f of fs.readdirSync(src).filter(f => f.endsWith(".png")).sort()) {
-    const img = decode(fs.readFileSync(`${src}/${f}`)), info = colorize(img, hash(f) % PALETTE.length);
-    const out = `${dst}/${f}`;
-    if (info.filled > 0) fs.writeFileSync(out, encode(img.w, img.h, img.rgb)); else if (fs.existsSync(out)) fs.unlinkSync(out);
-    rep.push({ f, ...info });
+  const files = fs.readdirSync(src).filter(f => f.endsWith(".png")).sort();
+  const repPath = `${dst}/report.json`, rep = new Array(files.length);
+  let old = new Map(), repTime = 0;
+  if (!force && fs.existsSync(repPath)) {
+    repTime = fs.statSync(repPath).mtimeMs;
+    try { old = new Map(JSON.parse(fs.readFileSync(repPath, "utf8")).map(r => [r.f, r])); } catch { old = new Map(); }
   }
-  fs.writeFileSync(`${dst}/report.json`, JSON.stringify(rep));
-  console.log(slug, "figures", rep.length, "colour-filled", rep.filter(r => r.filled).length, "already colourful", rep.filter(r => r.colourful).length, "nothing to fill", rep.filter(r => !r.filled && !r.colourful).length);
+  const selfTime = fs.statSync(SELF).mtimeMs, todo = [];
+  files.forEach((f, i) => {
+    const r = old.get(f), out = `${dst}/${f}`;
+    const fresh = r && repTime >= selfTime && repTime >= fs.statSync(`${src}/${f}`).mtimeMs &&
+      (r.filled > 0 ? fs.existsSync(out) && fs.statSync(out).mtimeMs >= fs.statSync(`${src}/${f}`).mtimeMs : !fs.existsSync(out));
+    if (fresh) rep[i] = r; else todo.push(i);
+  });
+  const finish = () => {
+    fs.writeFileSync(repPath, JSON.stringify(rep));
+    console.log(slug, "figures", rep.length, "colour-filled", rep.filter(r => r.filled).length, "already colourful", rep.filter(r => r.colourful).length, "nothing to fill", rep.filter(r => !r.filled && !r.colourful).length, "(reused", files.length - todo.length + ")");
+  };
+  if (!todo.length) finish();
+  else {
+    const n = Math.min(todo.length, Math.max(1, os.availableParallelism()), 8); let next = 0, done = 0;
+    const feed = w => { if (next < todo.length) { const i = todo[next++]; w.postMessage({ i, src, dst, f: files[i] }); } else w.terminate(); };
+    for (let k = 0; k < n; k++) {
+      const w = new Worker(SELF);
+      w.on("message", m => { rep[m.i] = m.row; if (++done === todo.length) finish(); feed(w); });
+      w.on("error", e => { console.error("worker failed:", e); process.exit(1); });
+      feed(w);
+    }
+  }
 } else if (process.argv[1] && process.argv[1].endsWith("colorize.mjs")) {
   const [inp, outp] = process.argv.slice(2);
   const img = decode(fs.readFileSync(inp)), info = colorize(img, hash(inp.split("/").pop()) % PALETTE.length);
